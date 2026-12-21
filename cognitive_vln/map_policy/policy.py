@@ -146,5 +146,5 @@ def action(rows, move_logits, stop_probability, threshold):
     if stop_probability >= threshold:
         return "STOP", None
     if not rows:
-        return "NO_NEIGHBOR", None
+        return "NO_WAYPOINT", None
     return "GO_TO", rows[int(move_logits[: len(rows)].argmax())]

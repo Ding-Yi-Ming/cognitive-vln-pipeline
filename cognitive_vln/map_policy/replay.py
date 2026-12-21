@@ -9,7 +9,7 @@ from .candidates import RouteState
 from .config import directory, read
 from .geometry_graph import GeometryGraph, Surface
 from .route_alignment import Aligner, AlignmentError
-from .targets import groups, label_next_neighbors, terminal_start
+from .targets import ReferenceRoute, groups, label_waypoints, terminal_start
 
 
 def trace_route(graph, aligner, e, c):
@@ -20,6 +20,7 @@ def trace_route(graph, aligner, e, c):
         nodes, indices = aligner.route(e, start)
         distances = [aligner.surface.distance(graph.xyz[i], e["goal"]) for i in nodes]
         first = terminal_start(distances, indices, c["navigation"]["success_m"])
+        route = ReferenceRoute(graph, nodes)
         events = []
         samples = []
         state = RouteState(graph, start, e["rotation"])
@@ -29,14 +30,10 @@ def trace_route(graph, aligner, e, c):
             events.append(state.event)
             x = state.snapshot(t)
             v = nodes[t + 1] if t + 1 < len(nodes) else None
-            if v is not None and v not in x["rows"]:
-                raise AlignmentError("MISSING_REFERENCE_EDGE")
-            stop = t >= first
-            x["label"] = dict(
-                positive=label_next_neighbors(x["rows"], v, stop),
-                stop=stop,
-                tags=groups(graph, state, x, v, c["labels"]["turn_deg"]),
+            x["label"] = label_waypoints(
+                state, aligner.surface, route, t, t >= first, c["labels"]
             )
+            x["label"]["tags"] = groups(graph, state, x, v, c["labels"]["turn_deg"])
             samples.append(x)
         trace.update(
             nodes=nodes,

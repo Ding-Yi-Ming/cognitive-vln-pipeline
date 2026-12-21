@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "MapPointPolicy-Large-GRU-v3"
+VERSION = "MapPointPolicy-MultiHop-GRU-v4"
 
 
 def parser():
@@ -30,16 +30,16 @@ def config(path):
             dropout=0.1,
         ),
         "navigation": dict(
-            transition="ideal_graph_edge",
+            transition="ideal_graph_shortest_path",
             use_rgb=False,
             use_low_level_executor=False,
             success_m=3.0,
         ),
         "candidates": dict(
-            mode="all_passage_neighbors",
+            mode="bounded_directed_paths",
             top_k=None,
-            radius_m=None,
-            min_move_m=None,
+            radius_m=3.0,
+            min_move_m=0.30,
             allow_revisit=True,
         ),
         "history": dict(
@@ -52,8 +52,12 @@ def config(path):
         ),
         "policy": dict(separate_stop_head=True, shared_candidate_scorer=True),
         "labels": dict(
-            move="next_adjacent_reference_node",
+            move="equivalent_lookahead_waypoints",
             stop="terminal_phase_and_goal_condition",
+            lookahead_m=1.5,
+            equivalent_distance_m=0.55,
+            route_corridor_m=0.60,
+            sample_m=0.25,
         ),
         "training": dict(freeze_map_encoder=True, freeze_text_backbone=True),
     }

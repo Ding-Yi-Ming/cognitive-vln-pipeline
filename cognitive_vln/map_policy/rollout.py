@@ -59,32 +59,37 @@ def initialize(graph, e):
 
 
 def transition(graph, state, run, command, v, max_moves):
+    """Execute the selected path edge by edge, returning only new GRU events."""
     if command != "GO_TO":
         run["status"] = command
-        return
-    if len(run["nodes"]) - 1 >= max_moves:
-        run["status"] = "MOVE_LIMIT"
-        return
-    edge = graph.edge(state.node, v)
-    run["returns"] += int(v == state.previous)
-    run["revisits"] += int(state.node_visits[v] > 0)
-    run["path"].extend(edge.path[1:])
-    run["nodes"].append(graph.ids[v])
-    state.advance(v)
-    run["length_m"] = state.distance
+        return []
+    events = []
+    for target in state.waypoints[v].hops:
+        if len(run["nodes"]) - 1 >= max_moves:
+            run["status"] = "MOVE_LIMIT"
+            break
+        edge = graph.edge(state.node, target)
+        run["returns"] += int(target == state.previous)
+        run["revisits"] += int(state.node_visits[target] > 0)
+        run["path"].extend(edge.path[1:])
+        run["nodes"].append(graph.ids[target])
+        events.append(state.advance(target))
+        run["length_m"] = state.distance
+    return events
 
 
 @torch.inference_mode()
 def navigate(net, m, graph, starts, threshold, limit, profile=False):
-    """Each active lane consumes one new event. Drop completed lanes, never reset a drifting lane."""
+    """Consume all new edge events, then decide once at the selected waypoint."""
     states, runs = zip(*(initialize(graph, e) for e in starts))
     active = [i for i, s in enumerate(states) if s is not None]
     previous = None
+    pending = {i: [states[i].event] for i in active}
     while active:
-        snapshots = [states[i].snapshot(0) for i in active]
+        snapshots = [states[i].snapshot(len(pending[i]) - 1) for i in active]
         timer = Timer(m.xyz.device, True, profile and len(active) == 1)
         segments = [
-            Segment(m.scene, starts[i].eid, starts[i].words, [states[i].event], [x])
+            Segment(m.scene, starts[i].eid, starts[i].words, pending[i], [x])
             for i, x in zip(active, snapshots)
         ]
         batch = collate(segments).to(m.xyz.device)
@@ -100,6 +105,7 @@ def navigate(net, m, graph, starts, threshold, limit, profile=False):
             run["decisions"].append(
                 dict(
                     node=graph.ids[state.node],
+                    edge_index=len(run["nodes"]) - 1,
                     rotation=state.rotation,
                     candidates=x["candidate_ids"],
                     stop_probability=probabilities[j],
@@ -111,7 +117,7 @@ def navigate(net, m, graph, starts, threshold, limit, profile=False):
                     times=dict(candidate=x["candidate_ms"], **timer.times),
                 )
             )
-            transition(graph, state, run, command, v, limit)
+            pending[i] = transition(graph, state, run, command, v, limit)
             if run["status"] is None:
                 keep.append(j)
         active = [active[j] for j in keep]
@@ -144,6 +150,9 @@ def aggregate(runs):
             values[k].append(run[k])
         values["moves"].append(max(len(run["nodes"]) - 1, 0))
         values["decisions"].append(len(run["decisions"]))
+        values["waypoint_commands"].append(
+            sum(d["decision"] == "GO_TO" for d in run["decisions"])
+        )
         for d in run["decisions"]:
             if d["batch_size"] == 1:
                 for k, v in d["extra_gpu_bytes"].items():
@@ -299,7 +308,7 @@ class ValidationRollout:
             threshold=threshold,
             max_moves=self.max_moves,
             split=self.split,
-            condition="理想到达条件下的一跳几何选点结果",
+            condition="图上沿最短通行路径执行的多跳几何选点结果",
         )
         write(out / "rollout.json", result)
         return result

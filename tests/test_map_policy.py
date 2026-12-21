@@ -7,13 +7,11 @@ import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
-from cognitive_vln.static_map.config import MEMORY
-from cognitive_vln.map_policy.config import config
 from cognitive_vln.map_policy.candidates import (
     RouteState,
-    build_neighbors,
     heading_from_last_valid_segment,
 )
+from cognitive_vln.map_policy.config import config
 from cognitive_vln.map_policy.dataset import Segment, collate
 from cognitive_vln.map_policy.evaluate import calibrate
 from cognitive_vln.map_policy.export import bundle, restore
@@ -28,47 +26,71 @@ from cognitive_vln.map_policy.route_alignment import (
     ordered_match,
 )
 from cognitive_vln.map_policy.scoring import score
-from cognitive_vln.map_policy.targets import label_next_neighbors, terminal_start
+from cognitive_vln.map_policy.targets import (
+    ReferenceRoute,
+    label_waypoints,
+    terminal_start,
+)
 from cognitive_vln.map_policy.train import schedule
+from cognitive_vln.static_map.config import MEMORY
 
 
 def graph():
-    xyz = np.array([[0.0, 0, 0], [0.1, 0, 0], [0, 0, -4.0], [1, 0, 0]])
+    xyz = np.array([[0.0, 0, 0], [0.1, 0, 0], [0, 0, -2.5], [1, 0, 0]])
     g = GeometryGraph(
-        xyz, ["a", "b", "c", "d"], {0: (0,), 1: (0,), 2: (1,), 3: (0,)}, 2
+        xyz,
+        ["a", "b", "c", "d"],
+        {0: (0,), 1: (0,), 2: (1,), 3: (0,)},
+        2,
+        dict(radius_m=3.0, min_move_m=0.30),
     )
     g.add(0, 1, Edge([xyz[0], [0.1, 0, -0.1], xyz[1]], 0.25, (0, 1, 0)))
-    g.add(0, 2, Edge([xyz[0], xyz[2]], 4.0, (0, 1)))
+    g.add(0, 2, Edge([xyz[0], xyz[2]], 2.5, (0, 1)))
     g.add(1, 0, Edge([xyz[1], xyz[0]], 0.1, (0,)))
     g.add(1, 3, Edge([xyz[1], xyz[3]], 0.9, (0,)))
     return g
 
 
-def test_all_one_hop_and_only_one_hop():
+def test_bounded_shortest_directed_paths_and_revisits():
     g = graph()
     g.add(0, 1, g.edge(0, 1))
     g.add(0, 0, Edge([], 0, ()))
-    assert list(inspect.signature(build_neighbors).parameters) == [
-        "graph",
-        "current_node",
-    ]
-    assert set(build_neighbors(g, 0)) == {1, 2}
-    assert build_neighbors(g, 2) == ()
+    g.add(0, 3, Edge([g.xyz[0], g.xyz[3]], 2.0, (0,)))
     s = RouteState(g, 0, [0, 0, 0, 1])
-    assert np.allclose(s.snapshot(0)["geometry"][:, 7], [0.25, 4.0])
+    assert list(s.waypoints) == [3, 2] and not g.waypoints(2)
+    assert s.waypoints[3].hops == (1, 3)
+    assert np.allclose(s.snapshot(0)["geometry"][:, 7], [1.15, 2.5])
+    assert np.allclose(s.snapshot(0)["geometry"][0, 8:11], [2**-0.5, 0, -(2**-0.5)])
     s.advance(1)
     assert s.distance == 0.25 and s.counts.tolist() == [2, 1]
     assert s.event[2] == (0, 1, 0) and s.node == 1
     assert s.rotation == pytest.approx([0, -1, 0, 0], abs=1.0e-6)
-    assert 0 in s.snapshot(1)["rows"]
+    assert s.waypoints[2].hops == (0, 2)
     s.advance(0)
-    assert s.node_visits[0] == 2 and 1 in s.snapshot(2)["rows"]
+    assert s.node_visits[0] == 2 and 1 not in s.snapshot(2)["rows"]
     assert (
         heading_from_last_valid_segment([[0, 0, 0], [0, 1, 0]], s.rotation)
         == s.rotation
     )
+    g.add(3, 0, Edge([g.xyz[3], g.xyz[0]], 1.0, (0,)))
+    s.advance(3)
+    assert 0 in s.waypoints and 2 not in s.waypoints
     with pytest.raises(KeyError):
-        s.advance(3)
+        s.advance(2)
+
+
+def line_graph():
+    xyz = np.array([[0.5 * i, 0.0, 0.0] for i in range(8)])
+    g = GeometryGraph(
+        xyz,
+        list("abcdefgh"),
+        {i: (0,) for i in range(8)},
+        1,
+        dict(radius_m=3.0, min_move_m=0.30),
+    )
+    for u in range(7):
+        g.add(u, u + 1, Edge([xyz[u].tolist(), xyz[u + 1].tolist()], 0.5, (0,)))
+    return g
 
 
 class Surface:
@@ -105,10 +127,45 @@ def test_stop_phase_earlier_near_and_missing_answer():
         terminal_start([1.0, 0.5], [0, 1], 3.0)
     with pytest.raises(AlignmentError):
         terminal_start([4.0, 3.0], [0, 1], 3.0)
-    assert label_next_neighbors([3, 1], 3, False) == [0]
-    assert label_next_neighbors([3, 1], 3, True) == []
-    with pytest.raises(AlignmentError):
-        label_next_neighbors([1, 2], 3, False)
+
+
+def test_lookahead_equivalence_corridor_and_missing_labels():
+    g = line_graph()
+    route = ReferenceRoute(g, list(range(8)))
+    state = RouteState(g, 0, [0, 0, 0, 1])
+    c = config("configs/map_point_policy_large_gru.yaml")["labels"]
+    assert list(state.waypoints) == [1, 2, 3, 4, 5, 6]
+    y = label_waypoints(state, Surface(), route, 0, False, c)
+    assert y["teacher"] == [1.5, 0, 0]
+    assert y["positive"] == [1, 2, 3]
+    assert label_waypoints(state, Surface(), route, 0, True, c)["positive"] == []
+
+    class Wall:
+        def distance(self, a, b):
+            return math.inf
+
+    bad = label_waypoints(state, Wall(), route, 0, False, c)
+    assert (
+        not bad["stop"]
+        and not bad["positive"]
+        and bad["reason"] == "OUTSIDE_EQUIVALENCE"
+    )
+    # Shortcut reaches the teacher point, but its intermediate polyline exits the corridor.
+    g.links[0][3] = Edge([[0, 0, 0], [0.75, 0, 1.0], [1.5, 0, 0]], 1.49, (0,))
+    detour = label_waypoints(
+        RouteState(g, 0, [0, 0, 0, 1]), Surface(), route, 0, False, c
+    )
+    assert detour["positive"] == [1]
+
+
+def test_multi_hop_budget_counts_edges_and_keeps_partial_geometry():
+    g = line_graph()
+    s, r = initialize(g, Start("id", 0, [0, 0, 0, 1], None))
+    events = transition(g, s, r, "GO_TO", 5, 3)
+    assert [e[1] for e in events] == [1, 2, 3]
+    assert r["status"] == "MOVE_LIMIT" and r["length_m"] == 1.5
+    assert r["nodes"] == list("abcd") and r["path"] == g.xyz[:4].tolist()
+    assert s.node == 3 and s.node_visits[2] == 1
 
 
 @pytest.fixture
@@ -259,6 +316,42 @@ def test_prefix_equivalence_causality_and_scene_guard(example):
         collate([s, Segment("other", "id2", s.words, s.events, s.samples)])
 
 
+def test_variable_hop_gru_increment_matches_teacher_prefix(example):
+    cfg, memory, sample = example
+    net = Policy(cfg).eval()
+    state = RouteState(graph(), 0, [0, 0, 0, 1])
+    start = state.event
+    first = state.advance(1)
+    second = state.advance(3)
+
+    def run(sequences, previous=None):
+        segments = [
+            Segment(
+                "a", str(i), sample.words, events, [state.snapshot(len(events) - 1)]
+            )
+            for i, events in enumerate(sequences)
+        ]
+        return net(memory, collate(segments).inputs, previous=previous)
+
+    baseline = run([[start, first], [start, first, second]])
+    init = run([[start], [start]])
+    grouped = run([[first], [first, second]], init.history_state)
+    torch.testing.assert_close(baseline.history_state, grouped.history_state)
+    torch.testing.assert_close(baseline.map_token, grouped.map_token)
+
+
+def test_uncovered_continue_only_trains_stop(example):
+    cfg, m, s = example
+    s.samples[0]["label"]["positive"] = []
+    batch = collate([s])
+    output = Policy(cfg).eval()(m, batch.inputs)
+    stop, move = losses(output, batch)
+    assert move is None
+    output.stop_logit.retain_grad()
+    stop.backward()
+    assert output.stop_logit.grad[0] > 0 > output.stop_logit.grad[1]
+
+
 def test_multi_positive_bce_and_continue_mask():
     logits = torch.tensor([[0.0, 0.0, 999.0], [123.0, -321.0, 1.0]])
     valid = torch.tensor([[True, True, False], [True] * 3])
@@ -281,11 +374,11 @@ def test_multi_positive_bce_and_continue_mask():
     assert schedule(0, 100, 5) < schedule(5, 100, 5) > schedule(99, 100, 5)
 
 
-def test_limits_and_no_neighbor_are_not_stop():
+def test_limits_and_no_waypoint_are_not_stop():
     g = graph()
-    for node, limit, status in [(2, 2, "NO_NEIGHBOR"), (0, 0, "MOVE_LIMIT")]:
+    for node, limit, status in [(2, 2, "NO_WAYPOINT"), (0, 0, "MOVE_LIMIT")]:
         s, r = initialize(g, Start("id", node, [0, 0, 0, 1], None))
-        choice = action(list(g.neighbors(node)), np.array([0.2, 0.1]), 0.2, 0.5)
+        choice = action(list(s.waypoints), np.array([0.2, 0.1]), 0.2, 0.5)
         transition(g, s, r, *choice, limit)
         assert r["status"] == status
         assert not score(
@@ -295,15 +388,18 @@ def test_limits_and_no_neighbor_are_not_stop():
 
 
 def test_closed_loop_uses_own_route_and_only_issued_edges(example):
-    cfg, m, s = example
+    _, m, s = example
 
     class Scripted:
         def __call__(self, m, x, timer, previous):
-            node = int(x["anchors"][0, 0])
-            assert x["events"].shape[1] == 1 and (previous is None) == (node == 0)
+            node = int(x["anchors"][0, x["step"][0]])
+            assert (previous is None) == (node == 0)
+            if previous is not None:
+                assert x["anchors"].tolist() == [[1, 3]]
+                assert x["step"].tolist() == [1]
             return SimpleNamespace(
                 move_logits=torch.tensor([[5.0, 0.0]]),
-                stop_logit=torch.tensor([10.0 if node == 1 else -10.0]),
+                stop_logit=torch.tensor([10.0 if node == 3 else -10.0]),
                 history_state=torch.zeros((2, 1, 32)),
             )
 
@@ -311,11 +407,12 @@ def test_closed_loop_uses_own_route_and_only_issued_edges(example):
         Scripted(), m, graph(), [Start("id", 0, [0, 0, 0, 1], s.words)], 0.5, 3
     )
     assert (
-        result["nodes"] == ["a", "b"]
+        result["nodes"] == ["a", "b", "d"]
         and result["status"] == "STOP"
-        and result["length_m"] == 0.25
+        and result["length_m"] == 1.15
     )
-    assert len(result["path"]) == 3
+    assert len(result["path"]) == 4
+    assert [d["edge_index"] for d in result["decisions"]] == [0, 2]
 
 
 def test_large_rounds_are_distinct_and_consume_one_event_prefix(example):

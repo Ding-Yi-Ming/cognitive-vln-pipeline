@@ -3,6 +3,7 @@
 import math
 import pickle
 from dataclasses import dataclass
+from heapq import heappop, heappush
 from pathlib import Path
 
 import numpy as np
@@ -17,8 +18,24 @@ class Edge:
     regions: tuple
 
 
+@dataclass(frozen=True)
+class Waypoint:
+    # Nodes in execution order, excluding the current node.
+    hops: tuple
+    length: float
+
+    def polyline(self, graph, start):
+        points = [graph.xyz[start]]
+        for v in self.hops:
+            points.extend(graph.edge(start, v).path[1:])
+            start = v
+        return points
+
+
 class GeometryGraph:
-    def __init__(self, xyz, ids, rooms, n_regions):
+    def __init__(self, xyz, ids, rooms, n_regions, candidates):
+        self.radius = candidates["radius_m"]
+        self.min_move = candidates["min_move_m"]
         self.xyz, self.ids, self.rooms = xyz, ids, rooms
         self.n_regions = n_regions
         self.links = {row: {} for row in rooms}
@@ -43,6 +60,29 @@ class GeometryGraph:
     def edge(self, u, v):
         return self.links[u][v]
 
+    def waypoints(self, start):
+        """Bounded Dijkstra on verified directed arcs. Near nodes remain traversable."""
+        queue = [(0.0, start)]
+        costs = {start: 0.0}
+        hops = {start: ()}
+        result = {}
+        while queue:
+            distance, u = heappop(queue)
+            if distance != costs[u]:
+                continue
+            if (
+                distance >= self.min_move
+                and math.dist(self.xyz[start], self.xyz[u]) >= self.min_move
+            ):
+                result[u] = Waypoint(hops[u], distance)
+            for v, edge in self.links[u].items():
+                new = distance + edge.length
+                if new <= self.radius and new < costs.get(v, math.inf):
+                    costs[v] = new
+                    hops[v] = (*hops[u], v)
+                    heappush(queue, (new, v))
+        return result
+
     @classmethod
     def build(cls, c, scene, unseen):
         folder = "reference_only/val_unseen" if unseen else "train"
@@ -60,7 +100,7 @@ class GeometryGraph:
                 idx[k]: tuple(regions[r] for r in v["regions"])
                 for k, v in nodes.items()
             }
-            graph = cls(d["xyz"], ids, rooms, len(regions))
+            graph = cls(d["xyz"], ids, rooms, len(regions), c["candidates"])
             expected = {
                 (i, j): length
                 for (i, j), length in zip(d["edge"].T.tolist(), d["length"].tolist())

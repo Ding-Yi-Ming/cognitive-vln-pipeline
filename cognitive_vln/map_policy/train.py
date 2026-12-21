@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from ..static_map.common import file_info, save
-from .config import config, directory, parser, read, write, static_source
+from .config import config, directory, parser, read, static_source, write
 from .dataset import Dataset
 from .evaluate import evaluate, headline
 from .export import bundle, restore
@@ -67,6 +67,7 @@ def step(net, m, batch, optimizer, c):
                 *norms,
                 y.map_token.grad.float().norm(),
                 total,
+                batch.targets["positive"].any(-1).sum(),
                 batch.targets["stop"].sum(),
             ]
         )
@@ -91,12 +92,12 @@ def fit(c):
         net.train()
         stats = step(net, m, batch, optimizer, c["training"])
         if not i:
-            if min(stats[2:-1]) <= 0 or any(
+            if min(stats[2:-2]) <= 0 or any(
                 t.requires_grad for t in (m.local, m.content, m.topology)
             ):
                 raise RuntimeError("Broken policy gradients")
             rows[0]["gradients"] = dict(
-                zip((*net.groups(), "token", "total"), stats[2:-1], strict=True)
+                zip((*net.groups(), "token", "total"), stats[2:-2], strict=True)
             )
     out = Path(c["run"])
     write(out / "fit.json", rows)
@@ -123,7 +124,7 @@ def train(c):
     settings = c["training"]
     out = Path(c["run"])
     cov = read(directory(c) / "coverage.json")["train"]
-    if cov["move"] != cov["covered"] or not cov["stop"]:
+    if not cov["covered"] or not cov["stop"]:
         raise ValueError("Check supervision")
     net = Policy(c).cuda()
     optimizer = torch.optim.AdamW(
@@ -167,7 +168,7 @@ def train(c):
     best = best_closed = None
     last_improvement = updates = 0
     print(
-        "Starting frozen ideal one-hop training. batches/epoch",
+        "Starting frozen multi-hop waypoint training. batches/epoch",
         count,
         "warmup",
         warmup,
@@ -200,8 +201,13 @@ def train(c):
                     )
             a = np.asarray(values)
             n = a[:, -1]
+            covered = a[:, -3]
             positives = a[:, -2]
-            if n.sum() != cov["move"] + cov["stop"] or positives.sum() != cov["stop"]:
+            if (
+                n.sum() != cov["move"] + cov["stop"]
+                or positives.sum() != cov["stop"]
+                or covered.sum() != cov["covered"]
+            ):
                 raise ValueError("Epoch samples differ from preparation")
             metrics = evaluate(net, valid)
             if not metrics["stop"] or not metrics["move"]:
@@ -236,11 +242,12 @@ def train(c):
                 stop_negative=int((n - positives).sum()),
                 lr=scheduler.get_last_lr()[0],
                 stop_loss=float(np.average(a[:, 0], weights=n)),
-                move_loss=float(np.average(a[:, 1], weights=n - positives)),
+                move_supervised=int(covered.sum()),
+                move_loss=float(np.average(a[:, 1], weights=covered)),
                 gradients=dict(
                     zip(
                         (*net.groups(), "token", "total"),
-                        a[:, 2:-2].mean(0).tolist(),
+                        a[:, 2:-3].mean(0).tolist(),
                         strict=True,
                     )
                 ),

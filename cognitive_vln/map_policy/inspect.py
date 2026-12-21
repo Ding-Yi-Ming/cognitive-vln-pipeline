@@ -1,4 +1,4 @@
-"""Summarize alignment, one-hop labels and training-only budget calibration."""
+"""Summarize alignment, multi-hop waypoint labels and training-only budget calibration."""
 
 import math
 import pickle
@@ -33,6 +33,8 @@ def inspect(c, jobs):
         invalid = Counter()
         lengths, degrees, steps, counts = [], [], [], []
         stop = move = covered = earlier = multi = 0
+        missing = Counter()
+        positives = []
         for scene in scenes:
             graph = GeometryGraph.load(c, scene)
             for edges in graph.links.values():
@@ -44,6 +46,7 @@ def inspect(c, jobs):
                 (e["id"], e["text"]) for e in jobs[scene][split]
             ]:
                 raise ValueError("Episode mismatch")
+            checked = set()
             for eid, _, trace in rows:
                 nodes = trace["nodes"]
                 episodes[eid] = dict(
@@ -77,12 +80,22 @@ def inspect(c, jobs):
                 for i, x in enumerate(trace["samples"]):
                     y = x["label"]
                     counts.append(len(x["rows"]))
-                    if x["node"] != nodes[i] or x["rows"] != list(
-                        graph.links[nodes[i]]
-                    ):
-                        raise ValueError("Candidate mismatch")
-                    if i + 1 < len(nodes) and nodes[i + 1] not in x["rows"]:
-                        raise ValueError("Non-adjacent transition")
+                    if id(trace) not in checked:
+                        options = graph.waypoints(nodes[i])
+                        if (
+                            x["node"] != nodes[i]
+                            or x["rows"] != list(options)
+                            or not np.allclose(
+                                x["geometry"][:, 7],
+                                [w.length for w in options.values()],
+                            )
+                        ):
+                            raise ValueError("Candidate mismatch")
+                        if (
+                            i + 1 < len(nodes)
+                            and nodes[i + 1] not in graph.links[nodes[i]]
+                        ):
+                            raise ValueError("Non-adjacent reference event")
                     if y["stop"] != (i >= first):
                         raise ValueError("Invalid STOP target")
                     if y["stop"]:
@@ -91,10 +104,18 @@ def inspect(c, jobs):
                             raise ValueError("Conflicting supervision")
                     else:
                         move += 1
-                        covered += int(
-                            nodes[i + 1] in [x["rows"][k] for k in y["positive"]]
-                        )
-        if not stop or not move or not multi or covered != move:
+                        pos = y["positive"]
+                        if pos != sorted(set(pos)) or any(
+                            k < 0 or k >= len(x["rows"]) for k in pos
+                        ):
+                            raise ValueError("Invalid positive indices")
+                        positives.append(len(pos))
+                        if pos:
+                            covered += 1
+                        else:
+                            missing[y["reason"]] += 1
+                checked.add(id(trace))
+        if not stop or not covered or covered + sum(missing.values()) != move:
             raise ValueError("Incomplete supervision")
         report[split] = dict(
             buildings=len(scenes),
@@ -107,6 +128,9 @@ def inspect(c, jobs):
             move=move,
             covered=covered,
             coverage=covered / move,
+            uncovered=dict(missing),
+            positives=percentiles(positives),
+            multi_positive=sum(n > 1 for n in positives),
             stop=stop,
             stop_fraction=stop / (stop + move),
             earlier_near_continue=earlier,

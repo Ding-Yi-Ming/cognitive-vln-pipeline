@@ -8,11 +8,11 @@ import zipfile
 from pathlib import Path
 
 from ..static_map.common import load
-from .config import SPLITS, config, directory, parser, read, write, static_source
+from ..static_map.selection import best
+from .config import SPLITS, config, directory, parser, read, static_source, write
 from .evaluate import headline
 from .export import restore
 from .geometry_graph import GeometryGraph
-from ..static_map.selection import best
 
 
 def archive_references(c):
@@ -87,36 +87,50 @@ def check_paths(c, folder, threshold, limit):
                 ):
                     raise ValueError("Invalid attachment failure")
                 continue
-            if (
-                entry["start"] != nodes[0]
-                or len(nodes) - 1 > limit
-                or len(run["decisions"]) != len(nodes)
-            ):
+            if entry["start"] != nodes[0] or len(nodes) - 1 > limit:
                 raise ValueError("Route budget or start mismatch")
             length = 0.0
             points = [graph.xyz[nodes[0]].tolist()]
-            for i, (d, u) in enumerate(zip(run["decisions"], nodes)):
-                if d["node"] != graph.ids[u] or d["candidates"] != [
-                    graph.ids[v] for v in graph.neighbors(u)
-                ]:
-                    raise ValueError("Incomplete neighbor list")
-                if (d["stop_probability"] >= threshold) != (d["decision"] == "STOP"):
-                    raise ValueError("Invalid STOP decision")
-                if i + 1 < len(nodes):
-                    v = nodes[i + 1]
-                    if d["decision"] != "GO_TO" or d["selected"] != graph.ids[v]:
-                        raise ValueError("Decision mismatch")
-                    edge = graph.edge(u, v)
+            offset = 0
+            status = None
+            for d in run["decisions"]:
+                u = nodes[offset]
+                options = graph.waypoints(u)
+                ids = [graph.ids[v] for v in options]
+                logits = d["move_logits"]
+                if (
+                    status is not None
+                    or d["edge_index"] != offset
+                    or d["node"] != graph.ids[u]
+                    or d["candidates"] != ids
+                    or len(logits) != len(ids)
+                ):
+                    raise ValueError("Invalid decision position or candidates")
+                if d["stop_probability"] >= threshold:
+                    status = "STOP"
+                elif not options:
+                    status = "NO_WAYPOINT"
+                if status:
+                    if d["decision"] != status or d["selected"] is not None:
+                        raise ValueError("Invalid terminal decision")
+                    continue
+                selected = ids[logits.index(max(logits))]
+                if d["decision"] != "GO_TO" or d["selected"] != selected:
+                    raise ValueError("Waypoint score mismatch")
+                for v in options[index[selected]].hops:
+                    if offset == limit:
+                        status = "MOVE_LIMIT"
+                        break
+                    if offset + 1 >= len(nodes) or nodes[offset + 1] != v:
+                        raise ValueError("Deviated from selected path")
+                    edge = graph.edge(nodes[offset], v)
+                    offset += 1
                     length += edge.length
                     points.extend(edge.path[1:])
+            if status is None or status != run["status"] or offset != len(nodes) - 1:
+                raise ValueError("Incomplete execution record")
             if points != run["path"] or not math.isclose(length, run["length_m"]):
                 raise ValueError("Recorded path differs from selected edges")
-            status = run["status"]
-            if status == "MOVE_LIMIT":
-                if len(nodes) - 1 != limit or d["decision"] != "GO_TO":
-                    raise ValueError("Invalid budget failure")
-            elif status != d["decision"] or status not in ("STOP", "NO_NEIGHBOR"):
-                raise ValueError("Invalid terminal decision")
             ne = run["metrics"]["ne"]
             ok = (
                 status == "STOP"
@@ -196,7 +210,7 @@ def report(c):
         key=lambda row: tuple(row["rollout"][k] for k in ("success", "spl", "ndtw")),
     )
     result = dict(
-        condition="理想到达条件下的一跳几何选点结果",
+        condition="图上沿最短通行路径执行的多跳几何选点结果",
         coverage=read(directory(c) / "coverage.json"),
         budget=read(directory(c) / "budget.json"),
         epochs=len(epochs),
@@ -232,7 +246,7 @@ def report(c):
             if (
                 t["threshold"] != threshold
                 or t["move"] != result["coverage"][split]["move"]
-                or t["move"] != t["covered"]
+                or t["covered"] != result["coverage"][split]["covered"]
             ):
                 raise ValueError("Teacher coverage or STOP threshold mismatch")
             teacher[split] = dict(headline(t), groups=t["group"])

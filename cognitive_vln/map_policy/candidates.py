@@ -3,6 +3,7 @@
 import math
 import time
 from collections import Counter
+from functools import cached_property
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -22,10 +23,6 @@ def heading_from_last_valid_segment(path, old_heading):
 
 def unit(v):
     return v / np.linalg.norm(v, axis=-1, keepdims=True).clip(min=1e-6)
-
-
-def build_neighbors(graph, current_node):
-    return graph.neighbors(current_node)
 
 
 class RouteState:
@@ -49,6 +46,10 @@ class RouteState:
     @property
     def position(self):
         return self.graph.xyz[self.node]
+
+    @cached_property
+    def waypoints(self):
+        return self.graph.waypoints(self.node)
 
     def features(self, delta, angle, length, initial, back, changes):
         rotation = Rotation.from_quat(self.rotation).as_matrix()
@@ -75,6 +76,7 @@ class RouteState:
     def advance(self, v):
         u = self.node
         edge = self.graph.edge(u, v)
+        self.__dict__.pop("waypoints", None)
         before = Rotation.from_quat(self.rotation).as_matrix()
         delta = (self.graph.xyz[v] - self.position) @ before
         self.rotation = heading_from_last_valid_segment(edge.path, self.rotation)
@@ -99,8 +101,8 @@ class RouteState:
     def snapshot(self, t):
         start = time.perf_counter()
         graph = self.graph
-        rows = list(build_neighbors(graph, self.node))
-        edges = [graph.edge(self.node, i) for i in rows]
+        rows = list(self.waypoints)
+        edges = [graph.edge(self.node, w.hops[0]) for w in self.waypoints.values()]
         r = Rotation.from_quat(self.rotation).as_matrix()
         rel = (graph.xyz[rows] - self.position) @ r
         initial = np.asarray(
@@ -118,7 +120,7 @@ class RouteState:
                 rel,
                 np.linalg.norm(rel, axis=1),
                 unit(rel),
-                [e.length for e in edges],
+                [w.length for w in self.waypoints.values()],
                 first,
                 [math.log1p(self.node_visits[i]) for i in rows],
             ]
