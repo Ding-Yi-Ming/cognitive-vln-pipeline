@@ -1,0 +1,39 @@
+{
+  "revision": "1ff7c76e4c6ea19a7f84646eb65e25594d49f031",
+  "split": "val_unseen",
+  "epochs": 7,
+  "episodes": 1839,
+  "original_epoch": 3,
+  "original_successes": 1075,
+  "full_selection_epoch": 3,
+  "threshold": 0.25,
+  "successes": 1075,
+  "success_pct": 58.45568243610658,
+  "net_vs_c1": 7,
+  "gain": 127,
+  "loss": 120,
+  "long": 219,
+  "counts": {
+    "success": 1075,
+    "entered": 1152,
+    "missed": 77,
+    "never_entered": 675,
+    "unattached": 12,
+    "returns": 15,
+    "revisits": 24
+  },
+  "spl": 0.5538767706146186,
+  "ndtw": 0.6986225475132035,
+  "success_frequency": {
+    "0": 627,
+    "1": 72,
+    "2": 57,
+    "3": 39,
+    "4": 57,
+    "5": 47,
+    "6": 75,
+    "7": 865
+  },
+  "always_first_correct_never_entered": 260,
+  "target_reached": false
+}
