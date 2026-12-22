@@ -2,7 +2,7 @@
 
 使用 [StaticMap-512 V3](static_map.md) 在 R6 选定的第 22 轮编码器和 90 栋地图。默认静态记忆目录为
 `runs/static_map_regions/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。V3 底座与 NeoBERT 冻结，新增的语义图编码层随导航一起训练。
-C3 从 C1 最佳权重初始化，新增指令与地图的双向注意力。输入只有完整地图、指令、位姿和已走过的路线。
+C4 从 C3 第 3 轮初始化，使用候选落点比较和在线轨迹训练。输入只有完整地图、指令、位姿和已走过的路线。
 模型不调用低层执行器，不使用 RGB、深度或碰撞事件。
 
 ## 输入与准备
@@ -14,18 +14,18 @@ C3 从 C1 最佳权重初始化，新增指令与地图的双向注意力。输�
 需提供同一版 `artifacts/mp3d_reconverted` 官方转换地图、静态编码器导出的
 `memories` 和 `split_manifest.json`、原始 [VLN-CE 指令及轨迹](https://jacobkrantz.github.io/vlnce/data)、
 场景 NavMesh 和本地 NeoBERT。只读取可信的本地缓存。
-C3 还读取 [VLN-CE 数据发行版](https://github.com/jacobkrantz/VLN-CE) 的两组训练文件。
+C4 沿用 [VLN-CE 数据发行版](https://github.com/jacobkrantz/VLN-CE) 的两组训练文件。
 EnvDrop 的 `envdrop.json.gz` 和 `envdrop_gt.json.gz` 放在 `gt_root/envdrop/`。
 [RxR 官方下载](https://drive.google.com/file/d/145xzLjxBaNTbVgBfQ8e9EsBAV8W-SM0t/view) 中
 `train_guide.json.gz` 和 `train_guide_gt.json.gz` 放在 `training.auxiliary.rxr_root`。
-模型初始化需要 `runs/map_point_policy_joint_c1/best_rollout.pt`，训练复用相同 V3 记忆和地图描述。
+模型初始化需要 `runs/map_point_policy_joint_c3/best_rollout.pt`，训练复用相同 V3 记忆和地图描述。
 
 ```bash
 python -m cognitive_vln.map_policy.prepare --pilot 15
 python -m cognitive_vln.map_policy.prepare
 python -m cognitive_vln.map_policy.inspect
 python -m cognitive_vln.map_policy.auxiliary
-D=runs/map_point_policy_joint_c3
+D=runs/map_point_policy_joint_c4
 PYTHONPATH="$PWD" .sim/bin/python -m cognitive_vln.map_policy.auxiliary_replay "$D/data/config.json"
 "${MAP_TEXT_PYTHON:-python}" -m cognitive_vln.map_policy.language --auxiliary
 python -m cognitive_vln.map_policy.train --stage fit
@@ -79,7 +79,7 @@ A1 沿用 U3 的全图读取方式，读取 V3 的节点表与区域拓扑。每
 
 ### 候选点和停止
 
-每个合法落点只编码自身的 12 维几何与访问特征。所有落点共享同一份全图查询结果。拼接查询、落点表示、两者逐元素乘积和差的绝对值，由共享移动头打分，再加上路线预测给出的预计前进量。独立 STOP 仅读取经路线预测更新的查询。执行仍限于沿图 3 米内的可达落点。
+共享移动头将每个候选的 12 维几何与访问特征和全图查询结合。联合选点头补充节点语义、局部路线、指令和候选间比较。最终移动分数还包括路线预测给出的预计前进量。独立 STOP 读取当前节点、路线分布、行程状态和查询向量，不依赖候选顺序。执行仍限于沿图 3 米内的可达落点。
 
 ### 全图路线预测
 
@@ -136,19 +136,23 @@ C2 从 C1 第 1 轮的主权重开始，输入协议、部署网络、指标与�
 - 每轮保留整套 R2R 人工监督。辅助样本按约 4、3、2、1 的比例分到前四轮，每条只分配一次。保留完整历史，监督起步、最多两个途中决策、最后一次接近和首次应停位置，缺少合法移动标签的中间状态跳过。EnvDrop 批次梯度权重 0.4，RxR 为 0.8。后期只使用 R2R 及策略纠错。记录见 `data/auxiliary/sources.json`、`alignment.json` 与 `epochs.jsonl`。
 - 新分支学习率 0.00012，原联合层 0.000018，其他共享层 0.000004。随机旋转保留，地图特征丢弃降到 0.08，移动集合平滑降到 0.02。第 2 轮起每两轮重新采集纠错，符合条件时偏航概率 0.08，漏停权重 1.1。
 
+### C4 候选比较与闭环训练
+
+C3 的 7 轮完整验证中，有 260 条指令每轮都选对第一步，却从未走进目标范围。详见[逐轮结果](../reports/navigation/v3-c3/逐轮全量验证.csv)和[首步对照](../reports/navigation/v3-c3/首步与后续导航.csv)。
+
+- 在联合选点头中，每个落点结合指令、当前状态和各段剩余路线的预期进展，按学习出的权重汇总合法候选。根据每个候选与汇总特征的差异和交互修正移动分数。输出层从零初始化，独立 STOP 不依赖候选排序。
+- 每轮先做三源混合示范和原有纠错训练，再在 R2R 训练建筑上做在线更新。监督训练给候选比较层、已有联合层和其余层分别使用 0.00008、0.000003 和 0.0000008 的初始学习率，预热后余弦衰减。在线更新使用单独的 AdamW，学习率为 0.000003。
+- 在线训练参考 [ETP-R1 第三阶段](https://arxiv.org/abs/2512.20940)、[官方实现](https://github.com/Cepillar/ETP-R1/blob/1570c82c1a6acde9d7d55ad8b9d3f02682152b1f/vlnce_baselines/GRPO_trainer_ETP_R1.py)和[配置](https://github.com/Cepillar/ETP-R1/blob/1570c82c1a6acde9d7d55ad8b9d3f02682152b1f/run_r2r/iter_train.yaml)。保留每条指令采样 8 条路线、组内标准化、概率比裁剪 0.2 和冻结参考策略的 KL 惩罚 0.01。每条轨迹按决策数取平均。
+- 针对本项目，先采样 STOP，再按条件概率采样移动。训练时将 STOP 的概率边界对准 C3 的 0.25 阈值。每栋每轮抽取最多 12 条指令，优先为长路线预留一半名额。按真实经过的图边回放历史，每组更新 2 次。采样温度从 1.5 降至 1，训练时最多 18 次决策。截断不算成功。部署仍沿用原图边预算。
+- 奖励只在训练进程完成路径后计算。独立的导航网格进程返回最终表面距离对应的奖励、成功和 SPL。主动停在 3 米内加 0.5，停在 1.5 米内再加 0.5，另加 SPL 并减去最终距离除以 6。不可达时距离扣分取 10。精确停靠奖励仅影响训练。正式成功条件和评分代码保持不变。
+
 ## 训练与部署选轮
 
-AdamW 以新动作序列的实际批次数计算计划步数，线性预热 5% 后余弦衰减。
-每轮用 val_unseen 的教师状态选择 STOP F1 最高的阈值，同分优先靠近 0.5，写入各自模型配置。
-单步最优权重按移动 Top1 和 STOP F1 的调和平均选取，同分看两项验证损失之和。
-每栋未见验证建筑用固定随机种子选择至多 10 条不同轨迹，每条只取一条指令。每轮评估该固定子集，按任务成功率、SPL、nDTW 依次选出
-`best_rollout.pt` 作为主部署候选，单步最优另存为 `best_supervised.pt`。
-主权重选择与早停都使用相同的闭环排序。至少完成 6 轮后，连续 4 轮未改进时停止，最多训练 8 轮。
-固定子集、训练预算和每轮阈值分别保存在 validation-subset.json、data/budget.json
-和 epochs.jsonl。全量复测使用已保存阈值和统一预算，不再调参。
+C4 沿用 C3 第 3 轮保存的 STOP 阈值 0.25。每轮固定阈值，在完整的 1,839 条 val_unseen 指令上闭环运行，包括未接入起点的失败任务。主权重 `best_rollout.pt` 依次按成功数、SPL 和 nDTW 选取。相同排序用于早停。至少完成 5 轮，连续 3 轮未改进时停止，最多 6 轮。
+单步对照 `best_supervised.pt` 按移动 Top1 和 STOP F1 的调和平均选取，同分看两项验证损失之和。全量名单、预算和逐轮指标分别保存在 `data/val_unseen-episodes.json`、`data/budget.json` 和 `epochs.jsonl`。全量复测核对权重和路径。该划分参与了选轮，应报告为验证集结果。
 
 ```bash
-D=runs/map_point_policy_joint_c3
+D=runs/map_point_policy_joint_c4
 for name in best_supervised best_rollout; do
   for split in val_unseen val_seen; do
     python -m cognitive_vln.map_policy.evaluate --checkpoint "$D/$name.pt" --split "$split"
@@ -170,18 +174,12 @@ python -m cognitive_vln.map_policy.report
 成功要求主动 STOP 且目标表面距离严格小于 3 米。统计实际边路径的中间经过点是否进入范围、
 最终误差、停止误差、原始边长度总和、立即折返和回访。SPL 基于映射起点和实际行进边长。
 nDTW 和 SDTW 对实际边的折线和参考位置分别按 0.25 米重采样后计算，单独反映顺序一致性。
-延迟统计仅使用实际批大小为 1 的决策。独立闭环按阶段记录增量峰值显存，含地图适配、读取和评分。report.json 包含静态各划分保真、运行开销、分模块参数、教师与闭环结果。归档含两组策略、静态编码器、诊断头和导出清单，全部向量与原始地图保留在服务器。模型未接受偏离状态纠错训练，闭环指标受理想到达和
+延迟统计仅使用实际批大小为 1 的决策。独立闭环按阶段记录增量峰值显存，含地图适配、读取和评分。report.json 包含静态各划分保真、运行开销、分模块参数、教师与闭环结果。归档含两组策略、静态编码器、诊断头和导出清单，全部向量与原始地图保留在服务器。闭环指标受理想到达和
 完整已知地图条件影响，不能直接与V1 使用低层执行器的成功率作模型增益比较。
 
 ## 多轮实验的停止条件
 
-以 6d2c623 的全量闭环结果为基线 R0。至少完成 5 轮独立的研究改动，R1 从候选位置的语义融合开始。每轮保留按同一固定子集选出的主权重在 1,839 条 val_unseen 上的正式结果，单步选轮的权重仅供对照。每次完整复核后按顺序传入从 R0 至当前的全部目录。训练中的 epoch、工程修复和失败重试都不单独计轮。
-
-R1 至 R5 只记录提升幅度，忽略 10 个百分点的暂停条件。若任一轮成功数达到 1,472 条（80%），保留达标模型，完成至少 5 轮后结束。若尚未达标，从 R6 结束时首次比较 R6 与 R4，随后逐轮滚动。相对两次改动前净增不足 184 条时暂停。比较使用未舍入的成功数量，下降按负值计入。每次输出写入单独文件，便于回查。
-
-```bash
-python -m cognitive_vln.map_policy.series runs/map_point_policy_multihop runs/map_point_policy_grounded runs/map_point_policy_recovery runs/map_point_policy_progress runs/map_point_policy_waypoints runs/map_point_policy_paths runs/map_point_policy_regions --out runs/map_point_policy_regions/series.json
-```
+历史序列以 6d2c623 的全量结果为 R0，前 5 轮研究迭代已完成。目标为完整验证集至少成功 1,472 条。单次训练结束后分析完整结果并继续迭代，取消两次改动净增不足 10 个百分点时暂停的条件。比较保留相同起点、预算和评分，迭代按完整实验计数。历史结果见[导航报告](../reports/navigation)。
 
 U3 在 `runs/map_point_policy_region_slim` 直接用人工指令从头训练精简策略，比较 [U2 无区域版本](../reports/navigation/flat/对照说明.md) 和 [R6 区域版本](../reports/navigation/r6/对照说明.md)。与 U2 保持指令、划分、固定选轮子集、训练设置、动作和评价标准一致。V3 还包括高层连接和分槽物体信息，因此 U3 相对 U2 的差异只能归因到整套地图表示与读取的变化。两者均不追加到历史自动序列。
 

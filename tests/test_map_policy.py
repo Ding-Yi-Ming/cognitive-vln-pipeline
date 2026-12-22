@@ -13,7 +13,7 @@ from cognitive_vln.map_policy.candidates import (
 )
 from cognitive_vln.map_policy.config import config
 from cognitive_vln.map_policy.dataset import Segment, collate
-from cognitive_vln.map_policy.evaluate import calibrate
+from cognitive_vln.map_policy.evaluate import evaluate
 from cognitive_vln.map_policy.export import bundle, restore
 from cognitive_vln.map_policy.geometry_graph import Edge, GeometryGraph
 from cognitive_vln.map_policy.losses import losses, selection_loss
@@ -392,7 +392,8 @@ def test_multi_positive_bce_and_continue_mask():
     assert selection_loss(logits, valid, pos, ~pos.any(-1)) is None
     with pytest.raises(ValueError):
         selection_loss(logits, valid, ~valid, pos.any(-1))
-    assert calibrate([0.1, 0.3, 0.4], [False, True, True], [0.2, 0.5]) == 0.2
+    with pytest.raises(ValueError, match="fixed STOP"):
+        evaluate(None, None, threshold=0)
     assert schedule(0, 100, 5) < schedule(5, 100, 5) > schedule(99, 100, 5)
 
 
@@ -1026,3 +1027,25 @@ def test_auxiliary_sampler_keeps_human_batches_and_cools_down(example):
         "rxr/2",
     }
     assert [src for src, _, _ in mix.batches(2, {})] == ["r2r"]
+
+
+def test_closed_loop_replay_matches_sampled_actions_and_restores_gru(example):
+    from cognitive_vln.map_policy.online import sample, replay
+
+    cfg, memory, segment = example
+    net = Policy(cfg).eval()
+    net.history.gru.dropout = 0.25
+    g = graph()
+    g.ids = memory.ids
+    starts = [Start(str(i), 0, [0, 0, 0, 1], segment.words) for i in range(8)]
+    trajectories, paths = sample(net, memory, g, starts, 0.90, 1.0, 117, 4)
+    assert all(p["status"] for p in paths)
+    assert any(len(s.moves) > 1 for s in trajectories)
+    b = collate([s.trace for s in trajectories])
+    actions = torch.tensor([a for s in trajectories for a in s.moves])
+    prior = torch.tensor([p for s in trajectories for p in s.logp])
+    current = replay(net, memory, b, actions, 0.90, 1.0)
+    torch.testing.assert_close(current, prior, rtol=1e-4, atol=1e-5)
+    (-current.mean()).backward()
+    assert not net.history.gru.training and net.history.gru.dropout == 0.25
+    assert net.history.gru.weight_ih_l0.grad.norm() > 0

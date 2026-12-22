@@ -106,6 +106,31 @@ class RouteGrounding(nn.Module):
         return scores[episode], cells[episode]
 
 
+class RouteComparison(nn.Module):
+    """Learn how a move compares with other branches and unfinished route stages."""
+
+    def __init__(self, width, dropout):
+        super().__init__()
+        self.encode = nn.Sequential(
+            nn.LayerNorm(5 * width + 2 * ROUTE_POINTS),
+            mlp(5 * width + 2 * ROUTE_POINTS, 2 * width, width, dropout),
+        )
+        self.pool = nn.Linear(width, 1)
+        self.rank = mlp(3 * width, width, 1, dropout)
+        # Preserve the C3 decision on the very first forward pass.
+        nn.init.zeros_(self.rank[-1].weight)
+        nn.init.zeros_(self.rank[-1].bias)
+
+    def forward(self, features, gain, pending, valid):
+        x = self.encode(torch.cat([features, gain, gain * pending[:, None]], dim=-1))
+        logits = self.pool(x).squeeze(-1).float().masked_fill(~valid, -torch.inf)
+        logits = logits.masked_fill(~valid.any(-1, keepdim=True), 0)
+        weights = logits.softmax(-1).masked_fill(~valid, 0)
+        pooled = weights[:, None] @ x
+        contrast = torch.cat([x, x - pooled, x * pooled], -1)
+        return self.rank(contrast).squeeze(-1).masked_fill(~valid, 0)
+
+
 class JointNavigation(nn.Module):
     def __init__(self, model):
         super().__init__()
@@ -120,6 +145,7 @@ class JointNavigation(nn.Module):
         )
         self.move = mlp(5 * h, 2 * h, 1, p)
         self.finish = mlp(2 * h + 3 * ROUTE_POINTS, h, 1, p)
+        self.compare = RouteComparison(h, p)
 
     def forward(self, m, x, token, task, plan, cells):
         current = x["anchors"][x["episode"], x["step"]]
@@ -153,7 +179,7 @@ class JointNavigation(nn.Module):
             query, words, words, key_padding_mask=~mask, need_weights=False
         )[0]
         h = state[:, None].expand_as(query)
-        move = self.move(
-            torch.cat([h, query, text, query * text, h * query], -1)
-        ).squeeze(-1)
-        return move.float(), stop.float()
+        features = torch.cat([h, query, text, query * text, h * query], -1)
+        move = self.move(features).squeeze(-1)
+        comparison = self.compare(features, gain, pending, x["valid"])
+        return move.float() + comparison.float(), stop.float()

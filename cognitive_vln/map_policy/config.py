@@ -3,7 +3,8 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "MapPointPolicy-Joint-GRU-v19"
+VERSION = "MapPointPolicy-Joint-GRU-v20"
+DATA_VERSION = "MapPointPolicy-Joint-GRU-v19"
 
 
 def parser():
@@ -69,11 +70,7 @@ def config(path):
     m = c["model"]
     if m["hidden_dim"] % m["attention_heads"] or m["chunk"] < 1:
         raise ValueError("Invalid attention sizes")
-    if not c["policy"]["threshold_grid"] or not all(
-        0 < x < 1 for x in c["policy"]["threshold_grid"]
-    ):
-        raise ValueError("Invalid STOP thresholds")
-    if c["navigation"]["recovery_factor"] <= 1 or c["training"]["rollout_interval"] < 1:
+    if c["navigation"]["recovery_factor"] <= 1:
         raise ValueError("Invalid rollout settings")
     if (
         min(
@@ -103,9 +100,29 @@ def config(path):
         >= 1
     ):
         raise ValueError("Invalid joint training schedule")
+    online = t["online"]
+    if not (
+        online["group_size"] >= 2
+        and 0 < online["clip"] < 1
+        and online["kl"] > 0
+        and online["lr"] > 0
+        and online["temperature"] >= 1
+        and all(
+            type(online[k]) is int and online[k] > 0
+            for k in (
+                "group_size",
+                "updates",
+                "instructions_per_scene",
+                "batch_size",
+                "replay_batch",
+                "max_decisions",
+            )
+        )
+    ):
+        raise ValueError("Invalid online training settings")
     aux = t["auxiliary"]
     if not (
-        t["lr"] <= t["refinement_lr"]
+        t["lr"] <= t["comparison_lr"]
         and aux["max_per_text"] >= 1
         and aux["batch_size"] > 0
         and 0 < aux["envdrop_weight"] <= aux["rxr_weight"] <= 1
@@ -150,7 +167,7 @@ def static_source(c):
 
 def protocol(c):
     return dict(
-        version=VERSION,
+        version=DATA_VERSION,
         static_source=static_source(c),
         **{
             k: c[k]

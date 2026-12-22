@@ -13,6 +13,7 @@ from .config import SPLITS, config, directory, parser, read, static_source, writ
 from .evaluate import headline
 from .export import restore
 from .geometry_graph import GeometryGraph
+from .series import validation_rank
 
 
 def archive_references(c):
@@ -202,10 +203,7 @@ def report(c):
             -row["val_unseen"]["stop_bce"] - row["val_unseen"]["move_nll"],
         ),
     )
-    closed = max(
-        (row for row in epochs if row["rollout"]),
-        key=lambda row: tuple(row["rollout"][k] for k in ("success", "spl", "ndtw")),
-    )
+    closed = max(epochs, key=lambda row: validation_rank(row["rollout"]))
     result = dict(
         condition="图上沿最短通行路径执行的多跳几何选点结果",
         coverage=read(directory(c) / "coverage.json"),
@@ -229,6 +227,8 @@ def report(c):
             raise ValueError("Wrong checkpoint")
         folder = out / "rollouts" / "val_unseen" / name
         rollout = read(folder / "rollout.json")
+        if validation_rank(rollout) != validation_rank(expected["rollout"]):
+            raise ValueError("Deployment rollout differs from full selection rollout")
         if (
             rollout["epoch"] != epoch
             or rollout["threshold"] != threshold
@@ -269,7 +269,6 @@ def package(c, archive, path):
             "data/words/metadata.json",
             "best_supervised.pt",
             "best_rollout.pt",
-            "validation-subset.json",
             "reference-routes.jsonl.gz",
         ):
             z.write(root / name, name)

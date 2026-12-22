@@ -1,11 +1,10 @@
-"""Stop calibration is confined to val_unseen during training."""
+"""Teacher diagnostics use a fixed STOP threshold supplied by the policy."""
 
 import gzip
 import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
-import numpy as np
 import torch
 from torch.nn import functional as F
 
@@ -21,19 +20,6 @@ def ratio(a, b):
 
 def harmonic(a, b):
     return ratio(2 * a * b, a + b)
-
-
-def calibrate(probabilities, targets, grid):
-    p = np.asarray(probabilities)
-    t = np.asarray(targets, dtype=bool)
-    if not t.any() or t.all():
-        raise ValueError("STOP calibration needs both classes")
-
-    def rank(threshold):
-        pred = p >= threshold
-        return ratio(2 * (pred & t).sum(), pred.sum() + t.sum()), -abs(threshold - 0.5)
-
-    return max(grid, key=rank)
 
 
 def summary(z):
@@ -68,7 +54,9 @@ def headline(report):
 
 
 @torch.inference_mode()
-def evaluate(net, data, threshold=None, stream=None):
+def evaluate(net, data, threshold, stream=None):
+    if not 0 < threshold < 1:
+        raise ValueError("Invalid fixed STOP threshold")
     net.eval()
     results = []
     times = []
@@ -121,14 +109,6 @@ def evaluate(net, data, threshold=None, stream=None):
                 stream.write(
                     json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n"
                 )
-    if threshold is None:
-        if data.split != "val_unseen" or stream:
-            raise ValueError("Only val_unseen can set the STOP threshold")
-        threshold = calibrate(
-            [r[3] for r in results],
-            [r[2]["stop"] for r in results],
-            data.c["policy"]["threshold_grid"],
-        )
     stats = defaultdict(Counter)
     for scene, eid, label, p, bce, nll, hit, top3 in results:
         stopped = p >= threshold

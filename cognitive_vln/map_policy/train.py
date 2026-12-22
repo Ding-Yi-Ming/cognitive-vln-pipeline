@@ -18,7 +18,9 @@ from .evaluate import evaluate, headline
 from .export import bundle, restore
 from .losses import losses
 from .mixing import TrainingMix
+from .online import OnlineTraining
 from .policy import Policy
+from .series import EPISODES, validation_rank
 from .waypoints import path_losses
 
 
@@ -217,13 +219,13 @@ def setup(net, data, epochs, mix=None):
                 "params": [
                     p
                     for name, p in net.joint.named_parameters()
-                    if not name.startswith("ground.refine.")
+                    if not name.startswith("compare.")
                 ],
                 "lr": settings["lr"],
             },
             {
-                "params": net.joint.ground.refine.parameters(),
-                "lr": settings["refinement_lr"],
+                "params": net.joint.compare.parameters(),
+                "lr": settings["comparison_lr"],
             },
             {
                 "params": [
@@ -254,18 +256,15 @@ def setup(net, data, epochs, mix=None):
 def initialize(net, c):
     path = Path(c["training"]["initialize"])
     state = load(path)
-    expected = protocol(c)
-    expected["version"] = "MapPointPolicy-Joint-GRU-v18"
-    if state["protocol"] != expected or state["format"] != expected["version"]:
-        raise ValueError("Pretrained policy protocol differs from the current data")
-    # Warm-start all existing C1 tensors. Only the new two-way read is fresh.
+    if (
+        state["protocol"] != protocol(c)
+        or state["format"] != "MapPointPolicy-Joint-GRU-v19"
+    ):
+        raise ValueError("Expected the C3 policy and unchanged graph data")
     parent = state["policy"]
-    fresh = {
-        "joint.ground.refine." + k: v
-        for k, v in net.joint.ground.refine.state_dict().items()
-    }
+    fresh = {"joint.compare." + k: v for k, v in net.joint.compare.state_dict().items()}
     if set(parent).intersection(fresh):
-        raise ValueError("Expected an unrefined parent")
+        raise ValueError("Parent already has a comparison head")
     net.load_state_dict({**parent, **fresh}, strict=True)
     return dict(
         path=str(path),
@@ -292,6 +291,7 @@ def train(c):
     valid = Dataset(c, "val_unseen", "cuda")
     monitor = ValidationRollout(c, valid)
     mix = TrainingMix(training)
+    online = OnlineTraining(net, training, initial["stop_threshold"])
     optimizer, scheduler, count, total, warmup = setup(
         net, training, settings["max_epochs"], mix
     )
@@ -306,6 +306,9 @@ def train(c):
         dict(
             config=c,
             optimizer="AdamW",
+            online_optimizer="AdamW",
+            online_reference=initial["path"],
+            stop_threshold=initial["stop_threshold"],
             schedule="linear_warmup_cosine",
             warmup=warmup,
             total_steps=total,
@@ -313,6 +316,8 @@ def train(c):
             auxiliary_routes=dict(mix.totals),
             initialization=initial,
             selection=["success", "spl", "ndtw"],
+            selection_split="val_unseen",
+            selection_episodes=EPISODES,
             early_stop="epochs_since_validation_rollout_improvement",
             parameters=net.parameter_counts(),
             device=torch.cuda.get_device_name(),
@@ -387,7 +392,9 @@ def train(c):
                 != cov["covered"] + sum(bool(r["label"]["positive"]) for r in added)
             ):
                 raise ValueError("Epoch samples differ from preparation")
-            metrics = evaluate(net, valid)
+            stats["online"] = online.epoch(net, epoch)
+            print("online summary", epoch, stats["online"], flush=True)
+            metrics = evaluate(net, valid, threshold=initial["stop_threshold"])
             if not metrics["stop"] or not metrics["move"]:
                 raise ValueError("Invalid selection split")
             write(out / f"epoch-{epoch:02d}.json", metrics)
@@ -402,16 +409,14 @@ def train(c):
                 and epoch - last_improvement >= settings["early_stop_patience"]
             )
             finish = epoch == settings["max_epochs"]
-            loop = None
-            if epoch == 1 or epoch % settings["rollout_interval"] == 0 or finish or due:
-                loop = monitor.run(net, val["threshold"], epoch)
-                rank_loop = tuple(loop[k] for k in ("success", "spl", "ndtw"))
-                if best_closed is None or rank_loop > best_closed:
-                    best_closed = rank_loop
-                    last_improvement = epoch
-                    save(out / "best_rollout.pt", bundle(net, c, epoch, val, loop))
-                elif due:
-                    finish = True
+            loop = monitor.run(net, val["threshold"], epoch)
+            rank_loop = validation_rank(loop)
+            if best_closed is None or rank_loop > best_closed:
+                best_closed = rank_loop
+                last_improvement = epoch
+                save(out / "best_rollout.pt", bundle(net, c, epoch, val, loop))
+            elif due:
+                finish = True
             row = dict(
                 epoch=epoch,
                 updates=updates,

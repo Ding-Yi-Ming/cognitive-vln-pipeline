@@ -6,22 +6,8 @@ from cognitive_vln.map_policy.series import (
     EPISODES,
     compare,
     decision,
-    module_retention,
+    validation_rank,
 )
-
-
-@pytest.mark.parametrize(
-    "net,expected",
-    [(-1, "review"), (0, "review"), (1, "review"), (18, "review"), (19, "promote")],
-)
-def test_module_retention(net, expected):
-    assert module_retention(net) == expected
-
-
-@pytest.mark.parametrize("net", [True, 0.01, EPISODES + 1, -EPISODES - 1])
-def test_module_retention_requires_success_counts(net):
-    with pytest.raises(ValueError):
-        module_retention(net)
 
 
 @pytest.mark.parametrize(
@@ -36,12 +22,12 @@ def test_module_retention_requires_success_counts(net):
         ([700, 680, 884], "continue"),
         ([700, 850, 900, 990], "continue"),
         ([697] * 6, "continue"),
-        ([697] * 7, "pause_low_gain"),
+        ([697] * 7, "continue"),
         ([697, 696, 695, 694, 693, 692], "continue"),
-        ([697, 696, 695, 694, 693, 692, 691], "pause_low_gain"),
-        ([697, 700, 710, 720, 730, 950, 913], "pause_low_gain"),
+        ([697, 696, 695, 694, 693, 692, 691], "continue"),
+        ([697, 700, 710, 720, 730, 950, 913], "continue"),
         ([697, 700, 710, 720, 730, 700, 914], "continue"),
-        ([697, 700, 710, 720, 730, 800, 920, 960], "pause_low_gain"),
+        ([697, 700, 710, 720, 730, 800, 920, 960], "continue"),
         ([697, 1472, 710, 720, 730], "continue"),
         ([697, 1472, 710, 720, 730, 735], "target_reached"),
         ([697, 700, 710, 720, 730, 1471], "continue"),
@@ -58,9 +44,6 @@ def test_research_compares_only_main_full_results(tmp_path):
         root = tmp_path / name
         (root / "data").mkdir(parents=True)
         (root / "revision.txt").write_text(name)
-        (root / "validation-subset.json").write_text(
-            json.dumps({"building": list(range(106))})
-        )
         entries = {str(i): {"scene": "building", "start": i} for i in range(EPISODES)}
         (root / "data/val_unseen-episodes.json").write_text(json.dumps(entries))
         result = {
@@ -87,17 +70,44 @@ def test_research_compares_only_main_full_results(tmp_path):
     dirs.extend(run(name, 700) for name in "def")
     report = compare(dirs)
     assert report["completed_rounds"] == report["minimum_rounds"] == 5
-    assert report["first_gain_check_round"] == 6
     assert report["decision"] == "continue"
     dirs.append(run("g", 700))
     report = compare(dirs)
-    assert report["decision"] == "pause_low_gain" and report["best"] == "b"
+    assert report["decision"] == "continue" and report["best"] == "b"
+    assert compare([*dirs, run("h", 1472)])["decision"] == "target_reached"
     with pytest.raises(ValueError, match="continued after termination"):
-        compare([*dirs, run("h", 900)])
+        compare([*dirs, tmp_path / "h", run("i", 1510)])
     with pytest.raises(ValueError, match="duplicate"):
         compare(dirs[:1] * 2)
-    (dirs[1] / "validation-subset.json").write_text(
-        json.dumps({"other": list(range(106))})
-    )
-    with pytest.raises(ValueError, match="selection subset"):
+    roster = dirs[1] / "data/val_unseen-episodes.json"
+    entries = json.loads(roster.read_text())
+    entries["0"]["start"] = 123
+    roster.write_text(json.dumps(entries))
+    with pytest.raises(ValueError, match="Different starts"):
         compare(dirs[:2])
+    entries.pop("0")
+    roster.write_text(json.dumps(entries))
+    with pytest.raises(ValueError, match="Incomplete"):
+        compare(dirs[:2])
+
+
+def test_selection_refuses_subset_missing_metrics_and_wrong_split():
+    r = {
+        "split": "val_unseen",
+        "episodes": EPISODES,
+        "counts": {"success": 1075},
+        "success": 1075 / EPISODES,
+        "spl": 0.55,
+        "ndtw": 0.69,
+    }
+    assert validation_rank(r) > validation_rank(dict(r, spl=0.54, ndtw=0.9))
+    assert validation_rank(r) > validation_rank(dict(r, ndtw=0.68))
+    for invalid in [
+        None,
+        dict(r, episodes=106),
+        dict(r, split="val_seen"),
+        dict(r, success=1.0),
+        dict(r, ndtw=float("nan")),
+    ]:
+        with pytest.raises(ValueError):
+            validation_rank(invalid)

@@ -3,7 +3,6 @@
 import gzip
 import json
 import os
-import random
 import subprocess
 import tempfile
 from collections import Counter, defaultdict
@@ -23,6 +22,7 @@ from .geometry_graph import GeometryGraph
 from .inspect import percentiles
 from .memory_adapter import MemoryAdapter
 from .policy import Timer, action
+from .series import EPISODES
 
 
 @dataclass
@@ -232,34 +232,26 @@ def score_runs(c, runs, split, out):
     return aggregate(runs)
 
 
-def select_subset(groups, c):
-    rng = random.Random(c["seed"])
-    selected = {}
-    for scene, eps in sorted(groups.items()):
-        unique = {}
-        for e in eps:
-            unique.setdefault(e["trajectory"], e)
-        routes = list(unique.values())
-        rng.shuffle(routes)
-        selected[scene] = routes[: c["training"]["validation_routes_per_scene"]]
-    return selected
-
-
 class ValidationRollout:
     def __init__(self, c, data=None, split="val_unseen", limit=None):
         self.c, self.split = c, split
         self.monitor = data is not None
         self.scenes = {}
         self.graphs = {}
+        if self.monitor and (
+            limit is not None or split != "val_unseen" or data.split != split
+        ):
+            raise ValueError("Training requires full val_unseen rollouts")
+        if limit is not None and limit < 1:
+            raise ValueError("Diagnostic limit must be positive")
         self.memories = data.memories if self.monitor else {}
         groups = episodes(c, split)
-        if self.monitor:
-            groups = select_subset(groups, c)
-            write(
-                Path(c["run"]) / "validation-subset.json",
-                {s: [e["id"] for e in eps] for s, eps in groups.items()},
-            )
         entries = read(directory(c) / f"{split}-episodes.json")
+        ids = [e["id"] for group in groups.values() for e in group]
+        if len(ids) != len(entries) or set(ids) != entries.keys():
+            raise ValueError("Incomplete or duplicated rollout roster")
+        if split == "val_unseen" and limit is None and len(ids) != EPISODES:
+            raise ValueError("Incomplete val_unseen split")
         self.max_moves = read(directory(c) / "budget.json")["max_moves"]
         for scene, eps in sorted(groups.items()):
             if limit is not None:
@@ -301,6 +293,14 @@ class ValidationRollout:
                 runs.append(dict(scene=scene, **r))
             if not self.monitor:
                 print(scene, len(runs), flush=True)
+        expected = {
+            (scene, s.eid) for scene, starts in self.scenes.items() for s in starts
+        }
+        if (
+            len(runs) != len(expected)
+            or {(r["scene"], r["episode"]) for r in runs} != expected
+        ):
+            raise ValueError("Missing or repeated rollout")
         result = score_runs(self.c, runs, self.split, out)
         result.update(
             policy_resident_bytes=sum(p.nbytes for p in net.parameters()),
