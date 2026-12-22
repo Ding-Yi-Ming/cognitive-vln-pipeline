@@ -11,7 +11,7 @@
 | [R4](r4/) | 预测路径上的途经点 | 870 | 47.31% | 43.29% | 62.97% | [b7e2584](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/b7e2584f5f1fe8349e778d582ef450bee6473c34) |
 | [R5](r5/) | 候选路径与指令排序 | 878 | 47.74% | 43.75% | 62.31% | [8cf7731](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/8cf7731916775a10f10d193130c884ae70d23a92) |
 | [R6](r6/) | 高层决策图与 V3 区域编码 | 892 | 48.50% | 43.58% | 62.65% | [13b3130](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/13b31304cf6e86d7f8381bbb6c733014416781be) |
-| [U2](flat/对照说明.md) | V7 无区域全图导航，精简策略 | 775 | 42.14% | 38.87% | 60.56% | [c045301](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/c045301e12d7fae78d12a4171c790b1fee9b6044) |
+| [U2](flat/对照说明.md) | 无区域全图导航，精简策略 | 775 | 42.14% | 38.87% | 60.56% | [c045301](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/c045301e12d7fae78d12a4171c790b1fee9b6044) |
 
 [全量闭环与单步选轮对照](r6/闭环对比.csv) · [按轮判定记录](r6/series.json) · [配对错误分析](r6/配对错误分析.csv)
 
@@ -26,22 +26,12 @@
 
 ## 静态地图
 
-[早期 H3](../static_map_h3_primary.md) · [256 与 512 维](baselines/StaticMap512-comparison.md) · [V2 结果](static/v2/) · [V2 与 V3](static/v3/区域指标对照.csv) · [V3 与 V4](static/v4/区域指标对照.csv)
+[早期 H3](../static_map_h3_primary.md) · [256 与 512 维](baselines/StaticMap512-comparison.md) · [V2 结果](static/v2/) · [V2 与 V3](static/v3/区域指标对照.csv)
 
 | 静态版本 | 选中轮次 | 未见验证区域内物体宏 F1 | 邻近 F1 | 物体方位 F1 | 跳数准确率 |
 |---|---:|---:|---:|---:|---:|
 | V2 基线 | 21 | 36.43% | 43.52% | 38.71% | 88.88% |
 | V3 分槽 | 22 | 98.62% | 84.95% | 70.58% | 87.92% |
-| V4 学习融合 | 15 | 96.65% | 57.24% | 61.74% | 87.22% |
-| [V5 全图联合编码](static/v5/说明.md) | 18 | 38.75% | 44.35% | 36.57% | 84.20% |
-
-V4 在训练建筑的邻近 F1 为 96.90%，在 18 栋保留测试建筑上降到 59.29%。测试集漏判从 V3 的 18 次增加到 377 次。详见[空间错判](static/v4/空间问题错判明细.csv)、[独立读取](static/v4/空间独立读取.csv)和[按房间规模分组](static/v4/房间规模分组.csv)。静态 F1 和导航成功率衡量不同任务。
-
-V5 在未见验证建筑上，直接从区域向量读取物体清单有 1,509 组误报。按地图已有归属汇总物体节点的预测，误报降至 19 组。汇总仅用于诊断，不参与导航。详见[区域指标](static/v5/区域指标对照.csv)、[两种读取方式](static/v5/区域与逐物体读取.csv)和[空间独立读取](static/v5/空间独立读取.csv)。
-
-[V6 无区域全图编码](static/v6/说明.md) 第 24 轮在未见验证建筑上物体分类准确率为 97.32%，几何点三维定位平均误差为 0.80 米。[静态对照表](static/v6/静态指标对照.csv)列出 V5 和 V6 的共同指标。V6 只完成了静态评测。
-
-[V7 精简全图编码](static/v7/说明.md) 在未见验证建筑上的物体分类准确率与 V6 持平，均为 97.32%。[V6 与 V7 静态对照](static/v7/静态指标对照.csv)显示，物体定位平均误差从 1.09 米降至 1.03 米，几何点定位平均误差从 0.80 米升至 0.89 米。
 
 ## 专项分析
 
