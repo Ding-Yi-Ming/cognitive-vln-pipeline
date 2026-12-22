@@ -11,8 +11,11 @@
 | [R4](r4/) | 预测路径上的途经点 | 870 | 47.31% | 43.29% | 62.97% | [b7e2584](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/b7e2584f5f1fe8349e778d582ef450bee6473c34) |
 | [R5](r5/) | 候选路径与指令排序 | 878 | 47.74% | 43.75% | 62.31% | [8cf7731](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/8cf7731916775a10f10d193130c884ae70d23a92) |
 | [R6](r6/) | 高层决策图与 V3 区域编码 | 892 | 48.50% | 43.58% | 62.65% | [13b3130](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/13b31304cf6e86d7f8381bbb6c733014416781be) |
+| [U2](flat/对照说明.md) | V7 无区域全图导航，精简策略 | 775 | 42.14% | 38.87% | 60.56% | [c045301](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/c045301e12d7fae78d12a4171c790b1fee9b6044) |
 
 [全量闭环与单步选轮对照](r6/闭环对比.csv) · [按轮判定记录](r6/series.json) · [配对错误分析](r6/配对错误分析.csv)
+
+[U2 两种选轮结果](flat/闭环对比.csv)均选中第 4 轮。与 [R6](flat/r6/配对错误分析.csv) 相比，进入目标 3 米范围的指令从 994 条降至 853 条，成功数减少 117 条。在线参数从 3,432 万减至 2,503 万，单样本决策耗时中位数从 [46.19 毫秒](r6/report.json) 降至 [22.52 毫秒](flat/report.json)。两次测量分别有 168 和 126 个计时样本。U2 同时更改了地图、策略和训练方式。另见与 [R4](flat/r4/配对错误分析.csv) 和 [R5](flat/配对错误分析.csv) 的配对结果。
 
 ## 更早的基线
 

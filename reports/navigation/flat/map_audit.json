@@ -1,0 +1,366 @@
+{
+  "train": {
+    "17DRP5sb8fy": {
+      "nodes": 342,
+      "geometry": 165,
+      "readable_nodes": 342
+    },
+    "1LXtFkjw3qL": {
+      "nodes": 2492,
+      "geometry": 1832,
+      "readable_nodes": 2492
+    },
+    "1pXnuDYAj8r": {
+      "nodes": 1879,
+      "geometry": 1072,
+      "readable_nodes": 1879
+    },
+    "29hnd4uzFmX": {
+      "nodes": 623,
+      "geometry": 427,
+      "readable_nodes": 623
+    },
+    "2n8kARJN3HM": {
+      "nodes": 2519,
+      "geometry": 1865,
+      "readable_nodes": 2519
+    },
+    "5LpN3gDmAk7": {
+      "nodes": 2306,
+      "geometry": 1777,
+      "readable_nodes": 2306
+    },
+    "5q7pvUzZiYa": {
+      "nodes": 1180,
+      "geometry": 859,
+      "readable_nodes": 1180
+    },
+    "759xd9YjKW5": {
+      "nodes": 1669,
+      "geometry": 963,
+      "readable_nodes": 1669
+    },
+    "7y3sRwLe3Va": {
+      "nodes": 1027,
+      "geometry": 711,
+      "readable_nodes": 1027
+    },
+    "82sE5b5pLXE": {
+      "nodes": 1205,
+      "geometry": 781,
+      "readable_nodes": 1205
+    },
+    "8WUmhLawc2A": {
+      "nodes": 851,
+      "geometry": 450,
+      "readable_nodes": 851
+    },
+    "B6ByNegPMKs": {
+      "nodes": 5691,
+      "geometry": 3786,
+      "readable_nodes": 5691
+    },
+    "D7G3Y4RVNrH": {
+      "nodes": 290,
+      "geometry": 204,
+      "readable_nodes": 290
+    },
+    "D7N2EKCX4Sj": {
+      "nodes": 3652,
+      "geometry": 2446,
+      "readable_nodes": 3652
+    },
+    "E9uDoFAP3SH": {
+      "nodes": 4427,
+      "geometry": 3597,
+      "readable_nodes": 4427
+    },
+    "EDJbREhghzL": {
+      "nodes": 1354,
+      "geometry": 867,
+      "readable_nodes": 1354
+    },
+    "GdvgFV5R1Z5": {
+      "nodes": 342,
+      "geometry": 254,
+      "readable_nodes": 342
+    },
+    "HxpKQynjfin": {
+      "nodes": 110,
+      "geometry": 43,
+      "readable_nodes": 110
+    },
+    "JF19kD82Mey": {
+      "nodes": 241,
+      "geometry": 151,
+      "readable_nodes": 241
+    },
+    "JeFG25nYj2p": {
+      "nodes": 1046,
+      "geometry": 651,
+      "readable_nodes": 1046
+    },
+    "JmbYfDe2QKZ": {
+      "nodes": 575,
+      "geometry": 327,
+      "readable_nodes": 575
+    },
+    "PX4nDJXEHrG": {
+      "nodes": 4333,
+      "geometry": 3309,
+      "readable_nodes": 4333
+    },
+    "Pm6F8kyY3z2": {
+      "nodes": 486,
+      "geometry": 404,
+      "readable_nodes": 486
+    },
+    "PuKPg4mmafe": {
+      "nodes": 2133,
+      "geometry": 1854,
+      "readable_nodes": 2133
+    },
+    "S9hNv5qa7GM": {
+      "nodes": 1022,
+      "geometry": 657,
+      "readable_nodes": 1022
+    },
+    "SN83YJsR3w2": {
+      "nodes": 4325,
+      "geometry": 3189,
+      "readable_nodes": 4325
+    },
+    "ULsKaCPVFJR": {
+      "nodes": 995,
+      "geometry": 581,
+      "readable_nodes": 995
+    },
+    "Uxmj2M2itWa": {
+      "nodes": 2024,
+      "geometry": 1723,
+      "readable_nodes": 2024
+    },
+    "V2XKFyX4ASd": {
+      "nodes": 1550,
+      "geometry": 1195,
+      "readable_nodes": 1550
+    },
+    "VFuaQ6m2Qom": {
+      "nodes": 2383,
+      "geometry": 1972,
+      "readable_nodes": 2383
+    },
+    "VLzqgDo317F": {
+      "nodes": 5268,
+      "geometry": 4713,
+      "readable_nodes": 5268
+    },
+    "VVfe2KiqLaN": {
+      "nodes": 528,
+      "geometry": 396,
+      "readable_nodes": 528
+    },
+    "Vvot9Ly1tCj": {
+      "nodes": 2976,
+      "geometry": 2446,
+      "readable_nodes": 2976
+    },
+    "VzqfbhrpDEA": {
+      "nodes": 3418,
+      "geometry": 2423,
+      "readable_nodes": 3418
+    },
+    "XcA2TqTSSAj": {
+      "nodes": 918,
+      "geometry": 810,
+      "readable_nodes": 918
+    },
+    "YmJkqBEsHnH": {
+      "nodes": 271,
+      "geometry": 198,
+      "readable_nodes": 271
+    },
+    "ZMojNkEp431": {
+      "nodes": 1099,
+      "geometry": 670,
+      "readable_nodes": 1099
+    },
+    "aayBHfsNo7d": {
+      "nodes": 1333,
+      "geometry": 935,
+      "readable_nodes": 1333
+    },
+    "ac26ZMwG7aT": {
+      "nodes": 2367,
+      "geometry": 1346,
+      "readable_nodes": 2367
+    },
+    "b8cTxDM8gDG": {
+      "nodes": 1952,
+      "geometry": 1368,
+      "readable_nodes": 1952
+    },
+    "cV4RVeZvu5T": {
+      "nodes": 794,
+      "geometry": 452,
+      "readable_nodes": 794
+    },
+    "dhjEzFoUFzH": {
+      "nodes": 6268,
+      "geometry": 6100,
+      "readable_nodes": 6268
+    },
+    "e9zR4mvMWw7": {
+      "nodes": 715,
+      "geometry": 418,
+      "readable_nodes": 715
+    },
+    "gTV8FGcVJC9": {
+      "nodes": 4710,
+      "geometry": 3554,
+      "readable_nodes": 4710
+    },
+    "gZ6f7yhEvPG": {
+      "nodes": 328,
+      "geometry": 286,
+      "readable_nodes": 328
+    },
+    "i5noydFURQK": {
+      "nodes": 593,
+      "geometry": 354,
+      "readable_nodes": 593
+    },
+    "jh4fc5c5qoQ": {
+      "nodes": 686,
+      "geometry": 448,
+      "readable_nodes": 686
+    },
+    "kEZ7cmS4wCh": {
+      "nodes": 5525,
+      "geometry": 4847,
+      "readable_nodes": 5525
+    },
+    "mJXqzFtmKg4": {
+      "nodes": 1555,
+      "geometry": 875,
+      "readable_nodes": 1555
+    },
+    "p5wJjkQkbXX": {
+      "nodes": 3007,
+      "geometry": 2364,
+      "readable_nodes": 3007
+    },
+    "pRbA3pwrgk9": {
+      "nodes": 1238,
+      "geometry": 892,
+      "readable_nodes": 1238
+    },
+    "qoiz87JEwZ2": {
+      "nodes": 865,
+      "geometry": 435,
+      "readable_nodes": 865
+    },
+    "r1Q1Z4BcV1o": {
+      "nodes": 2202,
+      "geometry": 1662,
+      "readable_nodes": 2202
+    },
+    "r47D5H71a5s": {
+      "nodes": 943,
+      "geometry": 727,
+      "readable_nodes": 943
+    },
+    "rPc6DW4iMge": {
+      "nodes": 1470,
+      "geometry": 1070,
+      "readable_nodes": 1470
+    },
+    "s8pcmisQ38h": {
+      "nodes": 1252,
+      "geometry": 924,
+      "readable_nodes": 1252
+    },
+    "sKLMLpTHeUy": {
+      "nodes": 1191,
+      "geometry": 834,
+      "readable_nodes": 1191
+    },
+    "sT4fr6TAbpF": {
+      "nodes": 832,
+      "geometry": 531,
+      "readable_nodes": 832
+    },
+    "uNb9QFRL6hY": {
+      "nodes": 3052,
+      "geometry": 2404,
+      "readable_nodes": 3052
+    },
+    "ur6pFq6Qu1A": {
+      "nodes": 3900,
+      "geometry": 3220,
+      "readable_nodes": 3900
+    },
+    "vyrNrziPKCB": {
+      "nodes": 8007,
+      "geometry": 6699,
+      "readable_nodes": 8007
+    }
+  },
+  "val_unseen": {
+    "2azQ1b91cZZ": {
+      "nodes": 1853,
+      "geometry": 1060,
+      "readable_nodes": 1853
+    },
+    "8194nk5LbLH": {
+      "nodes": 714,
+      "geometry": 485,
+      "readable_nodes": 714
+    },
+    "EU6Fwq7SyZv": {
+      "nodes": 1093,
+      "geometry": 688,
+      "readable_nodes": 1093
+    },
+    "QUCTc6BB5sX": {
+      "nodes": 2627,
+      "geometry": 1718,
+      "readable_nodes": 2627
+    },
+    "TbHJrupSAjP": {
+      "nodes": 2674,
+      "geometry": 2079,
+      "readable_nodes": 2674
+    },
+    "X7HyMhZNoso": {
+      "nodes": 1481,
+      "geometry": 1185,
+      "readable_nodes": 1481
+    },
+    "Z6MFQCViBuw": {
+      "nodes": 3270,
+      "geometry": 2431,
+      "readable_nodes": 3270
+    },
+    "oLBMNvg9in8": {
+      "nodes": 1501,
+      "geometry": 1079,
+      "readable_nodes": 1501
+    },
+    "pLe4wQe7qrG": {
+      "nodes": 227,
+      "geometry": 192,
+      "readable_nodes": 227
+    },
+    "x8F5xyUWy9e": {
+      "nodes": 445,
+      "geometry": 313,
+      "readable_nodes": 445
+    },
+    "zsNo4HB9uLZ": {
+      "nodes": 925,
+      "geometry": 620,
+      "readable_nodes": 925
+    }
+  }
+}
