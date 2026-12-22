@@ -10,6 +10,7 @@ from torch import nn
 from .data import DISCRETE, KINDS
 from .inventory import codebook, layout, KEY_WIDTH, SLOT_WIDTH
 from .map_index import BOUNDARY, DIRECT, DERIVED
+from .spatial import approach_capacity
 
 FAMILIES = (
     "color",
@@ -30,16 +31,24 @@ class FactHead(nn.Module):
     def __init__(self, dim, schema, maximum):
         super().__init__()
         classes = len(schema["object_labels"])
-        _, self.slots = layout(dim, classes, maximum)
+        self.free, self.slots = layout(dim, classes, maximum)
+        self.approach_slots = approach_capacity(self.free)
         self.register_buffer("keys", codebook(classes))
-        self.place = nn.Sequential(nn.Linear(3, 64), nn.GELU(), nn.Linear(64, 9))
-        self.proximity = nn.Sequential(nn.Linear(1, 32), nn.GELU(), nn.Linear(32, 1))
+        # Learn interval widths and proximity range only from training questions.
+        self.spatial_scale = nn.Parameter(torch.zeros(3))
         self.family = nn.Embedding(len(FAMILIES), 32)
         self.subject = nn.Embedding(classes + 1, 32)
         self.argument = nn.Embedding(max(9, classes, len(schema["attrs"]) + 2), 32)
         self.score = nn.Sequential(
             nn.Linear(dim + 96, 128), nn.GELU(), nn.Linear(128, 1)
         )
+
+    def place(self, xz, cell):
+        # Signed margins for a shared left/center/right classifier on each axis.
+        axis = torch.stack([cell % 3, cell // 3], -1)[:, None, :] - 1
+        widths = 0.75 + 8 * self.spatial_scale[:2]
+        signed = torch.where(axis == 0, widths - xz.abs(), xz * axis - widths)
+        return 16 * signed.amin(-1)
 
     def forward(self, content, questions):
         r, family, subject, argument = questions.unbind(1)
@@ -59,6 +68,23 @@ class FactHead(nn.Module):
         )
         keys = slots[:, :, :KEY_WIDTH]
         position = slots[:, :, KEY_WIDTH:].clamp(-8, 8).sinh()
+        if self.approach_slots:
+            n = self.approach_slots
+            field = content[:, self.free - 2 * n - 1 : self.free]
+            count = (field[:, 0] * n).round()
+            coords = field[:, 1:].reshape(len(content), n, 2).clamp(-8, 8).sinh()
+            pick = torch.where(family == FAMILIES.index("approach_cell"))[0]
+            room = r[pick]
+            logits = self.place(coords[room], argument[pick])
+            blank = torch.arange(n, device=content.device)[None] >= count[room, None]
+            prediction = logits.masked_fill(blank, -60).amax(1)
+            score = score.index_copy(
+                0,
+                pick,
+                torch.where(
+                    count[room] > 0, prediction + 0.05 * score[pick], score[pick]
+                ),
+            )
         for name in ("near", "object_cell"):
             select = (family == FAMILIES.index(name)).nonzero().flatten()
             if not len(select):
@@ -67,26 +93,28 @@ class FactHead(nn.Module):
             a, b = subject[select], argument[select]
 
             def match(category):
-                return -12 * (keys[room] - self.keys[category, None]).square().sum(-1)
+                return -100 * (keys[room] - self.keys[category, None]).square().sum(-1)
 
             left = match(a)
             if name == "object_cell":
                 # Learn the relative spatial cells from training questions.
-                logits = self.place(position)[room, :, b]
+                logits = self.place(position[room, :, ::2], b)
                 prediction = (logits + left).amax(1)
-                known = left.amax(1) > -2
+                known = left.amax(1) > -15
             else:
                 right = match(b)
                 delta = position[:, :, None, :] - position[:, None, :, :]
                 distance = delta.norm(dim=-1, keepdim=True)
-                logits = self.proximity(distance).squeeze(-1)[room]
+                logits = 12 * (
+                    0.9 + 8 * self.spatial_scale[2] - distance.squeeze(-1)[room]
+                )
                 prediction = (logits + left[:, :, None] + right[:, None, :]).amax(
                     (1, 2)
                 )
-                known = (left.amax(1) > -2) & (right.amax(1) > -2)
+                known = (left.amax(1) > -15) & (right.amax(1) > -15)
             original = score[select]
             score = score.index_copy(
-                0, select, torch.where(known, prediction + 0.1 * original, original)
+                0, select, torch.where(known, prediction + 0.05 * original, original)
             )
         return score
 

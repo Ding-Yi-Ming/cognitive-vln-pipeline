@@ -23,9 +23,9 @@ def identity(value):
     )
 
 
-VERSION = "StaticMap-512-v3"
+VERSION = "StaticMap-512-S1"
 INDEX = "static-map-index-v1"
-MEMORY = "static-map-indexed-memory-512-v3"
+MEMORY = "static-map-indexed-memory-512-s1"
 TARGETS = "static-map-indexed-targets-v3"
 ARCH = dict(
     name="static_map_indexed",
@@ -38,6 +38,7 @@ ARCH = dict(
     local_layers=4,
     region_layers=4,
     local_refine_layers=1,
+    spatial_residual=dict(neighbor_width=192, diffusion_width=96),
     region_content=dict(
         pool="typed_attention_with_inventory",
         spatial_slots=20,
