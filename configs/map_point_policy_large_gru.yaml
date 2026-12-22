@@ -1,6 +1,6 @@
-name: map_point_policy_joint_c2
+name: map_point_policy_joint_c3
 seed: 173
-run: runs/map_point_policy_joint_c2
+run: runs/map_point_policy_joint_c3
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
@@ -62,13 +62,21 @@ labels:
 training:
   freeze_map_backbone: true
   initialize: runs/map_point_policy_joint_c1/best_rollout.pt
-  backbone_lr: 0.000005
-  feature_dropout: 0.20
-  move_smoothing: 0.04
-  probe_probability: 0.20
-  correction_stop_weight: 1.4
+  auxiliary:
+    rxr_root: data/rxr/RxR_VLNCE_v0/train
+    max_per_text: 3
+    epoch_parts: [4, 3, 2, 1]
+    batch_size: 16
+    envdrop_weight: 0.40
+    rxr_weight: 0.80
+  refinement_lr: 0.00012
+  backbone_lr: 0.000004
+  feature_dropout: 0.08
+  move_smoothing: 0.02
+  probe_probability: 0.08
+  correction_stop_weight: 1.1
   repeat_stop_weight: 0.18
-  correction_start: 1
+  correction_start: 2
   correction_interval: 2
   correction_rollouts_per_scene: 32
   correction_steps: 14
@@ -78,11 +86,11 @@ training:
   freeze_text_backbone: true
   stop_loss_weight: 1.0
   move_loss_weight: 1.0
-  lr: 0.00001
+  lr: 0.000018
   weight_decay: 0.01
-  max_epochs: 9
+  max_epochs: 8
   warmup_fraction: 0.05
-  min_epochs_before_early_stop: 5
+  min_epochs_before_early_stop: 6
   early_stop_patience: 4
   clip_grad_norm: 1.0
   segment_steps: 16

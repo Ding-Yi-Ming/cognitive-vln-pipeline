@@ -8,6 +8,7 @@ from torch import nn
 
 from .candidates import CANDIDATE_DIM
 from .reader import mlp
+from .refinement import MapRefinement
 from .targets import ROUTE_POINTS
 from .waypoints import expected_advance, spatial
 
@@ -71,6 +72,7 @@ class RouteGrounding(nn.Module):
         )
         self.route = nn.Sequential(nn.LayerNorm(h), nn.Linear(h, h))
         self.strength = nn.Parameter(torch.tensor(0.15))
+        self.refine = MapRefinement(d, h, heads, p)
 
     def forward(self, m, x, task):
         # Every segment has one instruction and a constant initial pose. Segment
@@ -90,13 +92,14 @@ class RouteGrounding(nn.Module):
         env = self.scene(torch.cat([m.local[m.centers], m.center_regions @ room], -1))
         keys = env[None] + self.position(geometry)
         stage = self.stage[None].expand(len(start), -1, -1)
-        queries = self.clause(
-            stage, text, text, key_padding_mask=padding, need_weights=False
-        )[0]
         grounded = self.align(
             keys, text, text, key_padding_mask=padding, need_weights=False
         )[0]
         cells = self.cells(torch.cat([keys, grounded, keys * grounded], -1))
+        cells, text = self.refine(m, cells, text, padding)
+        queries = self.clause(
+            stage, text, text, key_padding_mask=padding, need_weights=False
+        )[0]
         scores = (
             self.route(queries + stage) @ cells.transpose(1, 2)
         ).float() / math.sqrt(keys.size(-1))

@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "MapPointPolicy-Joint-GRU-v18"
+VERSION = "MapPointPolicy-Joint-GRU-v19"
 
 
 def parser():
@@ -103,6 +103,19 @@ def config(path):
         >= 1
     ):
         raise ValueError("Invalid joint training schedule")
+    aux = t["auxiliary"]
+    if not (
+        t["lr"] <= t["refinement_lr"]
+        and aux["max_per_text"] >= 1
+        and aux["batch_size"] > 0
+        and 0 < aux["envdrop_weight"] <= aux["rxr_weight"] <= 1
+        and 0
+        < len(aux["epoch_parts"])
+        < t["min_epochs_before_early_stop"]
+        <= t["max_epochs"]
+        and all(isinstance(v, int) and v > 0 for v in aux["epoch_parts"])
+    ):
+        raise ValueError("Invalid auxiliary schedule")
     return c
 
 

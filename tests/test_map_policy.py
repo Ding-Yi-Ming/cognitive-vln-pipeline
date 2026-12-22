@@ -879,3 +879,150 @@ def test_detour_must_be_new_and_have_directed_return_path(example):
     c = lane({0, 2})
     assert row["rows"][c.detour(row, random.Random(2))] == 3
     assert lane({0, 2, 3}).detour(row, random.Random(1)) is None
+
+
+def test_refinement_warm_start_then_reads_regions_and_ordered_distances(example):
+    cfg, memory, sample = example
+    net = Policy(cfg).eval()
+    refine = net.joint.ground.refine
+    cells = torch.randn(1, 3, 16)
+    words = torch.randn(1, 4, 16)
+    padding = torch.tensor([[False, False, False, True]])
+    spatial = refine.relations(memory)
+    assert torch.isneginf(spatial[:, 1, 0]).all()
+    assert torch.isfinite(spatial[:, 0, 1]).all()
+    first, text = refine(memory, cells, words, padding)
+    assert torch.equal(first, cells) and torch.equal(text, words)
+    with torch.no_grad():
+        refine.residual.fill_(0.5)
+    altered = words.clone()
+    altered[:, 3] += 200
+    y, txt = refine(memory, cells, words, padding)
+    other, txt_other = refine(memory, cells, altered, padding)
+    torch.testing.assert_close(y, other)
+    torch.testing.assert_close(txt[:, :3], txt_other[:, :3])
+    assert not torch.allclose(y, cells)
+    (y.square().mean() + txt[:, :3].square().mean()).backward()
+    for layer in [
+        refine.members,
+        refine.edges,
+        refine.read_map,
+        refine.read_instruction,
+        refine.room_text,
+    ]:
+        assert any(p.grad is not None and p.grad.norm() > 0 for p in layer.parameters())
+
+
+def test_refinement_preserves_causal_prefix_and_candidate_order(example):
+    from copy import deepcopy
+
+    cfg, m, s = example
+    net = Policy(cfg).eval()
+    with torch.no_grad():
+        net.joint.ground.refine.residual.fill_(0.5)
+    full = net(m, collate([s]).inputs)
+    prefix = deepcopy(s)
+    prefix.samples = prefix.samples[:1]
+    prefix.events = prefix.events[:1]
+    prefix.samples[0]["rows"].reverse()
+    prefix.samples[0]["geometry"] = prefix.samples[0]["geometry"][::-1].copy()
+    prefix.samples[0]["label"]["positive"] = [0]
+    short = net(m, collate([prefix]).inputs)
+    torch.testing.assert_close(
+        full.move_logits[0], short.move_logits[0].flip(0), atol=2e-5, rtol=1e-4
+    )
+    torch.testing.assert_close(
+        full.stop_logit[0], short.stop_logit[0], atol=2e-5, rtol=1e-4
+    )
+    torch.testing.assert_close(
+        full.diagnostics["route_logits"][0],
+        short.diagnostics["route_logits"][0],
+        atol=2e-5,
+        rtol=1e-4,
+    )
+
+
+def test_auxiliary_filter_protects_held_out_routes_and_bounds_text():
+    from cognitive_vln.map_policy.auxiliary import select, route_key
+
+    def episode(i, scene, lang="en-US"):
+        a = [i, 0, 0]
+        b = [i, 0, 4]
+        return dict(
+            episode_id=i,
+            scene_id=scene + ".glb",
+            start_position=a,
+            start_rotation=[0, 0, 0, 1],
+            goals=[dict(position=b)],
+            reference_path=[a, b],
+            instruction=dict(
+                language=lang, instruction_text="Turn left, then walk to the bathroom."
+            ),
+        )
+
+    eps = [episode(i, "a") for i in range(5)] + [
+        episode(5, "b"),
+        episode(6, "z"),
+        episode(7, "b", "hi-IN"),
+    ]
+    selected, counts = select(
+        eps,
+        {"a": "a.glb", "b": "b.glb"},
+        {route_key("a", [0, 0, 0], [0, 0, 4])},
+        "rxr",
+        2,
+        173,
+    )
+    assert len(selected) == 2 and {e["scene"] for e in selected} == {"a", "b"}
+    assert all(e["id"].startswith("rxr/") and e["id"] != "rxr/0" for e in selected)
+    assert (
+        counts["non_english"]
+        == counts["outside_training"]
+        == counts["held_out_pair"]
+        == 1
+    )
+    assert counts["duplicate_template"] == 3
+
+
+def test_auxiliary_decisions_are_absolute_and_include_terminal_boundary():
+    import random
+    from cognitive_vln.map_policy.auxiliary_replay import decision_steps
+
+    rng = random.Random(0)
+    for first in range(1, 90):
+        choices = decision_steps(first, rng)
+        assert {0, first - 1, first} <= choices <= set(range(first + 1))
+        assert len(choices) <= 5
+
+
+def test_auxiliary_sampler_keeps_human_batches_and_cools_down(example):
+    from copy import deepcopy
+    from cognitive_vln.map_policy.mixing import TrainingMix
+
+    cfg, mem, s = example
+    with pytest.raises(ValueError, match="training-only"):
+        TrainingMix(SimpleNamespace(split="val_unseen"))
+    s.samples[0]["label"]["route"] = [0, 2, 2, 2]
+    mix = TrainingMix.__new__(TrainingMix)
+    mix.settings = {"batch_size": 2, "epoch_parts": [1]}
+    mix.data = SimpleNamespace(
+        segments={"a": [s]},
+        memories={"a": mem},
+        c={"training": {"segments_per_batch": 8}},
+        batches=lambda *args: [(mem, collate([s]))],
+    )
+    mix.shards = [{"source": "rxr", "scene": "a", "epochs": [{"routes": 3}]}]
+    items = [deepcopy(s) for _ in range(3)]
+    for i, item in enumerate(items):
+        item.eid = f"rxr/{i}"
+    mix.read_shard = lambda *args: items
+    assert mix.batch_count(1) == 2 and mix.batch_count(2) == 0
+    batches = list(mix.batches(1, {}))
+    assert sorted(src for src, _, _ in batches) == ["r2r", "rxr", "rxr"]
+    assert {k for _, _, batch in batches for k, _ in batch.records} == {
+        "id",
+        "rxr/0",
+        "rxr/1",
+        "rxr/2",
+    }
+    assert [src for src, _, _ in mix.batches(2, {})] == ["r2r"]

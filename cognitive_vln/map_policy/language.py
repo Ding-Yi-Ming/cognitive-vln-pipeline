@@ -1,5 +1,6 @@
 """Offline contextual tokens and trainable online adaptation."""
 
+import pickle
 from pathlib import Path
 
 import torch
@@ -37,8 +38,29 @@ class Language(nn.Module):
         return u, u.sum(1) / mask.sum(1, keepdim=True).clamp_min(1)
 
 
+def _instruction_groups(c, auxiliary):
+    if not auxiliary:
+        yield from corpus(c).items()
+        return
+    from .auxiliary import SOURCES
+    from .config import read
+
+    root = directory(c) / "auxiliary"
+    meta = read(root / "sources.json")
+    for source in SOURCES:
+        groups = {}
+        for scene, n in meta["sources"][source]["scenes"].items():
+            with (root / f"{source}-{scene}.job").open("rb") as f:
+                groups[scene] = [
+                    dict(id=e["id"], text=e["text"]) for e in pickle.load(f)
+                ]
+            if len(groups[scene]) != n:
+                raise ValueError("Incorrect auxiliary text count")
+        yield source, groups
+
+
 @torch.inference_mode()
-def cache(c):
+def cache(c, auxiliary=False):
     from transformers import AutoModel, AutoTokenizer
 
     folder = Path(c["data"]["text_root"])
@@ -63,11 +85,10 @@ def cache(c):
     ) or set(info["unexpected_keys"]) - {"decoder.weight", "decoder.bias"}:
         raise ValueError(info)
     model.requires_grad_(False).cuda().eval()
-    out = directory(c) / "words"
+    out = directory(c) / ("auxiliary/words" if auxiliary else "words")
     out.mkdir(parents=True, exist_ok=True)
     total = 0
-    groups = corpus(c)
-    for split, scenes in groups.items():
+    for split, scenes in _instruction_groups(c, auxiliary):
         for scene, eps in scenes.items():
             rows = {}
             eps.sort(key=lambda x: len(x["text"]))
@@ -102,6 +123,8 @@ def cache(c):
                     rows[e["id"]] = (e["text"], x[keep])
             save(out / f"{split}-{scene}.pt", rows)
             total += len(rows)
+            if auxiliary:
+                print("encoded", split, scene, total, flush=True)
         print("Word features", split, total, flush=True)
     write(
         out / "metadata.json",
@@ -116,5 +139,6 @@ def cache(c):
 
 if __name__ == "__main__":
     p = parser()
+    p.add_argument("--auxiliary", action="store_true")
     args = p.parse_args()
-    cache(config(args.config))
+    cache(config(args.config), args.auxiliary)

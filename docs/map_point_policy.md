@@ -2,7 +2,7 @@
 
 使用 [StaticMap-512 V3](static_map.md) 在 R6 选定的第 22 轮编码器和 90 栋地图。默认静态记忆目录为
 `runs/static_map_regions/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。V3 底座与 NeoBERT 冻结，新增的语义图编码层随导航一起训练。
-C2 加载 C1 全部主权重。输入只有完整地图、指令、位姿和已走过的路线。
+C3 从 C1 最佳权重初始化，新增指令与地图的双向注意力。输入只有完整地图、指令、位姿和已走过的路线。
 模型不调用低层执行器，不使用 RGB、深度或碰撞事件。
 
 ## 输入与准备
@@ -14,11 +14,20 @@ C2 加载 C1 全部主权重。输入只有完整地图、指令、位姿和已�
 需提供同一版 `artifacts/mp3d_reconverted` 官方转换地图、静态编码器导出的
 `memories` 和 `split_manifest.json`、原始 [VLN-CE 指令及轨迹](https://jacobkrantz.github.io/vlnce/data)、
 场景 NavMesh 和本地 NeoBERT。只读取可信的本地缓存。
+C3 还读取 [VLN-CE 数据发行版](https://github.com/jacobkrantz/VLN-CE) 的两组训练文件。
+EnvDrop 的 `envdrop.json.gz` 和 `envdrop_gt.json.gz` 放在 `gt_root/envdrop/`。
+[RxR 官方下载](https://drive.google.com/file/d/145xzLjxBaNTbVgBfQ8e9EsBAV8W-SM0t/view) 中
+`train_guide.json.gz` 和 `train_guide_gt.json.gz` 放在 `training.auxiliary.rxr_root`。
+模型初始化需要 `runs/map_point_policy_joint_c1/best_rollout.pt`，训练复用相同 V3 记忆和地图描述。
 
 ```bash
 python -m cognitive_vln.map_policy.prepare --pilot 15
 python -m cognitive_vln.map_policy.prepare
 python -m cognitive_vln.map_policy.inspect
+python -m cognitive_vln.map_policy.auxiliary
+D=runs/map_point_policy_joint_c3
+PYTHONPATH="$PWD" .sim/bin/python -m cognitive_vln.map_policy.auxiliary_replay "$D/data/config.json"
+"${MAP_TEXT_PYTHON:-python}" -m cognitive_vln.map_policy.language --auxiliary
 python -m cognitive_vln.map_policy.train --stage fit
 python -m cognitive_vln.map_policy.train --stage joint
 ```
@@ -102,7 +111,7 @@ B1 保留 A1 的导航网络和训练批次，新增权重为 0.2 的双向定�
 
 ### C1 地图、路线和控制联合训练
 
-需要 A1 主权重和与 V3 地图逐行对齐的 NeoBERT 描述缓存，路径见配置中的 `initialize` 与 `map_text`。训练先严格核对权重名、形状、地图来源和模型配置。共享参数学习率为 0.000012，新层为 0.00018。
+C1 当时用 A1 主权重和与 V3 地图逐行对齐的 NeoBERT 描述缓存初始化。训练先严格核对权重名、形状、地图来源和模型配置。共享参数学习率为 0.000012，新层为 0.00018。
 
 - 每栋楼的文字描述和指令共用投影。利用已有高层图、物体到可接近点的关系学习图消息，再按区域学习聚合成员、更新区域拓扑和节点。新增边只参与特征计算。地图表示不依赖某条指令或路线真值。
 - 在起点坐标系内，四个有序的学习查询读取指令词。每个图中心同时读取局部和区域信息，与指令词匹配。四个阶段的位置分布监督这条支路，并作为原有动态路线预测的依据。候选决策再结合当前位置、各候选附近的路线特征和当前指令。停止分支独立读取地图、路线进度及预测终点远近。
@@ -118,6 +127,15 @@ C2 从 C1 第 1 轮的主权重开始，输入协议、部署网络、指标与�
 - 有正确和错误候选并存时，对移动正例集合的概率使用 0.04 的标签平滑，保留多个可接受的候选。忽略补齐项。评测仍按原指标记录。
 - 从第 1 轮开始，每两轮用最新策略采集一次，采用 C1 初始权重自带的停止阈值。接近训练路线且下一步预测正确时，以 0.20 的概率尝试驶向训练示范没经过的合法节点，每条采样路线最多执行一次这样的偏离。要求沿有向图可以回到参考锚点。专家指导后续动作，对模型漏停的纠错状态，将停止损失权重乘以 1.4。示范节点集合只来自训练数据。
 
+### C3 根据指令读取区域与路线
+
+[ETP-R1 论文](https://arxiv.org/abs/2512.20940)及[开源实现](https://github.com/Cepillar/ETP-R1/blob/1570c82/vlnce_baselines/models/etp/ETP_R1_vilmodel_cmt.py)对在线图和指令做双向交叉注意力、模态内更新和文本引导的图细化。C3 将这个流程适配到预建图上，用一层 128 维交互处理路线中心。各区域先根据自身内容与拓扑检索指令，再用得到的查询在本区域成员之间分配权重。由此更新的中心与指令相互读取。中心自注意力根据有向通行距离和区域归属学习偏置，屏蔽不可达方向。中心再次读取更新后的指令，结果通过两个从零开始学习的残差系数分别加入中心表示和四阶段查询所用的指令表示。保持原有全图查询、GRU、选点和独立 STOP。原有静态向量不写回。
+
+[StreamVLN](https://arxiv.org/abs/2507.05240) 混合 R2R、RxR、EnvDrop 与纠错样本，[GA-VLN](https://arxiv.org/abs/2605.22036) 还扩充到其他建筑。C3 只取已有训练地图能覆盖的英文示范。在训练图内排除与已见验证集起终点相同的路线，限制每种指令文本最多三条，优先来自不同建筑。沿用原导航网格匹配与合法候选标签，去掉不能对齐、首步无有效监督和同文本同图路径的重复样本。各来源用独立编号，按建筑和来源组批。新数据只用于训练，评测样本、固定选轮子集、移动上限和评分逻辑保持不变。
+
+- 每轮保留整套 R2R 人工监督。辅助样本按约 4、3、2、1 的比例分到前四轮，每条只分配一次。保留完整历史，监督起步、最多两个途中决策、最后一次接近和首次应停位置，缺少合法移动标签的中间状态跳过。EnvDrop 批次梯度权重 0.4，RxR 为 0.8。后期只使用 R2R 及策略纠错。记录见 `data/auxiliary/sources.json`、`alignment.json` 与 `epochs.jsonl`。
+- 新分支学习率 0.00012，原联合层 0.000018，其他共享层 0.000004。随机旋转保留，地图特征丢弃降到 0.08，移动集合平滑降到 0.02。第 2 轮起每两轮重新采集纠错，符合条件时偏航概率 0.08，漏停权重 1.1。
+
 ## 训练与部署选轮
 
 AdamW 以新动作序列的实际批次数计算计划步数，线性预热 5% 后余弦衰减。
@@ -125,12 +143,12 @@ AdamW 以新动作序列的实际批次数计算计划步数，线性预热 5% �
 单步最优权重按移动 Top1 和 STOP F1 的调和平均选取，同分看两项验证损失之和。
 每栋未见验证建筑用固定随机种子选择至多 10 条不同轨迹，每条只取一条指令。每轮评估该固定子集，按任务成功率、SPL、nDTW 依次选出
 `best_rollout.pt` 作为主部署候选，单步最优另存为 `best_supervised.pt`。
-主权重选择与早停都使用相同的闭环排序。连续 4 轮未改进时停止，最多训练 9 轮。
+主权重选择与早停都使用相同的闭环排序。至少完成 6 轮后，连续 4 轮未改进时停止，最多训练 8 轮。
 固定子集、训练预算和每轮阈值分别保存在 validation-subset.json、data/budget.json
 和 epochs.jsonl。全量复测使用已保存阈值和统一预算，不再调参。
 
 ```bash
-D=runs/map_point_policy_joint_c2
+D=runs/map_point_policy_joint_c3
 for name in best_supervised best_rollout; do
   for split in val_unseen val_seen; do
     python -m cognitive_vln.map_policy.evaluate --checkpoint "$D/$name.pt" --split "$split"
@@ -138,7 +156,7 @@ for name in best_supervised best_rollout; do
   python -m cognitive_vln.map_policy.rollout --checkpoint "$D/$name.pt" --split val_unseen
 done
 python -m cognitive_vln.map_policy.export --checkpoint "$D/best_rollout.pt" --out "$D/policy.pt"
-python -m cognitive_vln.map_policy.report --zip "$D/results.zip"
+python -m cognitive_vln.map_policy.report
 ```
 
 移动 Top1 按正例集合判定，分别报告有覆盖的应继续状态和全部应继续状态的命中率，另报同时选对继续和落点的比例。

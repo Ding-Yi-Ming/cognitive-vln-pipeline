@@ -11,12 +11,13 @@ import torch
 
 from ..static_map.common import file_info, load, save
 from .augmentation import augmented_view
-from .corrections import collect
 from .config import config, directory, parser, protocol, read, static_source, write
+from .corrections import collect
 from .dataset import Dataset
 from .evaluate import evaluate, headline
 from .export import bundle, restore
 from .losses import losses
+from .mixing import TrainingMix
 from .policy import Policy
 from .waypoints import path_losses
 
@@ -39,7 +40,7 @@ def grad(modules):
     return torch.stack(values).norm()
 
 
-def step(net, m, batch, optimizer, c, *, augment=False):
+def step(net, m, batch, optimizer, c, *, augment=False, source_weight=1.0):
     optimizer.zero_grad(set_to_none=True)
     device = m.xyz.device
     batch.to(device)
@@ -69,10 +70,10 @@ def step(net, m, batch, optimizer, c, *, augment=False):
     loss = loss + c["waypoint_weight"] * location + c["traversal_weight"] * traversal
     loss = loss + c["start_goal_weight"] * goal
     y.map_token.retain_grad()
-    loss.backward()
+    (source_weight * loss).backward()
     norms = [grad(group) for group in net.groups().values()]
     total = torch.nn.utils.clip_grad_norm_(
-        net.parameters(), c["clip_grad_norm"], error_if_nonfinite=True
+        net.parameters(), c["clip_grad_norm"] * source_weight, error_if_nonfinite=True
     )
     optimizer.step()
     return (
@@ -139,14 +140,27 @@ def schedule(i, total, warmup):
     return 0.5 * (1 + math.cos(math.pi * (i - warmup) / max(1, total - warmup)))
 
 
-def train_epoch(net, data, optimizer, scheduler, epoch, count, corrections):
+def train_epoch(net, mix, optimizer, scheduler, epoch, count, corrections):
+    data = mix.data
     settings = data.c["training"]
     net.train()
     values = []
     starts = []
     extra = 0
-    for i, (m, b) in enumerate(data.batches(True, corrections), 1):
-        stats = step(net, m, b, optimizer, settings, augment=True)
+    aux = {}
+    for i, (source, m, b) in enumerate(mix.batches(epoch, corrections), 1):
+        weight = 1.0 if source == "r2r" else settings["auxiliary"][source + "_weight"]
+        stats = step(net, m, b, optimizer, settings, augment=True, source_weight=weight)
+        if source != "r2r":
+            rec = aux.setdefault(source, dict(routes=0, states=0, batches=0))
+            rec["routes"] += int(stats[-1])
+            rec["states"] += len(b.records)
+            rec["batches"] += 1
+            if stats[-1] != len(b.inputs["lengths"]) or stats[-2] + stats[-1] != len(
+                b.records
+            ):
+                raise ValueError("Unsupervised auxiliary decision")
+
         scheduler.step()
         values.append(stats + [len(b.records)])
         starts.append(
@@ -174,6 +188,7 @@ def train_epoch(net, data, optimizer, scheduler, epoch, count, corrections):
     n, covered, positives = a[:, -1], a[:, -3], a[:, -2]
     return dict(
         samples=int(n.sum()),
+        auxiliary=aux,
         corrective_samples=extra,
         stop_positive=int(positives.sum()),
         stop_negative=int((n - positives).sum()),
@@ -194,11 +209,22 @@ def train_epoch(net, data, optimizer, scheduler, epoch, count, corrections):
     )
 
 
-def setup(net, data, epochs):
+def setup(net, data, epochs, mix=None):
     settings = data.c["training"]
     optimizer = torch.optim.AdamW(
         [
-            {"params": net.joint.parameters(), "lr": settings["lr"]},
+            {
+                "params": [
+                    p
+                    for name, p in net.joint.named_parameters()
+                    if not name.startswith("ground.refine.")
+                ],
+                "lr": settings["lr"],
+            },
+            {
+                "params": net.joint.ground.refine.parameters(),
+                "lr": settings["refinement_lr"],
+            },
             {
                 "params": [
                     p
@@ -215,7 +241,9 @@ def setup(net, data, epochs):
         math.ceil(len(rows) / settings["segments_per_batch"])
         for rows in data.segments.values()
     )
-    total = count * epochs
+    total = count * epochs + (
+        sum(mix.batch_count(i) for i in range(1, epochs + 1)) if mix else 0
+    )
     warmup = max(1, int(total * settings["warmup_fraction"]))
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda i: schedule(i, total, warmup)
@@ -226,14 +254,25 @@ def setup(net, data, epochs):
 def initialize(net, c):
     path = Path(c["training"]["initialize"])
     state = load(path)
-    if state["protocol"] != protocol(c):
+    expected = protocol(c)
+    expected["version"] = "MapPointPolicy-Joint-GRU-v18"
+    if state["protocol"] != expected or state["format"] != expected["version"]:
         raise ValueError("Pretrained policy protocol differs from the current data")
-    net.load_state_dict(state["policy"], strict=True)
+    # Warm-start all existing C1 tensors. Only the new two-way read is fresh.
+    parent = state["policy"]
+    fresh = {
+        "joint.ground.refine." + k: v
+        for k, v in net.joint.ground.refine.state_dict().items()
+    }
+    if set(parent).intersection(fresh):
+        raise ValueError("Expected an unrefined parent")
+    net.load_state_dict({**parent, **fresh}, strict=True)
     return dict(
         path=str(path),
         source=file_info(path),
         epoch=state["epoch"],
         tensors=len(state["policy"]),
+        added_tensors=len(fresh),
         stop_threshold=state["config"]["policy"]["stop_threshold"],
     )
 
@@ -252,8 +291,15 @@ def train(c):
     training = Dataset(c, "train", "cuda")
     valid = Dataset(c, "val_unseen", "cuda")
     monitor = ValidationRollout(c, valid)
+    mix = TrainingMix(training)
     optimizer, scheduler, count, total, warmup = setup(
-        net, training, settings["max_epochs"]
+        net, training, settings["max_epochs"], mix
+    )
+    epoch_counts = [
+        count + mix.batch_count(i) for i in range(1, settings["max_epochs"] + 1)
+    ]
+    print(
+        "Auxiliary routes", dict(mix.totals), "joint schedule", epoch_counts, flush=True
     )
     write(
         out / "training.json",
@@ -263,7 +309,8 @@ def train(c):
             schedule="linear_warmup_cosine",
             warmup=warmup,
             total_steps=total,
-            batches_per_epoch=count,
+            batches_per_epoch=epoch_counts,
+            auxiliary_routes=dict(mix.totals),
             initialization=initial,
             selection=["success", "spl", "ndtw"],
             early_stop="epochs_since_validation_rollout_improvement",
@@ -302,10 +349,28 @@ def train(c):
                 collection["seconds"] = time.monotonic() - start
                 print("corrections", epoch, collection, flush=True)
             stats = train_epoch(
-                net, training, optimizer, scheduler, epoch, count, corrections
+                net,
+                mix,
+                optimizer,
+                scheduler,
+                epoch,
+                epoch_counts[epoch - 1],
+                corrections,
             )
             stats["collection"] = collection
-            updates += count
+            updates += epoch_counts[epoch - 1]
+            expected = {}
+            for source, _, tot in mix.shards_for(epoch):
+                rec = expected.setdefault(source, dict(routes=0, states=0))
+                for key in rec:
+                    rec[key] += tot[key]
+            if {
+                k: {t: v[t] for t in ("routes", "states")}
+                for k, v in stats["auxiliary"].items()
+            } != expected:
+                raise ValueError("Auxiliary sample mismatch")
+            routes = sum(v["routes"] for v in expected.values())
+            states = sum(v["states"] for v in expected.values())
             added = [
                 r
                 for segments in corrections.values()
@@ -313,12 +378,12 @@ def train(c):
                 for r in seg.samples
             ]
             if (
-                stats["samples"] != cov["move"] + cov["stop"] + len(added)
+                stats["samples"] - states != cov["move"] + cov["stop"] + len(added)
                 or stats["corrective_samples"] != len(added)
-                or stats["start_goals"] != cov["aligned"]
-                or stats["stop_positive"]
+                or stats["start_goals"] - routes != cov["aligned"]
+                or stats["stop_positive"] - routes
                 != cov["stop"] + sum(r["label"]["stop"] for r in added)
-                or stats["move_supervised"]
+                or stats["move_supervised"] - states + routes
                 != cov["covered"] + sum(bool(r["label"]["positive"]) for r in added)
             ):
                 raise ValueError("Epoch samples differ from preparation")
