@@ -72,6 +72,7 @@ def evaluate(net, data, threshold=None, stream=None):
     net.eval()
     results = []
     times = []
+    cached = {}
     for memory, batch in data.batches():
         device = memory.xyz.device
         batch.to(device)
@@ -80,7 +81,9 @@ def evaluate(net, data, threshold=None, stream=None):
             dtype=torch.bfloat16,
             enabled=device.type == "cuda" and data.c["training"]["precision"] == "bf16",
         ):
-            out = net(memory, batch.inputs)
+            if memory.scene not in cached:
+                cached[memory.scene] = net.encode_map(memory)
+            out = net(cached[memory.scene], batch.inputs)
         x = out.move_logits.float()
         y = batch.targets
         stop = out.stop_logit.float()

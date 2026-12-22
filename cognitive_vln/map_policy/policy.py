@@ -1,10 +1,11 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import perf_counter
 
 import torch
 from torch import nn
 
 from .candidates import CANDIDATE_DIM
+from ..static_map.overview import RegionOverview
 from .history import History
 from .reader import MapAdapters, Reader, mlp
 from .waypoints import WaypointPlan
@@ -91,11 +92,15 @@ class Policy(nn.Module):
         self.reader = Reader(m)
         self.head = PointHead(m["hidden_dim"])
         self.plan = WaypointPlan(m)
+        self.overview = RegionOverview(
+            m["hidden_dim"], m["overview_tokens"], m["dropout"]
+        )
 
     def groups(self):
         """Disjoint groups used for both gradient and parameter accounting."""
         r = self.reader
         return {
+            "region_overview": (self.overview,),
             "language": (r.language,),
             "map_adapters": (self.maps,),
             "history_input": (self.history.events, self.history.fusion),
@@ -124,9 +129,22 @@ class Policy(nn.Module):
             )
         return dict(total=total, modules=counts)
 
+    def encode_map(self, m):
+        """Training recomputes this per update. Evaluation caches it per scene."""
+        if m.overview is not None:
+            raise ValueError("Expected the unencoded map")
+        m = self.maps(m)
+        tokens = self.overview(m)
+        # The ordinary reader uses one pooled row. Route queries see all tokens.
+        local = m.local.index_copy(0, m.regions, tokens.mean(1).to(m.local.dtype))
+        return replace(m, local=local, overview=tokens)
+
     def forward(self, m, x, timer=None, previous=None):
         timer = timer or Timer(m.xyz.device, False)
-        m = self.maps(m)
+        if m.overview is None:
+            m = self.encode_map(m)
+        elif self.training or torch.is_grad_enabled():
+            raise ValueError("A cached overview is inference-only")
         timer.mark("map_adapt")
         prefix, state = self.history(x, m, previous)
         h = prefix[x["episode"], x["step"]]

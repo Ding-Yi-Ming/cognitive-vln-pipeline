@@ -228,7 +228,7 @@ def train(c):
     best = best_closed = None
     last_improvement = updates = 0
     print(
-        "Starting frozen multi-hop waypoint training. batches/epoch",
+        "Starting navigation with jointly trained region overviews. batches/epoch",
         count,
         "warmup",
         warmup,
@@ -292,7 +292,7 @@ def train(c):
 
 if __name__ == "__main__":
     p = parser()
-    p.add_argument("--stage", choices=("fit", "frozen"), required=True)
+    p.add_argument("--stage", choices=("fit", "joint"), required=True)
     args = p.parse_args()
     c = config(args.config)
     seed_all(c["seed"])

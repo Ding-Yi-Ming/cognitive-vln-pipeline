@@ -30,6 +30,8 @@ class SceneMemory:
     topology: Tensor
     center_regions: Tensor
     members: Tensor
+    decision_flags: Tensor
+    overview: Tensor | None = None
 
 
 def member_index(d):
@@ -136,17 +138,18 @@ class MemoryAdapter:
             self.model["route_centers"],
         )
         arrays = (
-            d["node_embeddings"],
+            # Discard V3 inventory rows before handing memory to the policy.
+            d["node_embeddings"].index_fill(0, d["region_rows"], 0),
             d["coordinates"].masked_fill(~valid[:, None], 0),
             d["node_kind"],
             valid,
             approach,
             centers,
             travel,
-            # The V3 directory validates that local[regions] already holds content.
             d["region_rows"],
             d["region_topology"],
             center_membership(d, centers),
             member_index(d),
+            d["decision_flags"],
         )
         return SceneMemory(self.scene, d["node_ids"], *(x.to(device) for x in arrays))

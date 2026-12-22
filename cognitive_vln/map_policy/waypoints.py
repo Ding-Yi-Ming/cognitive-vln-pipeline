@@ -56,6 +56,8 @@ class WaypointPlan(nn.Module):
         self.region = nn.Sequential(nn.LayerNorm(2 * d), nn.Linear(2 * d, h))
         self.region_gate = nn.Linear(d, ROUTE_POINTS)
         nn.init.constant_(self.region_gate.bias, -1)
+        self.overview_key = nn.Linear(d, h, bias=False)
+        self.overview_value = nn.Linear(d, h, bias=False)
 
     def forward(self, m, x, z, task):
         start = x["start"]
@@ -86,6 +88,15 @@ class WaypointPlan(nn.Module):
             query, words, words, key_padding_mask=~mask, need_weights=False
         )
         cells = query + self.match(torch.cat([query, text, query * text], -1))
+        # Each room has one contextual language/pose query for its eight tokens.
+        # Never copy the whole map across the batch or discard action candidates.
+        room_query = cells[:, len(centers) :]
+        keys = self.overview_key(m.overview)
+        values = self.overview_value(m.overview)
+        match = torch.einsum("brh,rkh->brk", room_query, keys) / (keys.size(-1) ** 0.5)
+        weights = match.float().softmax(-1)
+        detail = torch.einsum("brk,rkh->brh", weights.to(values.dtype), values)
+        cells = torch.cat([cells[:, : len(centers)], room_query + detail], 1)
         local, regional = (
             self.location(cells)
             .transpose(1, 2)
@@ -137,6 +148,21 @@ def distribution_kl(scores, heat):
     return F.kl_div(logp, heat, reduction="none").sum(-1)
 
 
+def hard_region_loss(logits, heat, nearby):
+    """Compare valid targets with the best-scoring distant, reachable distractor."""
+    if not logits.size(-1):
+        return logits.sum(-1)
+    valid = logits.isfinite()
+    positive = nearby & valid & (heat > 0)
+    negative = valid & ~nearby
+    pos_weight = heat * positive
+    pos_weight = pos_weight / pos_weight.sum(-1, keepdim=True).clamp_min(1e-8)
+    best = logits.masked_fill(~negative, -torch.inf).amax(-1, keepdim=True)
+    best = best.masked_fill(~negative.any(-1, keepdim=True), 0)
+    cost = F.softplus(best - logits.masked_fill(~valid, 0))
+    return (pos_weight * cost).sum(-1) * negative.any(-1)
+
+
 def path_losses(diagnostics, travel, records):
     """Use only supervision records. No waypoint targets enter a policy forward."""
     scores = diagnostics["route_logits"]
@@ -156,8 +182,14 @@ def path_losses(diagnostics, travel, records):
         fused = distribution_kl(scores, heat)
         point = distribution_kl(diagnostics["point_logits"], heat)
         region = distribution_kl(diagnostics["region_logits"], region_heat)
-        # Preserve the total waypoint weight, including for unassigned targets.
-        location = ((4 * fused + point + region) / (5 + (mass.squeeze(-1) > 0))).mean()
+        # Keep the original location terms. The mining masks use
+        # only training labels. Adjacent valid rooms cannot become negatives.
+        nearby = ((dist < 3.0).float() @ diagnostics["center_regions"]) > 0
+        hard = hard_region_loss(diagnostics["region_logits"], region_heat, nearby)
+        # No extra penalty for targets without direct region supervision.
+        location = (
+            (4 * fused + point + region + hard) / (5 + (mass.squeeze(-1) > 0))
+        ).mean()
     coverage = F.binary_cross_entropy_with_logits(
         diagnostics["traversed_logits"], passed
     )

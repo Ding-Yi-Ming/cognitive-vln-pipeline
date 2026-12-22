@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "MapPointPolicy-Hierarchical-GRU-v14"
+VERSION = "MapPointPolicy-Overview-GRU-v15"
 
 
 def parser():
@@ -29,6 +29,7 @@ def config(path):
             dropout=0.1,
             action_dim=128,
             route_centers=192,
+            overview_tokens=8,
         ),
         "navigation": dict(
             transition="ideal_graph_shortest_path",
@@ -60,7 +61,11 @@ def config(path):
             route_corridor_m=0.60,
             sample_m=0.25,
         ),
-        "training": dict(freeze_map_encoder=True, freeze_text_backbone=True),
+        "training": dict(
+            freeze_map_backbone=True,
+            train_region_overview=True,
+            freeze_text_backbone=True,
+        ),
     }
     for group, fields in fixed.items():
         for key, value in fields.items():

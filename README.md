@@ -38,7 +38,7 @@ scripts/download_models.sh
 
 [StaticMap-512 V3](docs/static_map.md) 是 [R6](reports/navigation/r6/) 使用的区域地图编码器。U3、A1 和 A2 均冻结其第 22 轮权重，每个区域提供一条内容记录和一条拓扑记录，各为 512 维。
 
-[精简导航策略](docs/map_point_policy.md) 结合指令、位姿和历史，用三轮注意力读取整栋楼。A2 在每层分别查询区域内容和拓扑，再按区域权重汇聚成员信息。路线预测保留 [A1](reports/navigation/v3-a1/) 的区域和几何中心联合打分。所有候选共享查询结果，独立判断 STOP。无区域对照见 [U2](reports/navigation/flat/对照说明.md)。
+[A3 导航策略](docs/map_point_policy.md) 使用冻结的 V3 节点和拓扑，丢弃原分槽内容行。每个区域由 8 个可学习查询生成概况，移动、停止和路线损失联合训练这个区域编码器。沿用 [A1](reports/navigation/v3-a1/) 的全图查询与区域和中心联合预测，路线预测可按当前指令和状态读取八条概况。候选和正式评价保持不变。
 
 ### 官方训练地图转换（独立离线数据准备）
 

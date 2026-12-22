@@ -164,3 +164,19 @@ def test_empty_region_target_skips_supervision_without_nan():
     assert loc.item() == pytest.approx(math.log(2))
     loc.backward()
     assert regional.grad.eq(0).all() and local.grad.isfinite().all()
+
+
+def test_region_mining_protects_nearby_and_unreachable_rooms():
+    torch = pytest.importorskip("torch")
+    from cognitive_vln.map_policy.waypoints import hard_region_loss
+
+    scores = torch.tensor([[0.0, 3.0, 2.0, 1.0, -math.inf]], requires_grad=True)
+    heat = torch.tensor([[0.7, 0.3, 0.0, 0.0, 0.0]])
+    nearby = torch.tensor([[True, True, False, False, False]])
+    value = hard_region_loss(scores, heat, nearby)
+    value.sum().backward()
+    assert scores.grad[0, 0] < 0 and scores.grad[0, 1] < 0 and scores.grad[0, 2] > 0
+    assert scores.grad[0, 3:].eq(0).all()
+    for mask in (torch.ones_like(nearby), torch.zeros_like(nearby)):
+        assert hard_region_loss(scores, heat, mask).item() == 0
+    assert hard_region_loss(scores[:, :0], heat[:, :0], nearby[:, :0]).item() == 0
