@@ -73,11 +73,9 @@ def test_progress_only_labels_training_replay():
         ),
     )
     xyz = np.asarray([[float(i), 0.0, 0.0] for i in range(6)])
-    graph = GeometryGraph(
-        xyz, list("abcdef"), {i: (0,) for i in range(6)}, 1, c["candidates"]
-    )
+    graph = GeometryGraph(xyz, list("abcdef"), range(6), c["candidates"])
     for i in range(5):
-        graph.add(i, i + 1, Edge([xyz[i], xyz[i + 1]], 1.0, (0,)))
+        graph.add(i, i + 1, Edge([xyz[i], xyz[i + 1]], 1.0))
     aligner = SimpleNamespace(
         attach=lambda p: 0,
         route=lambda e, s: (list(range(6)), [0, 5]),

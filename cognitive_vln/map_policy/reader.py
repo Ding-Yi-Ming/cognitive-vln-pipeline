@@ -34,28 +34,14 @@ def relative(xyz, position, rotation, valid):
 class MapAdapters(nn.Module):
     def __init__(self, d, p):
         super().__init__()
-        self.adapters = nn.ModuleDict(
-            {
-                name: nn.Sequential(nn.LayerNorm(d), mlp(d, d, d, p))
-                for name in ("local", "content", "topology")
-            }
-        )
+        self.adapter = nn.Sequential(nn.LayerNorm(d), mlp(d, d, d, p))
 
     def forward(self, memory):
-        # Do not persist outputs of trainable adapters in the frozen scene cache.
-        values = {}
-        for name, module in self.adapters.items():
-            x = getattr(memory, name)
-            values[name] = x + module(x)
-        return replace(memory, **values)
+        return replace(memory, local=memory.local + self.adapter(memory.local))
 
 
-class LocalRead(nn.Module):
-    """Eight heads for each of the near, task and passage queries.
-
-    Only the query-to-chunk scores are materialized. All chunks contribute to
-    the same softmax. An empty stream contributes exactly zero.
-    """
+class FullMapRead(nn.Module):
+    """One global softmax per head. Chunks bound memory without pruning nodes."""
 
     def __init__(self, d, heads):
         super().__init__()
@@ -66,49 +52,38 @@ class LocalRead(nn.Module):
         self.keys = nn.Linear(d, d)
         self.values = nn.Linear(d, d)
         self.spatial = mlp(6, 32, 16, 0.0)
-        self.questions = nn.Linear(d, 3 * (d + heads * 16))
+        self.questions = nn.Linear(d, d + heads * 16)
         self.mix = nn.Linear(d + heads * 16, d)
-        self.gate = nn.Linear(d, 3)
 
-    def forward(self, q, nodes, chunks, membership, alpha):
+    def forward(self, q, nodes, chunks):
         b, h, w = len(q), self.heads, self.width
-        normalized = self.norm(q)
-        query = self.questions(normalized).view(b, 3, h, w + 16).transpose(1, 2)
-        maximum = q.new_full((b, h, 3, 1), -torch.inf, dtype=torch.float32)
+        query = self.questions(self.norm(q)).view(b, h, w + 16)
+        maximum = q.new_full((b, h, 1), -torch.inf, dtype=torch.float32)
         denom = torch.zeros_like(maximum)
-        moment = maximum.new_zeros(b, h, 3, w + 16)
-        for sl, geo, keep in chunks:
+        moment = maximum.new_zeros(b, h, w + 16)
+        for sl, geo in chunks:
             node = self.node_norm(nodes[sl])
             keys = self.keys(node).view(-1, h, w)
             values = self.values(node).view(-1, h, w)
             spatial = self.spatial(geo)
-            raw = torch.einsum("bhqd,nhd->bhqn", query[..., :w], keys)
-            raw = raw + torch.einsum("bhqd,bnd->bhqn", query[..., w:], spatial)
-            weights = alpha @ membership[sl].T
-            bias = torch.log(weights.float() + 0.01)
-            score = (
-                raw.float() / math.sqrt(w + 16)
-                + torch.stack([torch.zeros_like(bias), bias, bias], 1)[:, None]
-            )
-            score = score.masked_fill(~keep[:, None], -torch.inf)
+            raw = torch.einsum("bhd,nhd->bhn", query[..., :w], keys)
+            raw = raw + torch.einsum("bhd,bnd->bhn", query[..., w:], spatial)
+            score = raw.float() / math.sqrt(w + 16)
             peak = torch.maximum(maximum, score.amax(-1, keepdim=True)).detach()
-            origin = peak.masked_fill(peak.isneginf(), 0.0)
-            rescale = (maximum - origin).exp()
-            weights = (score - origin).exp()
+            rescale = (maximum - peak).exp()
+            weights = (score - peak).exp()
             with torch.autocast(q.device.type, enabled=False):
                 update = torch.cat(
                     [
-                        torch.einsum("bhqn,nhd->bhqd", weights, values.float()),
-                        torch.einsum("bhqn,bnd->bhqd", weights, spatial.float()),
+                        torch.einsum("bhn,nhd->bhd", weights, values.float()),
+                        torch.einsum("bhn,bnd->bhd", weights, spatial.float()),
                     ],
                     -1,
                 )
             moment = moment * rescale + update
             denom = denom * rescale + weights.sum(-1, keepdim=True)
             maximum = peak
-        streams = (moment / denom.clamp_min(1)).transpose(1, 2).flatten(2)
-        channels = self.mix(streams).masked_fill(~denom.any(1), 0)
-        return (channels * self.gate(normalized).sigmoid()[..., None]).sum(1)
+        return self.mix((moment / denom).flatten(1))
 
 
 class Interaction(nn.Module):
@@ -117,13 +92,11 @@ class Interaction(nn.Module):
         d, h, p = m["hidden_dim"], m["attention_heads"], m["dropout"]
         self.lang_norm = nn.LayerNorm(d)
         self.language = nn.MultiheadAttention(d, h, dropout=p, batch_first=True)
-        self.region_norm = nn.LayerNorm(d)
-        self.region = nn.MultiheadAttention(d, h, batch_first=True)
-        self.local = LocalRead(d, h)
+        self.full_map = FullMapRead(d, h)
         self.ffn = nn.Sequential(nn.LayerNorm(d), mlp(d, m["ffn_dim"], d, p))
         self.dropout = nn.Dropout(p)
 
-    def forward(self, q, words, mask, rooms, nodes, chunks, membership):
+    def forward(self, q, words, mask, nodes, chunks):
         language, _ = self.language(
             self.lang_norm(q)[:, None],
             words,
@@ -132,15 +105,8 @@ class Interaction(nn.Module):
             need_weights=False,
         )
         q = q + self.dropout(language[:, 0])
-        if rooms.size(1):
-            context, weights = self.region(self.region_norm(q)[:, None], rooms, rooms)
-            q = q + self.dropout(context[:, 0])
-            # Collapse C/T attention only after reading both typed records.
-            alpha = weights[:, 0].float().view(len(q), 2, -1).sum(1)
-        else:
-            alpha = q.new_zeros(len(q), 0)
-        q = q + self.dropout(self.local(q, nodes, chunks, membership, alpha))
-        return q + self.dropout(self.ffn(q)), alpha
+        q = q + self.dropout(self.full_map(q, nodes, chunks))
+        return q + self.dropout(self.ffn(q))
 
 
 class Reader(nn.Module):
@@ -148,13 +114,9 @@ class Reader(nn.Module):
         super().__init__()
         d, p = m["hidden_dim"], m["dropout"]
         self.chunk = m["chunk"]
-        self.near = m["near_m"]
         self.pose = mlp(9, 128, d, p)
         self.language = Language(m)
         self.query = mlp(3 * d, d, d, p)
-        self.room_types = nn.Embedding(2, d)
-        self.room_geometry = mlp(6 + 4 + 2, 128, d, p)
-        self.room_norm = nn.LayerNorm(d)
         self.kind_embedding = nn.Embedding(len(KINDS), d)
         self.approach = nn.Linear(1, d, bias=False)
         self.rounds = nn.ModuleList(
@@ -169,23 +131,8 @@ class Reader(nn.Module):
         query = self.query(torch.cat([summary[episode], h, pose], -1))
         return query, sequence[episode], mask[episode]
 
-    def forward(self, m, task, position, rotation, current, visits):
+    def forward(self, m, task, position, rotation):
         q, words, mask = task
-        r = m.regions
-        geo, _ = relative(m.xyz[r], position, rotation, m.valid[r])
-        dynamic = self.room_geometry(
-            torch.cat(
-                [
-                    geo,
-                    m.flags.expand(len(q), -1, -1),
-                    current[..., None],
-                    visits.log1p()[..., None],
-                ],
-                -1,
-            )
-        )
-        typed = torch.stack([m.content, m.topology]) + self.room_types.weight[:, None]
-        rooms = self.room_norm(typed[None] + dynamic[:, None]).flatten(1, 2)
         nodes = (
             m.local
             + self.kind_embedding(m.kind)
@@ -195,17 +142,10 @@ class Reader(nn.Module):
         chunks = []
         for start in range(0, len(nodes), self.chunk):
             sl = slice(start, start + self.chunk)
-            geo, dist = relative(m.xyz[sl], position, rotation, m.valid[sl])
-            nearby = (current.float() @ m.membership[sl].T > 0) | (
-                (dist <= self.near) & m.valid[sl]
-            )
-            local = (m.kind[sl] != KINDS.index("region")).expand(len(q), -1)
-            keep = torch.stack(
-                [nearby & local, local, m.passage[sl].expand(len(q), -1)], 1
-            )
-            chunks.append((sl, geo, keep))
+            geo, _ = relative(m.xyz[sl], position, rotation, m.valid[sl])
+            chunks.append((sl, geo))
 
         for layer in self.rounds:
-            q, alpha = layer(q, words, mask, rooms, nodes, chunks, m.membership)
+            q = layer(q, words, mask, nodes, chunks)
         z = self.norm(q + self.fuse(q))
-        return z[:, None], dict(region_weights=alpha, read_nodes=len(nodes))
+        return z[:, None], dict(read_nodes=len(nodes))

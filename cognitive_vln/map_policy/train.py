@@ -122,9 +122,7 @@ def fit(c):
         net.train()
         stats = step(net, progress, m, batch, optimizer, c["training"])
         if not i:
-            if min(stats[6:-2]) <= 0 or any(
-                t.requires_grad for t in (m.local, m.content, m.topology)
-            ):
+            if min(stats[6:-2]) <= 0 or m.local.requires_grad:
                 raise RuntimeError("Broken policy gradients")
             rows[0]["gradients"] = dict(
                 zip(

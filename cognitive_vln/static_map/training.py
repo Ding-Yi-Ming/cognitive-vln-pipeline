@@ -49,14 +49,10 @@ def prepare(ds, root, cfg):
             raise ValueError("scene")
         idx = build_index(g)
         validate_index(g, idx)
-        target = build_targets(
-            g, idx, ds.schema, cfg["training"], cfg["training"]["seed"] + j
-        )
+        target = build_targets(g, cfg["training"], cfg["training"]["seed"] + j)
         cache[scene] = idx, target
         checks[scene] = dict(
-            members=len(idx["region_member_rows"]),
             nodes=len(raw["ids"]),
-            regions=len(idx["region_rows"]),
             validated=True,
         )
         coverage[scene] = dict(
@@ -75,12 +71,6 @@ def prepare(ds, root, cfg):
             unknown_attributes=int((g["categorical"] == 1).sum()),
             missing_attributes=int((g["categorical"] == 0).sum()),
             oov=int((g["annotated"] & (g["label"] < 0)).sum()),
-            base=int(g["base_region"].sum()),
-            groups=int((~idx["base_region_mask"]).sum()),
-            unassigned=len(idx["unassigned_node_rows"]),
-            known_empty=int(target["region"]["known_empty"].sum()),
-            unsupported_content=int((~target["region"]["presence_valid"].any(1)).sum()),
-            ambiguous_portals=target["ambiguous_portals"],
         )
         # Persist structural records independently from truth; never reuse by filename.
         save(
@@ -102,7 +92,6 @@ def prepare(ds, root, cfg):
                         "ev",
                         "edge",
                         "rel",
-                        "base_region",
                         "decision_flags",
                         "decision_edges",
                         "decision_features",
@@ -153,7 +142,6 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, epoch):
             edges_by_relation=dict(
                 zip(RELATIONS, torch.bincount(rel, minlength=len(RELATIONS)).tolist())
             ),
-            region_pairs=len(sampled["region_sample"]),
             link_queries=len(sampled["random"]["query"]),
             approach_queries=len(sampled["instance_pairs"]["hard"]),
         )

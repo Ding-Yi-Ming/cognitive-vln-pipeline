@@ -37,7 +37,6 @@ def directed_features(m, start, rotation):
             cosine[..., None],
             (-remaining.diff(dim=2)).clamp_min(0).log1p()[..., None],
             arc.log1p()[..., None],
-            m.passage[nodes[:, :, 1:]][..., None],
             m.approach[nodes[:, :, 1:]][..., None],
         ],
         dim=-1,
@@ -83,9 +82,8 @@ class PathRanker(nn.Module):
         heads = model["attention_heads"]
         steps = model["path_segments"]
         self.local = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, h))
-        self.rooms = nn.Sequential(nn.LayerNorm(2 * d), nn.Linear(2 * d, h))
-        self.angle = mlp(10, h, h, p)
-        self.types = nn.Embedding(4, h)
+        self.angle = mlp(9, h, h, p)
+        self.types = nn.Embedding(2, h)
         self.orientation = nn.ModuleList(
             nn.TransformerDecoderLayer(
                 h, heads, 4 * h, p, activation="gelu", batch_first=True, norm_first=True
@@ -116,13 +114,7 @@ class PathRanker(nn.Module):
         )
         b, k, t, _ = geometry.shape
         local = self.local(m.local)[nodes]
-        rooms = (m.membership @ self.rooms(torch.cat([m.content, m.topology], -1)))[
-            nodes
-        ]
-        evidence = torch.stack(
-            [local[:, :, :-1], local[:, :, 1:], rooms[:, :, :-1], rooms[:, :, 1:]],
-            dim=-2,
-        )
+        evidence = torch.stack([local[:, :, :-1], local[:, :, 1:]], dim=-2)
         evidence = evidence.flatten(0, 2) + self.types.weight
         edges = self.angle(geometry).flatten(0, 2).unsqueeze(1)
         for layer in self.orientation:

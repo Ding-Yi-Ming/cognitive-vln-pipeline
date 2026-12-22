@@ -121,10 +121,6 @@ def groups(graph, state, x, next_node, threshold):
     if len(graph.neighbors(state.node)) >= 3:
         tags.append("branch")
     if next_node is not None:
-        u = state.node
-        edge = graph.edge(u, next_node)
-        if len(edge.regions) > 1:
-            tags.append("cross_region")
         if state.node_visits[next_node]:
             tags.append("return")
         rel = (graph.xyz[next_node] - state.position) @ Rotation.from_quat(

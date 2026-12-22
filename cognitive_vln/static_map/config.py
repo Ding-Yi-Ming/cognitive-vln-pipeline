@@ -23,10 +23,10 @@ def identity(value):
     )
 
 
-VERSION = "StaticMap-512-v5"
-INDEX = "static-map-index-v1"
-MEMORY = "static-map-indexed-memory-512-v5"
-TARGETS = "static-map-indexed-targets-v3"
+VERSION = "StaticMap-512-v6"
+INDEX = "static-map-flat-index-v1"
+MEMORY = "static-map-indexed-memory-512-v6"
+TARGETS = "static-map-flat-targets-v1"
 ARCH = dict(
     name="static_map_indexed",
     hidden_dim=512,
@@ -58,7 +58,6 @@ DEFAULT = dict(
         clean_weight=1.0,
         masked_weight=0.0,
         pair_budget=1024,
-        region_pair_budget=256,
         optimizer="AdamW",
         schedule="linear_warmup_cosine",
         text_model="neobert",
@@ -73,14 +72,10 @@ DEFAULT = dict(
         edge_type=0.1,
         relative=1.0,
         link=1.0,
-        region_presence=1.0,
-        region_count=0.25,
-        region_facts=0.5,
-        region_pair=0.25,
         object_approach=0.1,
     ),
     evaluation=dict(
-        protocol="static_map_indexed_clean_v3",
+        protocol="static_map_flat_clean_v1",
         score_dtype="float32",
         export_predictions=True,
     ),
@@ -124,7 +119,6 @@ def validate(cfg):
         a["memory_dim"],
         t["epochs"],
         t["pair_budget"],
-        t["region_pair_budget"],
     ):
         if type(x) != int or x < 1:
             raise ValueError("positive integer required")

@@ -16,12 +16,6 @@ TYPES = dict(
 @dataclass(frozen=True)
 class IndexedMapMemory:
     node_embeddings: torch.Tensor
-    region_rows: torch.Tensor
-    content_valid: torch.Tensor
-
-    @property
-    def region_content(self):
-        return self.node_embeddings[self.region_rows]
 
 
 def export_memory(m, raw, index, metadata):
@@ -32,9 +26,8 @@ def export_memory(m, raw, index, metadata):
         decision_flags=raw["decision_flags"],
         decision_edges=raw["decision_edges"],
         decision_features=raw["decision_features"],
-        region_ids=[raw["ids"][j] for j in index["region_rows"]],
         **index,
-        **{k: v.detach().cpu() for k, v in vars(m).items() if k != "region_rows"},
+        node_embeddings=m.node_embeddings.detach().cpu(),
         coordinates=raw["x"][:, :3],
         coordinate_valid=raw["valid"][:, :3],
         sizes=raw["x"][:, 3:6],
@@ -92,25 +85,17 @@ class Directory:
         if d["records"]["source"]["scene"] != self.scene:
             raise ValueError("building")
         self.nodes = {k: i for i, k in enumerate(d["node_ids"])}
-        self.rooms = {k: i for i, k in enumerate(d["region_ids"])}
-        n, r = len(self.nodes), len(self.rooms)
-        if (
-            n != len(d["node_ids"])
-            or r != len(d["region_ids"])
-            or n != len(d["node_kind"])
-        ):
+        n = len(self.nodes)
+        if n != len(d["node_ids"]) or n != len(d["node_kind"]):
             raise ValueError("identity")
         nodes = d["node_embeddings"]
         if (
             nodes.shape != (n, m["memory_dim"])
             or nodes.dtype != torch.float32
             or not torch.isfinite(nodes).all()
-            or "region_content" in d
-            or "region_topology" in d
+            or any("region" in key or "membership" in key for key in d)
         ):
-            raise ValueError("Expected a single node embedding table")
-        if d["content_valid"].shape != (r, 3) or d["content_valid"].dtype != torch.bool:
-            raise ValueError("region membership flags")
+            raise ValueError("Expected a single flat node embedding table")
         for a, b in [("coordinates", "coordinate_valid"), ("sizes", "size_valid")]:
             if (
                 d[a].shape != (n, 3)
@@ -137,22 +122,15 @@ class Directory:
             or not role.any(1)[edges].all()
         ):
             raise ValueError("decision graph")
-        rows = d["region_rows"]
-        if [d["node_ids"][j] for j in rows] != d["region_ids"]:
-            raise ValueError("region alignment")
-        base = torch.zeros(n, dtype=torch.bool)
-        base[rows] = d["base_region_mask"]
-        raw = dict(kind=d["node_kind"], base_region=base, **d["edge_references"])
+        raw = dict(kind=d["node_kind"], **d["edge_references"])
         from .map_index import build_index
 
         for k, v in build_index(raw).items():
             if not same(v, d[k]):
                 raise ValueError("index " + k)
         self.lookup = {}
-        for k in ("region_passage_index", "object_approach_index"):
-            self.lookup[k] = {}
-            for j, a in enumerate(d[k][0].tolist()):
-                self.lookup[k].setdefault(a, []).append(j)
+        for j, a in enumerate(d["object_approach_index"][0].tolist()):
+            self.lookup.setdefault(a, []).append(j)
 
     def _records(self, rows):
         d = self.data
@@ -176,56 +154,14 @@ class Directory:
     def get_node_records(self, node_ids):
         return self._records([self.nodes[a] for a in node_ids])
 
-    def get_region_directory(self, region_ids):
-        ids = list(region_ids)
-        rows = [self.rooms[k] for k in ids]
-        return dict(
-            scene=self.scene,
-            region_ids=ids,
-            node_embeddings=self.data["node_embeddings"][
-                self.data["region_rows"][rows]
-            ],
-            rows=rows,
-            **{
-                k: self.data[k][rows]
-                for k in (
-                    "region_rows",
-                    "base_region_mask",
-                    "content_valid",
-                )
-            },
-        )
-
-    def get_region_members(self, region_ids, node_kinds=None, deduplicate=True):
-        d = self.data
-        ptr = d["region_member_ptr"]
-        kinds = (
-            None
-            if node_kinds is None
-            else {KINDS.index(k) if isinstance(k, str) else k for k in node_kinds}
-        )
-        rows = []
-        for key in region_ids:
-            r = self.rooms[key]
-            rows.extend(
-                j
-                for j in d["region_member_rows"][ptr[r] : ptr[r + 1]].tolist()
-                if kinds is None or int(d["node_kind"][j]) in kinds
-            )
-        return self._records(list(dict.fromkeys(rows)) if deduplicate else rows)
-
-    def _links(self, k, rows):
-        edges = self.data[k][:, [j for r in rows for j in self.lookup[k].get(r, [])]]
-        return dict(index=edges, **self._records(edges[1].tolist()))
-
-    def get_region_passages(self, region_ids):
-        return self._links("region_passage_index", [self.rooms[a] for a in region_ids])
-
     def get_object_approaches(self, object_ids):
         rows = [self.nodes[a] for a in object_ids]
         if any(self.data["node_kind"][j] != KINDS.index("object") for j in rows):
             raise ValueError("expected object")
-        return self._links("object_approach_index", rows)
+        edges = self.data["object_approach_index"][
+            :, [j for r in rows for j in self.lookup.get(r, [])]
+        ]
+        return dict(index=edges, **self._records(edges[1].tolist()))
 
 
 def load_memory(path, expected=None):
@@ -238,34 +174,12 @@ def verify(reader, expected):
     ids = expected["node_ids"]
     if reader.get_node_records(ids)["node_ids"] != ids:
         raise ValueError("ID mismatch")
-    for r, key in enumerate(expected["region_ids"]):
-        p = expected["region_member_ptr"]
-        rows = expected["region_member_rows"][p[r] : p[r + 1]].tolist()
-        if reader.get_region_members([key])["rows"] != rows:
-            raise ValueError("members")
-        if not same(
-            reader.get_region_directory([key])["node_embeddings"],
-            expected["node_embeddings"][expected["region_rows"][[r]]],
-        ):
-            raise ValueError("directory")
-    for k, fn, keys in [
-        ("region_passage_index", reader.get_region_passages, expected["region_ids"]),
-        (
-            "object_approach_index",
-            reader.get_object_approaches,
-            [
-                a
-                for j, a in enumerate(ids)
-                if expected["node_kind"][j] == KINDS.index("object")
-            ],
-        ),
-    ]:
-        if not same(fn(keys)["index"], expected[k]):
-            raise ValueError(k)
-    return dict(
-        nodes=len(ids),
-        regions=len(expected["region_ids"]),
-        members=len(expected["region_member_rows"]),
-        approaches=expected["object_approach_index"].size(1),
-        passages=expected["region_passage_index"].size(1),
-    )
+    objects = [
+        a
+        for j, a in enumerate(ids)
+        if expected["node_kind"][j] == KINDS.index("object")
+    ]
+    links = expected["object_approach_index"]
+    if not same(reader.get_object_approaches(objects)["index"], links):
+        raise ValueError("object approach mismatch")
+    return dict(nodes=len(ids), approaches=links.size(1))

@@ -1,12 +1,12 @@
-name: map_point_policy_unified
+name: map_point_policy_flat
 seed: 173
-run: runs/map_point_policy_unified
+run: runs/map_point_policy_flat
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
   scene_root: data/scene_datasets
   map_root: artifacts/mp3d_reconverted
-  memory_root: runs/static_map_unified/seed_173/neobert/memories
+  memory_root: runs/static_map_flat/seed_173/neobert/memories
   text_root: models/NeoBERT
   simulator: .sim/bin/python
   workers: 4
@@ -21,10 +21,7 @@ model:
   dropout: 0.1
   chunk: 1024
   text_dim: 768
-  near_m: 3.0
   action_dim: 128
-  landmarks: 6
-  landmark_radius_m: 4.0
   route_centers: 192
   path_segments: 6
   path_layers: 4

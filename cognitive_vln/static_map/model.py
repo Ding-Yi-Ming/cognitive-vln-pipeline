@@ -4,10 +4,8 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 from torch_geometric.nn import TransformerConv
 from .data import KINDS, RELATIONS, DISCRETE, FIELDS, EDGE_FIELDS
-from .directory import member_flags
 from .spatial import GlobalBlock, RotaryXYZ
-from .facts import FactHead
-from .inventory import Inventory, ContentReadout
+from .inventory import Inventory
 from .memory import IndexedMapMemory
 from .views import check
 
@@ -41,15 +39,6 @@ class Block(nn.Module):
         if edge is not None:
             x = x + self.project(self.attention(self.norm(x), edge, attr))
         return x + self.ffn(x)
-
-
-def region_features(regions, pairs):
-    a, b = regions[pairs[0]], regions[pairs[1]]
-    return torch.cat([a + b, (a - b).abs(), a * b], 1)
-
-
-def pair_head(d):
-    return nn.Sequential(nn.Linear(3 * d, d), nn.GELU(), nn.Linear(d, 5))
 
 
 class NodeFeatureEncoder(nn.Module):
@@ -133,9 +122,7 @@ class IndexedMapEncoder(nn.Module):
                 h = checkpoint(block, h, edges, attr, position, use_reentrant=False)
             else:
                 h = block(h, edges, attr, position)
-        return IndexedMapMemory(
-            self.output(h).float(), index["region_rows"], member_flags(v.kind, index)
-        )
+        return IndexedMapMemory(self.output(h).float())
 
 
 class DiagnosticHeads(nn.Module):
@@ -149,7 +136,6 @@ class DiagnosticHeads(nn.Module):
         super().__init__()
         D = cfg["memory_dim"]
         self.numeric = nn.Linear(D, len(FIELDS) * 2)
-        self.contents = ContentReadout(D, len(schema["object_labels"]))
         self.category = nn.Linear(D, len(schema["labels"]))
         self.node_type = nn.Linear(D, len(KINDS))
         self.attribute_decoder = nn.ModuleList(
@@ -167,15 +153,6 @@ class DiagnosticHeads(nn.Module):
         # Do not let that alter initialization of the common modules.
         with torch.random.fork_rng(devices=[]):
             self.semantic_output = nn.Linear(D, dim)
-
-        self.region_pair = pair_head(D)
-        self.facts = FactHead(D, schema)
-
-    def hierarchical(self, memory, pairs):
-        rooms = memory.region_content
-        return self.contents(rooms), self.region_pair(
-            region_features(rooms, pairs)
-        ).float()
 
     def predict(self, z, endpoints):
         source, target = endpoints

@@ -106,9 +106,6 @@ class Policy(nn.Module):
             "gru": (self.history.gru,),
             "pose_query": (r.pose, r.query),
             "map_features": (
-                r.room_types,
-                r.room_geometry,
-                r.room_norm,
                 r.kind_embedding,
                 r.approach,
             ),
@@ -142,9 +139,7 @@ class Policy(nn.Module):
         timer.mark("history")
         task = self.reader.ask(h, x["rotation"], x["words"], x["mask"], x["episode"])
         timer.mark("language_query")
-        z, diagnostics = self.reader(
-            m, task, x["position"], x["rotation"], x["current"], x["visits"]
-        )
+        z, diagnostics = self.reader(m, task, x["position"], x["rotation"])
         timer.mark("map_read")
         paths = self.ranker(m, x, task)
         timer.mark("paths")

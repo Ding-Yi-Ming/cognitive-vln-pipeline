@@ -2,7 +2,6 @@
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from .data import KINDS
 
@@ -88,16 +87,3 @@ class Inventory(nn.Module):
         prob = self.probabilities(view.text[rows], h[rows])
         semantic = self.write(prob) * h.size(1) ** 0.5
         return h.index_add(0, rows, semantic.to(h.dtype))
-
-
-class ContentReadout(nn.Module):
-    """Presence logits and log counts both read the shared region node."""
-
-    def __init__(self, dim, classes):
-        super().__init__()
-        self.read = nn.Linear(dim, 2 * classes)
-
-    def forward(self, c):
-        with torch.autocast(c.device.type, enabled=False):
-            logits, raw = self.read(c.float()).chunk(2, dim=-1)
-            return logits, F.softplus(raw)

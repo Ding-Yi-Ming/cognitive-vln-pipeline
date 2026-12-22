@@ -19,10 +19,6 @@ def inputs(g, schema, vectors):
         for a in g["attrs"]
     ]
     x = {k: g[k] for k in ("x", "valid", "e", "ev", "edge", "rel", "group", "kind")}
-    if "base_region" not in g and (g["rel"] == RELATIONS.index("region_parent")).any():
-        raise ValueError("Explicit region group mask required for nested regions")
-    x["base_region"] = g.get("base_region", g["kind"] == KINDS.index("region"))
-    x["inventory_known"] = g.get("inventory_known", x["base_region"])
     for name in (
         "decision_flags",
         "decision_edges",
@@ -31,7 +27,6 @@ def inputs(g, schema, vectors):
         x[name] = g[name]
     x["coordinates"] = g["x"][:, :3]
     x["annotated"] = torch.tensor([bool(v) for v in g["labels"]])
-    x["centroid"] = torch.tensor([o == "member_centroid" for o in g["origins"]])
     for key, mask in (("x", "valid"), ("e", "ev")):
         x[key] = (
             (g[key] - torch.tensor(schema[key]["mean"]))
@@ -56,7 +51,6 @@ class VisibleView:
     edge_index: Tensor
     edge_relation: Tensor
     edge_features: Tensor
-    base_region: Tensor
     node_batch: Tensor
     coordinates: Tensor
     decision_flags: Tensor
@@ -78,9 +72,6 @@ def check_building(v):
         or (edge >= n).any()
     ):
         raise ValueError("Expected a valid single map")
-    region = kind == KINDS.index("region")
-    if v.base_region.shape != (n,) or (v.base_region & ~region).any():
-        raise ValueError("Invalid region mask")
 
 
 def clean_view(g):
@@ -101,7 +92,6 @@ def clean_view(g):
         torch.cat([g["edge"], g["edge"][:, rev].flip(0)], 1),
         torch.cat([rel, rel[rev] + len(RELATIONS)]),
         torch.cat([f, f[rev]]),
-        g["base_region"],
         torch.zeros_like(k),
         g["coordinates"],
         g["decision_flags"],
@@ -149,7 +139,6 @@ def check(v, index):
     validate_index(
         dict(
             kind=v.kind.cpu(),
-            base_region=v.base_region.cpu(),
             edge=v.edge_index[:, keep].cpu(),
             rel=v.edge_relation[keep].cpu(),
         ),

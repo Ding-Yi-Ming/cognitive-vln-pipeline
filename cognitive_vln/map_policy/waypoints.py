@@ -40,7 +40,7 @@ class WaypointPlan(nn.Module):
     def __init__(self, model):
         super().__init__()
         d, h, p = model["hidden_dim"], model["action_dim"], model["dropout"]
-        self.semantic = nn.Sequential(nn.LayerNorm(3 * d), nn.Linear(3 * d, h))
+        self.semantic = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, h))
         self.space = mlp(14, h, h, p)
         self.state = nn.Linear(d, h)
         self.norm = nn.LayerNorm(h)
@@ -69,8 +69,7 @@ class WaypointPlan(nn.Module):
             ],
             -1,
         )
-        region = m.membership[centers] @ torch.cat([m.content, m.topology], -1)
-        objects = self.semantic(torch.cat([m.local[centers], region], -1))
+        objects = self.semantic(m.local[centers])
         vectors, prior = paths
         path = self.hypothesis(vectors)[x["episode"]]
         query = self.norm(objects[None] + self.space(space) + self.state(z) + path)

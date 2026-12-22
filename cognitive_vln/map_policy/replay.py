@@ -74,6 +74,34 @@ def dump(path, value):
     temp.replace(path)
 
 
+def boundary_tags(c, scene, unseen):
+    """Historical validation breakdown only. This lookup never enters the graph or policy."""
+    folder = "reference_only/val_unseen" if unseen else "train"
+    data = read(Path(c["data"]["map_root"]) / folder / scene / "map.json")
+    cells = {
+        (r["floor"], x, z): key
+        for key, r in data["semantic"].get("regions", {}).items()
+        for x, z in r["cells"]
+    }
+    if not cells:
+        return set()
+    geo = data["geometry"]
+    labels = {}
+    for raw in geo["edges"].values():
+        a, b = raw["from"], raw["to"]
+        if a == b or raw["status"] != "geometry_verified":
+            continue
+        if (a, b) in labels and labels[a, b][0] <= raw["length_m"]:
+            continue
+        route = raw["cells"]
+        names = {
+            cells[geo["nodes"][b if i == len(route) - 1 else a]["floor"], x, z]
+            for i, (x, z) in enumerate(route)
+        }
+        labels[a, b] = (raw["length_m"], len(names) > 1)
+    return {edge for edge, (_, crossed) in labels.items() if crossed}
+
+
 def scene_job(c, scene, groups):
     out = directory(c)
     if set(groups) == {"envdrop"}:
@@ -85,6 +113,11 @@ def scene_job(c, scene, groups):
     aligner = Aligner(graph, surface, c["labels"])
     summary = {}
     for split, eps in groups.items():
+        tags = (
+            boundary_tags(c, scene, split == "val_unseen")
+            if split.startswith("val_")
+            else set()
+        )
         traces = {}
         records = []
         for e in eps:
@@ -96,6 +129,13 @@ def scene_job(c, scene, groups):
                         graph, aligner, e, c, training=split in {"train", "envdrop"}
                     ),
                 )
+                # Attach subgroup labels after all features, labels and paths have been computed.
+                traced = traces[trajectory][1]
+                for x, u, v in zip(
+                    traced["samples"], traced["nodes"], traced["nodes"][1:]
+                ):
+                    if (graph.ids[u], graph.ids[v]) in tags:
+                        x["label"]["tags"].append("cross_region")
             original, trace = traces[trajectory]
             if any(
                 original[k] != e[k]

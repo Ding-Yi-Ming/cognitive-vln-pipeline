@@ -26,18 +26,9 @@ class History(nn.Module):
         )
 
     def forward(self, x, memory, state=None):
-        anchors, passages = x["anchors"], x["passages"]
-        local = memory.local[anchors.clamp_min(0)]
-        # Preserve the order-weighted room context, including intermediate rooms.
-        weight = (passages >= 0) * torch.arange(
-            1, passages.size(-1) + 1, device=anchors.device
-        )
-        rooms = memory.content[passages.clamp_min(0)]
-        route = (rooms * weight[..., None]).sum(-2) / weight.sum(
-            -1, keepdim=True
-        ).clamp_min(1)
+        local = memory.local[x["anchors"].clamp_min(0)]
         events = self.events(x["events"])
-        inputs = self.fusion(torch.cat([events, local + route], -1))
+        inputs = self.fusion(torch.cat([events, local], -1))
         # A single arrival per live lane needs no sorting or packing.
         with torch.autocast(inputs.device.type, enabled=False):
             if inputs.size(1) == 1:

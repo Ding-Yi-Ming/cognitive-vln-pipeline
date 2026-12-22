@@ -15,7 +15,6 @@ from .config import directory, read
 class Edge:
     path: list
     length: float
-    regions: tuple
 
 
 @dataclass(frozen=True)
@@ -33,12 +32,11 @@ class Waypoint:
 
 
 class GeometryGraph:
-    def __init__(self, xyz, ids, rooms, n_regions, candidates):
+    def __init__(self, xyz, ids, rows, candidates):
         self.radius = candidates["radius_m"]
         self.min_move = candidates["min_move_m"]
-        self.xyz, self.ids, self.rooms = xyz, ids, rooms
-        self.n_regions = n_regions
-        self.links = {row: {} for row in rooms}
+        self.xyz, self.ids = xyz, ids
+        self.links = {row: {} for row in rows}
 
     def add(self, u, v, edge):
         if u == v:
@@ -92,15 +90,10 @@ class GeometryGraph:
             ids = d["ids"].tolist()
             rows = d["rows"].tolist()
             idx = {ids[i]: i for i in rows}
-            regions = {r: i for i, r in enumerate(d["region_ids"].tolist())}
             nodes = geo["nodes"]
             if set(nodes) != set(idx):
                 raise ValueError(f"Graph and memory nodes differ for {scene}")
-            rooms = {
-                idx[k]: tuple(regions[r] for r in v["regions"])
-                for k, v in nodes.items()
-            }
-            graph = cls(d["xyz"], ids, rooms, len(regions), c["candidates"])
+            graph = cls(d["xyz"], ids, rows, c["candidates"])
             expected = {
                 (i, j): length
                 for (i, j), length in zip(d["edge"].T.tolist(), d["length"].tolist())
@@ -108,10 +101,6 @@ class GeometryGraph:
             }
         # The official exporter stores both directions explicitly, including
         # reversed paths. Never add a reverse arc to a one-way record.
-        cells = {}
-        for name, r in data["semantic"]["regions"].items():
-            for x, z in r["cells"]:
-                cells[r["floor"], x, z] = regions[name]
         for raw in geo["edges"].values():
             if raw["status"] != "geometry_verified":
                 continue
@@ -121,13 +110,7 @@ class GeometryGraph:
                 continue
             if (i, j) not in expected or abs(expected[i, j] - raw["length_m"]) > 1.0e-4:
                 raise ValueError("Invalid physical edge in indexed memory")
-            crossed = []
-            for n, (x, z) in enumerate(raw["cells"]):
-                floor = nodes[b if n == len(raw["cells"]) - 1 else a]["floor"]
-                room = cells[floor, x, z]
-                if not crossed or crossed[-1] != room:
-                    crossed.append(room)
-            graph.add(i, j, Edge(raw["path"], raw["length_m"], tuple(crossed)))
+            graph.add(i, j, Edge(raw["path"], raw["length_m"]))
         if {(i, j) for i in rows for j in graph.neighbors(i)} != set(expected):
             raise ValueError("Missing or extra physical edges")
         return graph

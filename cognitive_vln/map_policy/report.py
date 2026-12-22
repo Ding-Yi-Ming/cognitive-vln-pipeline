@@ -32,16 +32,13 @@ def archive_references(c):
                     if not episodes:
                         continue
                     sequence = []
-                    for x, (event, node, regions) in zip(
-                        trace["samples"], trace["events"]
-                    ):
+                    for x, (event, node) in zip(trace["samples"], trace["events"]):
                         sequence.append(
                             dict(
                                 node=node,
                                 position=x["position"],
                                 rotation=x["rotation"],
                                 event=event.tolist(),
-                                traversed_regions=regions,
                                 candidates=x["candidate_ids"],
                                 targets=x["label"],
                             )

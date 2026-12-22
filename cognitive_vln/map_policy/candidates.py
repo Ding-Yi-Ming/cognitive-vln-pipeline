@@ -8,7 +8,7 @@ from functools import cached_property
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-EVENT_DIM = 16
+EVENT_DIM = 13
 CANDIDATE_DIM = 12
 
 
@@ -35,14 +35,10 @@ class RouteState:
         self.distance = 0.0
         self.node_visits = Counter({start: 1})
         self.edge_visits = Counter()
-        self.counts = np.zeros(graph.n_regions, dtype="f")
         self.previous = None
-        self.crossings = 0
-        self.counts[list(graph.rooms[start])] = 1
         self.event = (
-            self.features(np.zeros(3), 0.0, 0.0, True, False, 0),
+            self.features(np.zeros(3), 0.0, 0.0, True, False),
             start,
-            graph.rooms[start],
         )
 
     @property
@@ -53,7 +49,7 @@ class RouteState:
     def waypoints(self):
         return self.graph.waypoints(self.node)
 
-    def features(self, delta, angle, length, initial, back, changes):
+    def features(self, delta, angle, length, initial, back):
         rotation = Rotation.from_quat(self.rotation).as_matrix()
         return np.array(
             [
@@ -66,9 +62,6 @@ class RouteState:
                 math.log1p(self.node_visits[self.node]),
                 back,
                 math.log1p(self.edge_visits[self.previous, self.node]),
-                changes,
-                self.crossings,
-                math.log1p(self.counts[list(self.graph.rooms[self.node])].sum()),
                 -rotation[0, 2],
                 -rotation[2, 2],
             ],
@@ -89,15 +82,7 @@ class RouteState:
         self.distance += edge.length
         self.node_visits[v] += 1
         self.edge_visits[u, v] += 1
-        for room in edge.regions[1:]:
-            self.counts[room] += 1
-        crossed = max(0, len(edge.regions) - 1)
-        self.crossings += crossed
-        self.event = (
-            self.features(delta, angle, edge.length, False, back, crossed),
-            v,
-            edge.regions,
-        )
+        self.event = (self.features(delta, angle, edge.length, False, back), v)
         return self.event
 
     def snapshot(self, t):
@@ -134,8 +119,6 @@ class RouteState:
             node=self.node,
             position=self.position.tolist(),
             rotation=self.rotation,
-            rooms=list(graph.rooms[self.node]),
-            counts=self.counts.copy(),
             rows=rows,
             geometry=geometry,
             candidate_ids=[graph.ids[i] for i in rows],

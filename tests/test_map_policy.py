@@ -17,7 +17,7 @@ from cognitive_vln.map_policy.evaluate import calibrate
 from cognitive_vln.map_policy.export import bundle, restore
 from cognitive_vln.map_policy.geometry_graph import Edge, GeometryGraph
 from cognitive_vln.map_policy.losses import losses, selection_loss
-from cognitive_vln.map_policy.memory_adapter import SceneMemory, nearby_objects
+from cognitive_vln.map_policy.memory_adapter import SceneMemory
 from cognitive_vln.map_policy.policy import PointHead, Policy, action
 from cognitive_vln.map_policy.rollout import Start, initialize, navigate, transition
 from cognitive_vln.map_policy.route_alignment import (
@@ -40,30 +40,29 @@ def graph():
     g = GeometryGraph(
         xyz,
         ["a", "b", "c", "d"],
-        {0: (0,), 1: (0,), 2: (1,), 3: (0,)},
-        2,
+        range(4),
         dict(radius_m=3.0, min_move_m=0.30),
     )
-    g.add(0, 1, Edge([xyz[0], [0.1, 0, -0.1], xyz[1]], 0.25, (0, 1, 0)))
-    g.add(0, 2, Edge([xyz[0], xyz[2]], 2.5, (0, 1)))
-    g.add(1, 0, Edge([xyz[1], xyz[0]], 0.1, (0,)))
-    g.add(1, 3, Edge([xyz[1], xyz[3]], 0.9, (0,)))
+    g.add(0, 1, Edge([xyz[0], [0.1, 0, -0.1], xyz[1]], 0.25))
+    g.add(0, 2, Edge([xyz[0], xyz[2]], 2.5))
+    g.add(1, 0, Edge([xyz[1], xyz[0]], 0.1))
+    g.add(1, 3, Edge([xyz[1], xyz[3]], 0.9))
     return g
 
 
 def test_bounded_shortest_directed_paths_and_revisits():
     g = graph()
     g.add(0, 1, g.edge(0, 1))
-    g.add(0, 0, Edge([], 0, ()))
-    g.add(0, 3, Edge([g.xyz[0], g.xyz[3]], 2.0, (0,)))
+    g.add(0, 0, Edge([], 0))
+    g.add(0, 3, Edge([g.xyz[0], g.xyz[3]], 2.0))
     s = RouteState(g, 0, [0, 0, 0, 1])
     assert list(s.waypoints) == [3, 2] and not g.waypoints(2)
     assert s.waypoints[3].hops == (1, 3)
     assert np.allclose(s.snapshot(0)["geometry"][:, 7], [1.15, 2.5])
     assert np.allclose(s.snapshot(0)["geometry"][0, 8:11], [2**-0.5, 0, -(2**-0.5)])
     s.advance(1)
-    assert s.distance == 0.25 and s.counts.tolist() == [2, 1]
-    assert s.event[2] == (0, 1, 0) and s.node == 1
+    assert s.distance == 0.25 and s.edge_visits[0, 1] == 1
+    assert len(s.event) == 2 and s.node == 1
     assert s.rotation == pytest.approx([0, -1, 0, 0], abs=1.0e-6)
     assert s.waypoints[2].hops == (0, 2)
     s.advance(0)
@@ -72,7 +71,7 @@ def test_bounded_shortest_directed_paths_and_revisits():
         heading_from_last_valid_segment([[0, 0, 0], [0, 1, 0]], s.rotation)
         == s.rotation
     )
-    g.add(3, 0, Edge([g.xyz[3], g.xyz[0]], 1.0, (0,)))
+    g.add(3, 0, Edge([g.xyz[3], g.xyz[0]], 1.0))
     s.advance(3)
     assert 0 in s.waypoints and 2 not in s.waypoints
     with pytest.raises(KeyError):
@@ -84,12 +83,11 @@ def line_graph():
     g = GeometryGraph(
         xyz,
         list("abcdefgh"),
-        {i: (0,) for i in range(8)},
-        1,
+        range(8),
         dict(radius_m=3.0, min_move_m=0.30),
     )
     for u in range(7):
-        g.add(u, u + 1, Edge([xyz[u].tolist(), xyz[u + 1].tolist()], 0.5, (0,)))
+        g.add(u, u + 1, Edge([xyz[u].tolist(), xyz[u + 1].tolist()], 0.5))
     return g
 
 
@@ -151,7 +149,7 @@ def test_lookahead_equivalence_corridor_and_missing_labels():
         and bad["reason"] == "OUTSIDE_EQUIVALENCE"
     )
     # Shortcut reaches the teacher point, but its intermediate polyline exits the corridor.
-    g.links[0][3] = Edge([[0, 0, 0], [0.75, 0, 1.0], [1.5, 0, 0]], 1.49, (0,))
+    g.links[0][3] = Edge([[0, 0, 0], [0.75, 0, 1.0], [1.5, 0, 0]], 1.49)
     detour = label_waypoints(
         RouteState(g, 0, [0, 0, 0, 1]), Surface(), route, 0, False, c
     )
@@ -185,7 +183,6 @@ def example(tmp_path):
             text_dim=8,
             dropout=0.0,
             chunk=2,
-            near_m=3.0,
         ),
         seed=173,
         data={"memory_root": str(tmp_path / "memories")},
@@ -214,17 +211,10 @@ def example(tmp_path):
         "a",
         ["a", "b", "c", "d", "r", "s"],
         torch.randn(6, 32),
-        torch.randn(2, 32),
-        torch.randn(2, 32),
         torch.randn(6, 3),
         torch.tensor([0, 1, 0, 0, 2, 2]),
         torch.ones(6, dtype=torch.bool),
-        torch.tensor([4, 5]),
-        torch.ones(2, 4, dtype=torch.bool),
-        torch.tensor([[1.0, 0], [1, 0], [0, 1], [1, 0], [1, 0], [0, 1]]),
-        torch.tensor([False, False, False, False, True, False]),
         torch.zeros(6, dtype=torch.bool),
-        torch.tensor([[-1, -1], [-1, -1], [-1, -1], [1, -1], [-1, -1], [-1, -1]]),
         torch.tensor([0, 2, 3]),
         torch.tensor(
             [
@@ -457,8 +447,6 @@ def test_large_rounds_are_distinct_and_consume_one_event_prefix(example):
         m,
         approach=torch.tensor([False, False, False, True, False, False]),
         local=torch.randn(6, 512),
-        content=torch.randn(2, 512),
-        topology=torch.randn(2, 512),
     )
     s.words = torch.randn(3, 768)
     batch = collate([s])
@@ -466,7 +454,7 @@ def test_large_rounds_are_distinct_and_consume_one_event_prefix(example):
     net.history.gru.register_forward_hook(lambda *args: calls.append("gru"))
 
     def observe(_, args, result):
-        calls.append((args[0].detach(), result[0].detach()))
+        calls.append((args[0].detach(), result.detach()))
 
     for r in net.reader.rounds:
         r.register_forward_hook(observe)
@@ -478,7 +466,9 @@ def test_large_rounds_are_distinct_and_consume_one_event_prefix(example):
         assert not torch.equal(before, after)
         if i > 1:
             torch.testing.assert_close(before, calls[i - 1][1])
-    assert len(out.diagnostics["region_weights"][0]) == 2
+    assert out.diagnostics["read_nodes"] == len(m.ids)
+    assert "region_weights" not in out.diagnostics
+    assert not {"current", "visits", "passages"} & batch.inputs.keys()
     assert net.parameter_counts()["total"] == sum(p.numel() for p in net.parameters())
     sum(losses(out, batch)).backward()
     for name, modules in net.groups().items():
@@ -490,23 +480,55 @@ def test_large_rounds_are_distinct_and_consume_one_event_prefix(example):
             assert any(p.grad.norm() > 0 for p in module.parameters()), name
 
 
-def test_landmark_index_respects_room_distance_validity_and_empty_maps():
-    xyz = torch.tensor(
-        [[0.0, 0, 0], [0.1, 0, 0], [0.5, 0, 0], [0.0, 0, 1], [4.1, 0, 0], [0.2, 0, 0]]
-    )
-    valid = torch.tensor([True, True, True, True, True, False])
-    kind = torch.tensor([0, 1, 1, 1, 1, 1])
-    membership = torch.tensor(
-        [[1, 0], [0, 1], [1, 0], [1, 0], [1, 0], [1, 0]], dtype=torch.bool
-    )
-    result = nearby_objects(xyz, kind, valid, membership, 3, 4.0)
-    assert result[0].tolist() == [2, 3, -1] and (result[1:] == -1).all()
-    assert nearby_objects(xyz, kind, valid, membership, 1, 4.0)[0].tolist() == [2]
-    assert (nearby_objects(xyz, kind * 0, valid, membership, 3, 4.0) == -1).all()
+def test_full_map_attention_matches_dense_softmax_and_reaches_every_node(example):
+    from cognitive_vln.map_policy.reader import FullMapRead
+    import math
+
+    torch.manual_seed(67)
+    read = FullMapRead(32, 4).eval()
+    nodes = torch.randn(11, 32, requires_grad=True)
+    q = torch.randn(3, 32)
+    geo = torch.randn(3, 11, 6)
+    slices = [slice(0, 2), slice(2, 7), slice(7, 11)]
+    out = read(q, nodes, [(i, geo[:, i]) for i in slices])
+    x = read.node_norm(nodes)
+    keys = read.keys(x).view(11, 4, 8)
+    values = read.values(x).view(11, 4, 8)
+    pos = read.spatial(geo)
+    query = read.questions(read.norm(q)).view(3, 4, 24)
+
+    def join(t):
+        return torch.cat(
+            [
+                t.permute(1, 0, 2)[None].expand(3, -1, -1, -1),
+                pos[:, None].expand(-1, 4, -1, -1),
+            ],
+            -1,
+        )
+
+    weights = ((query[:, :, None] * join(keys)).sum(-1) / math.sqrt(24)).softmax(-1)
+    reference = read.mix((weights[..., None] * join(values)).sum(2).flatten(1))
+    torch.testing.assert_close(out, reference)
+    left = torch.autograd.grad(out.sum(), nodes, retain_graph=True)[0]
+    right = torch.autograd.grad(reference.sum(), nodes)[0]
+    torch.testing.assert_close(left, right)
+    assert (left.norm(dim=1) > 0).all()
+
+
+def test_candidate_map_attention_shares_all_keys_without_cutoff(example):
+    cfg, m, _ = example
+    net = Policy(cfg).eval().grounding
+    nodes = m.local.clone().requires_grad_()
+    query = torch.randn(3, 5, cfg["model"]["action_dim"])
+    out = net.map_context(nodes, query)
+    for i in (0, 1, 2):
+        single = net.map_context(nodes, query[i : i + 1])
+        torch.testing.assert_close(out[i], single[0])
+    grad = torch.autograd.grad(out[0, 0].sum(), nodes)[0]
+    assert (grad.norm(dim=1) > 0).all()
 
 
 def test_candidate_grounding_is_causal_and_stop_independent(example):
-    from dataclasses import replace
 
     cfg, m, s = example
     data = collate([s])
@@ -514,8 +536,9 @@ def test_candidate_grounding_is_causal_and_stop_independent(example):
     net = Policy(cfg).eval()
     assert x["candidates"].tolist() == [[3, 2], [-1, -1]]
     before = net(m, x)
-    cleared = replace(m, landmarks=torch.full_like(m.landmarks, -1))
-    after = net(cleared, x)
+    with torch.no_grad():
+        net.grounding.map_attention.out_proj.weight.zero_()
+    after = net(m, x)
     assert not torch.equal(before.move_logits[0], after.move_logits[0])
     torch.testing.assert_close(before.stop_logit, after.stop_logit)
     assert after.move_logits[1].isneginf().all()
@@ -546,9 +569,7 @@ def test_ranker_conditions_on_start_and_words_exclusively(example):
     rank = pred.diagnostics["path_logits"]
     assert torch.equal(rank[0], rank[1])
     assert rank.isfinite().all()
-    changed = dict(
-        x, events=x["events"] + 0.7, visits=x["visits"] + 1, position=x["position"] + 1
-    )
+    changed = dict(x, events=x["events"] + 0.7, position=x["position"] + 1)
     torch.testing.assert_close(rank, net(m, changed).diagnostics["path_logits"])
     assert not torch.allclose(
         rank,
@@ -566,3 +587,42 @@ def test_ranker_conditions_on_start_and_words_exclusively(example):
     assert isolated.diagnostics["path_logits"][:, [0, 2]].isneginf().all()
     assert isolated.stop_logit.isfinite().all()
     assert isolated.move_logits[x["valid"]].isfinite().all()
+
+
+def test_physical_graph_needs_no_semantic_directory(tmp_path):
+    import json
+
+    cfg = {
+        "run": str(tmp_path),
+        "data": {"map_root": str(tmp_path)},
+        "candidates": {"radius_m": 3.0, "min_move_m": 0.30},
+    }
+    folder = tmp_path / "train" / "demo"
+    folder.mkdir(parents=True)
+    positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+    edge = {
+        "from": "a",
+        "to": "b",
+        "path": positions,
+        "length_m": 1.0,
+        "status": "geometry_verified",
+    }
+    (folder / "map.json").write_text(
+        json.dumps({"geometry": {"nodes": {"a": {}, "b": {}}, "edges": {"ab": edge}}})
+    )
+    (tmp_path / "data").mkdir()
+    np.savez(
+        tmp_path / "data" / "demo.npz",
+        rows=[0, 1],
+        xyz=positions,
+        edge=[[0], [1]],
+        length=[1.0],
+        ids=["a", "b"],
+    )
+    g = GeometryGraph.build(cfg, "demo", False)
+    s = RouteState(g, 0, [0, 0, 0, 1])
+    assert list(s.waypoints) == [1]
+    assert not g.waypoints(1)
+    assert not set(s.snapshot(0)) & {"rooms", "counts"}
+    event, node = s.advance(1)
+    assert event.shape == (13,) and node == 1

@@ -99,7 +99,6 @@ def evaluate(net, data, threshold=None, stream=None):
         scores = torch.stack([p, bce, nll, best, hits.any(-1)], dim=1).cpu().tolist()
         if stream:
             raw = x.cpu().tolist()
-            attention = out.diagnostics["region_weights"].cpu().tolist()
         for i, (eid, s) in enumerate(batch.records):
             label = s["label"]
             results.append((memory.scene, eid, label, *scores[i]))
@@ -117,7 +116,6 @@ def evaluate(net, data, threshold=None, stream=None):
                     move_logits=raw[i][: len(s["rows"])],
                     stop_probability=scores[i][0],
                     threshold=threshold,
-                    region_weights=attention[i],
                     label=label,
                 )
                 stream.write(

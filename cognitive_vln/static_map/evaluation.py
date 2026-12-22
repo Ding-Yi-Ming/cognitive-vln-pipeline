@@ -2,11 +2,8 @@
 
 import torch
 from contextlib import ExitStack, contextmanager
-from collections import defaultdict
-from itertools import combinations
 from .scoring import ranking, reproducible_encoding
-from .data import KINDS, RELATIONS, FIELDS
-from .facts import report as fact_report
+from .data import KINDS, RELATIONS
 from .targets import to_device
 from .views import clean_view
 from .objectives import loss
@@ -54,41 +51,6 @@ def classify(y, pred, n):
     )
 
 
-def content_metrics(logits, log_counts, counts, present, valid, detailed=True):
-    truth = counts > 0
-    pred = logits > 0
-    tp = (truth & pred & present).sum(0)
-    support, guessed = (truth & present).sum(0), (pred & present).sum(0)
-    f1 = 2 * tp / (support + guessed).clamp_min(1)
-    errors = (log_counts.expm1() - counts).abs()
-    result = dict(
-        n=int(present.any(1).sum()),
-        valid_classes=int(present.sum()),
-        micro_f1=ratio(2 * tp.sum(), (support + guessed).sum()),
-        macro_f1=avg(f1[support > 0]),
-        all_macro_f1=avg(f1) if present.any() else None,
-        count_n=int(valid.sum()),
-        zero_n=int((valid & ~truth).sum()),
-        zero_presence_fp_rate=avg(pred[valid & ~truth]),
-        zero_count_fp_rate=avg((log_counts.expm1() >= 0.5)[valid & ~truth]),
-        nonzero_n=int((valid & truth).sum()),
-        count_mae=avg(errors[valid]),
-        nonzero_mae=avg(errors[valid & truth]),
-        relative_error=ratio(errors[valid].sum(), counts[valid].sum()),
-        log_mae=avg((log_counts - counts.log1p()).abs()[valid]),
-    )
-    if detailed:
-        result["per_class"] = {
-            str(i): dict(
-                n=int(support[i]),
-                f1=float(f1[i]),
-                count_mae=avg(errors[:, i][valid[:, i]]),
-            )
-            for i in range(len(f1))
-        }
-    return result
-
-
 def geometry(error):
     distance = error.norm(dim=1)
     horizontal = error[:, [0, 2]].norm(dim=1)
@@ -127,7 +89,6 @@ def one(encoder, head, g, index, targets, cfg, weights, device):
 
 def predictions(head, m, t, p, g, schema):
     with torch.autocast(m.node_embeddings.device.type, enabled=False):
-        (presence, count), top = head.hierarchical(m, t["region_pairs"]["pairs"])
         y = t["local"]
         attrs = torch.stack([a.argmax(1) for a in p["categorical"]], 1)
         error = (p["x"] - y["x"]) * p["x"].new_tensor(schema["x"]["std"])
@@ -137,24 +98,7 @@ def predictions(head, m, t, p, g, schema):
         relative = (p["relative"] - y["e"][edges, :4]) * error.new_tensor(
             schema["e"]["std"][:4]
         )
-        r = t["region"]
-        facts = t["facts"]
-        q = facts["questions"]
-        c = m.region_content.float()
-        region_numeric = head.numeric(c).chunk(2, 1)[0]
-        scale = error.new_tensor(schema["x"]["std"])
-        region_truth = y["x"][m.region_rows]
         data = dict(
-            fact_row=q[:, 0],
-            fact_query=q[:, 1:],
-            fact_answer=facts["answers"],
-            fact_match=facts["comparable"],
-            fact_score=head.facts(c, q),
-            region_error=(region_numeric - region_truth) * scale,
-            region_valid=y["valid"][m.region_rows],
-            region_target=region_truth * scale + error.new_tensor(schema["x"]["mean"]),
-            region_label=g["eval_label"][m.region_rows.cpu()],
-            region_pred=head.category(c).argmax(1),
             label=g["eval_label"],
             known=g["label"] >= 0,
             pred=p["category"].argmax(1),
@@ -169,18 +113,10 @@ def predictions(head, m, t, p, g, schema):
             relation_total=torch.bincount(y["rel"], minlength=len(RELATIONS))[None],
             sampled_relation=y["rel"][edges],
             sampled_edge_ids=edges,
-            presence=presence,
-            counts=count,
-            truth=r["counts"],
-            pv=r["presence_valid"],
-            cv=r["count_valid"],
-            base=g["base_region"][m.region_rows.cpu()],
-            bucket=t["region_pairs"]["bucket"],
-            bucket_pred=top.argmax(1),
             kind=p["kind"].argmax(1) == y["kind"],
             edge=p["rel"].argmax(1) == y["rel"][t["edges"]],
         )
-        for key in ("random", "hard", "distance", "instance_pairs"):
+        for key in ("random", "distance", "instance_pairs"):
             a = t[key]
             rel = a.get("relation")
             if rel is None:
@@ -222,7 +158,7 @@ def relation_metrics(x):
             coverage=ratio(n, total),
             edge_accuracy=avg(x["edge"][selected]),
         )
-        for protocol in ("random", "hard", "distance"):
+        for protocol in ("random", "distance"):
             valid = x[protocol + "_relation"] == r
             count = int(valid.sum())
             row[protocol] = dict(
@@ -244,49 +180,8 @@ def relation_metrics(x):
     return result
 
 
-def region_fields(x):
-    result = {}
-    inventories = defaultdict(list)
-    for row, ok in enumerate(x["fact_match"].tolist()):
-        if ok:
-            inventories[tuple(x["truth"][row].tolist())].append(row)
-    for j, name in enumerate(FIELDS):
-        if name == "floor":
-            continue
-        mask = x["region_valid"][:, j] & x["base"]
-        result[name] = dict(
-            n=int(mask.sum()),
-            mae=avg(x["region_error"][mask, j].abs()),
-            unit="m2" if name == "area_m2" else "m",
-        )
-        if name in ("area_m2", "size_x", "size_y", "size_z"):
-            target = x["region_target"][:, j].tolist()
-            estimate = (x["region_target"][:, j] + x["region_error"][:, j]).tolist()
-            valid = mask.tolist()
-            total = correct = 0
-            for rows in inventories.values():
-                for a, b in combinations((r for r in rows if valid[r]), 2):
-                    diff = target[a] - target[b]
-                    if abs(diff) > 1e-5:
-                        total += 1
-                        correct += int(diff * (estimate[a] - estimate[b]) > 0)
-            result[name].update(
-                matched_pairs=total, matched_strict_accuracy=ratio(correct, total)
-            )
-    return result
-
-
 def merge_predictions(data):
-    # Region ordinals restart in each building. Preserve the local IDs on disk.
-    offset = 0
-    rows = []
-    for item in data:
-        rows.append(item["fact_row"] + offset)
-        offset += len(item["truth"])
-    return {
-        k: torch.cat(rows if k == "fact_row" else [item[k] for item in data])
-        for k in data[0]
-    }
+    return {k: torch.cat([item[k] for item in data]) for k in data[0]}
 
 
 def describe(x, classes):
@@ -298,46 +193,15 @@ def describe(x, classes):
             result["all_macro_f1"] = None
         return result
 
-    def directory(mask):
-        logits, c, y, p, v = [
-            x[k][mask] for k in ("presence", "counts", "truth", "pv", "cv")
-        ]
-        result = content_metrics(logits, c, y, p, v, False)
-        pred = (logits > 0) & p
-        truth = (y > 0) & p
-        tp = (pred & truth).sum()
-        result.update(
-            precision=ratio(tp, pred.sum()),
-            recall=ratio(tp, truth.sum()),
-            predicted_classes=int(pred.sum()),
-            true_classes=int(truth.sum()),
-            zero_mae=avg(c.expm1().abs()[v & ~truth]),
-            regions=len(y),
-        )
-        return result
-
     err = x["error"]
     geo = geometry(err)
     geo["axis_mae_m"] = [avg(v.abs()) for v in err.T]
-    topology = classify(x["bucket"], x["bucket_pred"], 5)
-    if not topology["n"]:
-        topology["all_macro_f1"] = None
     result = dict(
         category=semantic(torch.ones_like(x["obj"])),
         object_category=semantic(x["obj"]),
         attribute_accuracy=avg(x["attr"]),
         attribute_n=len(x["attr"]),
         geometry=geo,
-        region_fields=region_fields(x),
-        region_facts=fact_report(x),
-        region_identity=dict(
-            n=int((x["base"] & (x["region_label"] >= 0)).sum()),
-            accuracy=avg(
-                (x["region_label"] == x["region_pred"])[
-                    x["base"] & (x["region_label"] >= 0)
-                ]
-            ),
-        ),
         position_by_kind={
             name: geometry(err[x["position_kind"] == j]) for j, name in enumerate(KINDS)
         },
@@ -356,20 +220,8 @@ def describe(x, classes):
         by_relation=relation_metrics(x),
         kind_accuracy=avg(x["kind"]),
         edge_accuracy=avg(x["edge"]),
-        content={
-            name: directory(mask)
-            for name, mask in [
-                ("all", torch.ones_like(x["base"])),
-                ("base", x["base"]),
-                ("group", ~x["base"]),
-            ]
-        },
-        topology=dict(
-            base_base=topology,
-            group_involved=dict(n=0, accuracy=None, reason="not physical vertices"),
-        ),
     )
-    for key in ("random", "hard", "distance", "instance_pairs"):
+    for key in ("random", "distance", "instance_pairs"):
         widths = x[key + "_width"]
         result[key] = dict(
             n=len(widths),

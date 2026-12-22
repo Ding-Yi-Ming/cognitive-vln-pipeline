@@ -17,7 +17,7 @@ def main():
     p.add_argument("--device", default="cuda")
     p = sub.add_parser("train")
     p.add_argument("--prepared", type=Path, required=True)
-    p.add_argument("--out", type=Path, default=Path("runs/static_map_unified"))
+    p.add_argument("--out", type=Path, default=Path("runs/static_map_flat"))
     p.add_argument("--config", default="configs/static_map_indexed.json")
     p.add_argument("--device", default="cuda")
     mode = p.add_mutually_exclusive_group()

@@ -125,31 +125,25 @@ def collate(segments, shuffle=False):
     n = len(xs)
     k = max(len(x["rows"]) for x in xs)
     t = max(len(s.events) for s in segments)
-    r = len(xs[0]["counts"])
     words = pad_sequence([s.words for s in segments], batch_first=True)
     events = np.zeros((len(segments), t, EVENT_DIM), dtype="f")
     anchors = np.full((len(segments), t), -1, dtype="int64")
-    max_regions = max(len(rooms) for s in segments for _, _, rooms in s.events)
-    passages = np.full((len(segments), t, max_regions), -1, dtype="int64")
     for i, s in enumerate(segments):
-        for j, (event, node, rooms) in enumerate(s.events):
+        for j, (event, node) in enumerate(s.events):
             events[i, j] = event
             anchors[i, j] = node
-            passages[i, j, : len(rooms)] = rooms
     geometry = np.zeros((n, k, CANDIDATE_DIM), dtype="f")
     candidates = np.full((n, k), -1, dtype="int64")
     valid = np.zeros((n, k), bool)
     positive = np.zeros((n, k), bool)
     stop = np.zeros(n, bool)
     reliable = np.zeros(n, bool)
-    regions = np.zeros((n, r), bool)
     for i, x in enumerate(xs):
         m = len(x["rows"])
         perm = np.random.permutation(m) if shuffle else np.arange(m)
         geometry[i, :m] = x["geometry"][perm]
         candidates[i, :m] = np.asarray(x["rows"], dtype="int64")[perm]
         valid[i, :m] = True
-        regions[i, x["rooms"]] = True
         if "label" in x:
             y = x["label"]
             reliable[i] = True
@@ -175,13 +169,10 @@ def collate(segments, shuffle=False):
         events=torch.from_numpy(events),
         lengths=torch.tensor([len(s.events) for s in segments]),
         anchors=torch.from_numpy(anchors),
-        passages=torch.from_numpy(passages),
         position=torch.tensor([x["position"] for x in xs], dtype=torch.float32),
         rotation=torch.from_numpy(
             Rotation.from_quat([x["rotation"] for x in xs]).as_matrix().astype("f")
         ),
-        current=torch.from_numpy(regions),
-        visits=torch.from_numpy(np.stack([x["counts"] for x in xs])),
         geometry=torch.from_numpy(geometry),
         candidates=torch.from_numpy(candidates),
         valid=torch.from_numpy(valid),

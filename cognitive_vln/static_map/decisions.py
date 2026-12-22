@@ -42,7 +42,12 @@ def decision_inputs(data, index, xyz):
             [
                 math.log1p(length),
                 math.log1p(len(edge["geometry_edges"])),
-                float(bool(edge["events"])),
+                math.log1p(
+                    min(
+                        geometry["edges"][key].get("clearance_m") or 0.0
+                        for key in edge["geometry_edges"]
+                    )
+                ),
             ]
         )
     edges = torch.tensor(links, dtype=torch.long).reshape(-1, 2).T.contiguous()
