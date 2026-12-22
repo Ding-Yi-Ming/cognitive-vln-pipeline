@@ -23,10 +23,10 @@ def identity(value):
     )
 
 
-VERSION = "StaticMap-512-v7"
-INDEX = "static-map-flat-index-v1"
-MEMORY = "static-map-indexed-memory-512-v7"
-TARGETS = "static-map-flat-targets-v1"
+VERSION = "StaticMap-512-v3"
+INDEX = "static-map-index-v1"
+MEMORY = "static-map-indexed-memory-512-v3"
+TARGETS = "static-map-indexed-targets-v3"
 ARCH = dict(
     name="static_map_indexed",
     hidden_dim=512,
@@ -35,10 +35,19 @@ ARCH = dict(
     edge_dim=256,
     ffn_dim=2048,
     dropout=0.1,
-    graph_global_pairs=6,
-    global_init_scale=0.01,
-    attention_scope="whole_building",
-    position="learned_rotary_xyz",
+    local_layers=4,
+    region_layers=4,
+    local_refine_layers=1,
+    region_content=dict(
+        pool="typed_attention_with_inventory",
+        spatial_slots=20,
+        prototypes_per_class=4,
+        decision_layers=1,
+        object_sum_branch=True,
+        target_scope="direct_recorded_members",
+    ),
+    region_topology=dict(separate_from_content=True),
+    region_feedback=dict(mode="gated_residual"),
 )
 DEFAULT = dict(
     config_version=VERSION,
@@ -57,6 +66,7 @@ DEFAULT = dict(
         clean_weight=1.0,
         masked_weight=0.0,
         pair_budget=1024,
+        region_pair_budget=256,
         optimizer="AdamW",
         schedule="linear_warmup_cosine",
         text_model="neobert",
@@ -71,10 +81,14 @@ DEFAULT = dict(
         edge_type=0.1,
         relative=1.0,
         link=1.0,
+        region_presence=1.0,
+        region_count=0.25,
+        region_facts=0.5,
+        region_pair=0.25,
         object_approach=0.1,
     ),
     evaluation=dict(
-        protocol="static_map_flat_clean_v1",
+        protocol="static_map_indexed_clean_v3",
         score_dtype="float32",
         export_predictions=True,
     ),
@@ -118,6 +132,7 @@ def validate(cfg):
         a["memory_dim"],
         t["epochs"],
         t["pair_budget"],
+        t["region_pair_budget"],
     ):
         if type(x) != int or x < 1:
             raise ValueError("positive integer required")

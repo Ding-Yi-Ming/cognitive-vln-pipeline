@@ -25,6 +25,8 @@ class SceneMemory:
     approach: Tensor
     centers: Tensor
     travel: Tensor
+    regions: Tensor
+    topology: Tensor
 
 
 def route_index(valid, edges, lengths, count):
@@ -116,5 +118,8 @@ class MemoryAdapter:
             approach,
             centers,
             travel,
+            # The V3 directory validates that local[regions] already holds content.
+            d["region_rows"],
+            d["region_topology"],
         )
         return SceneMemory(self.scene, d["node_ids"], *(x.to(device) for x in arrays))

@@ -1,8 +1,8 @@
 # 多跳几何选点与独立 STOP
 
-先按 [StaticMap-512](static_map.md) 训练、选轮、导出 90 栋地图。默认静态记忆目录为
-`runs/static_map_flat_slim/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。静态编码器与 NeoBERT 在导航阶段冻结。
-MapPointPolicy-Flat-GRU 从随机初始化的在线参数开始，直接在人工指令上训练。输入只有完整地图、指令、位姿和已走过的路线。
+使用 [StaticMap-512 V3](static_map.md) 在 R6 选定的第 22 轮编码器和 90 栋地图。默认静态记忆目录为
+`runs/static_map_regions/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。静态编码器与 NeoBERT 在导航阶段冻结。
+MapPointPolicy-Region-GRU 从随机初始化的在线参数开始，直接在人工指令上训练。输入只有完整地图、指令、位姿和已走过的路线。
 模型不调用低层执行器，不使用 RGB、深度或碰撞事件。
 
 ## 输入与准备
@@ -36,7 +36,7 @@ python -m cognitive_vln.map_policy.train --stage frozen
 候选特征保留相对位移、直线距离、单位方向、完整通行路径长度、出发方向和到访次数。
 独立 STOP 概率达到阈值时结束，否则取移动头最高分点，沿对应路径逐边执行，到达该点后才再次决策。
 每次移动按原始边长累计里程，取末个有效水平段为新朝向。无有效水平位移时保留原朝向。
-验证时在输入生成后单独标记历史统计分组 cross_region。该标签仅供事后分组，物理图、状态、模型输入和移动评分不存储分区信息。
+验证时在输入生成后单独标记历史统计分组 cross_region。该标签仅供事后分组。区域语义来自冻结地图，移动图仍只包含几何点与已验证的物理边，历史事件不增加区域计数。
 
 训练与部署共用 RouteState。每条路径在初始节点写入一个 START，随后每经过一条图边写入一次事件。
 闭环将一次决策中所有新增事件按顺序传给两层 GRU，读取最后一个有效状态。中途不重新选点。
@@ -64,7 +64,7 @@ STOP 状态不计算移动损失。参考进度、距离和未来路线不进入
 
 ## 在线结构
 
-U2 直接读取 V7 导出的整栋楼节点表。每行是一个 512 维向量。单个共享残差适配器在当前前向内变换全部节点。两层单向 GRU 只消费已到达的几何节点和运动事件，状态为 [2, B, 512]，新指令从零开始。
+U3 读取 V3 的节点表与区域拓扑。每行是一个 512 维向量。节点表中的区域行已经等于区域内容 C，仅读一次。按区域顺序在注意力输入末尾追加拓扑 T，继承对应区域的坐标和坐标有效位。N 个节点和 R 个区域共提供 N + R 行，所有行共享残差适配器、键值投影与每个头的全图归一化。内容和拓扑各有独立类型向量，较 U2 仅多 1,024 个在线参数。追加的行不参与图索引、路线中心选择、候选生成或移动。两层单向 GRU 只消费已到达的几何节点和运动事件，状态为 [2, B, 512]，新指令从零开始。
 
 冻结的词级特征经投影和一层八头语言 Transformer 编码。有效词均值、历史状态和姿态初始化查询。三轮独立交互中，每轮都先读取有效指令词，再对本栋楼全部节点做八头交叉注意力。每个头按节点键与相对位姿计算一组分数。分块时维护全局最大值、分母和加权和，所有块共用一次归一化。远处节点和无坐标的物体也能参与。查询经过残差和前馈层，最后融合成一个 512 维向量。
 
@@ -95,7 +95,7 @@ AdamW 以新动作序列的实际批次数计算计划步数，线性预热 5% �
 和 epochs.jsonl。全量复测使用已保存阈值和统一预算，不再调参。
 
 ```bash
-D=runs/map_point_policy_flat
+D=runs/map_point_policy_region_slim
 for name in best_supervised best_rollout; do
   for split in val_unseen val_seen; do
     python -m cognitive_vln.map_policy.evaluate --checkpoint "$D/$name.pt" --split "$split"
@@ -130,4 +130,4 @@ R1 至 R5 只记录提升幅度，忽略 10 个百分点的暂停条件。若任
 python -m cognitive_vln.map_policy.series runs/map_point_policy_multihop runs/map_point_policy_grounded runs/map_point_policy_recovery runs/map_point_policy_progress runs/map_point_policy_waypoints runs/map_point_policy_paths runs/map_point_policy_regions --out runs/map_point_policy_regions/series.json
 ```
 
-U2 使用 V7 无区域静态地图和精简后的策略，单独记录在 `runs/map_point_policy_flat`。对照 R4、R5、R6 的同一组指令与固定选轮子集。参见[筛选依据和归因限制](../reports/navigation/diagnostics/pruning/说明.md)。本次对照不追加到历史自动序列。
+U3 在 `runs/map_point_policy_region_slim` 直接用人工指令从头训练精简策略，比较 [U2 无区域版本](../reports/navigation/flat/对照说明.md) 和 [R6 区域版本](../reports/navigation/r6/对照说明.md)。与 U2 保持指令、划分、固定选轮子集、训练设置、动作和评价标准一致。V3 还包括高层连接和分槽物体信息，因此 U3 相对 U2 的差异只能归因到整套地图表示与读取的变化。两者均不追加到历史自动序列。

@@ -37,7 +37,11 @@ class MapAdapters(nn.Module):
         self.adapter = nn.Sequential(nn.LayerNorm(d), mlp(d, d, d, p))
 
     def forward(self, memory):
-        return replace(memory, local=memory.local + self.adapter(memory.local))
+        return replace(
+            memory,
+            local=memory.local + self.adapter(memory.local),
+            topology=memory.topology + self.adapter(memory.topology),
+        )
 
 
 class FullMapRead(nn.Module):
@@ -117,7 +121,8 @@ class Reader(nn.Module):
         self.pose = mlp(9, 128, d, p)
         self.language = Language(m)
         self.query = mlp(3 * d, d, d, p)
-        self.kind_embedding = nn.Embedding(len(KINDS), d)
+        # Region content already has a node kind. The second record is topology.
+        self.kind_embedding = nn.Embedding(len(KINDS) + 1, d)
         self.approach = nn.Linear(1, d, bias=False)
         self.rounds = nn.ModuleList(
             Interaction(m) for _ in range(m["interaction_rounds"])
@@ -139,13 +144,18 @@ class Reader(nn.Module):
             + self.approach(m.approach[:, None].float())
         )
 
+        # Append topology only for attention. Actions and graph distances always
+        # use the original node indices, even when a scene has no region records.
+        nodes = torch.cat([nodes, m.topology + self.kind_embedding.weight[-1]])
+        xyz = torch.cat([m.xyz, m.xyz[m.regions]])
+        valid = torch.cat([m.valid, m.valid[m.regions]])
         chunks = []
         for start in range(0, len(nodes), self.chunk):
             sl = slice(start, start + self.chunk)
-            geo, _ = relative(m.xyz[sl], position, rotation, m.valid[sl])
+            geo, _ = relative(xyz[sl], position, rotation, valid[sl])
             chunks.append((sl, geo))
 
         for layer in self.rounds:
             q = layer(q, words, mask, nodes, chunks)
         z = self.norm(q + self.fuse(q))
-        return z[:, None], dict(read_nodes=len(nodes))
+        return z[:, None], dict(read_nodes=len(m.ids), read_topology=len(m.topology))

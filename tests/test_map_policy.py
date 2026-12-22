@@ -224,6 +224,8 @@ def example(tmp_path):
                 [torch.inf] * 3,
             ]
         ),
+        torch.tensor([4, 5]),
+        torch.randn(2, 32),
     )
     g = graph()
     state = RouteState(g, 0, [0, 0, 0, 1])
@@ -434,6 +436,7 @@ def test_large_rounds_are_distinct_and_consume_one_event_prefix(example):
         m,
         approach=torch.tensor([False, False, False, True, False, False]),
         local=torch.randn(6, 512),
+        topology=torch.randn(2, 512),
     )
     s.words = torch.randn(3, 768)
     batch = collate([s])
@@ -512,11 +515,14 @@ def test_slim_policy_preserves_full_map_queries_and_independent_stop(example):
     table = m.local.clone().requires_grad_()
     from dataclasses import replace
 
-    y = net(replace(m, local=table), x)
+    topology = m.topology.clone().requires_grad_()
+    y = net(replace(m, local=table, topology=topology), x)
     assert y.diagnostics["read_nodes"] == len(m.ids)
-    assert set(y.diagnostics) == {"route_logits", "traversed_logits", "read_nodes"}
-    grad = torch.autograd.grad(y.stop_logit[0] + y.move_logits[0, 0], table)[0]
-    assert grad.isfinite().all() and (grad.norm(dim=1) > 0).all()
+    assert y.diagnostics["read_topology"] == len(m.regions)
+    for grad in torch.autograd.grad(
+        y.stop_logit[0] + y.move_logits[0, 0], (table, topology)
+    ):
+        assert grad.isfinite().all() and (grad.norm(dim=1) > 0).all()
     empty = dict(
         x,
         geometry=x["geometry"][:, :0],
@@ -526,6 +532,31 @@ def test_slim_policy_preserves_full_map_queries_and_independent_stop(example):
     result = net(m, empty)
     assert result.move_logits.shape == (2, 0)
     torch.testing.assert_close(result.stop_logit, y.stop_logit)
+
+
+def test_region_records_share_a_query_without_changing_action_rows(example):
+    from dataclasses import replace
+
+    cfg, m, s = example
+    net = Policy(cfg).eval()
+    x = collate([s]).inputs
+    y = net(m, x)
+    # Each topology record follows its region's position across chunk boundaries.
+    rev = replace(m, regions=m.regions.flip(0), topology=m.topology.flip(0))
+    swapped = net(rev, x)
+    torch.testing.assert_close(y.map_token, swapped.map_token)
+    torch.testing.assert_close(y.move_logits, swapped.move_logits)
+    changed = net(replace(m, topology=torch.zeros_like(m.topology)), x)
+    assert not torch.allclose(changed.map_token, y.map_token)
+    assert not torch.allclose(changed.stop_logit, y.stop_logit)
+    no_rooms = replace(
+        m, regions=m.regions[:0], topology=m.topology[:0], kind=m.kind.clamp_max(1)
+    )
+    plain = net(no_rooms, x)
+    assert plain.diagnostics["read_topology"] == 0
+    for out in (plain, changed, y):
+        assert torch.equal(out.move_logits.isfinite(), x["valid"])
+        assert torch.isfinite(out.stop_logit).all()
 
 
 def test_slim_optimizer_only_trains_policy_and_waypoint_losses(example):

@@ -1,12 +1,12 @@
-name: map_point_policy_flat
+name: map_point_policy_region_slim
 seed: 173
-run: runs/map_point_policy_flat
+run: runs/map_point_policy_region_slim
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
   scene_root: data/scene_datasets
   map_root: artifacts/mp3d_reconverted
-  memory_root: runs/static_map_flat_slim/seed_173/neobert/memories
+  memory_root: runs/static_map_regions/seed_173/neobert/memories
   text_root: models/NeoBERT
   simulator: .sim/bin/python
   workers: 4

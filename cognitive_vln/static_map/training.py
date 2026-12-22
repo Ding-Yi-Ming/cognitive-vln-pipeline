@@ -49,10 +49,14 @@ def prepare(ds, root, cfg):
             raise ValueError("scene")
         idx = build_index(g)
         validate_index(g, idx)
-        target = build_targets(g, cfg["training"], cfg["training"]["seed"] + j)
+        target = build_targets(
+            g, idx, ds.schema, cfg["training"], cfg["training"]["seed"] + j
+        )
         cache[scene] = idx, target
         checks[scene] = dict(
+            members=len(idx["region_member_rows"]),
             nodes=len(raw["ids"]),
+            regions=len(idx["region_rows"]),
             validated=True,
         )
         coverage[scene] = dict(
@@ -71,6 +75,12 @@ def prepare(ds, root, cfg):
             unknown_attributes=int((g["categorical"] == 1).sum()),
             missing_attributes=int((g["categorical"] == 0).sum()),
             oov=int((g["annotated"] & (g["label"] < 0)).sum()),
+            base=int(g["base_region"].sum()),
+            groups=int((~idx["base_region_mask"]).sum()),
+            unassigned=len(idx["unassigned_node_rows"]),
+            known_empty=int(target["region"]["known_empty"].sum()),
+            unsupported_content=int((~target["region"]["presence_valid"].any(1)).sum()),
+            ambiguous_portals=target["ambiguous_portals"],
         )
         # Persist structural records independently from truth; never reuse by filename.
         save(
@@ -92,6 +102,11 @@ def prepare(ds, root, cfg):
                         "ev",
                         "edge",
                         "rel",
+                        "base_region",
+                        "decision_flags",
+                        "decision_edges",
+                        "decision_features",
+                        "object_order",
                         "coordinates",
                     )
                 },
@@ -139,6 +154,7 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, epoch):
             edges_by_relation=dict(
                 zip(RELATIONS, torch.bincount(rel, minlength=len(RELATIONS)).tolist())
             ),
+            region_pairs=len(sampled["region_sample"]),
             link_queries=len(sampled["random"]["query"]),
             approach_queries=len(sampled["instance_pairs"]["hard"]),
         )
@@ -194,7 +210,7 @@ def run(
     random.seed(seed)
     torch.manual_seed(seed)
     train = Dataset(prepared, "train", "neobert")
-    val = Dataset(prepared, "val_unseen", "neobert")
+    val = Dataset(prepared, "val_unseen", "neobert", vocabulary=train.vocabulary)
     schema = train.schema
     src = code_identity()
     contract = dict(
@@ -239,6 +255,8 @@ def run(
     dump(root / "index_validation.json", checks)
     args = schema, train.meta["dimension"], cfg["architecture"]
     enc, head = IndexedMapEncoder(*args).to(device), DiagnosticHeads(*args).to(device)
+    if not resume and not export_only:
+        enc.inventory.fit(train)
     opt = torch.optim.AdamW(
         [*enc.parameters(), *head.parameters()],
         lr=t["learning_rate"],
@@ -340,7 +358,7 @@ def run(
     head.load_state_dict(chosen["heads"])
     enc.requires_grad_(False).eval()
     head.requires_grad_(False).eval()
-    test = Dataset(prepared, "test", "neobert")
+    test = Dataset(prepared, "test", "neobert", vocabulary=train.vocabulary)
     independent, tc, ic = prepare(test, root, cfg)
     dump(root / "field_coverage.json", {**coverage, **tc})
     dump(root / "index_validation.json", {**checks, **ic})
@@ -421,7 +439,10 @@ def run(
             access[scene] = dict(
                 **verify(directory, data), load_and_check_s=time.perf_counter() - start
             )
-            vectors = data["node_embeddings"].nbytes
+            vectors = sum(
+                data[k].numel() * 4
+                for k in ("node_embeddings", "region_content", "region_topology")
+            )
             files[scene] = dict(
                 split=name,
                 version=version,

@@ -1,4 +1,4 @@
-"""Official converted MP3D graph, in source order. No episodes or higher-level overlays."""
+"""Official converted MP3D graph, in source order. Includes decision anchors, excludes episodes."""
 
 import json
 import math
@@ -9,13 +9,19 @@ import torch
 
 from ..semantic.navigation_protocol import NAVIGATION_POLICIES, OFFICIAL_PROTOCOL
 from .common import dump, file_info, load, read, save
+from .decisions import decision_inputs
 
-KINDS = ("geometry", "object", "portal", "approach")
+KINDS = ("geometry", "object", "region", "portal", "approach")
 RELATIONS = (
     "geometry",
+    "membership",
     "object_approach",
     "approach_geometry",
+    "connected_passage",
     "object_anchor",
+    "region_anchor",
+    "region_parent",
+    "portal_region",
     "portal_geometry",
 )
 FIELDS = (
@@ -64,7 +70,7 @@ SPLITS = {
     "val_unseen": ("reference_only/val_unseen", 11),
     "test": ("reference_only/test", 18),
 }
-PROTOCOL = "flat-physical-mp3d-v7"
+PROTOCOL = "full-static-mp3d-v6"
 
 
 def unique(pairs):
@@ -162,20 +168,30 @@ def graph(data):
             raise ValueError(f"bad dimensions for {name}")
         rows.append(v)
 
+    regions = {**sem["regions"], **sem["region_groups"]}
+    if len(regions) != len(sem["regions"]) + len(sem["region_groups"]):
+        raise ValueError("overlapping region IDs")
     for name, row in geo["nodes"].items():
-        # A role can expose the boundary of an annotated room even without its ID.
-        roles = [role for role in row.get("roles", []) if role != "region_transition"]
-        add("geometry", name, {**row, "roles": roles})
+        add("geometry", name, row)
     for name, row in sem["entities"].items():
         add("object", name, row)
+    for name, row in regions.items():
+        points = [geo["nodes"][n]["position"] for n in row.get("nodes", [])]
+        center = [sum(col) / len(points) for col in zip(*points)] if points else None
+        add("region", name, row, center, "member_centroid" if center else None)
     for name, row in sem["portals"].items():
         add("portal", name, row)
 
     edges, relations, props = [], [], []
+    memberships = set()
 
     def link(a, b, relation, record=None):
         if a not in index or b not in index:
             raise ValueError(f"dangling {relation} edge {a} -> {b}")
+        if relation == "membership":
+            if (a, b) in memberships:
+                return  # bidirectional references to the same membership in JSON
+            memberships.add((a, b))
         edges.append((index[a], index[b]))
         relations.append(RELATIONS.index(relation))
         props.append([(record or {}).get(k) for k in EDGE_FIELDS[7:]])
@@ -184,7 +200,19 @@ def graph(data):
         if row["status"] != "geometry_verified" or row["length_m"] <= 0:
             raise ValueError("invalid native edge")
         link(row["from"], row["to"], "geometry", row)
+    for name, row in geo["nodes"].items():
+        for region in row["regions"]:
+            link(name, region, "membership")
+    for name, row in regions.items():
+        for member in row.get("nodes", []) + (row.get("entities") or []):
+            link(member, name, "membership")
+        for node in row.get("anchors", []):
+            link(name, node, "region_anchor")
+        if row.get("parent_region") is not None:
+            link(name, row["parent_region"], "region_parent")
     for name, row in sem["entities"].items():
+        if row["region"] is not None:
+            link(name, row["region"], "membership")
         if row["anchor"] is not None:
             link(name, row["anchor"], "object_anchor")
         for i, target in enumerate(row["targets"]):
@@ -194,8 +222,15 @@ def graph(data):
             link(name, aid, "object_approach")
             link(aid, target["node"], "approach_geometry")
     for name, row in sem["portals"].items():
+        for region in row["connections"]:
+            link(name, region, "portal_region")
         for node in row["anchors"]:
             link(name, node, "portal_geometry")
+    for row in sem["relations"].values():
+        if row["type"] != "connected_passage" or row["status"] != "verified_geometry":
+            raise ValueError("unexpected relation or supervision status")
+        link(row["subject"], row["object"], row["type"])
+
     x, valid = numeric(rows)
     edge = torch.tensor(edges).T.contiguous()
     s, t = edge
@@ -210,6 +245,15 @@ def graph(data):
     pair = s.minimum(t) * len(ids) + s.maximum(t)
     pairs, group = torch.unique(pair, return_inverse=True)
     return dict(
+        **decision_inputs(data, index, x[:, :3]),
+        inventory_known=torch.tensor(
+            [
+                v in sem["regions"]
+                and sem["regions"][v].get("entities", []) is not None
+                for v in ids
+            ]
+        ),
+        base_region=torch.tensor([v in sem["regions"] for v in ids]),
         ids=ids,
         kind=torch.tensor(kinds),
         texts=texts,

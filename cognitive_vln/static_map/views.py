@@ -4,6 +4,7 @@ import torch
 from .data import RELATIONS
 from dataclasses import dataclass
 from torch import Tensor
+from .data import KINDS
 from .map_index import validate_index
 
 
@@ -18,8 +19,20 @@ def inputs(g, schema, vectors):
         for a in g["attrs"]
     ]
     x = {k: g[k] for k in ("x", "valid", "e", "ev", "edge", "rel", "group", "kind")}
+    if "base_region" not in g and (g["rel"] == RELATIONS.index("region_parent")).any():
+        raise ValueError("Explicit region group mask required for nested regions")
+    x["base_region"] = g.get("base_region", g["kind"] == KINDS.index("region"))
+    x["inventory_known"] = g.get("inventory_known", x["base_region"])
+    for name in (
+        "decision_flags",
+        "decision_edges",
+        "decision_features",
+        "object_order",
+    ):
+        x[name] = g[name]
     x["coordinates"] = g["x"][:, :3]
     x["annotated"] = torch.tensor([bool(v) for v in g["labels"]])
+    x["centroid"] = torch.tensor([o == "member_centroid" for o in g["origins"]])
     for key, mask in (("x", "valid"), ("e", "ev")):
         x[key] = (
             (g[key] - torch.tensor(schema[key]["mean"]))
@@ -44,11 +57,23 @@ class VisibleView:
     edge_index: Tensor
     edge_relation: Tensor
     edge_features: Tensor
+    base_region: Tensor
     node_batch: Tensor
     coordinates: Tensor
+    decision_flags: Tensor
+    decision_edges: Tensor
+    decision_features: Tensor
+    object_order: Tensor
 
 
-def check_building(v):
+@dataclass(frozen=True)
+class HierarchyRoutes:
+    region_rows: Tensor
+    local_message_index: Tensor
+    topology_message_index: Tensor
+
+
+def hierarchy(v):
     """A batch is a list of such views. Never concatenate buildings here."""
     kind, edge, rel = v.kind, v.edge_index, v.edge_relation
     n = len(kind)
@@ -62,6 +87,31 @@ def check_building(v):
         or (edge >= n).any()
     ):
         raise ValueError("Expected a valid single map")
+    region, portal = kind == KINDS.index("region"), kind == KINDS.index("portal")
+    if v.base_region.shape != (n,) or (v.base_region & ~region).any():
+        raise ValueError("Invalid region mask")
+    high = region | portal
+    rooms = region.nonzero().flatten()
+    a, b = edge
+    topology = high[a] & high[b]
+    up = ~high[a] & region[b]
+    local = ~region[a] & ~region[b] & ~topology
+    member = up & (rel == RELATIONS.index("membership"))
+    # All memberships are retained. Only unambiguous single owners restrict local edges.
+    owner = torch.full_like(kind, n)
+    last = torch.full_like(kind, -1)
+    base = member & v.base_region[b]
+    owner.scatter_reduce_(0, a[base], b[base], reduce="amin")
+    last.scatter_reduce_(0, a[base], b[base], reduce="amax")
+    approach = (rel == RELATIONS.index("object_approach")) & (
+        kind[b] == KINDS.index("approach")
+    )
+    owner.scatter_reduce_(0, b[approach], owner[a[approach]], reduce="amin")
+    last.scatter_reduce_(0, b[approach], last[a[approach]], reduce="amax")
+    local &= (owner[a] == owner[b]) | (owner[a] != last[a]) | (owner[b] != last[b])
+    return HierarchyRoutes(
+        rooms, local.nonzero().flatten(), topology.nonzero().flatten()
+    )
 
 
 def clean_view(g):
@@ -82,8 +132,13 @@ def clean_view(g):
         torch.cat([g["edge"], g["edge"][:, rev].flip(0)], 1),
         torch.cat([rel, rel[rev] + len(RELATIONS)]),
         torch.cat([f, f[rev]]),
+        g["base_region"],
         torch.zeros_like(k),
         g["coordinates"],
+        g["decision_flags"],
+        g["decision_edges"],
+        g["decision_features"],
+        g["object_order"],
     )
 
 
@@ -105,18 +160,32 @@ def check(v, index):
         or len(v.text) != len(v.kind)
     ):
         raise ValueError("invalid tensors")
-    if v.coordinates.shape != (len(v.kind), 3):
-        raise ValueError("Invalid coordinates")
-    for x in (v.numeric, v.edge_features, v.text, v.coordinates):
+    flags, edges = v.decision_flags, v.decision_edges
+    if (
+        flags.shape != (len(v.kind), 2)
+        or flags.dtype != torch.bool
+        or edges.dtype != torch.long
+        or edges.shape != (2, len(v.decision_features))
+        or v.decision_features.shape[1:] != (6,)
+        or (flags.any(1) & (v.kind != KINDS.index("geometry"))).any()
+        or (edges < 0).any()
+        or (edges >= len(v.kind)).any()
+        or not flags.any(1)[edges].all()
+        or v.coordinates.shape != (len(v.kind), 3)
+        or v.object_order.shape != v.kind.shape
+    ):
+        raise ValueError("Invalid decision topology")
+    for x in (v.numeric, v.edge_features, v.text, v.coordinates, v.decision_features):
         if not x.is_floating_point() or not torch.isfinite(x).all():
             raise ValueError("nonfinite input")
     keep = v.edge_relation < len(RELATIONS)
     validate_index(
         dict(
             kind=v.kind.cpu(),
+            base_region=v.base_region.cpu(),
             edge=v.edge_index[:, keep].cpu(),
             rel=v.edge_relation[keep].cpu(),
         ),
         index,
     )
-    check_building(v)
+    return hierarchy(v)

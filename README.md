@@ -36,9 +36,9 @@ scripts/download_models.sh
 
 ### 静态地图编码器
 
-[StaticMap-512](docs/static_map.md) 使用冻结的 NeoBERT 特征，一次编码整栋楼的几何点、物体、接近点和门户，每个节点保留一行 512 维向量。小模型端不建立区域节点，原始建图流程保持不变。
+[StaticMap-512 V3](docs/static_map.md) 是 [R6](reports/navigation/r6/) 使用的区域地图编码器。当前 U3 对照冻结其第 22 轮权重，每个区域提供一条内容记录和一条拓扑记录，各为 512 维。
 
-[导航策略](docs/map_point_policy.md) 结合指令、位姿和历史，直接读取整张节点表。所有候选共享查询结果，结合途经点与终点预测给多跳落点打分，独立判断 STOP。详见[逐轮模块筛选依据](reports/navigation/diagnostics/pruning/说明.md)。
+[精简导航策略](docs/map_point_policy.md) 结合指令、位姿和历史，用原有三轮注意力直接读取整栋楼的物理节点、区域内容和区域拓扑。所有候选共享查询结果，结合途经点与终点预测给多跳落点打分，独立判断 STOP。无区域对照见 [U2](reports/navigation/flat/对照说明.md)。
 
 ### 官方训练地图转换（独立离线数据准备）
 

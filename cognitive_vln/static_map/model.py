@@ -4,9 +4,24 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 from torch_geometric.nn import TransformerConv
 from .data import KINDS, RELATIONS, DISCRETE, FIELDS, EDGE_FIELDS
-from .spatial import GlobalBlock, RotaryXYZ
+from .directory import RegionContentEncoder, RegionToLocalFusion
+from .facts import FactHead
+from .inventory import Inventory, ContentReadout
 from .memory import IndexedMapMemory
 from .views import check
+
+
+def layers(cfg, name):
+    return nn.ModuleList(
+        Block(
+            cfg["hidden_dim"],
+            cfg["heads"],
+            cfg["edge_dim"],
+            cfg["dropout"],
+            cfg["ffn_dim"],
+        )
+        for _ in range(cfg[name])
+    )
 
 
 class Block(nn.Module):
@@ -40,6 +55,15 @@ class Block(nn.Module):
         return x + self.ffn(x)
 
 
+def region_features(regions, pairs):
+    a, b = regions[pairs[0]], regions[pairs[1]]
+    return torch.cat([a + b, (a - b).abs(), a * b], 1)
+
+
+def pair_head(d):
+    return nn.Sequential(nn.Linear(3 * d, d), nn.GELU(), nn.Linear(d, 5))
+
+
 class NodeFeatureEncoder(nn.Module):
     def __init__(self, schema, dim, d):
         super().__init__()
@@ -68,22 +92,65 @@ class NodeFeatureEncoder(nn.Module):
         )
 
 
-class JointBlock(nn.Module):
-    """Graph edges and unrestricted attention update one shared node sequence."""
+class LocalGraphEncoder(nn.Module):
+    def __init__(self, cfg, name="local_layers"):
+        super().__init__()
+        self.blocks = layers(cfg, name)
+
+    def forward(self, h, e, a):
+        for block in self.blocks:
+            h = (
+                checkpoint(block, h, e, a, use_reentrant=False)
+                if self.training and e.size(1) > 24000
+                else block(h, e, a)
+            )
+        return h
+
+
+class RegionTopologyEncoder(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.blocks = layers(cfg, "region_layers")
+
+    def forward(self, c, h, v, attr, routes):
+        rows = routes.region_rows
+        if not len(rows):
+            return c.clone()
+        high = torch.cat([rows, (v.kind == KINDS.index("portal")).nonzero().flatten()])
+        lookup = torch.full_like(v.kind, -1)
+        lookup[high] = torch.arange(len(high), device=h.device)
+        select = routes.topology_message_index
+        edge = lookup[v.edge_index[:, select]]
+        x = torch.cat([c, h[high[len(rows) :]]])
+        for block in self.blocks:
+            x = block(x, edge, attr[select])
+        return x[: len(rows)]
+
+
+class DecisionEncoder(nn.Module):
+    """Pass messages along published anchor paths. Keep all other geometry intact."""
 
     def __init__(self, cfg):
         super().__init__()
-        self.graph = Block(
-            cfg["hidden_dim"],
-            cfg["heads"],
-            cfg["edge_dim"],
-            cfg["dropout"],
-            cfg["ffn_dim"],
-        )
-        self.full = GlobalBlock(cfg)
+        d = cfg["hidden_dim"]
+        self.role = nn.Linear(2, d, bias=False)
+        self.edge = nn.Linear(6, cfg["edge_dim"])
+        self.layers = layers({**cfg, **cfg["region_content"]}, "decision_layers")
+        self.gate = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 1), nn.Sigmoid())
 
-    def forward(self, x, edges, attr, position):
-        return self.full(self.graph(x, edges, attr), position)
+    def forward(self, h, v):
+        rows = v.decision_flags.any(1).nonzero().flatten()
+        if not len(rows):
+            return h
+        remap = torch.full_like(v.kind, -1)
+        remap[rows] = torch.arange(len(rows), device=h.device)
+        edges = remap[v.decision_edges]
+        features = self.edge(v.decision_features)
+        state = h[rows] + self.role(v.decision_flags[rows].float())
+        for layer in self.layers:
+            state = layer(state, edges, features)
+        updated = h[rows] + self.gate(h[rows]) * (state - h[rows])
+        return h.index_copy(0, rows, updated.to(h.dtype))
 
 
 class IndexedMapEncoder(nn.Module):
@@ -93,28 +160,56 @@ class IndexedMapEncoder(nn.Module):
         self.node_features = NodeFeatureEncoder(schema, dim, d)
         self.relation = nn.Embedding(2 * len(RELATIONS), e)
         self.edge = nn.Linear(2 * len(EDGE_FIELDS), e)
-        self.position = RotaryXYZ(d // cfg["heads"])
-        self.blocks = nn.ModuleList(
-            JointBlock(cfg) for _ in range(cfg["graph_global_pairs"])
+        self.local_encoder = LocalGraphEncoder(cfg)
+        self.decision_encoder = DecisionEncoder(cfg)
+        self.region_content_encoder = RegionContentEncoder(d)
+        self.inventory = Inventory(schema, dim, cfg)
+        self.region_topology_encoder = RegionTopologyEncoder(cfg)
+        self.region_to_local = RegionToLocalFusion(d)
+        self.local_refine = LocalGraphEncoder(cfg, "local_refine_layers")
+
+        def project():
+            return nn.Sequential(nn.LayerNorm(d), nn.Linear(d, m), nn.LayerNorm(m))
+
+        self.local_output, self.content_output, self.topology_output = (
+            project(),
+            nn.Sequential(
+                nn.LayerNorm(d),
+                nn.Linear(d, self.inventory.free),
+                nn.LayerNorm(self.inventory.free),
+            ),
+            project(),
         )
-        self.output = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, m), nn.LayerNorm(m))
 
     def batch(self, items):
         return [self(v, i) for v, i in items]
 
     def forward(self, visible_view, index):
         v = visible_view
-        check(v, index)
-        h = self.node_features(v)
-        edges = v.edge_index
+        routes = check(v, index)
+        rows = routes.region_rows
+        h0 = self.node_features(v)
         attr = self.relation(v.edge_relation) + self.edge(v.edge_features)
-        position = self.position(v.coordinates, v.numeric_valid[:, :3])
-        for block in self.blocks:
-            if self.training and (len(h) > 2048 or edges.size(1) > 24000):
-                h = checkpoint(block, h, edges, attr, position, use_reentrant=False)
-            else:
-                h = block(h, edges, attr, position)
-        return IndexedMapMemory(self.output(h).float())
+        mask = routes.local_message_index
+        e, a = v.edge_index[:, mask], attr[mask]
+        h = self.local_encoder(h0, e, a)
+        h = self.decision_encoder(h, v)
+        evidence, count, positions = self.inventory(v, index, h)
+        c, valid = self.region_content_encoder(
+            h, h0[rows], v.kind, index, v.decision_flags
+        )
+        c = c + evidence
+        t = self.region_topology_encoder(c, h, v, attr, routes)
+        u = self.region_to_local(h, c, t, index)
+        local = self.local_output(self.local_refine(u, e, a)).float()
+        c = torch.cat([self.content_output(c).float(), count * 3, positions], 1)
+        return IndexedMapMemory(
+            local.index_copy(0, rows, c),
+            c,
+            self.topology_output(t).float(),
+            rows,
+            valid,
+        )
 
 
 class DiagnosticHeads(nn.Module):
@@ -128,6 +223,9 @@ class DiagnosticHeads(nn.Module):
         super().__init__()
         D = cfg["memory_dim"]
         self.numeric = nn.Linear(D, len(FIELDS) * 2)
+        self.contents = ContentReadout(
+            D, len(schema["object_labels"]), cfg["region_content"]["spatial_slots"]
+        )
         self.category = nn.Linear(D, len(schema["labels"]))
         self.node_type = nn.Linear(D, len(KINDS))
         self.attribute_decoder = nn.ModuleList(
@@ -145,6 +243,14 @@ class DiagnosticHeads(nn.Module):
         # Do not let that alter initialization of the common modules.
         with torch.random.fork_rng(devices=[]):
             self.semantic_output = nn.Linear(D, dim)
+
+        self.region_pair = pair_head(D)
+        self.facts = FactHead(D, schema, cfg["region_content"]["spatial_slots"])
+
+    def hierarchical(self, memory, pairs):
+        return self.contents(memory.region_content), self.region_pair(
+            region_features(memory.region_topology, pairs)
+        ).float()
 
     def predict(self, z, endpoints):
         source, target = endpoints
