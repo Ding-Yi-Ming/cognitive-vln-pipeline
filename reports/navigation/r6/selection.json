@@ -1,0 +1,10 @@
+{
+  "available": 146304,
+  "selected": 24000,
+  "buildings": 60,
+  "distance_m": 10.636311233729124,
+  "at_least_12m": 7566,
+  "at_least_8m": 18479,
+  "shorter_than_8m": 5521,
+  "longest_instruction": 72
+}

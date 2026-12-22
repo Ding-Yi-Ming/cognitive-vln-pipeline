@@ -1,0 +1,722 @@
+{
+  "17DRP5sb8fy": {
+    "verified_paths": 655,
+    "path_bytes": 465050,
+    "points": 165,
+    "centers": 131,
+    "tested_rows": 5,
+    "p95": 0.4366212487220764,
+    "worst": 0.5,
+    "bytes": 93010
+  },
+  "1LXtFkjw3qL": {
+    "verified_paths": 9600,
+    "path_bytes": 4901760,
+    "points": 1832,
+    "centers": 192,
+    "tested_rows": 50,
+    "p95": 1.08984375,
+    "worst": 1.400390625,
+    "bytes": 980352
+  },
+  "1pXnuDYAj8r": {
+    "verified_paths": 5568,
+    "path_bytes": 3696000,
+    "points": 1072,
+    "centers": 192,
+    "tested_rows": 29,
+    "p95": 1.172753930091858,
+    "worst": 1.400390625,
+    "bytes": 739200
+  },
+  "29hnd4uzFmX": {
+    "verified_paths": 2304,
+    "path_bytes": 1242240,
+    "points": 427,
+    "centers": 192,
+    "tested_rows": 12,
+    "p95": 0.6416015625,
+    "worst": 0.7001953125,
+    "bytes": 248448
+  },
+  "2n8kARJN3HM": {
+    "verified_paths": 9792,
+    "path_bytes": 4953600,
+    "points": 1865,
+    "centers": 192,
+    "tested_rows": 51,
+    "p95": 1.5976555347442627,
+    "worst": 1.83203125,
+    "bytes": 990720
+  },
+  "5LpN3gDmAk7": {
+    "verified_paths": 9408,
+    "path_bytes": 4527360,
+    "points": 1777,
+    "centers": 192,
+    "tested_rows": 49,
+    "p95": 1.2249999046325684,
+    "worst": 1.4072265625,
+    "bytes": 905472
+  },
+  "5q7pvUzZiYa": {
+    "verified_paths": 4608,
+    "path_bytes": 2325120,
+    "points": 859,
+    "centers": 192,
+    "tested_rows": 24,
+    "p95": 0.8017578125,
+    "worst": 0.8828125,
+    "bytes": 465024
+  },
+  "759xd9YjKW5": {
+    "verified_paths": 5184,
+    "path_bytes": 3277440,
+    "points": 963,
+    "centers": 192,
+    "tested_rows": 27,
+    "p95": 0.9836424589157104,
+    "worst": 1.1904296875,
+    "bytes": 655488
+  },
+  "7y3sRwLe3Va": {
+    "verified_paths": 3840,
+    "path_bytes": 2044800,
+    "points": 711,
+    "centers": 192,
+    "tested_rows": 20,
+    "p95": 0.8173828125,
+    "worst": 1.0068359375,
+    "bytes": 408960
+  },
+  "82sE5b5pLXE": {
+    "verified_paths": 4224,
+    "path_bytes": 2378880,
+    "points": 781,
+    "centers": 192,
+    "tested_rows": 22,
+    "p95": 0.80712890625,
+    "worst": 0.92236328125,
+    "bytes": 475776
+  },
+  "8WUmhLawc2A": {
+    "verified_paths": 2496,
+    "path_bytes": 1678080,
+    "points": 450,
+    "centers": 192,
+    "tested_rows": 13,
+    "p95": 0.7998046875,
+    "worst": 0.7998046875,
+    "bytes": 335616
+  },
+  "B6ByNegPMKs": {
+    "verified_paths": 19776,
+    "path_bytes": 11136000,
+    "points": 3786,
+    "centers": 192,
+    "tested_rows": 103,
+    "p95": 3.283203125,
+    "worst": 4.02734375,
+    "bytes": 2227200
+  },
+  "D7G3Y4RVNrH": {
+    "verified_paths": 432,
+    "path_bytes": 221040,
+    "points": 204,
+    "centers": 72,
+    "tested_rows": 6,
+    "p95": 0.4086547791957855,
+    "worst": 0.5,
+    "bytes": 44208
+  },
+  "D7N2EKCX4Sj": {
+    "verified_paths": 12864,
+    "path_bytes": 7136640,
+    "points": 2446,
+    "centers": 192,
+    "tested_rows": 67,
+    "p95": 1.76171875,
+    "worst": 2.138671875,
+    "bytes": 1427328
+  },
+  "E9uDoFAP3SH": {
+    "verified_paths": 18816,
+    "path_bytes": 8641920,
+    "points": 3597,
+    "centers": 192,
+    "tested_rows": 98,
+    "p95": 2.56640625,
+    "worst": 3.130859375,
+    "bytes": 1728384
+  },
+  "EDJbREhghzL": {
+    "verified_paths": 4608,
+    "path_bytes": 2659200,
+    "points": 867,
+    "centers": 192,
+    "tested_rows": 24,
+    "p95": 0.7998046875,
+    "worst": 0.80029296875,
+    "bytes": 531840
+  },
+  "GdvgFV5R1Z5": {
+    "verified_paths": 343,
+    "path_bytes": 172970,
+    "points": 254,
+    "centers": 49,
+    "tested_rows": 7,
+    "p95": 0.44279783964157104,
+    "worst": 0.5,
+    "bytes": 34594
+  },
+  "HxpKQynjfin": {
+    "verified_paths": 70,
+    "path_bytes": 41650,
+    "points": 43,
+    "centers": 35,
+    "tested_rows": 2,
+    "p95": 0.39990234375,
+    "worst": 0.44140625,
+    "bytes": 8330
+  },
+  "JF19kD82Mey": {
+    "verified_paths": 600,
+    "path_bytes": 301200,
+    "points": 151,
+    "centers": 120,
+    "tested_rows": 5,
+    "p95": 0.5,
+    "worst": 0.5,
+    "bytes": 60240
+  },
+  "JeFG25nYj2p": {
+    "verified_paths": 3456,
+    "path_bytes": 2069760,
+    "points": 651,
+    "centers": 192,
+    "tested_rows": 18,
+    "p95": 0.7998046875,
+    "worst": 0.84130859375,
+    "bytes": 413952
+  },
+  "JmbYfDe2QKZ": {
+    "verified_paths": 1611,
+    "path_bytes": 1056100,
+    "points": 327,
+    "centers": 179,
+    "tested_rows": 9,
+    "p95": 0.4359617829322815,
+    "worst": 0.5,
+    "bytes": 211220
+  },
+  "PX4nDJXEHrG": {
+    "verified_paths": 17280,
+    "path_bytes": 8484480,
+    "points": 3309,
+    "centers": 192,
+    "tested_rows": 90,
+    "p95": 2.14453125,
+    "worst": 2.484375,
+    "bytes": 1696896
+  },
+  "Pm6F8kyY3z2": {
+    "verified_paths": 1672,
+    "path_bytes": 749360,
+    "points": 404,
+    "centers": 152,
+    "tested_rows": 11,
+    "p95": 0.47917497158050537,
+    "worst": 0.5,
+    "bytes": 149872
+  },
+  "PuKPg4mmafe": {
+    "verified_paths": 9792,
+    "path_bytes": 4114560,
+    "points": 1854,
+    "centers": 192,
+    "tested_rows": 51,
+    "p95": 1.5846679210662842,
+    "worst": 1.8310546875,
+    "bytes": 822912
+  },
+  "S9hNv5qa7GM": {
+    "verified_paths": 3456,
+    "path_bytes": 2019840,
+    "points": 657,
+    "centers": 192,
+    "tested_rows": 18,
+    "p95": 0.7998046875,
+    "worst": 0.86572265625,
+    "bytes": 403968
+  },
+  "SN83YJsR3w2": {
+    "verified_paths": 16704,
+    "path_bytes": 8507520,
+    "points": 3189,
+    "centers": 192,
+    "tested_rows": 87,
+    "p95": 2.4039053916931152,
+    "worst": 2.98828125,
+    "bytes": 1701504
+  },
+  "ULsKaCPVFJR": {
+    "verified_paths": 3072,
+    "path_bytes": 1983360,
+    "points": 581,
+    "centers": 192,
+    "tested_rows": 16,
+    "p95": 0.7998046875,
+    "worst": 0.84130859375,
+    "bytes": 396672
+  },
+  "Uxmj2M2itWa": {
+    "verified_paths": 9024,
+    "path_bytes": 3976320,
+    "points": 1723,
+    "centers": 192,
+    "tested_rows": 47,
+    "p95": 0.949658215045929,
+    "worst": 1.1865234375,
+    "bytes": 795264
+  },
+  "V2XKFyX4ASd": {
+    "verified_paths": 6336,
+    "path_bytes": 3083520,
+    "points": 1195,
+    "centers": 192,
+    "tested_rows": 33,
+    "p95": 0.9931640625,
+    "worst": 1.1904296875,
+    "bytes": 616704
+  },
+  "VFuaQ6m2Qom": {
+    "verified_paths": 10368,
+    "path_bytes": 4688640,
+    "points": 1972,
+    "centers": 192,
+    "tested_rows": 54,
+    "p95": 1.2918944358825684,
+    "worst": 1.5068359375,
+    "bytes": 937728
+  },
+  "VLzqgDo317F": {
+    "verified_paths": 24576,
+    "path_bytes": 10214400,
+    "points": 4713,
+    "centers": 192,
+    "tested_rows": 128,
+    "p95": 1.3001952171325684,
+    "worst": 1.61328125,
+    "bytes": 2042880
+  },
+  "VVfe2KiqLaN": {
+    "verified_paths": 2112,
+    "path_bytes": 1048320,
+    "points": 396,
+    "centers": 192,
+    "tested_rows": 11,
+    "p95": 0.47796630859375,
+    "worst": 0.54150390625,
+    "bytes": 209664
+  },
+  "Vvot9Ly1tCj": {
+    "verified_paths": 12864,
+    "path_bytes": 5796480,
+    "points": 2446,
+    "centers": 192,
+    "tested_rows": 67,
+    "p95": 1.509521484375,
+    "worst": 1.8486328125,
+    "bytes": 1159296
+  },
+  "VzqfbhrpDEA": {
+    "verified_paths": 12672,
+    "path_bytes": 6706560,
+    "points": 2423,
+    "centers": 192,
+    "tested_rows": 66,
+    "p95": 1.931640625,
+    "worst": 2.380859375,
+    "bytes": 1341312
+  },
+  "XcA2TqTSSAj": {
+    "verified_paths": 3454,
+    "path_bytes": 1478940,
+    "points": 810,
+    "centers": 157,
+    "tested_rows": 22,
+    "p95": 0.39476317167282104,
+    "worst": 0.496826171875,
+    "bytes": 295788
+  },
+  "YmJkqBEsHnH": {
+    "verified_paths": 588,
+    "path_bytes": 273420,
+    "points": 198,
+    "centers": 98,
+    "tested_rows": 6,
+    "p95": 0.40147703886032104,
+    "worst": 0.5,
+    "bytes": 54684
+  },
+  "ZMojNkEp431": {
+    "verified_paths": 3648,
+    "path_bytes": 2165760,
+    "points": 670,
+    "centers": 192,
+    "tested_rows": 19,
+    "p95": 0.8044677972793579,
+    "worst": 0.9072265625,
+    "bytes": 433152
+  },
+  "aayBHfsNo7d": {
+    "verified_paths": 4992,
+    "path_bytes": 2628480,
+    "points": 935,
+    "centers": 192,
+    "tested_rows": 26,
+    "p95": 0.84130859375,
+    "worst": 1.0244140625,
+    "bytes": 525696
+  },
+  "ac26ZMwG7aT": {
+    "verified_paths": 7104,
+    "path_bytes": 4629120,
+    "points": 1346,
+    "centers": 192,
+    "tested_rows": 37,
+    "p95": 1.5,
+    "worst": 1.666015625,
+    "bytes": 925824
+  },
+  "b8cTxDM8gDG": {
+    "verified_paths": 7104,
+    "path_bytes": 3824640,
+    "points": 1368,
+    "centers": 192,
+    "tested_rows": 37,
+    "p95": 0.9338623881340027,
+    "worst": 1.1416015625,
+    "bytes": 764928
+  },
+  "cV4RVeZvu5T": {
+    "verified_paths": 2496,
+    "path_bytes": 1580160,
+    "points": 452,
+    "centers": 192,
+    "tested_rows": 13,
+    "p95": 0.6322018504142761,
+    "worst": 0.7001953125,
+    "bytes": 316032
+  },
+  "dhjEzFoUFzH": {
+    "verified_paths": 31680,
+    "path_bytes": 12049920,
+    "points": 6100,
+    "centers": 192,
+    "tested_rows": 165,
+    "p95": 2.625,
+    "worst": 3.162109375,
+    "bytes": 2409984
+  },
+  "e9zR4mvMWw7": {
+    "verified_paths": 2304,
+    "path_bytes": 1422720,
+    "points": 418,
+    "centers": 192,
+    "tested_rows": 12,
+    "p95": 0.6572265028953552,
+    "worst": 0.70947265625,
+    "bytes": 284544
+  },
+  "gTV8FGcVJC9": {
+    "verified_paths": 18624,
+    "path_bytes": 9244800,
+    "points": 3554,
+    "centers": 192,
+    "tested_rows": 97,
+    "p95": 1.872753620147705,
+    "worst": 2.248046875,
+    "bytes": 1848960
+  },
+  "gZ6f7yhEvPG": {
+    "verified_paths": 408,
+    "path_bytes": 168300,
+    "points": 286,
+    "centers": 51,
+    "tested_rows": 8,
+    "p95": 0.4447021484375,
+    "worst": 0.49755859375,
+    "bytes": 33660
+  },
+  "i5noydFURQK": {
+    "verified_paths": 1920,
+    "path_bytes": 1184640,
+    "points": 354,
+    "centers": 192,
+    "tested_rows": 10,
+    "p95": 0.5,
+    "worst": 0.60009765625,
+    "bytes": 236928
+  },
+  "jh4fc5c5qoQ": {
+    "verified_paths": 2496,
+    "path_bytes": 1359360,
+    "points": 448,
+    "centers": 192,
+    "tested_rows": 13,
+    "p95": 0.543774425983429,
+    "worst": 0.60009765625,
+    "bytes": 271872
+  },
+  "kEZ7cmS4wCh": {
+    "verified_paths": 25152,
+    "path_bytes": 10727040,
+    "points": 4847,
+    "centers": 192,
+    "tested_rows": 131,
+    "p95": 1.8896484375,
+    "worst": 2.32421875,
+    "bytes": 2145408
+  },
+  "mJXqzFtmKg4": {
+    "verified_paths": 4608,
+    "path_bytes": 3045120,
+    "points": 875,
+    "centers": 192,
+    "tested_rows": 24,
+    "p95": 1.1484375,
+    "worst": 1.423828125,
+    "bytes": 609024
+  },
+  "p5wJjkQkbXX": {
+    "verified_paths": 12288,
+    "path_bytes": 5875200,
+    "points": 2364,
+    "centers": 192,
+    "tested_rows": 64,
+    "p95": 1.3006346225738525,
+    "worst": 1.630859375,
+    "bytes": 1175040
+  },
+  "pRbA3pwrgk9": {
+    "verified_paths": 4800,
+    "path_bytes": 2499840,
+    "points": 892,
+    "centers": 192,
+    "tested_rows": 25,
+    "p95": 0.7998046875,
+    "worst": 0.80322265625,
+    "bytes": 499968
+  },
+  "qoiz87JEwZ2": {
+    "verified_paths": 2304,
+    "path_bytes": 1708800,
+    "points": 435,
+    "centers": 192,
+    "tested_rows": 12,
+    "p95": 0.6427733898162842,
+    "worst": 0.7001953125,
+    "bytes": 341760
+  },
+  "r1Q1Z4BcV1o": {
+    "verified_paths": 8640,
+    "path_bytes": 4266240,
+    "points": 1662,
+    "centers": 192,
+    "tested_rows": 45,
+    "p95": 1.6904296875,
+    "worst": 1.93359375,
+    "bytes": 853248
+  },
+  "r47D5H71a5s": {
+    "verified_paths": 3840,
+    "path_bytes": 1870080,
+    "points": 727,
+    "centers": 192,
+    "tested_rows": 20,
+    "p95": 0.7998046875,
+    "worst": 0.7998046875,
+    "bytes": 374016
+  },
+  "rPc6DW4iMge": {
+    "verified_paths": 5568,
+    "path_bytes": 2928000,
+    "points": 1070,
+    "centers": 192,
+    "tested_rows": 29,
+    "p95": 0.9658203125,
+    "worst": 1.1318359375,
+    "bytes": 585600
+  },
+  "s8pcmisQ38h": {
+    "verified_paths": 4800,
+    "path_bytes": 2494080,
+    "points": 924,
+    "centers": 192,
+    "tested_rows": 25,
+    "p95": 0.7998046875,
+    "worst": 0.8369140625,
+    "bytes": 498816
+  },
+  "sKLMLpTHeUy": {
+    "verified_paths": 4416,
+    "path_bytes": 2355840,
+    "points": 834,
+    "centers": 192,
+    "tested_rows": 23,
+    "p95": 0.7998046875,
+    "worst": 0.80126953125,
+    "bytes": 471168
+  },
+  "sT4fr6TAbpF": {
+    "verified_paths": 2880,
+    "path_bytes": 1633920,
+    "points": 531,
+    "centers": 192,
+    "tested_rows": 15,
+    "p95": 0.7998046875,
+    "worst": 0.7998046875,
+    "bytes": 326784
+  },
+  "uNb9QFRL6hY": {
+    "verified_paths": 12480,
+    "path_bytes": 6057600,
+    "points": 2404,
+    "centers": 192,
+    "tested_rows": 65,
+    "p95": 1.603515625,
+    "worst": 1.8408203125,
+    "bytes": 1211520
+  },
+  "ur6pFq6Qu1A": {
+    "verified_paths": 16896,
+    "path_bytes": 7593600,
+    "points": 3220,
+    "centers": 192,
+    "tested_rows": 88,
+    "p95": 1.8966310024261475,
+    "worst": 2.2109375,
+    "bytes": 1518720
+  },
+  "vyrNrziPKCB": {
+    "verified_paths": 34944,
+    "path_bytes": 15603840,
+    "points": 6699,
+    "centers": 192,
+    "tested_rows": 182,
+    "p95": 2.794921875,
+    "worst": 3.4921875,
+    "bytes": 3120768
+  },
+  "2azQ1b91cZZ": {
+    "verified_paths": 5568,
+    "path_bytes": 3644160,
+    "points": 1060,
+    "centers": 192,
+    "tested_rows": 29,
+    "p95": 1.2835447788238525,
+    "worst": 1.5,
+    "bytes": 728832
+  },
+  "8194nk5LbLH": {
+    "verified_paths": 2688,
+    "path_bytes": 1405440,
+    "points": 485,
+    "centers": 192,
+    "tested_rows": 14,
+    "p95": 0.6714843511581421,
+    "worst": 0.7001953125,
+    "bytes": 281088
+  },
+  "EU6Fwq7SyZv": {
+    "verified_paths": 3648,
+    "path_bytes": 2173440,
+    "points": 688,
+    "centers": 192,
+    "tested_rows": 19,
+    "p95": 0.7667235136032104,
+    "worst": 0.7998046875,
+    "bytes": 434688
+  },
+  "QUCTc6BB5sX": {
+    "verified_paths": 9024,
+    "path_bytes": 5139840,
+    "points": 1718,
+    "centers": 192,
+    "tested_rows": 47,
+    "p95": 1.3746094703674316,
+    "worst": 1.6416015625,
+    "bytes": 1027968
+  },
+  "TbHJrupSAjP": {
+    "verified_paths": 10944,
+    "path_bytes": 5247360,
+    "points": 2079,
+    "centers": 192,
+    "tested_rows": 57,
+    "p95": 1.0080077648162842,
+    "worst": 1.248046875,
+    "bytes": 1049472
+  },
+  "X7HyMhZNoso": {
+    "verified_paths": 6336,
+    "path_bytes": 2929920,
+    "points": 1185,
+    "centers": 192,
+    "tested_rows": 33,
+    "p95": 1.048828125,
+    "worst": 1.1904296875,
+    "bytes": 585984
+  },
+  "Z6MFQCViBuw": {
+    "verified_paths": 12672,
+    "path_bytes": 6345600,
+    "points": 2431,
+    "centers": 192,
+    "tested_rows": 66,
+    "p95": 1.396484375,
+    "worst": 1.6826171875,
+    "bytes": 1269120
+  },
+  "oLBMNvg9in8": {
+    "verified_paths": 5760,
+    "path_bytes": 2989440,
+    "points": 1079,
+    "centers": 192,
+    "tested_rows": 30,
+    "p95": 0.7998046875,
+    "worst": 0.80712890625,
+    "bytes": 597888
+  },
+  "pLe4wQe7qrG": {
+    "verified_paths": 504,
+    "path_bytes": 194040,
+    "points": 192,
+    "centers": 84,
+    "tested_rows": 6,
+    "p95": 0.4696531593799591,
+    "worst": 0.5,
+    "bytes": 38808
+  },
+  "x8F5xyUWy9e": {
+    "verified_paths": 1485,
+    "path_bytes": 768900,
+    "points": 313,
+    "centers": 165,
+    "tested_rows": 9,
+    "p95": 0.463134765625,
+    "worst": 0.5,
+    "bytes": 153780
+  },
+  "zsNo4HB9uLZ": {
+    "verified_paths": 3264,
+    "path_bytes": 1824000,
+    "points": 620,
+    "centers": 192,
+    "tested_rows": 17,
+    "p95": 0.6834958791732788,
+    "worst": 0.7998046875,
+    "bytes": 364800
+  }
+}

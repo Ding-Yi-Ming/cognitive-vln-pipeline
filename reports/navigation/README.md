@@ -10,8 +10,9 @@
 | [R3](r3/) | 合成指令预训练与进度监督 | 672 | 36.54% | 32.93% | 56.76% | [18492e5](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/18492e5790dde6ec0743f293a885b8c97358a50a) |
 | [R4](r4/) | 预测路径上的途经点 | 870 | 47.31% | 43.29% | 62.97% | [b7e2584](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/b7e2584f5f1fe8349e778d582ef450bee6473c34) |
 | [R5](r5/) | 候选路径与指令排序 | 878 | 47.74% | 43.75% | 62.31% | [8cf7731](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/8cf7731916775a10f10d193130c884ae70d23a92) |
+| [R6](r6/) | 高层决策图与 V3 区域编码 | 892 | 48.50% | 43.58% | 62.65% | [13b3130](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/13b31304cf6e86d7f8381bbb6c733014416781be) |
 
-[全量闭环与单步选轮对照](r5/闭环对比.csv) · [按轮判定记录](r5/series.json) · [配对错误分析](r5/配对错误分析.csv)
+[全量闭环与单步选轮对照](r6/闭环对比.csv) · [按轮判定记录](r6/series.json) · [配对错误分析](r6/配对错误分析.csv)
 
 ## 更早的基线
 
