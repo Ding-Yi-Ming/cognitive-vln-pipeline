@@ -1,0 +1,15 @@
+{
+  "revision": "adc78905dc804cc2e32ab4a707b80ace0c883219",
+  "epoch": 1,
+  "successes": 1124,
+  "episodes": 1839,
+  "success_pct": 61.12017400761283,
+  "net_vs_c3": 49,
+  "auxiliary_routes": {
+    "envdrop": 69429,
+    "rxr": 16012
+  },
+  "online_trajectories": 28800,
+  "long": 294,
+  "target_reached": false
+}
