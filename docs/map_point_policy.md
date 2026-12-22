@@ -2,7 +2,7 @@
 
 使用 [StaticMap-512 V3](static_map.md) 在 R6 选定的第 22 轮编码器和 90 栋地图。默认静态记忆目录为
 `runs/static_map_regions/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。V3 底座与 NeoBERT 冻结，新增的语义图编码层随导航一起训练。
-C1 从 A1 主权重初始化共享参数。输入只有完整地图、指令、位姿和已走过的路线。
+C2 加载 C1 全部主权重。输入只有完整地图、指令、位姿和已走过的路线。
 模型不调用低层执行器，不使用 RGB、深度或碰撞事件。
 
 ## 输入与准备
@@ -110,6 +110,14 @@ B1 保留 A1 的导航网络和训练批次，新增权重为 0.2 的双向定�
 - 从第 2 轮开始，每隔 2 轮在训练建筑中重新采集一次，保留最近一次采样与示范混训。专家按有序路线进度使用可达的局部路点纠错。提前停止或偏离时由专家接管，回到参考路线附近再交还模型。纠错状态在移动与停止损失中的权重为 0.65。参考进度和专家动作只作训练标签。评测沿用独立执行的闭环逻辑。
 - 训练设计参考 [GSA-VLN 的双轨迹训练](https://github.com/honghd16/GSA-VLN/blob/d7310c8e792504fc347cf0747797a18d9c91723c/GR-DUET/map_nav_src/r2r/agent_base.py#L184-L196)、[SimpleVLN 的专家接管](https://github.com/simplevln/SimpleVLN/blob/0216a1aa2d78e5f093595265d28bd90b29e0c87e/DataProcess/vln/dagger.py#L354-L397) 和 [g3D-LF 的多尺度对齐](https://github.com/MrZihan/g3D-LF)。本项目使用有向几何图、预建语义图和多正例标签，具体聚合、训练权重和接管逻辑为本项目实现。
 
+### C2 针对新位置的训练
+
+C2 从 C1 第 1 轮的主权重开始，输入协议、部署网络、指标与固定子集均保持一致。共享层学习率为 0.000005，联合层为 0.00001。以下改动仅用于训练。
+
+- [GSA-VLN 的官方实现](https://github.com/honghd16/GSA-VLN/blob/d7310c8e792504fc347cf0747797a18d9c91723c/GR-DUET/map_nav_src/models/model.py#L19-L32) 对视觉特征使用 dropout。本项目对 V3 节点和拓扑向量采用 0.20 的丢弃率，同一批内重复访问同一节点时共用一份表示。显式世界坐标、朝向、历史方向和边方向同步随机旋转 0、90、180 或 270 度。机器人自身坐标系下的候选几何、可达性和动作标签不变。冻结的 V3 底座输出不重新编码。
+- 有正确和错误候选并存时，对移动正例集合的概率使用 0.04 的标签平滑，保留多个可接受的候选。忽略补齐项。评测仍按原指标记录。
+- 从第 1 轮开始，每两轮用最新策略采集一次，采用 C1 初始权重自带的停止阈值。接近训练路线且下一步预测正确时，以 0.20 的概率尝试驶向训练示范没经过的合法节点，每条采样路线最多执行一次这样的偏离。要求沿有向图可以回到参考锚点。专家指导后续动作，对模型漏停的纠错状态，将停止损失权重乘以 1.4。示范节点集合只来自训练数据。
+
 ## 训练与部署选轮
 
 AdamW 以新动作序列的实际批次数计算计划步数，线性预热 5% 后余弦衰减。
@@ -117,12 +125,12 @@ AdamW 以新动作序列的实际批次数计算计划步数，线性预热 5% �
 单步最优权重按移动 Top1 和 STOP F1 的调和平均选取，同分看两项验证损失之和。
 每栋未见验证建筑用固定随机种子选择至多 10 条不同轨迹，每条只取一条指令。每轮评估该固定子集，按任务成功率、SPL、nDTW 依次选出
 `best_rollout.pt` 作为主部署候选，单步最优另存为 `best_supervised.pt`。
-主权重选择与早停都使用相同的闭环排序。连续 6 轮未改进时停止，最多训练 14 轮。
+主权重选择与早停都使用相同的闭环排序。连续 4 轮未改进时停止，最多训练 9 轮。
 固定子集、训练预算和每轮阈值分别保存在 validation-subset.json、data/budget.json
 和 epochs.jsonl。全量复测使用已保存阈值和统一预算，不再调参。
 
 ```bash
-D=runs/map_point_policy_joint_c1
+D=runs/map_point_policy_joint_c2
 for name in best_supervised best_rollout; do
   for split in val_unseen val_seen; do
     python -m cognitive_vln.map_policy.evaluate --checkpoint "$D/$name.pt" --split "$split"

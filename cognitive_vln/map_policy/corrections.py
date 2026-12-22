@@ -33,6 +33,8 @@ class Rollin:
     segment: Segment
     state: RouteState
     costs: np.ndarray
+    visited_by_expert: frozenset = frozenset()
+    probed: bool = False
     cursor: int = 0
     correcting: bool = False
     history: list = field(default_factory=list)
@@ -90,7 +92,19 @@ class Rollin:
             valid & (score <= score[valid].min() + 0.18)
         ).tolist()
 
-    def advance(self, row, choice, stopped, rng, stats, budget):
+    def detour(self, row, rng):
+        # A legal excursion outside the expert paths. Always require a directed
+        # route back to the current reference anchor. At most one per rollout.
+        options = [
+            i
+            for i, v in enumerate(row["rows"])
+            if v not in self.visited_by_expert
+            and not self.state.node_visits[v]
+            and 0.35 <= self.costs[self.cursor, v] <= 1.5
+        ]
+        return rng.choice(options) if options else None
+
+    def advance(self, row, choice, stopped, rng, stats, budget, probe_probability=0.0):
         gap = self.observe()
         stop, positive = self.teacher(row, gap)
         if not stop and not positive:
@@ -116,15 +130,35 @@ class Rollin:
                 stop=stop,
                 positive=positive,
                 correction=True,
+                missed_stop=bool(stop and not stopped),
                 route=target["route"],
                 traversed=target["traversed"],
             )
             self.samples.append(row)
             stats["labels"] += 1
+            if self.visited_by_expert and self.state.node not in self.visited_by_expert:
+                stats["novel_labels"] += 1
+            if stop and not stopped:
+                stats["missed_stop"] += 1
         if stop:
             stats["terminal"] += 1
             return False
-        if self.correcting or (choice not in positive and rng.random() < 0.35):
+        alternate = None
+        if (
+            not self.probed
+            and not self.correcting
+            and self.visited_by_expert
+            and choice in positive
+            and gap <= 0.45
+            and rng.random() < probe_probability
+        ):
+            alternate = self.detour(row, rng)
+        if alternate is not None:
+            choice = alternate
+            self.probed = True
+            self.correcting = True
+            stats["detours"] += 1
+        elif self.correcting or (choice not in positive and rng.random() < 0.35):
             choice = rng.choice(positive)
             stats["expert_steps"] += 1
         else:
@@ -140,7 +174,7 @@ class Rollin:
 
 
 @torch.inference_mode()
-def run_batch(net, m, lanes, settings, budget, rng, stats):
+def run_batch(net, m, lanes, settings, budget, rng, stats, stop_threshold):
     live = lanes
     for _ in range(settings["correction_steps"]):
         if not live:
@@ -161,7 +195,7 @@ def run_batch(net, m, lanes, settings, budget, rng, stats):
         ):
             output = net(m, batch.inputs)
         logits = output.move_logits.float().cpu().numpy()
-        stop = output.stop_logit.float().cpu().numpy()
+        stop = output.stop_logit.float().sigmoid().cpu().numpy()
         following = []
         for i, (lane, seg) in enumerate(zip(live, segments, strict=True)):
             row = seg.samples[0]
@@ -174,12 +208,20 @@ def run_batch(net, m, lanes, settings, budget, rng, stats):
                 )[0]
             else:
                 choice = int(scores.argmax())
-            if lane.advance(row, choice, bool(stop[i] >= 0), rng, stats, budget):
+            if lane.advance(
+                row,
+                choice,
+                bool(stop[i] >= stop_threshold),
+                rng,
+                stats,
+                budget,
+                settings["probe_probability"],
+            ):
                 following.append(lane)
         live = following
 
 
-def collect(net, data, epoch):
+def collect(net, data, epoch, stop_threshold):
     """Use the latest policy. Never put a reference node in a policy input."""
     if data.split != "train" or net.training:
         raise ValueError("Correction collection requires eval mode on train only")
@@ -203,6 +245,7 @@ def collect(net, data, epoch):
             if not rows[s.eid]:
                 choices[route[s.eid]].append(s.eid)
             rows[s.eid].extend(s.samples)
+        visited = frozenset(r["node"] for seq in rows.values() for r in seq)
         count = min(
             len(choices),
             settings["correction_rollouts_per_scene"],
@@ -222,11 +265,16 @@ def collect(net, data, epoch):
             first = seg.samples[0]
             state = RouteState(graph, first["start"], first["initial_rotation"])
             lanes.append(
-                Rollin(seg, state, costs[inverse[offset : offset + len(seg.samples)]])
+                Rollin(
+                    seg,
+                    state,
+                    costs[inverse[offset : offset + len(seg.samples)]],
+                    visited_by_expert=visited,
+                )
             )
             offset += len(seg.samples)
         stats["rollouts"] += len(lanes)
-        run_batch(net, m, lanes, settings, budget, rng, stats)
+        run_batch(net, m, lanes, settings, budget, rng, stats, stop_threshold)
         output[scene] = [
             Segment(
                 scene,

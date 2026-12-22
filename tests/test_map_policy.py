@@ -755,7 +755,9 @@ def test_training_recovers_from_early_stop_and_respects_directed_edges(example):
     )
     assert lane.samples[1]["label"]["stop"]
     with pytest.raises(ValueError, match="train only"):
-        collect(SimpleNamespace(training=False), SimpleNamespace(split="val_unseen"), 2)
+        collect(
+            SimpleNamespace(training=False), SimpleNamespace(split="val_unseen"), 2, 0.3
+        )
 
 
 def test_joint_prior_is_causal_and_reaches_semantic_encoder(example):
@@ -803,3 +805,77 @@ def test_repeated_stop_is_downweighted_only_in_training(example):
     s.samples[1]["label"]["repeat_stop"] = True
     assert losses(y, b, t)[0] < original
     torch.testing.assert_close(losses(y, b)[0], original)
+
+
+def test_world_frame_changes_preserve_relative_decision_inputs(example):
+    from cognitive_vln.map_policy.augmentation import augmented_view
+    from cognitive_vln.map_policy.reader import relative
+
+    _, memory, segment = example
+    x = collate([segment]).inputs
+    before = relative(memory.xyz, x["position"], x["rotation"], memory.valid)[0]
+    events = x["events"].clone()
+    base = memory.local.clone()
+    for turns in range(4):
+        m, y = augmented_view(memory, x, turns, 0.0)
+        torch.testing.assert_close(
+            before, relative(m.xyz, y["position"], y["rotation"], m.valid)[0]
+        )
+        torch.testing.assert_close(
+            y["initial_rotation"], y["rotation"][:1].expand_as(y["initial_rotation"])
+        )
+        torch.testing.assert_close(y["events"][0, :, -2:], -y["rotation"][:, [0, 2], 2])
+        torch.testing.assert_close(y["events"][..., :-2], events[..., :-2])
+        torch.testing.assert_close(m.link_features[:, 3:], memory.link_features[:, 3:])
+        torch.testing.assert_close(
+            m.link_features[:, :3].norm(dim=-1),
+            memory.link_features[:, :3].norm(dim=-1),
+        )
+        assert y["geometry"] is x["geometry"] and y["candidates"] is x["candidates"]
+        assert m.travel is memory.travel and m.links is memory.links
+        torch.testing.assert_close(m.local, base)
+    altered, _ = augmented_view(memory, x, 1, 0.4)
+    assert not torch.equal(altered.local, base)
+    torch.testing.assert_close(memory.local, base)
+    torch.testing.assert_close(x["events"], events)
+
+
+def test_multi_positive_smoothing_has_no_padding_mass_or_single_set_penalty():
+    x = torch.tensor(
+        [[10.0, 8.0, 0.0, 1000.0], [3.0, 1.0, 5.0, 1000.0]], requires_grad=True
+    )
+    valid = torch.tensor([[True, True, True, False]] * 2)
+    pos = valid.clone()
+    pos[0, 2] = False
+    loss = selection_loss(x, valid, pos, torch.tensor([True, True]), smoothing=0.04)
+    prob = x[0, :3].softmax(0)
+    torch.testing.assert_close(
+        loss, (-0.96 * prob[:2].sum().log() - 0.04 * prob[2].log()) / 2
+    )
+    loss.backward()
+    assert x.grad.isfinite().all() and x.grad[0, 2] < 0
+    assert not x.grad[:, 3].any() and not x.grad[1].any()
+
+
+def test_detour_must_be_new_and_have_directed_return_path(example):
+    import random
+    from scipy.sparse.csgraph import dijkstra
+    from cognitive_vln.map_policy.corrections import Rollin, reversed_arcs
+
+    _, _, s = example
+    g = graph()
+
+    def lane(seen):
+        return Rollin(
+            s,
+            RouteState(g, 0, [0, 0, 0, 1]),
+            dijkstra(reversed_arcs(g), indices=[0, 2]),
+            visited_by_expert=frozenset(seen),
+        )
+
+    row = s.samples[0]
+    assert lane({0, 2}).detour(row, random.Random(1)) is None
+    g.add(3, 0, Edge([g.xyz[3], g.xyz[0]], 1.0))
+    c = lane({0, 2})
+    assert row["rows"][c.detour(row, random.Random(2))] == 3
+    assert lane({0, 2, 3}).detour(row, random.Random(1)) is None

@@ -2,7 +2,7 @@ import torch
 from torch import nn
 
 
-def selection_loss(logits, valid, positives, supervised, weights=None):
+def selection_loss(logits, valid, positives, supervised, weights=None, smoothing=0.0):
     if (positives & ~valid).any():
         raise ValueError("Positive on a padded entry")
     rows = supervised & positives.any(-1)
@@ -10,6 +10,14 @@ def selection_loss(logits, valid, positives, supervised, weights=None):
         return None
     x = logits[rows].float().masked_fill(~valid[rows], -torch.inf)
     loss = x.logsumexp(-1) - x.masked_fill(~positives[rows], -torch.inf).logsumexp(-1)
+    if smoothing:
+        # Smooth the probability of the whole valid expert set without choosing
+        # a preferred member or counting padding as a possible alternative.
+        negative = valid[rows] & ~positives[rows]
+        mixed = negative.any(-1)
+        safe = negative | (~mixed[:, None] & valid[rows])
+        other = x.logsumexp(-1) - x.masked_fill(~safe, -torch.inf).logsumexp(-1)
+        loss = loss.lerp(other, smoothing)
     if weights is None:
         return loss.mean()
     return (loss * weights[rows]).sum() / weights[rows].sum()
@@ -39,9 +47,25 @@ def losses(output, batch, settings=None):
         per_row = nn.functional.binary_cross_entropy_with_logits(
             output.stop_logit[valid].float(), stop[valid].float(), reduction="none"
         )
-        binary = (per_row * weights[valid]).sum() / weights[valid].sum()
+        stop_weights = weights
+        if settings is not None:
+            missed = weights.new_tensor(
+                [
+                    settings["correction_stop_weight"]
+                    if row["label"].get("missed_stop")
+                    else 1.0
+                    for _, row in batch.records
+                ]
+            )
+            stop_weights = weights * missed
+        binary = (per_row * stop_weights[valid]).sum() / stop_weights[valid].sum()
     move = selection_loss(
-        output.move_logits, batch.inputs["valid"], pos, valid & ~stop, weights
+        output.move_logits,
+        batch.inputs["valid"],
+        pos,
+        valid & ~stop,
+        weights,
+        smoothing=settings["move_smoothing"] if settings is not None else 0.0,
     )
     if move is not None and settings is not None:
         move = move + settings["first_move_weight"] * paired_first_moves(

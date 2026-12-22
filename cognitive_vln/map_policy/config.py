@@ -88,6 +88,10 @@ def config(path):
         0 < t["repeat_stop_weight"] <= 1
         and 0 < t["backbone_lr"] <= t["lr"]
         and 0 < t["correction_weight"] <= 1
+        and 0 < t["feature_dropout"] < 1
+        and 0 < t["move_smoothing"] < 0.5
+        and 0 < t["probe_probability"] < 1
+        and t["correction_stop_weight"] >= 1
         and t["route_prior_weight"] > 0
         and t["first_move_weight"] > 0
         and 1 <= t["correction_start"] <= t["max_epochs"]

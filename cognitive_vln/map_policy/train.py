@@ -10,8 +10,9 @@ import numpy as np
 import torch
 
 from ..static_map.common import file_info, load, save
+from .augmentation import augmented_view
 from .corrections import collect
-from .config import config, directory, parser, read, static_source, write
+from .config import config, directory, parser, protocol, read, static_source, write
 from .dataset import Dataset
 from .evaluate import evaluate, headline
 from .export import bundle, restore
@@ -38,16 +39,21 @@ def grad(modules):
     return torch.stack(values).norm()
 
 
-def step(net, m, batch, optimizer, c):
+def step(net, m, batch, optimizer, c, *, augment=False):
     optimizer.zero_grad(set_to_none=True)
     device = m.xyz.device
     batch.to(device)
+    x = batch.inputs
+    if augment:
+        if not net.training:
+            raise ValueError("Augmentation is confined to training")
+        m, x = augmented_view(m, x, random.randrange(4), c["feature_dropout"])
     with torch.autocast(
         device.type,
         dtype=torch.bfloat16,
         enabled=c["precision"] == "bf16" and device.type == "cuda",
     ):
-        y = net(m, batch.inputs)
+        y = net(m, x)
     stop, move = losses(y, batch, c)
     if stop is None:
         raise ValueError("No reliable states in training batch")
@@ -140,7 +146,7 @@ def train_epoch(net, data, optimizer, scheduler, epoch, count, corrections):
     starts = []
     extra = 0
     for i, (m, b) in enumerate(data.batches(True, corrections), 1):
-        stats = step(net, m, b, optimizer, settings)
+        stats = step(net, m, b, optimizer, settings, augment=True)
         scheduler.step()
         values.append(stats + [len(b.records)])
         starts.append(
@@ -220,21 +226,15 @@ def setup(net, data, epochs):
 def initialize(net, c):
     path = Path(c["training"]["initialize"])
     state = load(path)
-    previous = state["config"]
-    for name in ("model", "history", "candidates", "labels"):
-        if previous[name] != c[name]:
-            raise ValueError(f"Changed A1 protocol: {name}")
-    if state["protocol"]["static_source"] != static_source(c):
-        raise ValueError("Pretrained map version differs")
-    expected = {name for name in net.state_dict() if not name.startswith("joint.")}
-    if set(state["policy"]) != expected:
-        raise ValueError("Incomplete pretrained policy")
-    net.load_state_dict({**net.state_dict(), **state["policy"]}, strict=True)
+    if state["protocol"] != protocol(c):
+        raise ValueError("Pretrained policy protocol differs from the current data")
+    net.load_state_dict(state["policy"], strict=True)
     return dict(
         path=str(path),
         source=file_info(path),
         epoch=state["epoch"],
-        tensors=len(expected),
+        tensors=len(state["policy"]),
+        stop_threshold=state["config"]["policy"]["stop_threshold"],
     )
 
 
@@ -296,7 +296,9 @@ def train(c):
             since = epoch - settings["correction_start"]
             if since >= 0 and since % settings["correction_interval"] == 0:
                 net.eval()
-                corrections, collection = collect(net, training, epoch)
+                corrections, collection = collect(
+                    net, training, epoch, initial["stop_threshold"]
+                )
                 collection["seconds"] = time.monotonic() - start
                 print("corrections", epoch, collection, flush=True)
             stats = train_epoch(
