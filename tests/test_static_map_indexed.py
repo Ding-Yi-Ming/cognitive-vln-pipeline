@@ -85,9 +85,8 @@ def test_deterministic_encoding_scope(monkeypatch):
         torch.set_deterministic_debug_mode(previous)
 
 
-@pytest.mark.parametrize("memory_dim", [16, 512])
-def test_batch_permutation(memory_dim):
-    g, s, ids, model, _ = setup(memory_dim=memory_dim)
+def test_batch_permutation():
+    g, s, ids, model, _ = setup()
     v = clean_view(g)
     i = build_index(g)
     assert not hasattr(v, "label") and not hasattr(v, "bucket")
@@ -431,8 +430,7 @@ assert 'cognitive_vln.static_map.text' not in sys.modules
     )
 
 
-@pytest.mark.parametrize("memory_dim", [16, 512])
-def test_contents_before_topology_and_paths(memory_dim):
+def test_contents_before_topology_and_paths():
     data = example_scene(False)
     data["semantic"]["relations"]["link"] = dict(
         subject="r",
@@ -440,7 +438,7 @@ def test_contents_before_topology_and_paths(memory_dim):
         type="connected_passage",
         status="verified_geometry",
     )
-    g, s, ids, model, h = setup(data, memory_dim)
+    g, s, ids, model, h = setup(data)
     i = build_index(g)
     t = build_targets(g, i, s, DEFAULT["training"], 173)
     assert t["region_pairs"]["bucket"].tolist() == [0]
@@ -752,8 +750,7 @@ def test_fact_questions_bind_attributes_and_coordinates():
     ) not in excluded
 
 
-@pytest.mark.parametrize("memory_dim", [16, 512])
-def test_fact_gradient_and_matched_report(memory_dim):
+def test_fact_gradient_and_matched_report():
     from cognitive_vln.static_map.evaluation import (
         predictions,
         describe,
@@ -763,10 +760,8 @@ def test_fact_gradient_and_matched_report(memory_dim):
     from cognitive_vln.static_map.facts import report
 
     g, s, _ = matched_rooms()
-    g["text"] = torch.randn(g["text"].shape, generator=torch.Generator().manual_seed(9))
-    cfg = dict(DEFAULT["architecture"], hidden_dim=32, memory_dim=memory_dim)
+    cfg = dict(DEFAULT["architecture"], hidden_dim=32, memory_dim=16)
     enc = IndexedMapEncoder(s, 8, cfg).eval()
-    enc.inventory.fit(SimpleNamespace(split="train", graphs={"tiny": g}, schema=s))
     head = DiagnosticHeads(s, 8, cfg)
     idx = build_index(g)
     t = build_targets(g, idx, s, DEFAULT["training"], 173)
@@ -776,8 +771,6 @@ def test_fact_gradient_and_matched_report(memory_dim):
     )
     assert counts["region_facts"] > 0
     terms["region_facts"].backward()
-    if memory_dim == 512:
-        assert head.facts.spatial_scale.grad.abs().sum() > 0
     assert any(
         v.grad is not None and v.grad.norm() > 0
         for v in enc.content_output.parameters()
@@ -874,38 +867,3 @@ def test_prototypes_use_only_train_and_all_direct_members_count():
     # Unseen text has no support. This does not change memberships or labels.
     unsupported = model(replace(view, text=-view.text), index)
     assert not unsupported.region_content[:, branch.free].any()
-
-
-def test_spatial_memory_uses_only_visible_inputs():
-    from cognitive_vln.static_map.spatial import NUMERIC, approach_positions
-
-    g, _, ids, encoder, heads = setup(example(), memory_dim=512)
-    index = build_index(g)
-    view = clean_view(g)
-    m = encoder(view, index)
-    other = encoder(clean_view(dict(g, label=g["label"] + 1)), index)
-    torch.testing.assert_close(m.node_embeddings, other.node_embeddings)
-    torch.testing.assert_close(m.node_embeddings[:, :NUMERIC].sinh(), view.numeric)
-    torch.testing.assert_close(
-        heads.numeric(m.node_embeddings)[m.region_rows], heads.numeric(m.region_content)
-    )
-    samples = approach_positions(view, index, encoder.approach_slots)
-    assert round(samples[0, 0].item() * encoder.approach_slots) == 5
-    observed = samples[0, 1:11].reshape(5, 2).sinh()
-    actual = view.coordinates[[ids.index(f"approach:s{i}:0") for i in range(5)]]
-    expected = (actual - view.coordinates[m.region_rows])[:, ::2]
-    torch.testing.assert_close(observed[observed[:, 0].argsort()], expected)
-    free = encoder.inventory.free
-    torch.testing.assert_close(
-        m.region_content[:, free - samples.shape[1] : free], samples
-    )
-    reduced = replace(
-        view,
-        edge_index=view.edge_index[:, 1:],
-        edge_relation=view.edge_relation[1:],
-        edge_features=view.edge_features[1:],
-    )
-    changed = encoder.sketch.neighborhood(reduced) - encoder.sketch.neighborhood(view)
-    assert changed.norm(dim=-1).nonzero().flatten().tolist() == [
-        view.edge_index[0, 0].item()
-    ]

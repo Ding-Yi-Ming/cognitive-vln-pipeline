@@ -1,5 +1,5 @@
 {
-  "config_version": "StaticMap-512-S1",
+  "config_version": "StaticMap-512-v3",
   "index_contract_version": "static-map-index-v1",
   "target_protocol": "static-map-indexed-targets-v3",
   "architecture": {
@@ -26,10 +26,6 @@
     },
     "region_feedback": {
       "mode": "gated_residual"
-    },
-    "spatial_residual": {
-      "neighbor_width": 192,
-      "diffusion_width": 96
     }
   },
   "training": {
@@ -76,7 +72,7 @@
     "direction": "minimize"
   },
   "export": {
-    "memory_format": "static-map-indexed-memory-512-s1",
+    "memory_format": "static-map-indexed-memory-512-v3",
     "dtype": "float32",
     "include_exact_geometry": true
   }

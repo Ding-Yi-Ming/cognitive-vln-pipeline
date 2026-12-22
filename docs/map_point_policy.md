@@ -1,7 +1,7 @@
 # 多跳几何选点与独立 STOP
 
-S1 导航对照使用 [StaticMap-512 S1](static_map.md) 按验证损失选中的编码器和 90 栋地图。默认静态记忆目录为
-`runs/static_map_s1/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。静态编码器与 NeoBERT 在导航阶段冻结。
+使用 [StaticMap-512 V3](static_map.md) 在 R6 选定的第 22 轮编码器和 90 栋地图。默认静态记忆目录为
+`runs/static_map_regions/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。静态编码器与 NeoBERT 在导航阶段冻结。
 MapPointPolicy-Hierarchical-GRU 从随机初始化的在线参数开始，直接在人工指令上训练。输入只有完整地图、指令、位姿和已走过的路线。
 模型不调用低层执行器，不使用 RGB、深度或碰撞事件。
 
@@ -109,7 +109,7 @@ AdamW 以新动作序列的实际批次数计算计划步数，线性预热 5% �
 和 epochs.jsonl。全量复测使用已保存阈值和统一预算，不再调参。
 
 ```bash
-D=runs/map_point_policy_s1_a3
+D=runs/map_point_policy_v3_a2
 for name in best_supervised best_rollout; do
   for split in val_unseen val_seen; do
     python -m cognitive_vln.map_policy.evaluate --checkpoint "$D/$name.pt" --split "$split"
