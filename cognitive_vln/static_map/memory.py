@@ -27,6 +27,9 @@ def export_memory(m, raw, index, metadata):
         format_version=MEMORY,
         node_ids=raw["ids"],
         node_kind=raw["kind"],
+        decision_flags=raw["decision_flags"],
+        decision_edges=raw["decision_edges"],
+        decision_features=raw["decision_features"],
         region_ids=[raw["ids"][j] for j in index["region_rows"]],
         **index,
         **{k: v.detach().cpu() for k, v in vars(m).items() if k != "region_rows"},
@@ -114,6 +117,24 @@ class Directory:
                 or not torch.isfinite(d[a][d[b]]).all()
             ):
                 raise ValueError(a)
+        role, edges, features = (
+            d["decision_flags"],
+            d["decision_edges"],
+            d["decision_features"],
+        )
+        if (
+            role.shape != (n, 2)
+            or role.dtype != torch.bool
+            or edges.dtype != torch.long
+            or edges.shape != (2, len(features))
+            or features.shape[1:] != (6,)
+            or not torch.isfinite(features).all()
+            or (edges < 0).any()
+            or (edges >= n).any()
+            or (role.any(1) & (d["node_kind"] != KINDS.index("geometry"))).any()
+            or not role.any(1)[edges].all()
+        ):
+            raise ValueError("decision graph")
         rows = d["region_rows"]
         if [d["node_ids"][j] for j in rows] != d["region_ids"] or not torch.equal(
             d["node_embeddings"][rows], d["region_content"]

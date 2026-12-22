@@ -8,6 +8,7 @@ import math
 import torch
 from torch import nn
 from .data import DISCRETE, KINDS
+from .inventory import codebook, layout, KEY_WIDTH, SLOT_WIDTH
 from .map_index import BOUNDARY, DIRECT, DERIVED
 
 FAMILIES = (
@@ -26,9 +27,13 @@ CENTER_M = 1.0
 class FactHead(nn.Module):
     """Questions contain only family, subject class and argument, never an instance ID."""
 
-    def __init__(self, dim, schema):
+    def __init__(self, dim, schema, maximum):
         super().__init__()
         classes = len(schema["object_labels"])
+        _, self.slots = layout(dim, classes, maximum)
+        self.register_buffer("keys", codebook(classes))
+        self.place = nn.Sequential(nn.Linear(3, 64), nn.GELU(), nn.Linear(64, 9))
+        self.proximity = nn.Sequential(nn.Linear(1, 32), nn.GELU(), nn.Linear(32, 1))
         self.family = nn.Embedding(len(FAMILIES), 32)
         self.subject = nn.Embedding(classes + 1, 32)
         self.argument = nn.Embedding(max(9, classes, len(schema["attrs"]) + 2), 32)
@@ -47,7 +52,43 @@ class FactHead(nn.Module):
             ),
             1,
         )
-        return self.score(q).flatten().float()
+        score = self.score(q).flatten().float()
+        # Only the compact instance vectors in C are accessible to this head.
+        slots = content[:, -self.slots * SLOT_WIDTH :].reshape(
+            len(content), self.slots, SLOT_WIDTH
+        )
+        keys = slots[:, :, :KEY_WIDTH]
+        position = slots[:, :, KEY_WIDTH:].clamp(-8, 8).sinh()
+        for name in ("near", "object_cell"):
+            select = (family == FAMILIES.index(name)).nonzero().flatten()
+            if not len(select):
+                continue
+            room = r[select]
+            a, b = subject[select], argument[select]
+
+            def match(category):
+                return -12 * (keys[room] - self.keys[category, None]).square().sum(-1)
+
+            left = match(a)
+            if name == "object_cell":
+                # Learn the relative spatial cells from training questions.
+                logits = self.place(position)[room, :, b]
+                prediction = (logits + left).amax(1)
+                known = left.amax(1) > -2
+            else:
+                right = match(b)
+                delta = position[:, :, None, :] - position[:, None, :, :]
+                distance = delta.norm(dim=-1, keepdim=True)
+                logits = self.proximity(distance).squeeze(-1)[room]
+                prediction = (logits + left[:, :, None] + right[:, None, :]).amax(
+                    (1, 2)
+                )
+                known = (left.amax(1) > -2) & (right.amax(1) > -2)
+            original = score[select]
+            score = score.index_copy(
+                0, select, torch.where(known, prediction + 0.1 * original, original)
+            )
+        return score
 
 
 def build_facts(g, index, members, labels, schema):

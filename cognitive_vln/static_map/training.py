@@ -103,6 +103,11 @@ def prepare(ds, root, cfg):
                         "edge",
                         "rel",
                         "base_region",
+                        "decision_flags",
+                        "decision_edges",
+                        "decision_features",
+                        "object_order",
+                        "coordinates",
                     )
                 },
                 ids=raw["ids"],
@@ -250,6 +255,8 @@ def run(
     dump(root / "index_validation.json", checks)
     args = schema, train.meta["dimension"], cfg["architecture"]
     enc, head = IndexedMapEncoder(*args).to(device), DiagnosticHeads(*args).to(device)
+    if not resume and not export_only:
+        enc.inventory.fit(train)
     opt = torch.optim.AdamW(
         [*enc.parameters(), *head.parameters()],
         lr=t["learning_rate"],

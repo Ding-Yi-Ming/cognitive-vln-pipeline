@@ -23,6 +23,13 @@ def inputs(g, schema, vectors):
         raise ValueError("Explicit region group mask required for nested regions")
     x["base_region"] = g.get("base_region", g["kind"] == KINDS.index("region"))
     x["inventory_known"] = g.get("inventory_known", x["base_region"])
+    for name in (
+        "decision_flags",
+        "decision_edges",
+        "decision_features",
+        "object_order",
+    ):
+        x[name] = g[name]
     x["coordinates"] = g["x"][:, :3]
     x["annotated"] = torch.tensor([bool(v) for v in g["labels"]])
     x["centroid"] = torch.tensor([o == "member_centroid" for o in g["origins"]])
@@ -52,6 +59,11 @@ class VisibleView:
     edge_features: Tensor
     base_region: Tensor
     node_batch: Tensor
+    coordinates: Tensor
+    decision_flags: Tensor
+    decision_edges: Tensor
+    decision_features: Tensor
+    object_order: Tensor
 
 
 @dataclass(frozen=True)
@@ -122,6 +134,11 @@ def clean_view(g):
         torch.cat([f, f[rev]]),
         g["base_region"],
         torch.zeros_like(k),
+        g["coordinates"],
+        g["decision_flags"],
+        g["decision_edges"],
+        g["decision_features"],
+        g["object_order"],
     )
 
 
@@ -143,7 +160,22 @@ def check(v, index):
         or len(v.text) != len(v.kind)
     ):
         raise ValueError("invalid tensors")
-    for x in (v.numeric, v.edge_features, v.text):
+    flags, edges = v.decision_flags, v.decision_edges
+    if (
+        flags.shape != (len(v.kind), 2)
+        or flags.dtype != torch.bool
+        or edges.dtype != torch.long
+        or edges.shape != (2, len(v.decision_features))
+        or v.decision_features.shape[1:] != (6,)
+        or (flags.any(1) & (v.kind != KINDS.index("geometry"))).any()
+        or (edges < 0).any()
+        or (edges >= len(v.kind)).any()
+        or not flags.any(1)[edges].all()
+        or v.coordinates.shape != (len(v.kind), 3)
+        or v.object_order.shape != v.kind.shape
+    ):
+        raise ValueError("Invalid decision topology")
+    for x in (v.numeric, v.edge_features, v.text, v.coordinates, v.decision_features):
         if not x.is_floating_point() or not torch.isfinite(x).all():
             raise ValueError("nonfinite input")
     keep = v.edge_relation < len(RELATIONS)

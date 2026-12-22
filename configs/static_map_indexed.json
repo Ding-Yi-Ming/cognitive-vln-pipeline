@@ -1,5 +1,5 @@
 {
-  "config_version": "StaticMap-512-v2",
+  "config_version": "StaticMap-512-v3",
   "index_contract_version": "static-map-index-v1",
   "target_protocol": "static-map-indexed-targets-v3",
   "architecture": {
@@ -14,7 +14,10 @@
     "region_layers": 4,
     "local_refine_layers": 1,
     "region_content": {
-      "pool": "typed_attention",
+      "pool": "typed_attention_with_inventory",
+      "spatial_slots": 20,
+      "prototypes_per_class": 4,
+      "decision_layers": 1,
       "object_sum_branch": true,
       "target_scope": "direct_recorded_members"
     },
@@ -69,7 +72,7 @@
     "direction": "minimize"
   },
   "export": {
-    "memory_format": "static-map-indexed-memory-512-v2",
+    "memory_format": "static-map-indexed-memory-512-v3",
     "dtype": "float32",
     "include_exact_geometry": true
   }

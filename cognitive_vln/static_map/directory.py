@@ -51,9 +51,10 @@ class RegionContentEncoder(nn.Module):
         super().__init__()
         self.groups = nn.ModuleList(TypedAttention(d) for _ in range(3))
         self.count = CountContext(d)
-        self.fuse = nn.Sequential(nn.Linear(5 * d + 3, d), nn.GELU(), nn.LayerNorm(d))
+        self.anchors = TypedAttention(d)
+        self.fuse = nn.Sequential(nn.Linear(6 * d + 3, d), nn.GELU(), nn.LayerNorm(d))
 
-    def forward(self, h, self_state, kinds, i):
+    def forward(self, h, self_state, kinds, i, decision_flags):
         rows, owner = memberships(i)
         types = kinds[rows]
         obj = (types == KINDS.index("object")) & (
@@ -69,9 +70,13 @@ class RegionContentEncoder(nn.Module):
             )
         )
         valid = torch.stack(flags, 1)
+        important = decision_flags[rows].any(1) & (
+            (i["region_member_source"] & DIRECT) != 0
+        )
+        anchors, _ = self.anchors(h[rows[important]], owner[important], r)
         summed = self.count(h[rows[obj]], owner[obj], r)
         return self.fuse(
-            torch.cat([self_state, *groups, summed, valid.float()], 1)
+            torch.cat([self_state, *groups, summed, anchors, valid.float()], 1)
         ), valid
 
 

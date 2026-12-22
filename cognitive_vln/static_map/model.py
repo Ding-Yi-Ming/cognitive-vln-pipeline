@@ -6,6 +6,7 @@ from torch_geometric.nn import TransformerConv
 from .data import KINDS, RELATIONS, DISCRETE, FIELDS, EDGE_FIELDS
 from .directory import RegionContentEncoder, RegionToLocalFusion
 from .facts import FactHead
+from .inventory import Inventory, ContentReadout
 from .memory import IndexedMapMemory
 from .views import check
 
@@ -52,16 +53,6 @@ class Block(nn.Module):
         if edge is not None:
             x = x + self.project(self.attention(self.norm(x), edge, attr))
         return x + self.ffn(x)
-
-
-class Contents(nn.Module):
-    def __init__(self, d, classes):
-        super().__init__()
-        self.presence = nn.Linear(d, classes)
-        self.count = nn.Linear(d, classes)
-
-    def forward(self, x):
-        return self.presence(x).float(), F.softplus(self.count(x).float())
 
 
 def region_features(regions, pairs):
@@ -136,6 +127,32 @@ class RegionTopologyEncoder(nn.Module):
         return x[: len(rows)]
 
 
+class DecisionEncoder(nn.Module):
+    """Pass messages along published anchor paths. Keep all other geometry intact."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        d = cfg["hidden_dim"]
+        self.role = nn.Linear(2, d, bias=False)
+        self.edge = nn.Linear(6, cfg["edge_dim"])
+        self.layers = layers({**cfg, **cfg["region_content"]}, "decision_layers")
+        self.gate = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 1), nn.Sigmoid())
+
+    def forward(self, h, v):
+        rows = v.decision_flags.any(1).nonzero().flatten()
+        if not len(rows):
+            return h
+        remap = torch.full_like(v.kind, -1)
+        remap[rows] = torch.arange(len(rows), device=h.device)
+        edges = remap[v.decision_edges]
+        features = self.edge(v.decision_features)
+        state = h[rows] + self.role(v.decision_flags[rows].float())
+        for layer in self.layers:
+            state = layer(state, edges, features)
+        updated = h[rows] + self.gate(h[rows]) * (state - h[rows])
+        return h.index_copy(0, rows, updated.to(h.dtype))
+
+
 class IndexedMapEncoder(nn.Module):
     def __init__(self, schema, dim, cfg):
         super().__init__()
@@ -144,7 +161,9 @@ class IndexedMapEncoder(nn.Module):
         self.relation = nn.Embedding(2 * len(RELATIONS), e)
         self.edge = nn.Linear(2 * len(EDGE_FIELDS), e)
         self.local_encoder = LocalGraphEncoder(cfg)
+        self.decision_encoder = DecisionEncoder(cfg)
         self.region_content_encoder = RegionContentEncoder(d)
+        self.inventory = Inventory(schema, dim, cfg)
         self.region_topology_encoder = RegionTopologyEncoder(cfg)
         self.region_to_local = RegionToLocalFusion(d)
         self.local_refine = LocalGraphEncoder(cfg, "local_refine_layers")
@@ -154,7 +173,11 @@ class IndexedMapEncoder(nn.Module):
 
         self.local_output, self.content_output, self.topology_output = (
             project(),
-            project(),
+            nn.Sequential(
+                nn.LayerNorm(d),
+                nn.Linear(d, self.inventory.free),
+                nn.LayerNorm(self.inventory.free),
+            ),
             project(),
         )
 
@@ -170,11 +193,16 @@ class IndexedMapEncoder(nn.Module):
         mask = routes.local_message_index
         e, a = v.edge_index[:, mask], attr[mask]
         h = self.local_encoder(h0, e, a)
-        c, valid = self.region_content_encoder(h, h0[rows], v.kind, index)
+        h = self.decision_encoder(h, v)
+        evidence, count, positions = self.inventory(v, index, h)
+        c, valid = self.region_content_encoder(
+            h, h0[rows], v.kind, index, v.decision_flags
+        )
+        c = c + evidence
         t = self.region_topology_encoder(c, h, v, attr, routes)
         u = self.region_to_local(h, c, t, index)
         local = self.local_output(self.local_refine(u, e, a)).float()
-        c = self.content_output(c).float()
+        c = torch.cat([self.content_output(c).float(), count * 3, positions], 1)
         return IndexedMapMemory(
             local.index_copy(0, rows, c),
             c,
@@ -195,7 +223,9 @@ class DiagnosticHeads(nn.Module):
         super().__init__()
         D = cfg["memory_dim"]
         self.numeric = nn.Linear(D, len(FIELDS) * 2)
-        self.contents = Contents(D, len(schema["object_labels"]))
+        self.contents = ContentReadout(
+            D, len(schema["object_labels"]), cfg["region_content"]["spatial_slots"]
+        )
         self.category = nn.Linear(D, len(schema["labels"]))
         self.node_type = nn.Linear(D, len(KINDS))
         self.attribute_decoder = nn.ModuleList(
@@ -215,7 +245,7 @@ class DiagnosticHeads(nn.Module):
             self.semantic_output = nn.Linear(D, dim)
 
         self.region_pair = pair_head(D)
-        self.facts = FactHead(D, schema)
+        self.facts = FactHead(D, schema, cfg["region_content"]["spatial_slots"])
 
     def hierarchical(self, memory, pairs):
         return self.contents(memory.region_content), self.region_pair(

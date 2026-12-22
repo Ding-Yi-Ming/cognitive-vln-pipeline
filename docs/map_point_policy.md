@@ -1,7 +1,7 @@
 # 多跳几何选点与独立 STOP
 
 先按 [StaticMap-512](static_map.md) 训练、选轮、导出 90 栋地图。默认静态记忆目录为
-`runs/static_map_512/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。静态编码器与 NeoBERT 在导航阶段冻结。
+`runs/static_map_regions/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。静态编码器与 NeoBERT 在导航阶段冻结。
 MapPointPolicy-Large-GRU 从新初始化的在线参数开始做合成路线预训练，再在人工指令上微调。输入只有完整地图、指令、位姿和已走过的路线。
 模型不调用低层执行器，不使用 RGB、深度或碰撞事件。
 
@@ -20,7 +20,7 @@ python -m cognitive_vln.map_policy.prepare --pilot 15
 python -m cognitive_vln.map_policy.prepare
 python -m cognitive_vln.map_policy.inspect
 python -m cognitive_vln.map_policy.train --stage fit
-.sim/bin/python -m cognitive_vln.map_policy.augmentation --config runs/map_point_policy_paths/data/config.json
+.sim/bin/python -m cognitive_vln.map_policy.augmentation --config runs/map_point_policy_regions/data/config.json
 "${MAP_TEXT_PYTHON:-python}" -m cognitive_vln.map_policy.language --envdrop
 python -m cognitive_vln.map_policy.train --stage pretrain
 python -m cognitive_vln.map_policy.train --stage frozen
@@ -119,7 +119,7 @@ AdamW 以新动作序列的实际批次数计算计划步数，线性预热 5% �
 和 epochs.jsonl。全量复测使用已保存阈值和统一预算，不再调参。
 
 ```bash
-D=runs/map_point_policy_paths
+D=runs/map_point_policy_regions
 for name in best_supervised best_rollout; do
   for split in val_unseen val_seen; do
     python -m cognitive_vln.map_policy.evaluate --checkpoint "$D/$name.pt" --split "$split"
@@ -151,5 +151,5 @@ nDTW 和 SDTW 对实际边的折线和参考位置分别按 0.25 米重采样后
 R1 至 R5 只记录提升幅度，忽略 10 个百分点的暂停条件。若任一轮成功数达到 1,472 条（80%），保留达标模型，完成至少 5 轮后结束。若尚未达标，从 R6 结束时首次比较 R6 与 R4，随后逐轮滚动。相对两次改动前净增不足 184 条时暂停。比较使用未舍入的成功数量，下降按负值计入。每次输出写入单独文件，便于回查。
 
 ```bash
-python -m cognitive_vln.map_policy.series runs/map_point_policy_multihop runs/map_point_policy_grounded runs/map_point_policy_recovery runs/map_point_policy_progress runs/map_point_policy_waypoints runs/map_point_policy_paths --out runs/map_point_policy_paths/series.json
+python -m cognitive_vln.map_policy.series runs/map_point_policy_multihop runs/map_point_policy_grounded runs/map_point_policy_recovery runs/map_point_policy_progress runs/map_point_policy_waypoints runs/map_point_policy_paths runs/map_point_policy_regions --out runs/map_point_policy_regions/series.json
 ```

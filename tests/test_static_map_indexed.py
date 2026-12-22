@@ -1,6 +1,7 @@
 """StaticMap-512 uses generated maps and dummy frozen text features for CI only."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 import copy
 import os
 import pytest
@@ -103,9 +104,21 @@ def test_batch_permutation():
     perm = torch.arange(len(ids)).flip(0)
     edge_perm = torch.randperm(len(g["rel"]))
     changed = dict(g)
-    for key in ("kind", "categorical", "text", "x", "valid", "centroid", "base_region"):
+    for key in (
+        "kind",
+        "categorical",
+        "text",
+        "x",
+        "valid",
+        "centroid",
+        "base_region",
+        "coordinates",
+        "decision_flags",
+        "object_order",
+    ):
         changed[key] = g[key][perm]
     changed["edge"] = perm.argsort()[g["edge"][:, edge_perm]]
+    changed["decision_edges"] = perm.argsort()[g["decision_edges"]]
     for key in ("rel", "e", "ev", "group"):
         changed[key] = g[key][edge_perm]
     n = model(clean_view(changed), build_index(changed))
@@ -479,7 +492,19 @@ def example():
         source=dict(object_label_source="official_mp3d"),
         semantic=sem,
         geometry=dict(nodes=nodes, edges=edges),
-        decision_graph={"nodes": ["g0"]},
+        decision_graph=dict(
+            nodes=["g0", "g2"],
+            base_nodes=["g0"],
+            object_nodes=["g2"],
+            edges={
+                "g0>g2": dict(
+                    {"from": "g0", "to": "g2"},
+                    geometry_edges=["0:1", "1:2"],
+                    length_m=2.0,
+                    events=[],
+                )
+            },
+        ),
     )
 
 
@@ -781,3 +806,64 @@ def test_fact_gradient_and_matched_report():
         ]
         == 0
     )
+
+
+def test_decision_graph_preserves_directions_and_conditions_contents():
+    g, _, ids, model, _ = setup()
+    assert g["decision_flags"][ids.index("g0")].tolist() == [True, False]
+    assert g["decision_flags"][ids.index("g2")].tolist() == [False, True]
+    assert g["decision_edges"].tolist() == [[ids.index("g0")], [ids.index("g2")]]
+    view, index = clean_view(g), build_index(g)
+    result = model(view, index)
+    other = model(replace(view, decision_flags=view.decision_flags.flip(1)), index)
+    assert not torch.equal(result.region_content, other.region_content)
+    result.region_content[:, 0].sum().backward()
+    assert model.decision_encoder.role.weight.grad.norm() > 0
+    assert model.decision_encoder.edge.weight.grad.norm() > 0
+    with pytest.raises(ValueError, match="Invalid decision topology"):
+        model(replace(view, decision_flags=view.decision_flags & False), index)
+    bad = example()
+    edge = bad["decision_graph"]["edges"]["g0>g2"]
+    edge["geometry_edges"].reverse()
+    with pytest.raises(ValueError, match="Disconnected decision edge"):
+        graph(bad)
+    edge["geometry_edges"].reverse()
+    edge["length_m"] += 1
+    with pytest.raises(ValueError, match="Inconsistent decision"):
+        graph(bad)
+
+
+def test_prototypes_use_only_train_and_all_direct_members_count():
+    g, schema, ids, model, head = setup()
+    # Five identical objects in one room. The second room has none.
+    g["text"][[ids.index(f"s{j}") for j in range(5)]] = 1.0
+    branch = model.inventory
+    assert branch.slots == 1
+    data = SimpleNamespace(split="val_unseen", graphs={"tiny": g}, schema=schema)
+    with pytest.raises(ValueError, match="training maps"):
+        branch.fit(data)
+    data.split = "train"
+    branch.fit(data)
+    assert branch.active.sum() == 1
+    with torch.no_grad():
+        branch.context[-1].weight.zero_()
+        branch.context[-1].bias.zero_()
+    index = build_index(g)
+    view = clean_view(g)
+    first = model(view, index)
+    unknown = dict(
+        g, label=torch.full_like(g["label"], -1), inventory_known=~g["inventory_known"]
+    )
+    second = model(clean_view(unknown), index)
+    assert torch.equal(first.region_content, second.region_content)
+    result = first.region_content
+    count = (result[:, branch.free] / 3).expm1()
+    torch.testing.assert_close(
+        count, torch.tensor([5.0, 0.0]) * (-branch.unknown).sigmoid()
+    )
+    assert not result[1, branch.free :].any()
+    assert (head.contents(result)[0] > 0).flatten().tolist() == [True, False]
+    assert torch.isfinite(result).all()
+    # Unseen text has no support. This does not change memberships or labels.
+    unsupported = model(replace(view, text=-view.text), index)
+    assert not unsupported.region_content[:, branch.free].any()

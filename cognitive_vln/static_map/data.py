@@ -1,4 +1,4 @@
-"""Official converted MP3D graph, in source order. No decision_graph or episodes."""
+"""Official converted MP3D graph, in source order. Includes decision anchors, excludes episodes."""
 
 import json
 import math
@@ -9,6 +9,7 @@ import torch
 
 from ..semantic.navigation_protocol import NAVIGATION_POLICIES, OFFICIAL_PROTOCOL
 from .common import dump, file_info, load, read, save
+from .decisions import decision_inputs
 
 KINDS = ("geometry", "object", "region", "portal", "approach")
 RELATIONS = (
@@ -69,7 +70,7 @@ SPLITS = {
     "val_unseen": ("reference_only/val_unseen", 11),
     "test": ("reference_only/test", 18),
 }
-PROTOCOL = "full-static-mp3d-v5"
+PROTOCOL = "full-static-mp3d-v6"
 
 
 def unique(pairs):
@@ -244,6 +245,7 @@ def graph(data):
     pair = s.minimum(t) * len(ids) + s.maximum(t)
     pairs, group = torch.unique(pair, return_inverse=True)
     return dict(
+        **decision_inputs(data, index, x[:, :3]),
         inventory_known=torch.tensor(
             [
                 v in sem["regions"]
