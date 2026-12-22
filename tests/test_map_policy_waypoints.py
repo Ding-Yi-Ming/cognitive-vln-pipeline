@@ -69,7 +69,15 @@ def test_masked_heatmap_and_traversal_label_gradients():
     logits = torch.tensor([[[0.0, 0.0, -math.inf]] * 4], requires_grad=True)
     passed = torch.zeros(1, 4, requires_grad=True)
     location, traversal = path_losses(
-        dict(route_logits=logits, traversed_logits=passed), travel, records
+        dict(
+            route_logits=logits,
+            traversed_logits=passed,
+            point_logits=logits,
+            region_logits=logits,
+            center_regions=torch.eye(3),
+        ),
+        travel,
+        records,
     )
     assert traversal.item() == pytest.approx(math.log(2))
     p = 1 / (1 + math.exp(-2))
@@ -116,3 +124,43 @@ def test_waypoints_only_label_training_replay():
         assert x["start"] == y["start"] == 0
         assert x["initial_rotation"] == y["initial_rotation"] == e["rotation"]
         assert x["node"] == y["node"]
+
+
+def test_center_membership_uses_only_direct_edges_and_splits_ambiguity():
+    torch = pytest.importorskip("torch")
+    from cognitive_vln.map_policy.memory_adapter import center_membership
+    from cognitive_vln.static_map.map_index import DIRECT, ANCHOR, BOUNDARY
+
+    directory = dict(
+        region_rows=torch.tensor([4, 1]),
+        node_ids=list("abcde"),
+        region_member_ptr=torch.tensor([0, 3, 5]),
+        region_member_rows=torch.tensor([0, 2, 3, 0, 3]),
+        region_member_source=torch.tensor(
+            [DIRECT | ANCHOR, ANCHOR, BOUNDARY, DIRECT, DIRECT]
+        ),
+    )
+    weights = center_membership(directory, torch.tensor([3, 0, 2]))
+    torch.testing.assert_close(
+        weights, torch.tensor([[0.0, 1.0], [0.5, 0.5], [0.0, 0.0]])
+    )
+
+
+def test_empty_region_target_skips_supervision_without_nan():
+    torch = pytest.importorskip("torch")
+    from cognitive_vln.map_policy.waypoints import path_losses
+
+    records = [(0, {"label": dict(route=[0] * 4, traversed=[False] * 4)})]
+    local = torch.zeros(1, 4, 2, requires_grad=True)
+    regional = torch.full((1, 4, 3), -math.inf, requires_grad=True)
+    diag = dict(
+        route_logits=local,
+        point_logits=local,
+        region_logits=regional,
+        center_regions=torch.zeros(2, 3),
+        traversed_logits=torch.zeros(1, 4),
+    )
+    loc, _ = path_losses(diag, torch.tensor([[0.0, math.inf]]), records)
+    assert loc.item() == pytest.approx(math.log(2))
+    loc.backward()
+    assert regional.grad.eq(0).all() and local.grad.isfinite().all()

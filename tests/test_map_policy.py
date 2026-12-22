@@ -226,6 +226,7 @@ def example(tmp_path):
         ),
         torch.tensor([4, 5]),
         torch.randn(2, 32),
+        torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]),
     )
     g = graph()
     state = RouteState(g, 0, [0, 0, 0, 1])
@@ -542,7 +543,12 @@ def test_region_records_share_a_query_without_changing_action_rows(example):
     x = collate([s]).inputs
     y = net(m, x)
     # Each topology record follows its region's position across chunk boundaries.
-    rev = replace(m, regions=m.regions.flip(0), topology=m.topology.flip(0))
+    rev = replace(
+        m,
+        regions=m.regions.flip(0),
+        topology=m.topology.flip(0),
+        center_regions=m.center_regions.flip(1),
+    )
     swapped = net(rev, x)
     torch.testing.assert_close(y.map_token, swapped.map_token)
     torch.testing.assert_close(y.move_logits, swapped.move_logits)
@@ -550,7 +556,11 @@ def test_region_records_share_a_query_without_changing_action_rows(example):
     assert not torch.allclose(changed.map_token, y.map_token)
     assert not torch.allclose(changed.stop_logit, y.stop_logit)
     no_rooms = replace(
-        m, regions=m.regions[:0], topology=m.topology[:0], kind=m.kind.clamp_max(1)
+        m,
+        regions=m.regions[:0],
+        topology=m.topology[:0],
+        center_regions=m.center_regions[:, :0],
+        kind=m.kind.clamp_max(1),
     )
     plain = net(no_rooms, x)
     assert plain.diagnostics["read_topology"] == 0
@@ -575,6 +585,8 @@ def test_slim_optimizer_only_trains_policy_and_waypoint_losses(example):
     assert stats[-2:] == [1, 1]
     assert net.plan.location[-1].weight.grad.norm() > 0
     assert net.plan.traversal[-1].weight.grad.norm() > 0
+    assert net.plan.region[-1].weight.grad.norm() > 0
+    assert net.plan.region_gate.weight.grad.norm() > 0
 
 
 def test_shuffled_candidate_ids_follow_geometry_and_positives(example, monkeypatch):
@@ -594,7 +606,15 @@ def test_waypoint_centers_are_permutation_equivariant_and_mask_unreachable(examp
     x = collate([s]).inputs
     pred = net(m, x)
     perm = torch.tensor([2, 0, 1])
-    other = net(replace(m, centers=m.centers[perm], travel=m.travel[:, perm]), x)
+    other = net(
+        replace(
+            m,
+            centers=m.centers[perm],
+            travel=m.travel[:, perm],
+            center_regions=m.center_regions[perm],
+        ),
+        x,
+    )
     torch.testing.assert_close(
         pred.diagnostics["route_logits"][:, :, perm], other.diagnostics["route_logits"]
     )
@@ -602,8 +622,25 @@ def test_waypoint_centers_are_permutation_equivariant_and_mask_unreachable(examp
     torch.testing.assert_close(pred.move_logits, other.move_logits)
     isolated = net(m, dict(x, start=torch.tensor([2, 2])))
     assert isolated.diagnostics["route_logits"][:, :, [0, 2]].isneginf().all()
+    assert isolated.diagnostics["region_logits"][:, :, 0].isneginf().all()
+    assert isolated.diagnostics["region_logits"][:, :, 1].isfinite().all()
     assert isolated.stop_logit.isfinite().all()
     assert isolated.move_logits[x["valid"]].isfinite().all()
+
+
+def test_regions_shift_between_centers_but_keep_within_region_odds(example):
+    from dataclasses import replace
+
+    c, m, s = example
+    net = Policy(c).eval()
+    x = collate([s]).inputs
+    out = net(m, x).diagnostics
+    delta = out["route_logits"] - out["point_logits"]
+    torch.testing.assert_close(delta[..., 0], delta[..., 2])
+    assert not torch.allclose(delta[..., 0], delta[..., 1])
+    blank = net(replace(m, center_regions=m.center_regions * 0), x).diagnostics
+    torch.testing.assert_close(blank["route_logits"], blank["point_logits"])
+    assert blank["region_logits"].isneginf().all()
 
 
 def test_physical_graph_needs_no_semantic_directory(tmp_path):

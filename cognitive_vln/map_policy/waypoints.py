@@ -53,6 +53,9 @@ class WaypointPlan(nn.Module):
         self.update = mlp(ROUTE_POINTS * (h + 2), h, d, p)
         self.gate = nn.Linear(d, 1)
         self.preference = nn.Linear(d, ROUTE_POINTS)
+        self.region = nn.Sequential(nn.LayerNorm(2 * d), nn.Linear(2 * d, h))
+        self.region_gate = nn.Linear(d, ROUTE_POINTS)
+        nn.init.constant_(self.region_gate.bias, -1)
 
     def forward(self, m, x, z, task):
         start = x["start"]
@@ -67,16 +70,39 @@ class WaypointPlan(nn.Module):
             ],
             -1,
         )
-        objects = self.semantic(m.local[centers])
-        query = self.norm(objects[None] + self.space(space) + self.state(z))
+        # A region sees the geometry of its reachable centers. Empty regions still
+        # participate in the global reader, but cannot vote for a destination.
+        membership = m.center_regions
+        reachable = origin.isfinite()
+        weights = membership.T[None] * reachable[:, None]
+        count = weights.sum(-1, keepdim=True)
+        region_space = (weights / count.clamp_min(1e-8)) @ space
+        region = self.region(torch.cat([m.local[m.regions], m.topology], -1))
+        features = torch.cat([self.semantic(m.local[centers]), region], 0)
+        geometry = torch.cat([space, region_space], 1)
+        query = self.norm(features[None] + self.space(geometry) + self.state(z))
         _, words, mask = task
         text, _ = self.words(
             query, words, words, key_padding_mask=~mask, need_weights=False
         )
         cells = query + self.match(torch.cat([query, text, query * text], -1))
-        logits = self.location(cells).transpose(1, 2).float()
+        local, regional = (
+            self.location(cells)
+            .transpose(1, 2)
+            .float()
+            .split([len(centers), len(m.regions)], dim=-1)
+        )
+        cells = cells[:, : len(centers)]
         # Past route points can be behind one-way edges. Mask from the start.
-        logits = logits.masked_fill(~origin[:, None, :].isfinite(), -torch.inf)
+        local = local.masked_fill(~reachable[:, None], -torch.inf)
+        active = count.transpose(1, 2) > 0
+        # Center the region evidence so unassigned points receive a neutral vote.
+        mean = regional.masked_fill(~active, 0).sum(-1, keepdim=True) / active.sum(
+            -1, keepdim=True
+        ).clamp_min(1)
+        evidence = (regional - mean).masked_fill(~active, 0) @ membership.T
+        gate = self.region_gate(z[:, 0]).sigmoid().unsqueeze(-1)
+        logits = local + gate * evidence
         probabilities = logits.softmax(-1)
         pooled = torch.bmm(probabilities, cells).flatten(1)
         passed = self.traversal(torch.cat([z[:, 0], pooled], -1)).float()
@@ -90,7 +116,25 @@ class WaypointPlan(nn.Module):
             )
             weight = self.preference(token[:, 0].float()).softmax(-1) * pending
             bias = (advance * weight[:, None]).sum(-1)
-        return token, bias, dict(route_logits=logits, traversed_logits=passed)
+        return (
+            token,
+            bias,
+            dict(
+                route_logits=logits,
+                traversed_logits=passed,
+                point_logits=local,
+                region_logits=regional.masked_fill(~active, -torch.inf),
+                center_regions=membership,
+            ),
+        )
+
+
+def distribution_kl(scores, heat):
+    # A state with no assigned reachable centers has no region target.
+    valid = scores.isfinite()
+    scores = scores.masked_fill(~valid.any(-1, keepdim=True), 0)
+    logp = scores.log_softmax(-1).masked_fill(~valid, 0)
+    return F.kl_div(logp, heat, reduction="none").sum(-1)
 
 
 def path_losses(diagnostics, travel, records):
@@ -105,8 +149,15 @@ def path_losses(diagnostics, travel, records):
     heat = (
         (-0.5 * dist.square()).masked_fill(~scores.isfinite(), -torch.inf).softmax(-1)
     )
-    logp = scores.log_softmax(-1).masked_fill(~scores.isfinite(), 0)
-    location = F.kl_div(logp, heat, reduction="none").sum(-1).mean()
+    with torch.autocast(scores.device.type, enabled=False):
+        region_heat = heat @ diagnostics["center_regions"]
+        mass = region_heat.sum(-1, keepdim=True)
+        region_heat = region_heat / mass.clamp_min(1e-8)
+        fused = distribution_kl(scores, heat)
+        point = distribution_kl(diagnostics["point_logits"], heat)
+        region = distribution_kl(diagnostics["region_logits"], region_heat)
+        # Preserve the total waypoint weight, including for unassigned targets.
+        location = ((4 * fused + point + region) / (5 + (mass.squeeze(-1) > 0))).mean()
     coverage = F.binary_cross_entropy_with_logits(
         diagnostics["traversed_logits"], passed
     )

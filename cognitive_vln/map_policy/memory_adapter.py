@@ -10,6 +10,7 @@ from scipy.sparse.csgraph import dijkstra
 from torch import Tensor
 
 from ..static_map.data import EDGE_FIELDS, KINDS, RELATIONS
+from ..static_map.map_index import DIRECT
 from ..static_map.memory import load_memory
 from .config import directory, static_source
 
@@ -27,6 +28,19 @@ class SceneMemory:
     travel: Tensor
     regions: Tensor
     topology: Tensor
+    center_regions: Tensor
+
+
+def center_membership(d, centers):
+    """Rows are centers, columns follow the V3 directory, not graph row IDs."""
+    owner = torch.arange(len(d["region_rows"])).repeat_interleave(
+        d["region_member_ptr"].diff()
+    )
+    direct = (d["region_member_source"] & DIRECT) != 0
+    relation = torch.zeros(len(d["node_ids"]), len(d["region_rows"]))
+    relation[d["region_member_rows"][direct], owner[direct]] = 1
+    weights = relation[centers]
+    return weights / weights.sum(-1, keepdim=True).clamp_min(1)
 
 
 def route_index(valid, edges, lengths, count):
@@ -121,5 +135,6 @@ class MemoryAdapter:
             # The V3 directory validates that local[regions] already holds content.
             d["region_rows"],
             d["region_topology"],
+            center_membership(d, centers),
         )
         return SceneMemory(self.scene, d["node_ids"], *(x.to(device) for x in arrays))
