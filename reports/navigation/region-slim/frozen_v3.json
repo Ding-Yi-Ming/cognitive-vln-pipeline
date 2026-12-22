@@ -1,0 +1,17 @@
+{
+  "source": {
+    "run_id": "18d7825f-fd23-55b9-9b80-10d8e5887db0",
+    "epoch": 22,
+    "checkpoint_hash": "de55d6de-6db1-5134-9104-397b2501756b",
+    "config_hash": "f50bd82d-1042-5f51-9253-5bf231bcd3ce",
+    "memory_dim": 512
+  },
+  "matched_buildings": 90,
+  "nodes": 178857,
+  "regions": 3597,
+  "matched_fields": [
+    "node_embeddings",
+    "region_content",
+    "region_topology"
+  ]
+}

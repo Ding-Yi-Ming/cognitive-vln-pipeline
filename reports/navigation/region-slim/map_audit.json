@@ -1,0 +1,510 @@
+{
+  "train": {
+    "17DRP5sb8fy": {
+      "nodes": 355,
+      "geometry": 165,
+      "readable_nodes": 355,
+      "region_count": 13,
+      "attention_rows": 368
+    },
+    "1LXtFkjw3qL": {
+      "nodes": 2553,
+      "geometry": 1832,
+      "readable_nodes": 2553,
+      "region_count": 61,
+      "attention_rows": 2614
+    },
+    "1pXnuDYAj8r": {
+      "nodes": 1925,
+      "geometry": 1072,
+      "readable_nodes": 1925,
+      "region_count": 46,
+      "attention_rows": 1971
+    },
+    "29hnd4uzFmX": {
+      "nodes": 647,
+      "geometry": 427,
+      "readable_nodes": 647,
+      "region_count": 24,
+      "attention_rows": 671
+    },
+    "2n8kARJN3HM": {
+      "nodes": 2580,
+      "geometry": 1865,
+      "readable_nodes": 2580,
+      "region_count": 61,
+      "attention_rows": 2641
+    },
+    "5LpN3gDmAk7": {
+      "nodes": 2358,
+      "geometry": 1777,
+      "readable_nodes": 2358,
+      "region_count": 52,
+      "attention_rows": 2410
+    },
+    "5q7pvUzZiYa": {
+      "nodes": 1211,
+      "geometry": 859,
+      "readable_nodes": 1211,
+      "region_count": 31,
+      "attention_rows": 1242
+    },
+    "759xd9YjKW5": {
+      "nodes": 1707,
+      "geometry": 963,
+      "readable_nodes": 1707,
+      "region_count": 38,
+      "attention_rows": 1745
+    },
+    "7y3sRwLe3Va": {
+      "nodes": 1065,
+      "geometry": 711,
+      "readable_nodes": 1065,
+      "region_count": 38,
+      "attention_rows": 1103
+    },
+    "82sE5b5pLXE": {
+      "nodes": 1239,
+      "geometry": 781,
+      "readable_nodes": 1239,
+      "region_count": 34,
+      "attention_rows": 1273
+    },
+    "8WUmhLawc2A": {
+      "nodes": 874,
+      "geometry": 450,
+      "readable_nodes": 874,
+      "region_count": 23,
+      "attention_rows": 897
+    },
+    "B6ByNegPMKs": {
+      "nodes": 5800,
+      "geometry": 3786,
+      "readable_nodes": 5800,
+      "region_count": 109,
+      "attention_rows": 5909
+    },
+    "D7G3Y4RVNrH": {
+      "nodes": 307,
+      "geometry": 204,
+      "readable_nodes": 307,
+      "region_count": 17,
+      "attention_rows": 324
+    },
+    "D7N2EKCX4Sj": {
+      "nodes": 3717,
+      "geometry": 2446,
+      "readable_nodes": 3717,
+      "region_count": 65,
+      "attention_rows": 3782
+    },
+    "E9uDoFAP3SH": {
+      "nodes": 4501,
+      "geometry": 3597,
+      "readable_nodes": 4501,
+      "region_count": 74,
+      "attention_rows": 4575
+    },
+    "EDJbREhghzL": {
+      "nodes": 1385,
+      "geometry": 867,
+      "readable_nodes": 1385,
+      "region_count": 31,
+      "attention_rows": 1416
+    },
+    "GdvgFV5R1Z5": {
+      "nodes": 353,
+      "geometry": 254,
+      "readable_nodes": 353,
+      "region_count": 11,
+      "attention_rows": 364
+    },
+    "HxpKQynjfin": {
+      "nodes": 119,
+      "geometry": 43,
+      "readable_nodes": 119,
+      "region_count": 9,
+      "attention_rows": 128
+    },
+    "JF19kD82Mey": {
+      "nodes": 251,
+      "geometry": 151,
+      "readable_nodes": 251,
+      "region_count": 10,
+      "attention_rows": 261
+    },
+    "JeFG25nYj2p": {
+      "nodes": 1078,
+      "geometry": 651,
+      "readable_nodes": 1078,
+      "region_count": 32,
+      "attention_rows": 1110
+    },
+    "JmbYfDe2QKZ": {
+      "nodes": 590,
+      "geometry": 327,
+      "readable_nodes": 590,
+      "region_count": 15,
+      "attention_rows": 605
+    },
+    "PX4nDJXEHrG": {
+      "nodes": 4419,
+      "geometry": 3309,
+      "readable_nodes": 4419,
+      "region_count": 86,
+      "attention_rows": 4505
+    },
+    "Pm6F8kyY3z2": {
+      "nodes": 493,
+      "geometry": 404,
+      "readable_nodes": 493,
+      "region_count": 7,
+      "attention_rows": 500
+    },
+    "PuKPg4mmafe": {
+      "nodes": 2143,
+      "geometry": 1854,
+      "readable_nodes": 2143,
+      "region_count": 10,
+      "attention_rows": 2153
+    },
+    "S9hNv5qa7GM": {
+      "nodes": 1052,
+      "geometry": 657,
+      "readable_nodes": 1052,
+      "region_count": 30,
+      "attention_rows": 1082
+    },
+    "SN83YJsR3w2": {
+      "nodes": 4431,
+      "geometry": 3189,
+      "readable_nodes": 4431,
+      "region_count": 106,
+      "attention_rows": 4537
+    },
+    "ULsKaCPVFJR": {
+      "nodes": 1033,
+      "geometry": 581,
+      "readable_nodes": 1033,
+      "region_count": 38,
+      "attention_rows": 1071
+    },
+    "Uxmj2M2itWa": {
+      "nodes": 2071,
+      "geometry": 1723,
+      "readable_nodes": 2071,
+      "region_count": 47,
+      "attention_rows": 2118
+    },
+    "V2XKFyX4ASd": {
+      "nodes": 1606,
+      "geometry": 1195,
+      "readable_nodes": 1606,
+      "region_count": 56,
+      "attention_rows": 1662
+    },
+    "VFuaQ6m2Qom": {
+      "nodes": 2442,
+      "geometry": 1972,
+      "readable_nodes": 2442,
+      "region_count": 59,
+      "attention_rows": 2501
+    },
+    "VLzqgDo317F": {
+      "nodes": 5320,
+      "geometry": 4713,
+      "readable_nodes": 5320,
+      "region_count": 52,
+      "attention_rows": 5372
+    },
+    "VVfe2KiqLaN": {
+      "nodes": 546,
+      "geometry": 396,
+      "readable_nodes": 546,
+      "region_count": 18,
+      "attention_rows": 564
+    },
+    "Vvot9Ly1tCj": {
+      "nodes": 3019,
+      "geometry": 2446,
+      "readable_nodes": 3019,
+      "region_count": 43,
+      "attention_rows": 3062
+    },
+    "VzqfbhrpDEA": {
+      "nodes": 3493,
+      "geometry": 2423,
+      "readable_nodes": 3493,
+      "region_count": 75,
+      "attention_rows": 3568
+    },
+    "XcA2TqTSSAj": {
+      "nodes": 942,
+      "geometry": 810,
+      "readable_nodes": 942,
+      "region_count": 24,
+      "attention_rows": 966
+    },
+    "YmJkqBEsHnH": {
+      "nodes": 279,
+      "geometry": 198,
+      "readable_nodes": 279,
+      "region_count": 8,
+      "attention_rows": 287
+    },
+    "ZMojNkEp431": {
+      "nodes": 1128,
+      "geometry": 670,
+      "readable_nodes": 1128,
+      "region_count": 29,
+      "attention_rows": 1157
+    },
+    "aayBHfsNo7d": {
+      "nodes": 1369,
+      "geometry": 935,
+      "readable_nodes": 1369,
+      "region_count": 36,
+      "attention_rows": 1405
+    },
+    "ac26ZMwG7aT": {
+      "nodes": 2411,
+      "geometry": 1346,
+      "readable_nodes": 2411,
+      "region_count": 44,
+      "attention_rows": 2455
+    },
+    "b8cTxDM8gDG": {
+      "nodes": 1992,
+      "geometry": 1368,
+      "readable_nodes": 1992,
+      "region_count": 40,
+      "attention_rows": 2032
+    },
+    "cV4RVeZvu5T": {
+      "nodes": 823,
+      "geometry": 452,
+      "readable_nodes": 823,
+      "region_count": 29,
+      "attention_rows": 852
+    },
+    "dhjEzFoUFzH": {
+      "nodes": 6276,
+      "geometry": 6100,
+      "readable_nodes": 6276,
+      "region_count": 8,
+      "attention_rows": 6284
+    },
+    "e9zR4mvMWw7": {
+      "nodes": 741,
+      "geometry": 418,
+      "readable_nodes": 741,
+      "region_count": 26,
+      "attention_rows": 767
+    },
+    "gTV8FGcVJC9": {
+      "nodes": 4815,
+      "geometry": 3554,
+      "readable_nodes": 4815,
+      "region_count": 105,
+      "attention_rows": 4920
+    },
+    "gZ6f7yhEvPG": {
+      "nodes": 330,
+      "geometry": 286,
+      "readable_nodes": 330,
+      "region_count": 2,
+      "attention_rows": 332
+    },
+    "i5noydFURQK": {
+      "nodes": 617,
+      "geometry": 354,
+      "readable_nodes": 617,
+      "region_count": 24,
+      "attention_rows": 641
+    },
+    "jh4fc5c5qoQ": {
+      "nodes": 708,
+      "geometry": 448,
+      "readable_nodes": 708,
+      "region_count": 22,
+      "attention_rows": 730
+    },
+    "kEZ7cmS4wCh": {
+      "nodes": 5587,
+      "geometry": 4847,
+      "readable_nodes": 5587,
+      "region_count": 62,
+      "attention_rows": 5649
+    },
+    "mJXqzFtmKg4": {
+      "nodes": 1586,
+      "geometry": 875,
+      "readable_nodes": 1586,
+      "region_count": 31,
+      "attention_rows": 1617
+    },
+    "p5wJjkQkbXX": {
+      "nodes": 3060,
+      "geometry": 2364,
+      "readable_nodes": 3060,
+      "region_count": 53,
+      "attention_rows": 3113
+    },
+    "pRbA3pwrgk9": {
+      "nodes": 1302,
+      "geometry": 892,
+      "readable_nodes": 1302,
+      "region_count": 64,
+      "attention_rows": 1366
+    },
+    "qoiz87JEwZ2": {
+      "nodes": 890,
+      "geometry": 435,
+      "readable_nodes": 890,
+      "region_count": 25,
+      "attention_rows": 915
+    },
+    "r1Q1Z4BcV1o": {
+      "nodes": 2222,
+      "geometry": 1662,
+      "readable_nodes": 2222,
+      "region_count": 20,
+      "attention_rows": 2242
+    },
+    "r47D5H71a5s": {
+      "nodes": 974,
+      "geometry": 727,
+      "readable_nodes": 974,
+      "region_count": 31,
+      "attention_rows": 1005
+    },
+    "rPc6DW4iMge": {
+      "nodes": 1525,
+      "geometry": 1070,
+      "readable_nodes": 1525,
+      "region_count": 55,
+      "attention_rows": 1580
+    },
+    "s8pcmisQ38h": {
+      "nodes": 1299,
+      "geometry": 924,
+      "readable_nodes": 1299,
+      "region_count": 47,
+      "attention_rows": 1346
+    },
+    "sKLMLpTHeUy": {
+      "nodes": 1227,
+      "geometry": 834,
+      "readable_nodes": 1227,
+      "region_count": 36,
+      "attention_rows": 1263
+    },
+    "sT4fr6TAbpF": {
+      "nodes": 851,
+      "geometry": 531,
+      "readable_nodes": 851,
+      "region_count": 19,
+      "attention_rows": 870
+    },
+    "uNb9QFRL6hY": {
+      "nodes": 3155,
+      "geometry": 2404,
+      "readable_nodes": 3155,
+      "region_count": 103,
+      "attention_rows": 3258
+    },
+    "ur6pFq6Qu1A": {
+      "nodes": 3955,
+      "geometry": 3220,
+      "readable_nodes": 3955,
+      "region_count": 55,
+      "attention_rows": 4010
+    },
+    "vyrNrziPKCB": {
+      "nodes": 8127,
+      "geometry": 6699,
+      "readable_nodes": 8127,
+      "region_count": 120,
+      "attention_rows": 8247
+    }
+  },
+  "val_unseen": {
+    "2azQ1b91cZZ": {
+      "nodes": 1898,
+      "geometry": 1060,
+      "readable_nodes": 1898,
+      "region_count": 45,
+      "attention_rows": 1943
+    },
+    "8194nk5LbLH": {
+      "nodes": 732,
+      "geometry": 485,
+      "readable_nodes": 732,
+      "region_count": 18,
+      "attention_rows": 750
+    },
+    "EU6Fwq7SyZv": {
+      "nodes": 1132,
+      "geometry": 688,
+      "readable_nodes": 1132,
+      "region_count": 39,
+      "attention_rows": 1171
+    },
+    "QUCTc6BB5sX": {
+      "nodes": 2677,
+      "geometry": 1718,
+      "readable_nodes": 2677,
+      "region_count": 50,
+      "attention_rows": 2727
+    },
+    "TbHJrupSAjP": {
+      "nodes": 2733,
+      "geometry": 2079,
+      "readable_nodes": 2733,
+      "region_count": 59,
+      "attention_rows": 2792
+    },
+    "X7HyMhZNoso": {
+      "nodes": 1526,
+      "geometry": 1185,
+      "readable_nodes": 1526,
+      "region_count": 45,
+      "attention_rows": 1571
+    },
+    "Z6MFQCViBuw": {
+      "nodes": 3305,
+      "geometry": 2431,
+      "readable_nodes": 3305,
+      "region_count": 35,
+      "attention_rows": 3340
+    },
+    "oLBMNvg9in8": {
+      "nodes": 1557,
+      "geometry": 1079,
+      "readable_nodes": 1557,
+      "region_count": 56,
+      "attention_rows": 1613
+    },
+    "pLe4wQe7qrG": {
+      "nodes": 231,
+      "geometry": 192,
+      "readable_nodes": 231,
+      "region_count": 4,
+      "attention_rows": 235
+    },
+    "x8F5xyUWy9e": {
+      "nodes": 466,
+      "geometry": 313,
+      "readable_nodes": 466,
+      "region_count": 21,
+      "attention_rows": 487
+    },
+    "zsNo4HB9uLZ": {
+      "nodes": 950,
+      "geometry": 620,
+      "readable_nodes": 950,
+      "region_count": 25,
+      "attention_rows": 975
+    }
+  }
+}
