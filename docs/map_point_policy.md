@@ -1,8 +1,8 @@
 # 多跳几何选点与独立 STOP
 
 使用 [StaticMap-512 V3](static_map.md) 在 R6 选定的第 22 轮编码器和 90 栋地图。默认静态记忆目录为
-`runs/static_map_regions/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。静态编码器与 NeoBERT 在导航阶段冻结。
-MapPointPolicy-Goal-Waypoints-GRU 从随机初始化的在线参数开始，直接在人工指令上训练。输入只有完整地图、指令、位姿和已走过的路线。
+`runs/static_map_regions/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。V3 底座与 NeoBERT 冻结，新增的语义图编码层随导航一起训练。
+C1 从 A1 主权重初始化共享参数。输入只有完整地图、指令、位姿和已走过的路线。
 模型不调用低层执行器，不使用 RGB、深度或碰撞事件。
 
 ## 输入与准备
@@ -20,7 +20,7 @@ python -m cognitive_vln.map_policy.prepare --pilot 15
 python -m cognitive_vln.map_policy.prepare
 python -m cognitive_vln.map_policy.inspect
 python -m cognitive_vln.map_policy.train --stage fit
-python -m cognitive_vln.map_policy.train --stage frozen
+python -m cognitive_vln.map_policy.train --stage joint
 ```
 
 可预先运行 `python -m cognitive_vln.map_policy.language`，再给 prepare 传
@@ -100,20 +100,29 @@ B1 保留 A1 的导航网络和训练批次，新增权重为 0.2 的双向定�
 
 推理和验证使用原有输入及独立 STOP。只在评分后对比起点定位、不同描述及同一起点不同目的地的选择。模型仍按相同的闭环标准选轮。
 
+### C1 地图、路线和控制联合训练
+
+需要 A1 主权重和与 V3 地图逐行对齐的 NeoBERT 描述缓存，路径见配置中的 `initialize` 与 `map_text`。训练先严格核对权重名、形状、地图来源和模型配置。共享参数学习率为 0.000012，新层为 0.00018。
+
+- 每栋楼的文字描述和指令共用投影。利用已有高层图、物体到可接近点的关系学习图消息，再按区域学习聚合成员、更新区域拓扑和节点。新增边只参与特征计算。地图表示不依赖某条指令或路线真值。
+- 在起点坐标系内，四个有序的学习查询读取指令词。每个图中心同时读取局部和区域信息，与指令词匹配。四个阶段的位置分布监督这条支路，并作为原有动态路线预测的依据。候选决策再结合当前位置、各候选附近的路线特征和当前指令。停止分支独立读取地图、路线进度及预测终点远近。
+- 保留全部专家状态。尽量配对同起点同朝向、正确首步不相交的指令，按节点身份比较两种移动选择。首次允许停止后的重复正样本在停止损失中权重为 0.18。B1 的起点双向目标权重为 0.2，四阶段匹配权重为 0.15，配对动作损失权重为 0.12。
+- 从第 2 轮开始，每隔 2 轮在训练建筑中重新采集一次，保留最近一次采样与示范混训。专家按有序路线进度使用可达的局部路点纠错。提前停止或偏离时由专家接管，回到参考路线附近再交还模型。纠错状态在移动与停止损失中的权重为 0.65。参考进度和专家动作只作训练标签。评测沿用独立执行的闭环逻辑。
+- 训练设计参考 [GSA-VLN 的双轨迹训练](https://github.com/honghd16/GSA-VLN/blob/d7310c8e792504fc347cf0747797a18d9c91723c/GR-DUET/map_nav_src/r2r/agent_base.py#L184-L196)、[SimpleVLN 的专家接管](https://github.com/simplevln/SimpleVLN/blob/0216a1aa2d78e5f093595265d28bd90b29e0c87e/DataProcess/vln/dagger.py#L354-L397) 和 [g3D-LF 的多尺度对齐](https://github.com/MrZihan/g3D-LF)。本项目使用有向几何图、预建语义图和多正例标签，具体聚合、训练权重和接管逻辑为本项目实现。
+
 ## 训练与部署选轮
 
 AdamW 以新动作序列的实际批次数计算计划步数，线性预热 5% 后余弦衰减。
 每轮用 val_unseen 的教师状态选择 STOP F1 最高的阈值，同分优先靠近 0.5，写入各自模型配置。
 单步最优权重按移动 Top1 和 STOP F1 的调和平均选取，同分看两项验证损失之和。
-每栋未见验证建筑用固定随机种子选择至多 10 条不同轨迹，每条只取一条指令。第 1 轮、
-每隔 2 轮、早停边界和结束轮评估该固定子集，按任务成功率、SPL、nDTW 依次选出
+每栋未见验证建筑用固定随机种子选择至多 10 条不同轨迹，每条只取一条指令。每轮评估该固定子集，按任务成功率、SPL、nDTW 依次选出
 `best_rollout.pt` 作为主部署候选，单步最优另存为 `best_supervised.pt`。
-主权重选择与早停都使用相同的闭环排序。连续 5 轮未改进时重新评估一次，仍未改进才停止，最多训练 20 轮。
+主权重选择与早停都使用相同的闭环排序。连续 6 轮未改进时停止，最多训练 14 轮。
 固定子集、训练预算和每轮阈值分别保存在 validation-subset.json、data/budget.json
 和 epochs.jsonl。全量复测使用已保存阈值和统一预算，不再调参。
 
 ```bash
-D=runs/map_point_policy_goal_b1
+D=runs/map_point_policy_joint_c1
 for name in best_supervised best_rollout; do
   for split in val_unseen val_seen; do
     python -m cognitive_vln.map_policy.evaluate --checkpoint "$D/$name.pt" --split "$split"
@@ -150,4 +159,4 @@ python -m cognitive_vln.map_policy.series runs/map_point_policy_multihop runs/ma
 
 U3 在 `runs/map_point_policy_region_slim` 直接用人工指令从头训练精简策略，比较 [U2 无区域版本](../reports/navigation/flat/对照说明.md) 和 [R6 区域版本](../reports/navigation/r6/对照说明.md)。与 U2 保持指令、划分、固定选轮子集、训练设置、动作和评价标准一致。V3 还包括高层连接和分槽物体信息，因此 U3 相对 U2 的差异只能归因到整套地图表示与读取的变化。两者均不追加到历史自动序列。
 
-A1 以 U3 为直接对照，只改路线预测中的区域读取和对应监督。B1 以 A1 为直接对照。从 B1 起，按固定子集选轮后比较 1,839 条正式闭环。净增至少 19 次成功（提升至少 1 个百分点）时作为下一轮基线，净增 1 至 18 次时保留待复核并沿用原基线，持平或下降时在核验后移除新增模块。该规则只影响试验后的保留决策，不改变评分、选轮及研究序列的终止条件。
+A1 以 U3 为直接对照，只改路线预测中的区域读取和对应监督。B1 以 A1 为直接对照。 C1 同时保留 A1 和 B1 作比较，先优化整体导航成功率，达到 80% 后再单独消融。

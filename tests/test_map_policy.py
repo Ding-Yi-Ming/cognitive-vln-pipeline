@@ -227,6 +227,14 @@ def example(tmp_path):
         torch.tensor([4, 5]),
         torch.randn(2, 32),
         torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]),
+        torch.randn(6, 8),
+        torch.zeros(6, 2),
+        torch.tensor([[0, 1, 3], [1, 2, 2]]),
+        torch.randn(3, 7),
+        torch.tensor([0, 1, 2, 0, 0, 0]),
+        torch.tensor(
+            [[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+        ),
     )
     g = graph()
     state = RouteState(g, 0, [0, 0, 0, 1])
@@ -263,7 +271,11 @@ def test_independent_stop_padding_order_and_export(example, tmp_path):
     z = net.head(
         y.map_token, torch.randn(2, 13, 12), torch.ones(2, 13, dtype=torch.bool)
     )
-    torch.testing.assert_close(z[1], y.stop_logit)
+    more = net.head(
+        y.map_token, torch.randn(2, 1, 12), torch.ones(2, 1, dtype=torch.bool)
+    )
+    torch.testing.assert_close(z[1], more[1])
+    torch.testing.assert_close(y.stop_logit, other.stop_logit)
     bce, move = losses(y, batch)
     (bce + move).backward()
     for mod in (
@@ -437,6 +449,7 @@ def test_large_rounds_are_distinct_and_consume_one_event_prefix(example):
         m,
         approach=torch.tensor([False, False, False, True, False, False]),
         local=torch.randn(6, 512),
+        descriptions=torch.randn(6, 768),
         topology=torch.randn(2, 512),
     )
     s.words = torch.randn(3, 768)
@@ -506,12 +519,12 @@ def test_full_map_attention_matches_dense_softmax_and_reaches_every_node(example
     assert (left.norm(dim=1) > 0).all()
 
 
-def test_slim_policy_preserves_full_map_queries_and_independent_stop(example):
+def test_joint_policy_preserves_full_map_queries_and_independent_stop(example):
     cfg, m, s = example
     x = collate([s]).inputs
     net = Policy(cfg).eval()
     assert set(net.groups()).isdisjoint({"grounding", "paths", "progress"})
-    assert set(net._modules) == {"maps", "history", "reader", "head", "plan"}
+    assert set(net._modules) == {"maps", "history", "reader", "head", "plan", "joint"}
     assert "segment_row" not in x and not hasattr(m, "paths")
     table = m.local.clone().requires_grad_()
     from dataclasses import replace
@@ -548,6 +561,7 @@ def test_region_records_share_a_query_without_changing_action_rows(example):
         regions=m.regions.flip(0),
         topology=m.topology.flip(0),
         center_regions=m.center_regions.flip(1),
+        members=m.members.flip(1),
     )
     swapped = net(rev, x)
     torch.testing.assert_close(y.map_token, swapped.map_token)
@@ -560,6 +574,7 @@ def test_region_records_share_a_query_without_changing_action_rows(example):
         regions=m.regions[:0],
         topology=m.topology[:0],
         center_regions=m.center_regions[:, :0],
+        members=m.members[:, :0],
         kind=m.kind.clamp_max(1),
     )
     plain = net(no_rooms, x)
@@ -569,7 +584,7 @@ def test_region_records_share_a_query_without_changing_action_rows(example):
         assert torch.isfinite(out.stop_logit).all()
 
 
-def test_slim_optimizer_only_trains_policy_and_waypoint_losses(example):
+def test_joint_optimizer_trains_graph_and_route(example):
     from cognitive_vln.map_policy.train import step
 
     cfg, m, s = example
@@ -635,11 +650,18 @@ def test_regions_shift_between_centers_but_keep_within_region_odds(example):
     net = Policy(c).eval()
     x = collate([s]).inputs
     out = net(m, x).diagnostics
-    delta = out["route_logits"] - out["point_logits"]
+    delta = (
+        out["route_logits"]
+        - out["point_logits"]
+        - net.joint.ground.strength * out["prior_logits"]
+    )
     torch.testing.assert_close(delta[..., 0], delta[..., 2])
     assert not torch.allclose(delta[..., 0], delta[..., 1])
     blank = net(replace(m, center_regions=m.center_regions * 0), x).diagnostics
-    torch.testing.assert_close(blank["route_logits"], blank["point_logits"])
+    torch.testing.assert_close(
+        blank["route_logits"],
+        blank["point_logits"] + net.joint.ground.strength * blank["prior_logits"],
+    )
     assert blank["region_logits"].isneginf().all()
 
 
@@ -680,3 +702,104 @@ def test_physical_graph_needs_no_semantic_directory(tmp_path):
     assert not set(s.snapshot(0)) & {"rooms", "counts"}
     event, node = s.advance(1)
     assert event.shape == (13,) and node == 1
+
+
+def test_paired_first_moves_use_node_ids_not_candidate_order(example):
+    from copy import deepcopy
+    from cognitive_vln.map_policy.dataset import pair_starts
+    from cognitive_vln.map_policy.losses import paired_first_moves
+
+    _, _, first = example
+    second = deepcopy(first)
+    second.eid = "different"
+    first.samples = first.samples[:1]
+    second.samples = second.samples[:1]
+    first.samples[0]["label"]["route"] = [2] * 4
+    second.samples[0]["label"].update(route=[3] * 4, positive=[0])
+    assert {id(s) for s in pair_starts([first, second])} == {id(first), id(second)}
+    b = collate([first, second])
+    good = torch.tensor([[0.0, 3.0], [3.0, 0.0]], requires_grad=True)
+    expected = paired_first_moves(good, b)
+    assert 0 < expected < paired_first_moves(-good, b)
+    expected.backward()
+    assert (good.grad[b.targets["positive"]] < 0).all()
+    b.inputs["candidates"][0] = b.inputs["candidates"][0].flip(0)
+    b.targets["positive"][0] = b.targets["positive"][0].flip(0)
+    torch.testing.assert_close(
+        paired_first_moves(torch.tensor([[3.0, 0.0], [3.0, 0.0]]), b), expected
+    )
+    second.samples[0]["label"]["positive"] = [1]
+    assert paired_first_moves(good, collate([first, second])) == 0
+
+
+def test_training_recovers_from_early_stop_and_respects_directed_edges(example):
+    import random
+    from collections import Counter
+    from scipy.sparse.csgraph import dijkstra
+    from cognitive_vln.map_policy.corrections import Rollin, reversed_arcs, collect
+
+    _, _, seg = example
+    for i, s in enumerate(seg.samples):
+        s["label"].update(route=[0, 0, 2, 2], traversed=[bool(i)] * 4)
+    g = graph()
+    dist = dijkstra(reversed_arcs(g), indices=[0, 2], directed=True)
+    assert dist[1, 0] == 2.5 and np.isinf(dist[0, 2])
+    lane = Rollin(seg, RouteState(g, 0, [0, 0, 0, 1]), dist)
+    stats = Counter()
+    assert lane.advance(lane.state.snapshot(0), 0, True, random.Random(1), stats, 117)
+    assert stats["early_stop"] == stats["continued_after_stop"] == 1
+    assert lane.state.node == 2 and len(lane.history) == 2
+    assert not lane.samples[0]["label"]["stop"]
+    assert not lane.advance(
+        lane.state.snapshot(1), 0, False, random.Random(2), stats, 117
+    )
+    assert lane.samples[1]["label"]["stop"]
+    with pytest.raises(ValueError, match="train only"):
+        collect(SimpleNamespace(training=False), SimpleNamespace(split="val_unseen"), 2)
+
+
+def test_joint_prior_is_causal_and_reaches_semantic_encoder(example):
+    from dataclasses import replace
+
+    c, m, s = example
+    net = Policy(c).eval()
+    x = collate([s]).inputs
+    y = net(m, x)
+    torch.testing.assert_close(
+        y.diagnostics["prior_logits"][0], y.diagnostics["prior_logits"][1]
+    )
+    assert not torch.allclose(
+        y.diagnostics["prior_logits"],
+        net(replace(m, descriptions=m.descriptions.flip(0)), x).diagnostics[
+            "prior_logits"
+        ],
+    )
+    only_start = collate(
+        [Segment(s.scene, s.eid, s.words, s.events[:1], s.samples[:1])]
+    )
+    single = net(m, only_start.inputs)
+    torch.testing.assert_close(
+        y.diagnostics["prior_logits"][:1], single.diagnostics["prior_logits"]
+    )
+    y.diagnostics["prior_logits"][0, :, 0].sum().backward()
+    for block in (
+        net.joint.map.edge,
+        net.joint.map.room,
+        net.joint.ground.clause,
+        net.joint.ground.align,
+    ):
+        assert any(p.grad is not None and p.grad.norm() > 0 for p in block.parameters())
+
+
+def test_repeated_stop_is_downweighted_only_in_training(example):
+    _, _, s = example
+    b = collate([s])
+    y = SimpleNamespace(
+        stop_logit=torch.tensor([-5.0, -5.0]), move_logits=torch.zeros(2, 2)
+    )
+    t = config("configs/map_point_policy_large_gru.yaml")["training"]
+    original = losses(y, b)[0]
+    torch.testing.assert_close(losses(y, b, t)[0], original)
+    s.samples[1]["label"]["repeat_stop"] = True
+    assert losses(y, b, t)[0] < original
+    torch.testing.assert_close(losses(y, b)[0], original)

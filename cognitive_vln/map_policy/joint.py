@@ -1,0 +1,156 @@
+"""Navigation-trained semantic graph, route grounding and local decisions."""
+
+import math
+from dataclasses import replace
+
+import torch
+from torch import nn
+
+from .candidates import CANDIDATE_DIM
+from .reader import mlp
+from .targets import ROUTE_POINTS
+from .waypoints import expected_advance, spatial
+
+
+class SemanticGraph(nn.Module):
+    """Encode a building independently of instructions or the agent's path."""
+
+    def __init__(self, d, h, p):
+        super().__init__()
+        self.input = nn.Sequential(nn.LayerNorm(2 * d + 2), nn.Linear(2 * d + 2, h))
+        self.edge = mlp(2 * h + 7, h, h + 1, p)
+        self.graph = nn.LayerNorm(h)
+        self.regions = nn.Sequential(nn.LayerNorm(2 * d), nn.Linear(2 * d, h))
+        self.pool = nn.Linear(h, h)
+        self.room = mlp(2 * h, h, h, p)
+        self.output = mlp(2 * h, h, d, p)
+        self.topology = nn.Linear(h, d)
+        self.scale = nn.Parameter(torch.tensor(0.15))
+
+    def forward(self, m, language_adapter):
+        # Map and instruction tokens start in the same frozen text feature space.
+        words = language_adapter(m.descriptions.float())
+        base = self.input(torch.cat([m.local, words, m.flags], -1))
+        a, b = m.links
+        edge = self.edge(torch.cat([base[a], base[b], m.link_features], -1)).float()
+        gate = edge[:, -1:].sigmoid()
+        message = edge[:, :-1] * gate
+        # Contiguous incoming edges give reproducible sums on the GPU.
+        aggregate = torch.segment_reduce(
+            torch.cat([message, gate], -1), "sum", lengths=m.link_counts
+        )
+        pooled, norm = aggregate[:, :-1], aggregate[:, -1:]
+        nodes = self.graph(base + pooled / norm.clamp_min(1))
+        region = self.regions(torch.cat([m.local[m.regions], m.topology], -1))
+        logits = (region @ self.pool(nodes).T).float() / math.sqrt(nodes.shape[1])
+        # Empty rooms have no member evidence. Overlapping memberships are allowed.
+        weight = logits.masked_fill(~m.members.T.bool(), -1e9).softmax(1) * m.members.T
+        rooms = region + self.room(torch.cat([region, weight @ nodes], -1))
+        feedback = m.members @ rooms / m.members.sum(1, keepdim=True).clamp_min(1)
+        local = self.output(torch.cat([nodes, feedback], -1))
+        return replace(
+            m,
+            local=m.local + self.scale * local,
+            topology=m.topology + self.scale * self.topology(rooms),
+        )
+
+
+class RouteGrounding(nn.Module):
+    """Predict the complete ordered route from the start and the instruction."""
+
+    def __init__(self, d, h, heads, p):
+        super().__init__()
+        self.scene = nn.Sequential(nn.LayerNorm(3 * d), nn.Linear(3 * d, h))
+        self.position = mlp(7, h, h, p)
+        self.stage = nn.Parameter(torch.randn(ROUTE_POINTS, h) * 0.02)
+        self.encode = nn.Linear(d, h)
+        self.clause = nn.MultiheadAttention(h, heads, batch_first=True)
+        self.align = nn.MultiheadAttention(h, heads, batch_first=True)
+        self.cells = nn.Sequential(
+            nn.LayerNorm(3 * h), mlp(3 * h, h, h, p), nn.LayerNorm(h)
+        )
+        self.route = nn.Sequential(nn.LayerNorm(h), nn.Linear(h, h))
+        self.strength = nn.Parameter(torch.tensor(0.15))
+
+    def forward(self, m, x, task):
+        # Every segment has one instruction and a constant initial pose. Segment
+        # order, unlike the number of previous events, carries no information.
+        _, words, mask = task
+        episode = x["episode"]
+        sizes = episode.unique_consecutive(return_counts=True)[1]
+        first = sizes.cumsum(0) - sizes
+        start = x["start"][first]
+        text = self.encode(words[first])
+        padding = ~mask[first]
+        here = m.travel[start].float()
+        geometry = spatial(
+            m.xyz[m.centers], m.xyz[start], x["initial_rotation"][first], here
+        )
+        room = torch.cat([m.local[m.regions], m.topology], -1)
+        env = self.scene(torch.cat([m.local[m.centers], m.center_regions @ room], -1))
+        keys = env[None] + self.position(geometry)
+        stage = self.stage[None].expand(len(start), -1, -1)
+        queries = self.clause(
+            stage, text, text, key_padding_mask=padding, need_weights=False
+        )[0]
+        grounded = self.align(
+            keys, text, text, key_padding_mask=padding, need_weights=False
+        )[0]
+        cells = self.cells(torch.cat([keys, grounded, keys * grounded], -1))
+        scores = (
+            self.route(queries + stage) @ cells.transpose(1, 2)
+        ).float() / math.sqrt(keys.size(-1))
+        return scores[episode], cells[episode]
+
+
+class JointNavigation(nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        d, h, p = model["hidden_dim"], model["action_dim"], model["dropout"]
+        self.map = SemanticGraph(d, h, p)
+        self.ground = RouteGrounding(d, h, model["attention_heads"], p)
+        self.state = nn.Sequential(nn.LayerNorm(2 * d), nn.Linear(2 * d, h))
+        self.candidate = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, h))
+        self.geometry = mlp(CANDIDATE_DIM + 2 * ROUTE_POINTS, h, h, p)
+        self.instruction = nn.MultiheadAttention(
+            h, model["attention_heads"], kdim=d, vdim=d, batch_first=True
+        )
+        self.move = mlp(5 * h, 2 * h, 1, p)
+        self.finish = mlp(2 * h + 3 * ROUTE_POINTS, h, 1, p)
+
+    def forward(self, m, x, token, task, plan, cells):
+        current = x["anchors"][x["episode"], x["step"]]
+        state = self.state(torch.cat([token[:, 0], m.local[current]], -1))
+        route = plan["route_logits"].float().softmax(-1)
+        pending = (-plan["traversed_logits"]).sigmoid()
+        distance = m.travel[current].float().clamp_max(60)
+        expectation = (route * distance[:, None, :].log1p()).sum(-1)
+        near = (route * torch.exp(-distance[:, None, :] / 2)).sum(-1)
+        end = (route[:, -1:, :] @ cells).squeeze(1)
+        stop = self.finish(
+            torch.cat([state, end, pending, expectation, near], -1)
+        ).squeeze(-1)
+        ids = x["candidates"].clamp_min(0)
+        if ids.size(1) == 0:
+            return x["geometry"].new_empty(ids.shape), stop.float()
+        with torch.autocast(token.device.type, enabled=False):
+            gain = expected_advance(m.travel, current, ids, route)
+            # Interpolate along traversable routes, including at doors and stairs.
+            dist = m.travel[ids].float()
+            weights = (-dist).masked_fill(~dist.isfinite(), -1e9).softmax(
+                -1
+            ) * dist.isfinite()
+            vicinity = weights @ cells.float()
+        features = self.geometry(
+            torch.cat([x["geometry"], gain, gain * pending[:, None]], -1)
+        )
+        query = self.candidate(m.local[ids]) + features + vicinity
+        _, words, mask = task
+        text = self.instruction(
+            query, words, words, key_padding_mask=~mask, need_weights=False
+        )[0]
+        h = state[:, None].expand_as(query)
+        move = self.move(
+            torch.cat([h, query, text, query * text, h * query], -1)
+        ).squeeze(-1)
+        return move.float(), stop.float()

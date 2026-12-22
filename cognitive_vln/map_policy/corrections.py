@@ -1,0 +1,244 @@
+"""Collect instruction-following recoveries in the training buildings only."""
+
+import math
+import random
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+
+import numpy as np
+import torch
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra
+
+from .candidates import RouteState
+from .config import directory, read
+from .dataset import Segment, collate
+from .geometry_graph import GeometryGraph
+
+
+def reversed_arcs(graph):
+    # A shortest path from r on this graph is a path TO r on the real graph.
+    arcs = [
+        (v, u, e.length) for u, links in graph.links.items() for v, e in links.items()
+    ]
+    n = len(graph.xyz)
+    return csr_matrix(
+        ([a[2] for a in arcs], ([a[0] for a in arcs], [a[1] for a in arcs])),
+        shape=(n, n),
+    )
+
+
+@dataclass
+class Rollin:
+    segment: Segment
+    state: RouteState
+    costs: np.ndarray
+    cursor: int = 0
+    correcting: bool = False
+    history: list = field(default_factory=list)
+    samples: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self.history.append(self.state.event)
+        self.ref = self.segment.samples
+        self.offsets = np.r_[
+            0.0,
+            np.cumsum(
+                [
+                    self.state.graph.edge(u["node"], v["node"]).length
+                    for u, v in zip(self.ref, self.ref[1:])
+                ]
+            ),
+        ]
+
+    def observe(self):
+        # Follow the ordered route. A later crossing cannot skip an entire loop.
+        end = np.searchsorted(
+            self.offsets, self.offsets[self.cursor] + 3.35, side="right"
+        )
+        d = self.costs[self.cursor : end, self.state.node]
+        best = int(np.argmin(d))
+        if d[best] <= 0.70:
+            self.cursor += best
+        return float(self.costs[self.cursor, self.state.node])
+
+    def teacher(self, row, gap):
+        ref = self.ref[self.cursor]
+        label = ref["label"]
+        if (
+            gap < 1e-5
+            and row["rows"] == ref["rows"]
+            and (label["positive"] or label["stop"])
+        ):
+            return label["stop"], label["positive"]
+        if label["stop"] and self.costs[-1, self.state.node] < 1.5:
+            return True, []
+        # Once displaced, guide towards the next local route landmark. A long
+        # detour should first return to the route, not cut straight to the goal.
+        mark = self.offsets[self.cursor] + max(0.0, 1.5 - gap)
+        target = max(self.cursor, int(np.abs(self.offsets - mark).argmin()))
+        if not math.isfinite(self.costs[target, self.state.node]):
+            return False, []
+        dist = self.costs[target, row["rows"]]
+        length = row["geometry"][:, 7]
+        progress = self.costs[target, self.state.node] - dist
+        score = dist + 0.45 * np.abs(length - 1.5)
+        valid = (progress > 1e-4) & np.isfinite(score)
+        if not valid.any():
+            return False, []
+        return False, np.flatnonzero(
+            valid & (score <= score[valid].min() + 0.18)
+        ).tolist()
+
+    def advance(self, row, choice, stopped, rng, stats, budget):
+        gap = self.observe()
+        stop, positive = self.teacher(row, gap)
+        if not stop and not positive:
+            stats["no_teacher"] += 1
+            return False
+        if self.correcting and gap <= 0.45 and not stopped:
+            self.correcting = False
+            stats["rejoined"] += 1
+        early = stopped and not stop
+        if early:
+            stats["early_stop"] += 1
+        if early or gap > 0.9:
+            self.correcting = True
+        target = self.ref[self.cursor]["label"]
+        # Avoid repeating easy states already present in the demonstrations.
+        if (
+            self.correcting
+            or gap > 0.05
+            or stop != stopped
+            or (not stop and choice not in positive)
+        ):
+            row["label"] = dict(
+                stop=stop,
+                positive=positive,
+                correction=True,
+                route=target["route"],
+                traversed=target["traversed"],
+            )
+            self.samples.append(row)
+            stats["labels"] += 1
+        if stop:
+            stats["terminal"] += 1
+            return False
+        if self.correcting or (choice not in positive and rng.random() < 0.35):
+            choice = rng.choice(positive)
+            stats["expert_steps"] += 1
+        else:
+            stats["learner_steps"] += 1
+        waypoint = self.state.waypoints[row["rows"][choice]]
+        if len(self.history) - 1 + len(waypoint.hops) > budget:
+            return False
+        for node in waypoint.hops:
+            self.history.append(self.state.advance(node))
+        if early:
+            stats["continued_after_stop"] += 1
+        return True
+
+
+@torch.inference_mode()
+def run_batch(net, m, lanes, settings, budget, rng, stats):
+    live = lanes
+    for _ in range(settings["correction_steps"]):
+        if not live:
+            break
+        segments = [
+            Segment(
+                m.scene,
+                a.segment.eid,
+                a.segment.words,
+                a.history,
+                [a.state.snapshot(len(a.history) - 1)],
+            )
+            for a in live
+        ]
+        batch = collate(segments).to(m.xyz.device)
+        with torch.autocast(
+            m.xyz.device.type, dtype=torch.bfloat16, enabled=m.xyz.is_cuda
+        ):
+            output = net(m, batch.inputs)
+        logits = output.move_logits.float().cpu().numpy()
+        stop = output.stop_logit.float().cpu().numpy()
+        following = []
+        for i, (lane, seg) in enumerate(zip(live, segments, strict=True)):
+            row = seg.samples[0]
+            if not row["rows"]:
+                continue
+            scores = logits[i, : len(row["rows"])]
+            if rng.random() < 0.25:
+                choice = rng.choices(
+                    range(len(scores)), weights=np.exp(scores - scores.max()).tolist()
+                )[0]
+            else:
+                choice = int(scores.argmax())
+            if lane.advance(row, choice, bool(stop[i] >= 0), rng, stats, budget):
+                following.append(lane)
+        live = following
+
+
+def collect(net, data, epoch):
+    """Use the latest policy. Never put a reference node in a policy input."""
+    if data.split != "train" or net.training:
+        raise ValueError("Correction collection requires eval mode on train only")
+    cfg = data.c
+    settings = cfg["training"]
+    root = directory(cfg)
+    budget = read(root / "budget.json")["max_moves"]
+    jobs = read(root / "jobs.json")
+    rng = random.Random(cfg["seed"] + epoch * 117)
+    stats = Counter()
+    output = {}
+    for scene, segments in data.segments.items():
+        graph = GeometryGraph.load(cfg, scene)
+        m = data.memories[scene]
+        if m.ids != graph.ids:
+            raise ValueError("Stale training graph")
+        route = {e["id"]: e["trajectory"] for e in jobs[scene]["train"]}
+        choices = defaultdict(list)
+        rows = defaultdict(list)
+        for s in segments:
+            if not rows[s.eid]:
+                choices[route[s.eid]].append(s.eid)
+            rows[s.eid].extend(s.samples)
+        count = min(
+            len(choices),
+            settings["correction_rollouts_per_scene"],
+            math.ceil(len(segments) / settings["segments_per_batch"]),
+        )
+        selected = [
+            rng.choice(options) for options in rng.sample(list(choices.values()), count)
+        ]
+        words = {s.eid: s.words for s in segments}
+        routes = [Segment(scene, eid, words[eid], [], rows[eid]) for eid in selected]
+        targets = [r["node"] for seg in routes for r in seg.samples]
+        ids, inverse = np.unique(targets, return_inverse=True)
+        costs = dijkstra(reversed_arcs(graph), directed=True, indices=ids).astype("f")
+        lanes = []
+        offset = 0
+        for seg in routes:
+            first = seg.samples[0]
+            state = RouteState(graph, first["start"], first["initial_rotation"])
+            lanes.append(
+                Rollin(seg, state, costs[inverse[offset : offset + len(seg.samples)]])
+            )
+            offset += len(seg.samples)
+        stats["rollouts"] += len(lanes)
+        run_batch(net, m, lanes, settings, budget, rng, stats)
+        output[scene] = [
+            Segment(
+                scene,
+                lane.segment.eid,
+                lane.segment.words,
+                lane.history[: lane.samples[-1]["t"] + 1],
+                lane.samples,
+            )
+            for lane in lanes
+            if lane.samples
+        ]
+    stats["segments"] = sum(map(len, output.values()))
+    if not stats["labels"]:
+        raise RuntimeError("No recoveries were collected")
+    return output, dict(stats)

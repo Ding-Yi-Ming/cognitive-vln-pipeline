@@ -1,12 +1,13 @@
-name: map_point_policy_goal_b1
+name: map_point_policy_joint_c1
 seed: 173
-run: runs/map_point_policy_goal_b1
+run: runs/map_point_policy_joint_c1
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
   scene_root: data/scene_datasets
   map_root: artifacts/mp3d_reconverted
   memory_root: runs/static_map_regions/seed_173/neobert/memories
+  map_text: runs/map_point_policy_regions/prepared
   text_root: models/NeoBERT
   simulator: .sim/bin/python
   workers: 4
@@ -59,21 +60,31 @@ labels:
   sample_m: 0.25
   turn_deg: 45
 training:
-  freeze_map_encoder: true
+  freeze_map_backbone: true
+  initialize: runs/map_point_policy_v3_a1/best_rollout.pt
+  backbone_lr: 0.000012
+  repeat_stop_weight: 0.18
+  correction_start: 2
+  correction_interval: 2
+  correction_rollouts_per_scene: 32
+  correction_steps: 14
+  correction_weight: 0.65
+  route_prior_weight: 0.15
+  first_move_weight: 0.12
   freeze_text_backbone: true
   stop_loss_weight: 1.0
   move_loss_weight: 1.0
-  lr: 0.0001
+  lr: 0.00018
   weight_decay: 0.01
-  max_epochs: 20
+  max_epochs: 14
   warmup_fraction: 0.05
   min_epochs_before_early_stop: 5
-  early_stop_patience: 5
+  early_stop_patience: 6
   clip_grad_norm: 1.0
   segment_steps: 16
   segments_per_batch: 8
   precision: bf16
-  rollout_interval: 2
+  rollout_interval: 1
   validation_routes_per_scene: 10
   waypoint_weight: 0.2
   traversal_weight: 0.2

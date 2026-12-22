@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "MapPointPolicy-Goal-Waypoints-GRU-v17"
+VERSION = "MapPointPolicy-Joint-GRU-v18"
 
 
 def parser():
@@ -60,7 +60,7 @@ def config(path):
             route_corridor_m=0.60,
             sample_m=0.25,
         ),
-        "training": dict(freeze_map_encoder=True, freeze_text_backbone=True),
+        "training": dict(freeze_map_backbone=True, freeze_text_backbone=True),
     }
     for group, fields in fixed.items():
         for key, value in fields.items():
@@ -83,6 +83,22 @@ def config(path):
         <= 0
     ):
         raise ValueError("Invalid waypoint supervision weights")
+    t = c["training"]
+    if not (
+        0 < t["repeat_stop_weight"] <= 1
+        and 0 < t["backbone_lr"] <= t["lr"]
+        and 0 < t["correction_weight"] <= 1
+        and t["route_prior_weight"] > 0
+        and t["first_move_weight"] > 0
+        and 1 <= t["correction_start"] <= t["max_epochs"]
+        and min(
+            t["correction_interval"],
+            t["correction_steps"],
+            t["correction_rollouts_per_scene"],
+        )
+        >= 1
+    ):
+        raise ValueError("Invalid joint training schedule")
     return c
 
 

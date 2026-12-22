@@ -1,6 +1,7 @@
 """Read the indexed directory once per building. Only geometry crosses into Habitat."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +13,8 @@ from torch import Tensor
 from ..static_map.data import EDGE_FIELDS, KINDS, RELATIONS
 from ..static_map.map_index import DIRECT
 from ..static_map.memory import load_memory
+from ..static_map.common import load
+from ..static_map.text import CHECKPOINTS
 from .config import directory, static_source
 
 
@@ -29,6 +32,68 @@ class SceneMemory:
     regions: Tensor
     topology: Tensor
     center_regions: Tensor
+    descriptions: Tensor
+    flags: Tensor
+    links: Tensor
+    link_features: Tensor
+    link_counts: Tensor
+    members: Tensor
+
+
+@lru_cache(maxsize=1)
+def text_table(folder):
+    index = load(Path(folder) / "text_index.pt")
+    cache = load(Path(folder) / "neobert.pt")
+    meta = cache["metadata"]
+    if (meta["checkpoint"], meta["revision"]) != CHECKPOINTS["neobert"] or not meta[
+        "frozen"
+    ]:
+        raise ValueError("Expected frozen NeoBERT map descriptions")
+    return index, cache["vectors"].float()
+
+
+def graph_evidence(d, scene, folder):
+    index, table = text_table(folder)
+    entry = index["rows"][scene]
+    ids = entry["text_index"]
+    if (
+        entry["ids"] != d["node_ids"]
+        or [index["texts"][i] for i in ids.tolist()] != d["records"]["texts"]
+    ):
+        raise ValueError(f"Misaligned map descriptions in {scene}")
+    # Context only. Neither the decision graph nor semantic links are legal actions.
+    ref = d["edge_references"]
+    source, approach = d["object_approach_index"]
+    owner = torch.full_like(d["node_kind"], -1)
+    owner[approach] = source
+    a, b = ref["edge"][:, ref["rel"] == RELATIONS.index("approach_geometry")]
+    if (owner[a] < 0).any():
+        raise ValueError("Unlinked landmark approach")
+    objects = torch.stack([owner[a], b])
+    links = torch.cat([d["decision_edges"], objects], dim=1)
+    delta = d["coordinates"][objects[0]] - d["coordinates"][objects[1]]
+    valid = d["coordinate_valid"][objects].all(0).all(-1)
+    delta = delta.masked_fill(~valid[:, None], 0)
+    dist = delta.norm(dim=-1, keepdim=True)
+    semantic = torch.cat(
+        [delta / (1 + dist), dist.log1p(), torch.zeros_like(dist).expand(-1, 2)], 1
+    )
+    attrs = torch.cat([d["decision_features"].float(), semantic], 0)
+    is_object = torch.arange(links.shape[1]) >= d["decision_edges"].shape[1]
+    members = torch.zeros(len(d["node_ids"]), len(d["region_rows"]))
+    region = torch.arange(members.shape[1]).repeat_interleave(
+        d["region_member_ptr"].diff()
+    )
+    members[d["region_member_rows"], region] = 1
+    order = links[1].argsort(stable=True)
+    return (
+        table[ids],
+        d["decision_flags"].float(),
+        links[:, order],
+        torch.cat([attrs, is_object[:, None]], 1)[order],
+        torch.bincount(links[1], minlength=len(d["node_ids"])),
+        members,
+    )
 
 
 def center_membership(d, centers):
@@ -80,6 +145,7 @@ class MemoryAdapter:
     def __init__(self, c, scene):
         self.scene = scene
         self.model = c["model"]
+        self.map_text = c["data"]["map_text"]
         self.path = Path(c["data"]["memory_root"]) / (scene + ".pt")
         self.d = load_memory(self.path, {"scene": scene, **static_source(c)}).data
 
@@ -136,5 +202,6 @@ class MemoryAdapter:
             d["region_rows"],
             d["region_topology"],
             center_membership(d, centers),
+            *graph_evidence(d, self.scene, self.map_text),
         )
         return SceneMemory(self.scene, d["node_ids"], *(x.to(device) for x in arrays))

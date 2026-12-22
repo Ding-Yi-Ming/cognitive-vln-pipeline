@@ -57,7 +57,7 @@ class WaypointPlan(nn.Module):
         self.region_gate = nn.Linear(d, ROUTE_POINTS)
         nn.init.constant_(self.region_gate.bias, -1)
 
-    def forward(self, m, x, z, task):
+    def forward(self, m, x, z, task, prior):
         start = x["start"]
         current = x["anchors"][x["episode"], x["step"]]
         centers = m.centers
@@ -102,7 +102,7 @@ class WaypointPlan(nn.Module):
         ).clamp_min(1)
         evidence = (regional - mean).masked_fill(~active, 0) @ membership.T
         gate = self.region_gate(z[:, 0]).sigmoid().unsqueeze(-1)
-        logits = local + gate * evidence
+        logits = local + gate * evidence + prior
         probabilities = logits.softmax(-1)
         pooled = torch.bmm(probabilities, cells).flatten(1)
         passed = self.traversal(torch.cat([z[:, 0], pooled], -1)).float()
@@ -157,7 +157,7 @@ def start_goal_loss(scores, heat):
     return (forward + reverse) / 2
 
 
-def path_losses(diagnostics, travel, records):
+def path_losses(diagnostics, travel, records, prior_weight=0):
     """Use only supervision records. No waypoint targets enter a policy forward."""
     scores = diagnostics["route_logits"]
     target = torch.tensor(
@@ -173,6 +173,16 @@ def path_losses(diagnostics, travel, records):
         # t is absolute within the demonstration, including segmented batches.
         starts = [i for i, (_, row) in enumerate(records) if row["t"] == 0]
         goal = start_goal_loss(scores[starts, -1], heat[starts, -1])
+        if prior_weight and starts:
+            prior = diagnostics["prior_logits"][starts]
+            # Compare the four ordered path stages separately across instructions.
+            grounding = torch.stack(
+                [
+                    start_goal_loss(prior[:, i], heat[starts, i])
+                    for i in range(ROUTE_POINTS)
+                ]
+            ).mean()
+            goal = goal + prior_weight * grounding
         region_heat = heat @ diagnostics["center_regions"]
         mass = region_heat.sum(-1, keepdim=True)
         region_heat = region_heat / mass.clamp_min(1e-8)

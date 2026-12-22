@@ -2,12 +2,17 @@ import json
 
 import pytest
 
-from cognitive_vln.map_policy.series import EPISODES, compare, decision, module_retention
+from cognitive_vln.map_policy.series import (
+    EPISODES,
+    compare,
+    decision,
+    module_retention,
+)
 
 
 @pytest.mark.parametrize(
     "net,expected",
-    [(-1, "discard"), (0, "discard"), (1, "review"), (18, "review"), (19, "promote")],
+    [(-1, "review"), (0, "review"), (1, "review"), (18, "review"), (19, "promote")],
 )
 def test_module_retention(net, expected):
     assert module_retention(net) == expected

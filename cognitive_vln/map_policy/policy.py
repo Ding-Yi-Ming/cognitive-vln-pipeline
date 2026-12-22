@@ -6,6 +6,7 @@ from torch import nn
 
 from .candidates import CANDIDATE_DIM
 from .history import History
+from .joint import JointNavigation
 from .reader import MapAdapters, Reader, mlp
 from .waypoints import WaypointPlan
 
@@ -91,6 +92,7 @@ class Policy(nn.Module):
         self.reader = Reader(m)
         self.head = PointHead(m["hidden_dim"])
         self.plan = WaypointPlan(m)
+        self.joint = JointNavigation(m)
 
     def groups(self):
         """Disjoint groups used for both gradient and parameter accounting."""
@@ -109,6 +111,7 @@ class Policy(nn.Module):
             "fusion": (r.fuse, r.norm),
             "move_head": (self.head.candidate, self.head.score),
             "waypoints": (self.plan,),
+            "joint": (self.joint,),
             "stop_head": (self.head.stop,),
         }
 
@@ -126,7 +129,7 @@ class Policy(nn.Module):
 
     def forward(self, m, x, timer=None, previous=None):
         timer = timer or Timer(m.xyz.device, False)
-        m = self.maps(m)
+        m = self.joint.map(self.maps(m), self.reader.language.adapter)
         timer.mark("map_adapt")
         prefix, state = self.history(x, m, previous)
         h = prefix[x["episode"], x["step"]]
@@ -135,10 +138,17 @@ class Policy(nn.Module):
         timer.mark("language_query")
         z, diagnostics = self.reader(m, task, x["position"], x["rotation"])
         timer.mark("map_read")
-        z, bias, plan = self.plan(m, x, z, task)
+        prior, cells = self.joint.ground(m, x, task)
+        z, bias, plan = self.plan(m, x, z, task, self.joint.ground.strength * prior)
+        plan["prior_logits"] = prior.masked_fill(
+            ~plan["route_logits"].isfinite(), -torch.inf
+        )
         diagnostics.update(plan)
         timer.mark("waypoints")
         scores, stop = self.head(z, x["geometry"], x["valid"])
+        residual, finish = self.joint(m, x, z, task, plan, cells)
+        scores = scores + residual
+        stop = stop + finish
         timer.mark("score")
         scores = scores + bias
         return PolicyOutput(z, scores, stop, state, diagnostics)

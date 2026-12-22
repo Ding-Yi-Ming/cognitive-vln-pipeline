@@ -1,4 +1,4 @@
-"""Train the waypoint policy on human instructions with frozen backbones."""
+"""Joint training on demonstrations and policy-induced correction states."""
 
 import json
 import math
@@ -9,7 +9,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from ..static_map.common import file_info, save
+from ..static_map.common import file_info, load, save
+from .corrections import collect
 from .config import config, directory, parser, read, static_source, write
 from .dataset import Dataset
 from .evaluate import evaluate, headline
@@ -47,13 +48,18 @@ def step(net, m, batch, optimizer, c):
         enabled=c["precision"] == "bf16" and device.type == "cuda",
     ):
         y = net(m, batch.inputs)
-    stop, move = losses(y, batch)
+    stop, move = losses(y, batch, c)
     if stop is None:
         raise ValueError("No reliable states in training batch")
     loss = c["stop_loss_weight"] * stop
     if move is not None:
         loss = loss + c["move_loss_weight"] * move
-    location, traversal, goal = path_losses(y.diagnostics, m.travel, batch.records)
+    location, traversal, goal = path_losses(
+        y.diagnostics,
+        m.travel,
+        batch.records,
+        c["route_prior_weight"] / c["start_goal_weight"],
+    )
     loss = loss + c["waypoint_weight"] * location + c["traversal_weight"] * traversal
     loss = loss + c["start_goal_weight"] * goal
     y.map_token.retain_grad()
@@ -127,16 +133,23 @@ def schedule(i, total, warmup):
     return 0.5 * (1 + math.cos(math.pi * (i - warmup) / max(1, total - warmup)))
 
 
-def train_epoch(net, data, optimizer, scheduler, epoch, count):
+def train_epoch(net, data, optimizer, scheduler, epoch, count, corrections):
     settings = data.c["training"]
     net.train()
     values = []
     starts = []
-    for i, (m, b) in enumerate(data.batches(True), 1):
+    extra = 0
+    for i, (m, b) in enumerate(data.batches(True, corrections), 1):
         stats = step(net, m, b, optimizer, settings)
         scheduler.step()
         values.append(stats + [len(b.records)])
-        starts.append(sum(row["t"] == 0 for _, row in b.records))
+        starts.append(
+            sum(
+                row["t"] == 0 and not row["label"].get("correction")
+                for _, row in b.records
+            )
+        )
+        extra += sum(bool(row["label"].get("correction")) for _, row in b.records)
         if i == 1 or i % 200 == 0:
             print(
                 "epoch",
@@ -155,6 +168,7 @@ def train_epoch(net, data, optimizer, scheduler, epoch, count):
     n, covered, positives = a[:, -1], a[:, -3], a[:, -2]
     return dict(
         samples=int(n.sum()),
+        corrective_samples=extra,
         stop_positive=int(positives.sum()),
         stop_negative=int((n - positives).sum()),
         move_supervised=int(covered.sum()),
@@ -177,7 +191,17 @@ def train_epoch(net, data, optimizer, scheduler, epoch, count):
 def setup(net, data, epochs):
     settings = data.c["training"]
     optimizer = torch.optim.AdamW(
-        net.parameters(),
+        [
+            {"params": net.joint.parameters(), "lr": settings["lr"]},
+            {
+                "params": [
+                    p
+                    for name, p in net.named_parameters()
+                    if not name.startswith("joint.")
+                ],
+                "lr": settings["backbone_lr"],
+            },
+        ],
         lr=settings["lr"],
         weight_decay=settings["weight_decay"],
     )
@@ -193,6 +217,27 @@ def setup(net, data, epochs):
     return optimizer, scheduler, count, total, warmup
 
 
+def initialize(net, c):
+    path = Path(c["training"]["initialize"])
+    state = load(path)
+    previous = state["config"]
+    for name in ("model", "history", "candidates", "labels"):
+        if previous[name] != c[name]:
+            raise ValueError(f"Changed A1 protocol: {name}")
+    if state["protocol"]["static_source"] != static_source(c):
+        raise ValueError("Pretrained map version differs")
+    expected = {name for name in net.state_dict() if not name.startswith("joint.")}
+    if set(state["policy"]) != expected:
+        raise ValueError("Incomplete pretrained policy")
+    net.load_state_dict({**net.state_dict(), **state["policy"]}, strict=True)
+    return dict(
+        path=str(path),
+        source=file_info(path),
+        epoch=state["epoch"],
+        tensors=len(expected),
+    )
+
+
 def train(c):
     from .rollout import ValidationRollout
 
@@ -201,7 +246,9 @@ def train(c):
     cov = read(directory(c) / "coverage.json")["train"]
     if not cov["covered"] or not cov["stop"]:
         raise ValueError("Check supervision")
-    net = Policy(c).cuda()
+    net = Policy(c)
+    initial = initialize(net, c)
+    net = net.cuda()
     training = Dataset(c, "train", "cuda")
     valid = Dataset(c, "val_unseen", "cuda")
     monitor = ValidationRollout(c, valid)
@@ -217,7 +264,7 @@ def train(c):
             warmup=warmup,
             total_steps=total,
             batches_per_epoch=count,
-            initialization="random",
+            initialization=initial,
             selection=["success", "spl", "ndtw"],
             early_stop="epochs_since_validation_rollout_improvement",
             parameters=net.parameter_counts(),
@@ -231,10 +278,11 @@ def train(c):
             trainable=[k for k, p in net.named_parameters() if p.requires_grad],
         ),
     )
+    corrections = {}
     best = best_closed = None
     last_improvement = updates = 0
     print(
-        "Starting frozen multi-hop waypoint training. batches/epoch",
+        "Starting joint graph and navigation training. batches/epoch",
         count,
         "warmup",
         warmup,
@@ -244,13 +292,32 @@ def train(c):
         for epoch in range(1, settings["max_epochs"] + 1):
             start = time.monotonic()
             torch.cuda.reset_peak_memory_stats()
-            stats = train_epoch(net, training, optimizer, scheduler, epoch, count)
+            collection = {}
+            since = epoch - settings["correction_start"]
+            if since >= 0 and since % settings["correction_interval"] == 0:
+                net.eval()
+                corrections, collection = collect(net, training, epoch)
+                collection["seconds"] = time.monotonic() - start
+                print("corrections", epoch, collection, flush=True)
+            stats = train_epoch(
+                net, training, optimizer, scheduler, epoch, count, corrections
+            )
+            stats["collection"] = collection
             updates += count
+            added = [
+                r
+                for segments in corrections.values()
+                for seg in segments
+                for r in seg.samples
+            ]
             if (
-                stats["samples"] != cov["move"] + cov["stop"]
+                stats["samples"] != cov["move"] + cov["stop"] + len(added)
+                or stats["corrective_samples"] != len(added)
                 or stats["start_goals"] != cov["aligned"]
-                or stats["stop_positive"] != cov["stop"]
-                or stats["move_supervised"] != cov["covered"]
+                or stats["stop_positive"]
+                != cov["stop"] + sum(r["label"]["stop"] for r in added)
+                or stats["move_supervised"]
+                != cov["covered"] + sum(bool(r["label"]["positive"]) for r in added)
             ):
                 raise ValueError("Epoch samples differ from preparation")
             metrics = evaluate(net, valid)
@@ -299,7 +366,7 @@ def train(c):
 
 if __name__ == "__main__":
     p = parser()
-    p.add_argument("--stage", choices=("fit", "frozen"), required=True)
+    p.add_argument("--stage", choices=("fit", "joint"), required=True)
     args = p.parse_args()
     c = config(args.config)
     seed_all(c["seed"])

@@ -2,6 +2,7 @@
 
 import pickle
 import random
+from collections import defaultdict
 from dataclasses import dataclass
 
 import numpy as np
@@ -39,6 +40,38 @@ class Batch:
         return self
 
 
+def pair_starts(segments):
+    """Keep different routes from one pose together, without repeating any segment."""
+    buckets = defaultdict(list)
+    blocks = []
+    for seg in segments:
+        x = seg.samples[0]
+        if x["t"]:
+            blocks.append([seg])
+        else:
+            buckets[x["start"], tuple(x["initial_rotation"])].append(seg)
+    for starts in buckets.values():
+        random.shuffle(starts)
+        while starts:
+            a = starts.pop()
+            block = [a]
+            x = a.samples[0]
+            targets = {x["rows"][i] for i in x["label"]["positive"]}
+            for j, b in enumerate(starts):
+                y = b.samples[0]
+                if (
+                    targets
+                    and y["label"]["positive"]
+                    and x["label"]["route"][-1] != y["label"]["route"][-1]
+                    and targets.isdisjoint(y["rows"][i] for i in y["label"]["positive"])
+                ):
+                    block.append(starts.pop(j))
+                    break
+            blocks.append(block)
+    random.shuffle(blocks)
+    return [seg for block in blocks for seg in block]
+
+
 class Dataset:
     def __init__(self, c, split, device, small=False):
         out = directory(c)
@@ -70,6 +103,9 @@ class Dataset:
                     continue
                 self.aligned += 1
                 xs = trace["samples"]
+                if split == "train":
+                    for row in xs:
+                        row["label"]["repeat_stop"] = row["t"] > trace["first_stop"]
                 if small and (id(trace) in seen or len(seen) >= 4):
                     continue
                 seen.add(id(trace))
@@ -92,18 +128,28 @@ class Dataset:
         if not self.segments:
             raise ValueError("Empty dataset")
 
-    def batches(self, training=False):
+    def batches(self, training=False, corrections=None):
+        if (training or corrections) and self.split != "train":
+            raise ValueError("Cannot train on validation routes")
         groups = []
         size = self.c["training"]["segments_per_batch"]
         for scene, segments in self.segments.items():
             rows = segments.copy()
             if training:
-                random.shuffle(rows)
+                rows = pair_starts(rows)
             groups.extend(
                 (scene, rows[i : i + size]) for i in range(0, len(rows), size)
             )
         if training:
             random.shuffle(groups)
+            if corrections:
+                # Mix one online history with the demonstrations in a batch.
+                queues = {scene: list(items) for scene, items in corrections.items()}
+                for items in queues.values():
+                    random.shuffle(items)
+                for scene, items in groups:
+                    if queues.get(scene):
+                        items.append(queues[scene].pop())
         for scene, segments in groups:
             yield (
                 self.memories[scene],

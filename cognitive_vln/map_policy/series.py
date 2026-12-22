@@ -14,8 +14,7 @@ def module_retention(net_successes):
     """Decide what to retain after a full paired rollout, starting with B1."""
     if type(net_successes) is not int or abs(net_successes) > EPISODES:
         raise ValueError("Expected the difference in full rollout success counts")
-    if net_successes <= 0:
-        return "discard"
+    # Joint experiments stay available for analysis until the 80% objective.
     # One percentage point, using counts before any display rounding.
     return "promote" if 100 * net_successes >= EPISODES else "review"
 
