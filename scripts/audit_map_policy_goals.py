@@ -78,7 +78,15 @@ def predict(c, root, checkpoint):
                 batch = collate(seq).to("cuda")
                 out = model(mem, batch.inputs)
                 scores = out.diagnostics["route_logits"][:, -1].float().cpu().numpy()
-                for segment, z in zip(seq, scores, strict=True):
+                route_scores = out.diagnostics["proposal_logits"].float().cpu().numpy()
+                for segment, z, routes in zip(seq, scores, route_scores, strict=True):
+                    if np.isnan(routes).any() or not np.array_equal(
+                        np.isfinite(z), np.isfinite(routes)
+                    ):
+                        raise ValueError("Route and endpoint masks differ")
+                    ranked, separated = candidates(
+                        routes, dist, c["navigation"]["success_m"]
+                    )
                     if np.isnan(z).any() or not np.isfinite(z).any():
                         raise ValueError("Invalid endpoint logits")
                     raw, spread = candidates(z, dist, c["navigation"]["success_m"])
@@ -88,6 +96,8 @@ def predict(c, root, checkpoint):
                     shuffled[~np.isfinite(z)] = -np.inf
                     _, random_spread = candidates(shuffled, dist, radius, limit=5)
                     rows[segment.eid] = {
+                        "routes": ranked,
+                        "separated_routes": separated,
                         "raw": raw,
                         "spread": spread,
                         "mass": [mass_choice(z, dist, radius)],

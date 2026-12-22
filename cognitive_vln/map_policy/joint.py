@@ -7,6 +7,7 @@ import torch
 from torch import nn
 
 from .candidates import CANDIDATE_DIM
+from .proposals import RouteProposals
 from .reader import mlp
 from .refinement import MapRefinement
 from .targets import ROUTE_POINTS
@@ -73,6 +74,7 @@ class RouteGrounding(nn.Module):
         self.route = nn.Sequential(nn.LayerNorm(h), nn.Linear(h, h))
         self.strength = nn.Parameter(torch.tensor(0.15))
         self.refine = MapRefinement(d, h, heads, p)
+        self.proposals = RouteProposals(d, h, heads, p)
 
     def forward(self, m, x, task):
         # Every segment has one instruction and a constant initial pose. Segment
@@ -103,7 +105,11 @@ class RouteGrounding(nn.Module):
         scores = (
             self.route(queries + stage) @ cells.transpose(1, 2)
         ).float() / math.sqrt(keys.size(-1))
-        return scores[episode], cells[episode]
+        evidence, update, diagnostics = self.proposals(
+            m, start, x["initial_rotation"][first], cells, text, padding
+        )
+        diagnostics["proposal_first"] = first
+        return (scores + evidence)[episode], (cells + update)[episode], diagnostics
 
 
 class RouteComparison(nn.Module):

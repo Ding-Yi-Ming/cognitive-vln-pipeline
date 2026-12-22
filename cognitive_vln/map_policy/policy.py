@@ -93,6 +93,7 @@ class Policy(nn.Module):
         self.head = PointHead(m["hidden_dim"])
         self.plan = WaypointPlan(m)
         self.joint = JointNavigation(m)
+        self.success_radius = c["navigation"]["success_m"]
 
     def groups(self):
         """Disjoint groups used for both gradient and parameter accounting."""
@@ -138,7 +139,8 @@ class Policy(nn.Module):
         timer.mark("language_query")
         z, diagnostics = self.reader(m, task, x["position"], x["rotation"])
         timer.mark("map_read")
-        prior, cells = self.joint.ground(m, x, task)
+        prior, cells, proposals = self.joint.ground(m, x, task)
+        diagnostics.update(proposals)
         z, bias, plan = self.plan(m, x, z, task, self.joint.ground.strength * prior)
         plan["prior_logits"] = prior.masked_fill(
             ~plan["route_logits"].isfinite(), -torch.inf

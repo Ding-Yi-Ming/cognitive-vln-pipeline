@@ -10,12 +10,13 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 from torch import Tensor
 
+from ..static_map.common import load
 from ..static_map.data import EDGE_FIELDS, KINDS, RELATIONS
 from ..static_map.map_index import DIRECT
 from ..static_map.memory import load_memory
-from ..static_map.common import load
 from ..static_map.text import CHECKPOINTS
 from .config import directory, static_source
+from .targets import ROUTE_POINTS
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class SceneMemory:
     approach: Tensor
     centers: Tensor
     travel: Tensor
+    paths: Tensor
     regions: Tensor
     topology: Tensor
     center_regions: Tensor
@@ -108,6 +110,34 @@ def center_membership(d, centers):
     return weights / weights.sum(-1, keepdim=True).clamp_min(1)
 
 
+def sample_tree(distances, successor, center):
+    """Sample all paths to one center by arc length on its reverse Dijkstra tree.
+
+    Binary lifting locates the last node before each mark. Ties favor the earlier
+    node, exactly as in route_targets. Inaccessible rows are masked by travel.
+    """
+    available = np.flatnonzero(np.isfinite(distances))
+    paths = np.full((len(distances), ROUTE_POINTS), center, dtype=np.int32)
+    jump = successor.copy()
+    jump[jump < 0] = center
+    levels = []
+    while np.any(jump != center):
+        levels.append(jump)
+        jump = jump[jump]
+    marks = distances[available, None] * (1 - np.arange(1, ROUTE_POINTS) / ROUTE_POINTS)
+    before = np.broadcast_to(available[:, None], marks.shape)
+    for level in reversed(levels):
+        other = level[before]
+        before = np.where(distances[other] >= marks, other, before)
+    # A single-edge tree has no intermediate levels.
+    after = successor[before].clip(min=0)
+    after = np.where(before == center, center, after)
+    paths[available, :-1] = np.where(
+        distances[before] - marks <= marks - distances[after], before, after
+    )
+    return paths
+
+
 def route_index(valid, edges, lengths, count):
     """Greedy graph covering, with explicit coverage of disconnected components."""
     rows = np.flatnonzero(valid.numpy())
@@ -127,17 +157,23 @@ def route_index(valid, edges, lengths, count):
     best = np.full(len(rows), np.inf)
     centers = []
     costs = []
+    paths = []
     while True:
         idx = best.argmax()
         if np.isfinite(best[idx]) and (len(centers) >= count or best[idx] <= 0.5):
             break
         center = rows[idx]
-        distances = dijkstra(reverse, directed=True, indices=int(center))
+        distances, successor = dijkstra(
+            reverse, directed=True, indices=int(center), return_predecessors=True
+        )
+        paths.append(sample_tree(distances, successor, center))
         best = np.minimum(best, distances[rows])
         centers.append(center)
         costs.append(distances.astype(np.float16))
-    return torch.tensor(centers, dtype=torch.long), torch.from_numpy(
-        np.stack(costs, axis=1)
+    return (
+        torch.tensor(centers, dtype=torch.long),
+        torch.from_numpy(np.stack(costs, axis=1)),
+        torch.from_numpy(np.stack(paths, axis=1)),
     )
 
 
@@ -184,7 +220,7 @@ class MemoryAdapter:
         approach[d["object_approach_index"][1]] = True
         valid = d["coordinate_valid"].all(1)
         g, ref, j, ok = self.verified_edges()
-        centers, travel = route_index(
+        centers, travel, paths = route_index(
             g,
             ref["edge"][:, ok],
             ref["e"][ok, j],
@@ -198,6 +234,7 @@ class MemoryAdapter:
             approach,
             centers,
             travel,
+            paths,
             # The V3 directory validates that local[regions] already holds content.
             d["region_rows"],
             d["region_topology"],

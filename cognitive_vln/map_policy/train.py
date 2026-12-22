@@ -20,6 +20,7 @@ from .losses import losses
 from .mixing import TrainingMix
 from .online import OnlineTraining
 from .policy import Policy
+from .proposals import proposal_loss
 from .series import EPISODES, validation_rank
 from .waypoints import path_losses
 
@@ -71,6 +72,10 @@ def step(net, m, batch, optimizer, c, *, augment=False, source_weight=1.0):
     )
     loss = loss + c["waypoint_weight"] * location + c["traversal_weight"] * traversal
     loss = loss + c["start_goal_weight"] * goal
+    routes = proposal_loss(
+        y.diagnostics, m, batch.records, net.success_radius, c["proposal_sigma"]
+    )
+    loss = loss + c["proposal_weight"] * routes
     y.map_token.retain_grad()
     (source_weight * loss).backward()
     norms = [grad(group) for group in net.groups().values()]
@@ -86,6 +91,7 @@ def step(net, m, batch, optimizer, c, *, augment=False, source_weight=1.0):
                 location.detach(),
                 traversal.detach(),
                 goal.detach(),
+                routes.detach(),
                 *norms,
                 y.map_token.grad.float().norm(),
                 total,
@@ -114,12 +120,12 @@ def fit(c):
         net.train()
         stats = step(net, m, batch, optimizer, c["training"])
         if not i:
-            if min(stats[5:-2]) <= 0 or m.local.requires_grad:
+            if min(stats[6:-2]) <= 0 or m.local.requires_grad:
                 raise RuntimeError("Broken policy gradients")
             rows[0]["gradients"] = dict(
                 zip(
                     (*net.groups(), "token", "total"),
-                    stats[5:-2],
+                    stats[6:-2],
                     strict=True,
                 )
             )
@@ -180,8 +186,8 @@ def train_epoch(net, mix, optimizer, scheduler, epoch, count, corrections):
                 i,
                 "/",
                 count,
-                "recent stop/move/waypoint/traversal/start_goal",
-                np.mean(values[-100:], axis=0)[:5],
+                "recent stop/move/waypoint/traversal/start_goal/proposals",
+                np.mean(values[-100:], axis=0)[:6],
                 flush=True,
             )
     if len(values) != count:
@@ -201,10 +207,11 @@ def train_epoch(net, mix, optimizer, scheduler, epoch, count, corrections):
         traversal_bce=float(np.average(a[:, 3], weights=n)),
         start_goals=sum(starts),
         start_goal_kl=float(np.average(a[:, 4], weights=starts)),
+        proposal_loss=float(a[:, 5].mean()),
         gradients=dict(
             zip(
                 (*net.groups(), "token", "total"),
-                a[:, 5:-3].mean(0).tolist(),
+                a[:, 6:-3].mean(0).tolist(),
                 strict=True,
             )
         ),
@@ -219,13 +226,13 @@ def setup(net, data, epochs, mix=None):
                 "params": [
                     p
                     for name, p in net.joint.named_parameters()
-                    if not name.startswith("arrival.")
+                    if not name.startswith("ground.proposals.")
                 ],
                 "lr": settings["lr"],
             },
             {
-                "params": net.joint.arrival.parameters(),
-                "lr": settings["arrival_lr"],
+                "params": net.joint.ground.proposals.parameters(),
+                "lr": settings["proposal_lr"],
             },
             {
                 "params": [
@@ -258,13 +265,16 @@ def initialize(net, c):
     state = load(path)
     if (
         state["protocol"] != protocol(c)
-        or state["format"] != "MapPointPolicy-Joint-GRU-v20"
+        or state["format"] != "MapPointPolicy-Joint-GRU-v21"
     ):
-        raise ValueError("Expected the C4 policy and unchanged graph data")
+        raise ValueError("Expected the C5 policy and unchanged graph data")
     parent = state["policy"]
-    fresh = {"joint.arrival." + k: v for k, v in net.joint.arrival.state_dict().items()}
+    fresh = {
+        "joint.ground.proposals." + k: v
+        for k, v in net.joint.ground.proposals.state_dict().items()
+    }
     if set(parent).intersection(fresh):
-        raise ValueError("Parent already has an arrival head")
+        raise ValueError("Parent already has a route scorer")
     net.load_state_dict({**parent, **fresh}, strict=True)
     return dict(
         path=str(path),

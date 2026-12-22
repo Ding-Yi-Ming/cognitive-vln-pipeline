@@ -2,7 +2,7 @@
 
 使用 [StaticMap-512 V3](static_map.md) 在 R6 选定的第 22 轮编码器和 90 栋地图。默认静态记忆目录为
 `runs/static_map_regions/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。V3 底座与 NeoBERT 冻结，新增的语义图编码层随导航一起训练。
-C5 从 C4 第 1 轮初始化，在候选落点比较和在线轨迹训练的基础上，增加对沿途各决策点停止效果的预测。输入只有完整地图、指令、位姿和已走过的路线。
+C6 从 C5 第 4 轮初始化，在出发前为地图上的候选路线打分，沿途结合历史更新选点与独立 STOP。输入只有完整地图、指令、位姿和已走过的路线。
 模型不调用低层执行器，不使用 RGB、深度或碰撞事件。
 
 ## 输入与准备
@@ -14,18 +14,18 @@ C5 从 C4 第 1 轮初始化，在候选落点比较和在线轨迹训练的基�
 需提供同一版 `artifacts/mp3d_reconverted` 官方转换地图、静态编码器导出的
 `memories` 和 `split_manifest.json`、原始 [VLN-CE 指令及轨迹](https://jacobkrantz.github.io/vlnce/data)、
 场景 NavMesh 和本地 NeoBERT。只读取可信的本地缓存。
-C5 沿用 [VLN-CE 数据发行版](https://github.com/jacobkrantz/VLN-CE) 的两组训练文件。
+C6 沿用 [VLN-CE 数据发行版](https://github.com/jacobkrantz/VLN-CE) 的两组训练文件。
 EnvDrop 的 `envdrop.json.gz` 和 `envdrop_gt.json.gz` 放在 `gt_root/envdrop/`。
 [RxR 官方下载](https://drive.google.com/file/d/145xzLjxBaNTbVgBfQ8e9EsBAV8W-SM0t/view) 中
 `train_guide.json.gz` 和 `train_guide_gt.json.gz` 放在 `training.auxiliary.rxr_root`。
-模型初始化需要 `runs/map_point_policy_joint_c4/best_rollout.pt`，训练复用相同 V3 记忆和地图描述。
+模型初始化需要 `runs/map_point_policy_joint_c5/best_rollout.pt`，训练复用相同 V3 记忆和地图描述。
 
 ```bash
 python -m cognitive_vln.map_policy.prepare --pilot 15
 python -m cognitive_vln.map_policy.prepare
 python -m cognitive_vln.map_policy.inspect
 python -m cognitive_vln.map_policy.auxiliary
-D=runs/map_point_policy_joint_c5
+D=runs/map_point_policy_joint_c6
 PYTHONPATH="$PWD" .sim/bin/python -m cognitive_vln.map_policy.auxiliary_replay "$D/data/config.json"
 "${MAP_TEXT_PYTHON:-python}" -m cognitive_vln.map_policy.language --auxiliary
 python -m cognitive_vln.map_policy.train --stage fit
@@ -155,13 +155,23 @@ C3 的 7 轮完整验证中，有 260 条指令每轮都选对第一步，却从
 - 每栋最多 12 条在线指令，按参考路线小于 8 米、8 至不足 12 米、至少 12 米三档等额抽样。档内不足时从其余指令中无放回补齐。监督更新时新分支学习率为 0.00008，已有联合层为 0.000003，其余为 0.0000008。在线更新新分支学习率为 0.00015，已有层为 0.000001，KL 系数为 0.03。
 - 两次完整闭环结束后，运行 `PYTHONPATH="$PWD" .sim/bin/python scripts/audit_map_policy_stops.py "$BASE" "$D" --out "$D"`，其中 `BASE` 和 `D` 分别为对照和当前实验目录。按[决策机会](../reports/navigation/v3-c4/停止机会诊断.csv)和长短路线区分漏停、仅在途中经过和从未进入。分析只读已完成的轨迹，正式计分仍要求模型主动停止。
 
+### C6 比较整条路线
+
+[C5 全量验证](../reports/navigation/v3-c5/闭环对比.csv)比 C4 多成功 18 条。短路线多成功 21 条，长路线少成功 29 条。两版都未进目标范围的有 427 条。在 C4 成功但 C5 从未进入范围的 106 条里，33 条沿 C4 相同的移动序列提前停下。其余任务的移动序列也发生了变化。
+
+- 参考 [GTRS-Dense](https://arxiv.org/abs/2506.06664) 的[模型](https://github.com/NVlabs/GTRS/blob/92a740def80610e4096962d25cc837b21e72ef78/navsim/agents/gtrs_dense/hydra_model.py)和[配置](https://github.com/NVlabs/GTRS/blob/92a740def80610e4096962d25cc837b21e72ef78/navsim/planning/script/config/common/agent/gtrs_dense_vov.yaml)，保留轨迹编码、候选间比较、读取场景、分项评分和随机子集训练。原实现使用车辆轨迹库和驾驶指标。此处将候选换成从起点沿有向图到各可达中心的最短路线，按行程的 25%、50%、75%、100% 取最接近的节点。预计算只需现有地图边，保留每个起点和中心的四个节点编号，不接触示范和真实目标。
+- 各段利用初始坐标系下的位置、位移和地图内容查询指令。按顺序合并后，Transformer 解码层比较可达路线并读取地图中心。模型学习模仿得分、候选终点接近示范终点的概率和四段位置的匹配度。将模仿得分与另两项的对数概率相加再归一化。按路线概率汇总各段的空间分布，更新原四阶段预测，同时把路线特征反馈给对应中心。两处更新从零初始化，保留 C5 的选点、停止和在线学习。
+- 监督训练用四段位置的平均欧氏误差构造软目标，温度 0.5 米。模仿损失在完整候选和以 50% 概率保留的随机子集上各计算一次，取平均。子集为空时使用全部可达路线。分项预测分别监督示范终点到中心的图距是否小于 3 米，以及平均误差除以 2 米后取负指数。额外损失权重 0.35。新模块监督和在线学习率分别为 0.00015、0.000012。C5 停止分支并入已有联合层，训练数据、评测和 STOP 阈值不变。
+- [路线候选诊断](../reports/navigation/v3-c5/路线候选诊断.csv)限于 1,812 条可对齐指令，要求终点图距不足 3 米且四段平均空间误差不足 1.5 米。模型使用地图索引中的边长和半精度中心距离，候选覆盖 1,794 条。按 C5 的首选终点选路命中 833 条，分散前五覆盖 1,523 条。[原图边长复算](../reports/navigation/v3-c5/路线候选诊断_原图.csv)分别为 1,797、835、1,525 条。两种数值精度在接近等长的路线和判定边界上可能有差异。覆盖率只用于分析，实际导航由模型独立完成。
+- 运行终点诊断时将输出设为 `$D/goal_audit`。再用 `PYTHONPATH="$PWD" python scripts/audit_map_policy_routes.py "$BASE" "$D"` 比较原起步终点排名和学习到的路线排名。这里 `BASE` 指上个对照实验目录。事后用示范核对候选，所有 1,839 条指令仍参与正式闭环计分。
+
 ## 训练与部署选轮
 
-C5 沿用 C4 第 1 轮保存的 STOP 阈值 0.25。每轮固定阈值，在完整的 1,839 条 val_unseen 指令上闭环运行，包括未接入起点的失败任务。主权重 `best_rollout.pt` 依次按成功数、SPL 和 nDTW 选取。相同排序用于早停。至少完成 5 轮，连续 3 轮未改进时停止，最多 6 轮。
+C6 沿用 C5 第 4 轮保存的 STOP 阈值 0.25。每轮固定阈值，在完整的 1,839 条 val_unseen 指令上闭环运行，包括未接入起点的失败任务。主权重 `best_rollout.pt` 依次按成功数、SPL 和 nDTW 选取。相同排序用于早停。至少完成 5 轮，连续 3 轮未改进时停止，最多 6 轮。
 单步对照 `best_supervised.pt` 按移动 Top1 和 STOP F1 的调和平均选取，同分看两项验证损失之和。全量名单、预算和逐轮指标分别保存在 `data/val_unseen-episodes.json`、`data/budget.json` 和 `epochs.jsonl`。全量复测核对权重和路径。该划分参与了选轮，应报告为验证集结果。
 
 ```bash
-D=runs/map_point_policy_joint_c5
+D=runs/map_point_policy_joint_c6
 for name in best_supervised best_rollout; do
   for split in val_unseen val_seen; do
     python -m cognitive_vln.map_policy.evaluate --checkpoint "$D/$name.pt" --split "$split"

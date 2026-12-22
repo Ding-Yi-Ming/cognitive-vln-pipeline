@@ -298,12 +298,12 @@ class OnlineTraining:
                     "params": [
                         p
                         for name, p in net.named_parameters()
-                        if not name.startswith("joint.arrival.")
+                        if not name.startswith("joint.ground.proposals.")
                     ]
                 },
                 {
-                    "params": net.joint.arrival.parameters(),
-                    "lr": self.settings["arrival_lr"],
+                    "params": net.joint.ground.proposals.parameters(),
+                    "lr": self.settings["proposal_lr"],
                 },
             ],
             lr=self.settings["lr"],

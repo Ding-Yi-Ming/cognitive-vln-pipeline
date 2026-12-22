@@ -23,16 +23,19 @@ def test_route_index_keeps_direction_and_shortest_parallel_edge():
     edges = torch.tensor([[0, 0, 1, 0], [1, 1, 2, 2]])
     valid = torch.tensor([True, True, True, True, False])
     lengths = torch.tensor([2.0, 1.0, 1.0, 4.0])
-    centers, costs = route_index(valid, edges, lengths, 4)
+    centers, costs, paths = route_index(valid, edges, lengths, 4)
+    assert paths[0, centers == 2].tolist() == [[0, 1, 1, 2]]
+    assert paths[2, centers == 2].tolist() == [[2] * 4]
+    assert paths[0, centers == 1].tolist() == [[0, 0, 1, 1]]
     assert costs.dtype == torch.float16
     assert set(centers.tolist()) == {0, 1, 2, 3}
     assert costs[0, centers == 2].item() == 2
     assert costs[2, centers == 0].isinf().all()
     assert costs[~valid].isinf().all()
     # A small limit may still need extra centers for one-way or isolated points.
-    _, few = route_index(valid, edges, lengths, 1)
+    _, few, _ = route_index(valid, edges, lengths, 1)
     assert few[valid].isfinite().any(1).all()
-    isolated, table = route_index(valid, edges[:, :0], lengths[:0], 1)
+    isolated, table, _ = route_index(valid, edges[:, :0], lengths[:0], 1)
     assert len(isolated) == 4 and table[valid].isfinite().sum() == 4
 
 
@@ -238,3 +241,21 @@ def test_goal_supervision_uses_only_absolute_start_and_last_waypoint():
     loss.backward()
     assert scores.grad[:, :-1].eq(0).all() and scores.grad[2].eq(0).all()
     assert scores.grad[0, -1, 0] < 0 < scores.grad[1, -1, 0]
+
+
+def test_directed_route_samples_agree_with_independent_arclength():
+    pytest.importorskip("torch")
+    from cognitive_vln.map_policy.memory_adapter import sample_tree
+
+    rng = np.random.default_rng(7)
+    successor = np.array([-9999] + [rng.integers(n) for n in range(1, 256)])
+    distances = np.zeros(len(successor))
+    for i in range(1, len(distances)):
+        distances[i] = distances[successor[i]] + rng.integers(1, 9) * 0.25
+    found = sample_tree(distances, successor, 0)
+    for start in range(len(distances)):
+        nodes = [start]
+        while nodes[-1]:
+            nodes.append(successor[nodes[-1]])
+        expected, _ = route_targets(nodes, distances[start] - distances[nodes])
+        assert found[start].tolist() == expected

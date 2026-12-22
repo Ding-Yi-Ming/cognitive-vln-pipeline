@@ -186,7 +186,7 @@ def example(tmp_path):
         data={"memory_root": str(tmp_path / "memories")},
         candidates={},
         labels={},
-        navigation={},
+        navigation={"success_m": 3.0},
         policy={},
         history=dict(event_embed_dim=256, num_layers=2, bidirectional=False),
         run=str(tmp_path),
@@ -224,6 +224,7 @@ def example(tmp_path):
                 [torch.inf] * 3,
             ]
         ),
+        torch.tensor([0, 2, 3])[None, :, None].expand(6, 3, 4).clone(),
         torch.tensor([4, 5]),
         torch.randn(2, 32),
         torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]),
@@ -526,7 +527,9 @@ def test_joint_policy_preserves_full_map_queries_and_independent_stop(example):
     net = Policy(cfg).eval()
     assert set(net.groups()).isdisjoint({"grounding", "paths", "progress"})
     assert set(net._modules) == {"maps", "history", "reader", "head", "plan", "joint"}
-    assert "segment_row" not in x and not hasattr(m, "paths")
+    assert {"segment_row", "goal", "route", "label", "paths"}.isdisjoint(x)
+    assert m.paths.shape == (len(m.ids), len(m.centers), 4)
+    assert torch.equal(m.paths[..., -1], m.centers.expand(len(m.ids), -1))
     table = m.local.clone().requires_grad_()
     from dataclasses import replace
 
@@ -596,8 +599,8 @@ def test_joint_optimizer_trains_graph_and_route(example):
     net = Policy(cfg).train()
     trainer = config("configs/map_point_policy_large_gru.yaml")["training"]
     stats = step(net, m, collate([s]), torch.optim.AdamW(net.parameters()), trainer)
-    assert len(stats) == 5 + len(net.groups()) + 4
-    assert all(math.isfinite(x) for x in stats) and min(stats[:5]) > 0
+    assert len(stats) == 6 + len(net.groups()) + 4
+    assert all(math.isfinite(x) for x in stats) and min(stats[:6]) > 0
     assert stats[-2:] == [1, 1]
     assert net.plan.location[-1].weight.grad.norm() > 0
     assert net.plan.traversal[-1].weight.grad.norm() > 0
@@ -627,6 +630,7 @@ def test_waypoint_centers_are_permutation_equivariant_and_mask_unreachable(examp
             m,
             centers=m.centers[perm],
             travel=m.travel[:, perm],
+            paths=m.paths[:, perm],
             center_regions=m.center_regions[perm],
         ),
         x,
@@ -1058,3 +1062,58 @@ def test_closed_loop_replay_matches_sampled_actions_and_restores_gru(example):
     (-current.mean()).backward()
     assert not net.history.gru.training and net.history.gru.dropout == 0.25
     assert net.history.gru.weight_ih_l0.grad.norm() > 0
+
+
+def test_route_scorer_uses_map_paths_and_preserves_reachable_mask(example):
+    from dataclasses import replace
+    from cognitive_vln.map_policy.proposals import proposal_loss
+
+    cfg, memory, segment = example
+    net = Policy(cfg).eval()
+    scorer = net.joint.ground.proposals
+    with torch.no_grad():
+        scorer.gain.fill_(0.3)
+        torch.nn.init.normal_(scorer.feedback.weight, std=0.01)
+    batch = collate([segment])
+    x = batch.inputs
+    out = net(memory, x)
+    assert out.diagnostics["proposal_logits"].shape == (1, 3)
+    perm = torch.tensor([2, 0, 1])
+    other = net(
+        replace(
+            memory,
+            centers=memory.centers[perm],
+            travel=memory.travel[:, perm],
+            center_regions=memory.center_regions[perm],
+            paths=memory.paths[:, perm],
+        ),
+        x,
+    )
+    torch.testing.assert_close(
+        out.diagnostics["proposal_logits"][:, perm],
+        other.diagnostics["proposal_logits"],
+    )
+    torch.testing.assert_close(out.stop_logit, other.stop_logit)
+    torch.testing.assert_close(out.move_logits, other.move_logits)
+    changed = memory.paths.clone()
+    changed[0, 1, 1] = 0
+    rerouted = net(replace(memory, paths=changed), x)
+    assert not torch.allclose(
+        out.diagnostics["proposal_logits"], rerouted.diagnostics["proposal_logits"]
+    )
+    single = net(memory, dict(x, start=torch.tensor([2, 2])))
+    assert single.diagnostics["proposal_logits"].isfinite().tolist() == [
+        [False, True, False]
+    ]
+    for _, row in batch.records:
+        row["label"]["route"] = [0, 0, 2, 2]
+    loss = proposal_loss(out.diagnostics, memory, batch.records, 3, 0.5)
+    assert torch.isfinite(loss) and loss > 0
+    loss.backward()
+    for layer in (
+        scorer.node[1],
+        scorer.words.out_proj,
+        scorer.compare.linear1,
+        scorer.score[-1][-1],
+    ):
+        assert torch.isfinite(layer.weight.grad).all() and layer.weight.grad.norm() > 0
