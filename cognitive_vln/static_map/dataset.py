@@ -81,7 +81,7 @@ def move(g, device):
 
 
 class Dataset:
-    def __init__(self, root, split, name, vocabulary=None):
+    def __init__(self, root, split, name):
         self.root, self.name, self.split = Path(root), name, split
         self.schema = read(self.root / "schema.json")
         audit = read(self.root / "audit.json")
@@ -160,27 +160,6 @@ class Dataset:
                             raise ValueError(f"Wrong train statistics: {key}.{stat}")
                 elif expected != self.schema[key]:
                     raise ValueError(f"Wrong train schema: {key}")
-        if split == "train" or vocabulary is None:
-            from collections import Counter
-
-            scenes = audit["splits"]["train"]
-            counts = Counter()
-            for scene in scenes:
-                raw = raws.get(scene) or load(self.root / "graphs" / f"{scene}.pt")
-                counts.update(
-                    v
-                    for v, k in zip(raw["labels"], raw["kind"].tolist())
-                    if k == KINDS.index("object") and v
-                )
-            vocabulary = dict(
-                object_labels=sorted(counts),
-                object_to_label=[
-                    self.schema["labels"].index(k) for k in sorted(counts)
-                ],
-                object_frequency=dict(counts),
-            )
-        self.schema.update(vocabulary)
-        self.vocabulary = vocabulary
         lookup = {value: i for i, value in enumerate(self.eval_classes)}
         for scene, g in raws.items():
             vectors = cache["vectors"][index["rows"][scene]["text_index"]].float()

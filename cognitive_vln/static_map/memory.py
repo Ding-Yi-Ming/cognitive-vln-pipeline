@@ -23,9 +23,6 @@ def export_memory(m, raw, index, metadata):
         format_version=MEMORY,
         node_ids=raw["ids"],
         node_kind=raw["kind"],
-        decision_flags=raw["decision_flags"],
-        decision_edges=raw["decision_edges"],
-        decision_features=raw["decision_features"],
         **index,
         node_embeddings=m.node_embeddings.detach().cpu(),
         coordinates=raw["x"][:, :3],
@@ -93,7 +90,10 @@ class Directory:
             nodes.shape != (n, m["memory_dim"])
             or nodes.dtype != torch.float32
             or not torch.isfinite(nodes).all()
-            or any("region" in key or "membership" in key for key in d)
+            or any(
+                "region" in key or "membership" in key or key.startswith("decision_")
+                for key in d
+            )
         ):
             raise ValueError("Expected a single flat node embedding table")
         for a, b in [("coordinates", "coordinate_valid"), ("sizes", "size_valid")]:
@@ -104,24 +104,6 @@ class Directory:
                 or not torch.isfinite(d[a][d[b]]).all()
             ):
                 raise ValueError(a)
-        role, edges, features = (
-            d["decision_flags"],
-            d["decision_edges"],
-            d["decision_features"],
-        )
-        if (
-            role.shape != (n, 2)
-            or role.dtype != torch.bool
-            or edges.dtype != torch.long
-            or edges.shape != (2, len(features))
-            or features.shape[1:] != (6,)
-            or not torch.isfinite(features).all()
-            or (edges < 0).any()
-            or (edges >= n).any()
-            or (role.any(1) & (d["node_kind"] != KINDS.index("geometry"))).any()
-            or not role.any(1)[edges].all()
-        ):
-            raise ValueError("decision graph")
         raw = dict(kind=d["node_kind"], **d["edge_references"])
         from .map_index import build_index
 

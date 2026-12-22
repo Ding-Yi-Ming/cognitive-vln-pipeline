@@ -173,8 +173,6 @@ def example(tmp_path):
         model=dict(
             hidden_dim=32,
             action_dim=16,
-            path_segments=6,
-            path_layers=4,
             language_ffn_dim=128,
             interaction_rounds=3,
             ffn_dim=128,
@@ -225,17 +223,6 @@ def example(tmp_path):
                 [torch.inf] * 3,
                 [torch.inf] * 3,
             ]
-        ),
-        torch.tensor(
-            [
-                [[0] * 5, [0, 1, 1, 1, 2], [0, 1, 1, 3, 3]],
-                [[1, 1, 0, 0, 0], [1, 1, 1, 2, 2], [1, 1, 1, 3, 3]],
-                [[-1] * 5, [2] * 5, [-1] * 5],
-                [[-1] * 5, [-1] * 5, [3] * 5],
-                [[-1] * 5] * 3,
-                [[-1] * 5] * 3,
-            ],
-            dtype=torch.int16,
         ),
     )
     g = graph()
@@ -515,39 +502,48 @@ def test_full_map_attention_matches_dense_softmax_and_reaches_every_node(example
     assert (left.norm(dim=1) > 0).all()
 
 
-def test_candidate_map_attention_shares_all_keys_without_cutoff(example):
-    cfg, m, _ = example
-    net = Policy(cfg).eval().grounding
-    nodes = m.local.clone().requires_grad_()
-    query = torch.randn(3, 5, cfg["model"]["action_dim"])
-    out = net.map_context(nodes, query)
-    for i in (0, 1, 2):
-        single = net.map_context(nodes, query[i : i + 1])
-        torch.testing.assert_close(out[i], single[0])
-    grad = torch.autograd.grad(out[0, 0].sum(), nodes)[0]
-    assert (grad.norm(dim=1) > 0).all()
+def test_slim_policy_preserves_full_map_queries_and_independent_stop(example):
+    cfg, m, s = example
+    x = collate([s]).inputs
+    net = Policy(cfg).eval()
+    assert set(net.groups()).isdisjoint({"grounding", "paths", "progress"})
+    assert set(net._modules) == {"maps", "history", "reader", "head", "plan"}
+    assert "segment_row" not in x and not hasattr(m, "paths")
+    table = m.local.clone().requires_grad_()
+    from dataclasses import replace
+
+    y = net(replace(m, local=table), x)
+    assert y.diagnostics["read_nodes"] == len(m.ids)
+    assert set(y.diagnostics) == {"route_logits", "traversed_logits", "read_nodes"}
+    grad = torch.autograd.grad(y.stop_logit[0] + y.move_logits[0, 0], table)[0]
+    assert grad.isfinite().all() and (grad.norm(dim=1) > 0).all()
+    empty = dict(
+        x,
+        geometry=x["geometry"][:, :0],
+        candidates=x["candidates"][:, :0],
+        valid=x["valid"][:, :0],
+    )
+    result = net(m, empty)
+    assert result.move_logits.shape == (2, 0)
+    torch.testing.assert_close(result.stop_logit, y.stop_logit)
 
 
-def test_candidate_grounding_is_causal_and_stop_independent(example):
+def test_slim_optimizer_only_trains_policy_and_waypoint_losses(example):
+    from cognitive_vln.map_policy.train import step
 
     cfg, m, s = example
-    data = collate([s])
-    x = data.inputs
-    net = Policy(cfg).eval()
-    assert x["candidates"].tolist() == [[3, 2], [-1, -1]]
-    before = net(m, x)
-    with torch.no_grad():
-        net.grounding.map_attention.out_proj.weight.zero_()
-    after = net(m, x)
-    assert not torch.equal(before.move_logits[0], after.move_logits[0])
-    torch.testing.assert_close(before.stop_logit, after.stop_logit)
-    assert after.move_logits[1].isneginf().all()
-    # Equal geometry alone cannot identify an endpoint.
-    twin = dict(x, geometry=x["geometry"][:, :1].expand(-1, 2, -1))
-    assert net(m, twin).move_logits[0].unique().numel() == 2
-    empty = collate([Segment(s.scene, s.eid, s.words, s.events, [s.samples[1]])])
-    out = net(m, empty.inputs)
-    assert out.move_logits.shape == (1, 0) and out.stop_logit.isfinite().all()
+    for i, sample in enumerate(s.samples):
+        sample["label"].update(
+            route=[0, 0, 2, 2], traversed=[True, True, bool(i), bool(i)]
+        )
+    net = Policy(cfg).train()
+    trainer = config("configs/map_point_policy_large_gru.yaml")["training"]
+    stats = step(net, m, collate([s]), torch.optim.AdamW(net.parameters()), trainer)
+    assert len(stats) == 4 + len(net.groups()) + 4
+    assert all(math.isfinite(x) for x in stats) and min(stats[:4]) > 0
+    assert stats[-2:] == [1, 1]
+    assert net.plan.location[-1].weight.grad.norm() > 0
+    assert net.plan.traversal[-1].weight.grad.norm() > 0
 
 
 def test_shuffled_candidate_ids_follow_geometry_and_positives(example, monkeypatch):
@@ -559,32 +555,22 @@ def test_shuffled_candidate_ids_follow_geometry_and_positives(example, monkeypat
     assert b.inputs["geometry"][0, :, 7].tolist() == pytest.approx([2.5, 1.15])
 
 
-def test_ranker_conditions_on_start_and_words_exclusively(example):
+def test_waypoint_centers_are_permutation_equivariant_and_mask_unreachable(example):
     from dataclasses import replace
 
     c, m, s = example
     net = Policy(c).eval()
     x = collate([s]).inputs
     pred = net(m, x)
-    rank = pred.diagnostics["path_logits"]
-    assert torch.equal(rank[0], rank[1])
-    assert rank.isfinite().all()
-    changed = dict(x, events=x["events"] + 0.7, position=x["position"] + 1)
-    torch.testing.assert_close(rank, net(m, changed).diagnostics["path_logits"])
-    assert not torch.allclose(
-        rank,
-        net(m, dict(x, words=torch.randn_like(x["words"]))).diagnostics["path_logits"],
-    )
     perm = torch.tensor([2, 0, 1])
-    permuted = replace(
-        m, centers=m.centers[perm], travel=m.travel[:, perm], paths=m.paths[:, perm]
+    other = net(replace(m, centers=m.centers[perm], travel=m.travel[:, perm]), x)
+    torch.testing.assert_close(
+        pred.diagnostics["route_logits"][:, :, perm], other.diagnostics["route_logits"]
     )
-    after = net(permuted, x)
-    torch.testing.assert_close(rank[:, perm], after.diagnostics["path_logits"])
-    torch.testing.assert_close(pred.stop_logit, after.stop_logit)
-    torch.testing.assert_close(pred.move_logits, after.move_logits)
+    torch.testing.assert_close(pred.stop_logit, other.stop_logit)
+    torch.testing.assert_close(pred.move_logits, other.move_logits)
     isolated = net(m, dict(x, start=torch.tensor([2, 2])))
-    assert isolated.diagnostics["path_logits"][:, [0, 2]].isneginf().all()
+    assert isolated.diagnostics["route_logits"][:, :, [0, 2]].isneginf().all()
     assert isolated.stop_logit.isfinite().all()
     assert isolated.move_logits[x["valid"]].isfinite().all()
 

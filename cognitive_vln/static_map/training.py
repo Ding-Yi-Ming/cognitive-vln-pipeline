@@ -92,9 +92,6 @@ def prepare(ds, root, cfg):
                         "ev",
                         "edge",
                         "rel",
-                        "decision_flags",
-                        "decision_edges",
-                        "decision_features",
                         "coordinates",
                     )
                 },
@@ -197,7 +194,7 @@ def run(
     random.seed(seed)
     torch.manual_seed(seed)
     train = Dataset(prepared, "train", "neobert")
-    val = Dataset(prepared, "val_unseen", "neobert", vocabulary=train.vocabulary)
+    val = Dataset(prepared, "val_unseen", "neobert")
     schema = train.schema
     src = code_identity()
     contract = dict(
@@ -242,8 +239,6 @@ def run(
     dump(root / "index_validation.json", checks)
     args = schema, train.meta["dimension"], cfg["architecture"]
     enc, head = IndexedMapEncoder(*args).to(device), DiagnosticHeads(*args).to(device)
-    if not resume and not export_only:
-        enc.inventory.fit(train)
     opt = torch.optim.AdamW(
         [*enc.parameters(), *head.parameters()],
         lr=t["learning_rate"],
@@ -345,7 +340,7 @@ def run(
     head.load_state_dict(chosen["heads"])
     enc.requires_grad_(False).eval()
     head.requires_grad_(False).eval()
-    test = Dataset(prepared, "test", "neobert", vocabulary=train.vocabulary)
+    test = Dataset(prepared, "test", "neobert")
     independent, tc, ic = prepare(test, root, cfg)
     dump(root / "field_coverage.json", {**coverage, **tc})
     dump(root / "index_validation.json", {**checks, **ic})

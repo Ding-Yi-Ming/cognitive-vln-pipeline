@@ -23,9 +23,9 @@ def identity(value):
     )
 
 
-VERSION = "StaticMap-512-v6"
+VERSION = "StaticMap-512-v7"
 INDEX = "static-map-flat-index-v1"
-MEMORY = "static-map-indexed-memory-512-v6"
+MEMORY = "static-map-indexed-memory-512-v7"
 TARGETS = "static-map-flat-targets-v1"
 ARCH = dict(
     name="static_map_indexed",
@@ -37,7 +37,6 @@ ARCH = dict(
     dropout=0.1,
     graph_global_pairs=6,
     global_init_scale=0.01,
-    prototypes_per_class=4,
     attention_scope="whole_building",
     position="learned_rotary_xyz",
 )

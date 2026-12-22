@@ -8,7 +8,7 @@ from torch import nn
 from ..static_map.common import file_info, save
 from ..static_map.text import CHECKPOINTS
 from .ce_data import corpus
-from .config import config, directory, parser, read, write
+from .config import config, directory, parser, write
 
 
 class Language(nn.Module):
@@ -38,7 +38,7 @@ class Language(nn.Module):
 
 
 @torch.inference_mode()
-def cache(c, *, augmented=False):
+def cache(c):
     from transformers import AutoModel, AutoTokenizer
 
     folder = Path(c["data"]["text_root"])
@@ -66,8 +66,7 @@ def cache(c, *, augmented=False):
     out = directory(c) / "words"
     out.mkdir(parents=True, exist_ok=True)
     total = 0
-    augment = read(out.parent / "envdrop-jobs.json") if augmented else None
-    groups = {"envdrop": augment} if augmented else corpus(c)
+    groups = corpus(c)
     for split, scenes in groups.items():
         for scene, eps in scenes.items():
             rows = {}
@@ -105,7 +104,7 @@ def cache(c, *, augmented=False):
             total += len(rows)
         print("Word features", split, total, flush=True)
     write(
-        out / ("envdrop-metadata.json" if augmented else "metadata.json"),
+        out / "metadata.json",
         dict(
             count=total,
             repo=repo,
@@ -117,6 +116,5 @@ def cache(c, *, augmented=False):
 
 if __name__ == "__main__":
     p = parser()
-    p.add_argument("--envdrop", action="store_true")
     args = p.parse_args()
-    cache(config(args.config), augmented=args.envdrop)
+    cache(config(args.config))

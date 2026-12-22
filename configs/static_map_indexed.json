@@ -1,5 +1,5 @@
 {
-  "config_version": "StaticMap-512-v6",
+  "config_version": "StaticMap-512-v7",
   "index_contract_version": "static-map-flat-index-v1",
   "target_protocol": "static-map-flat-targets-v1",
   "architecture": {
@@ -12,7 +12,6 @@
     "dropout": 0.1,
     "graph_global_pairs": 6,
     "global_init_scale": 0.01,
-    "prototypes_per_class": 4,
     "attention_scope": "whole_building",
     "position": "learned_rotary_xyz"
   },
@@ -55,7 +54,7 @@
     "direction": "minimize"
   },
   "export": {
-    "memory_format": "static-map-indexed-memory-512-v6",
+    "memory_format": "static-map-indexed-memory-512-v7",
     "dtype": "float32",
     "include_exact_geometry": true
   }

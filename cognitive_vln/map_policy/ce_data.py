@@ -35,7 +35,7 @@ def group_episodes(eps, gt, split):
         scene = Path(e["scene_id"]).stem
         groups[scene].append(
             dict(
-                id=f"envdrop-{key}" if split == "envdrop" else key,
+                id=key,
                 trajectory=e["trajectory_id"],
                 text=e["instruction"]["instruction_text"],
                 scene=scene,

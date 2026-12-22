@@ -1,8 +1,8 @@
 # 多跳几何选点与独立 STOP
 
 先按 [StaticMap-512](static_map.md) 训练、选轮、导出 90 栋地图。默认静态记忆目录为
-`runs/static_map_flat/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。静态编码器与 NeoBERT 在导航阶段冻结。
-MapPointPolicy-Large-GRU 从新初始化的在线参数开始做合成路线预训练，再在人工指令上微调。输入只有完整地图、指令、位姿和已走过的路线。
+`runs/static_map_flat_slim/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。静态编码器与 NeoBERT 在导航阶段冻结。
+MapPointPolicy-Flat-GRU 从随机初始化的在线参数开始，直接在人工指令上训练。输入只有完整地图、指令、位姿和已走过的路线。
 模型不调用低层执行器，不使用 RGB、深度或碰撞事件。
 
 ## 输入与准备
@@ -20,9 +20,6 @@ python -m cognitive_vln.map_policy.prepare --pilot 15
 python -m cognitive_vln.map_policy.prepare
 python -m cognitive_vln.map_policy.inspect
 python -m cognitive_vln.map_policy.train --stage fit
-.sim/bin/python -m cognitive_vln.map_policy.augmentation --config runs/map_point_policy_flat/data/config.json
-"${MAP_TEXT_PYTHON:-python}" -m cognitive_vln.map_policy.language --envdrop
-python -m cognitive_vln.map_policy.train --stage pretrain
 python -m cognitive_vln.map_policy.train --stage frozen
 ```
 
@@ -67,40 +64,23 @@ STOP 状态不计算移动损失。参考进度、距离和未来路线不进入
 
 ## 在线结构
 
-U2 直接读取 V6 导出的整栋楼节点表。每行是一个 512 维向量。单个共享残差适配器在当前前向内变换全部节点。两层单向 GRU 只消费已到达的几何节点和运动事件，状态为 [2, B, 512]，新指令从零开始。
+U2 直接读取 V7 导出的整栋楼节点表。每行是一个 512 维向量。单个共享残差适配器在当前前向内变换全部节点。两层单向 GRU 只消费已到达的几何节点和运动事件，状态为 [2, B, 512]，新指令从零开始。
 
 冻结的词级特征经投影和一层八头语言 Transformer 编码。有效词均值、历史状态和姿态初始化查询。三轮独立交互中，每轮都先读取有效指令词，再对本栋楼全部节点做八头交叉注意力。每个头按节点键与相对位姿计算一组分数。分块时维护全局最大值、分母和加权和，所有块共用一次归一化。远处节点和无坐标的物体也能参与。查询经过残差和前馈层，最后融合成一个 512 维向量。
 
 ### 候选点和停止
 
-每个合法落点用自身节点、几何、接近点标记以及当前查询发起独立的全图交叉注意力，随后读取指令词。一次前向中的所有落点共享整栋楼的键和值。无同房间要求、物体数量上限或地标半径。移动头融合全局和候选分数。独立 STOP 只读经路线预测更新的查询向量。全图可读范围和可执行动作分开，原有沿图 3 米内的多跳选点及实际通行限制保持不变。
+每个合法落点只编码自身的 12 维几何与访问特征。所有落点共享同一份全图查询结果。拼接查询、落点表示、两者逐元素乘积和差的绝对值，由共享移动头打分，再加上路线预测给出的预计前进量。独立 STOP 仅读取经路线预测更新的查询。执行仍限于沿图 3 米内的可达落点。
 
 ### 全图路线预测
 
-R4 保留 R3 的合成预训练、进度监督和局部选点。新模块参考 [CM² 论文](https://openaccess.thecvf.com/content/CVPR2022/papers/Georgakis_Cross-Modal_Map_Learning_for_Vision_and_Language_Navigation_CVPR_2022_paper.pdf) 和[作者的路线预测实现](https://github.com/ggeorgak11/CM2/blob/4730cfdf49c468d6632fff03ecc9cee9955e7dee/models/vln_goal_predictor.py#L33-L126)。原作在栅格语义图上用起点和语言预测路线热图与经过状态。这里使用已有的有向几何图，不补全未知地图。沿对齐路径的累计弧长取 25%、50%、75% 和终点，选择最近的参考节点。每个位置是否已经经过按其在参考序列里的步号监督，允许回访。
+沿用 [R4](../reports/navigation/r4/) 的路线预测、经过状态和移动打分。沿对齐路径的累计弧长取 25%、50%、75% 和终点，选择最近的参考节点。每个位置是否已经经过按其在参考序列里的步号监督，允许回访。
 
 对每栋楼，按到已选中心的最短通行距离依次加入最远节点。所有节点都在中心的 0.5 米内或已选 192 个中心时结束。若仍有节点无法到达任何中心，继续补足。反向搜索只用于计算原图各节点到中心的有向距离，平行边保留较短边。距离表用半精度常驻，每栋楼的实际开销随地图大小变化。中心只用于预测，执行仍在原图上进行。
 
 每个中心读取该几何节点向量、相对起点与当前位置的几何信息和图距离，结合当前查询对指令逐词做交叉注意力。只屏蔽从起点不可达的中心。每个路线位置独立预测中心分布与经过概率。将四个位置的汇聚表示、未经过概率及预计距离经门控残差写回同一 512 维 Token。对合法候选，计算走到它之后距预测中心的通行距离减少量，按中心概率求期望，再按学习到的权重和未经过概率加到移动分数。当前已不可达的位置不投票，移动后变为不可达按 −3 米计。STOP 不读取候选分数。
 
 只在训练样本中生成四个位置与经过状态的标签。按参考节点到中心的有向距离构造标准差为 1 米的归一化离散高斯分布，以 KL 散度监督位置，以二分类交叉熵监督经过状态，两项权重均为 0.2。验证和部署不读取这些标签。图上中心与对齐参考终点的距离用于诊断采样精度，正式成功率仍按原始任务目标和 NavMesh 计算。
-
-### 从起点比较可达路线
-
-R5 保留 R4 的四个位置分布和局部移动分支，加入路径排序。参考 [PRET 论文第 3 节及消融实验](https://arxiv.org/abs/2407.11487)、[作者的方向编码、路线匹配与候选比较模块](https://github.com/iSEE-Laboratory/VLN-PRET/blob/532b36e43592b9f31e8f6dbe81fa72836d99d300/src/model/PRET.py#L82-L180) 和 [R2R 配置](https://github.com/iSEE-Laboratory/VLN-PRET/blob/532b36e43592b9f31e8f6dbe81fa72836d99d300/run.sh)。原作从全景观测构建增量有向图，比较从起点到已发现候选的路径。这里已知地图，用各预测中心的反向最短路树构造从起点出发的路线假设。每个可达中心只取一条最短路，可能遗漏指令指定的绕行或回访。实际移动仍允许回访，不强制跟随假设路径。
-
-- 按路径长度等分为六段，在五个内部分界处取路径上最接近的节点，等距时取靠起点一侧。短路径允许重复节点。索引按楼缓存，无需预先知道任务或终点。每个几何点和中心对保存五个节点下标，节点目录至多 32,768 行时每个下标用两个字节。不可达项单独屏蔽。
-- 方向编码用两层解码器。每段以起点朝向坐标系中的位移方向、直线距离、转角、图上行程和接近点标记为查询，读取该段两端的节点向量。输入来自静态语义地图，省去全景图像和在线建图。
-- 加入起始向量与位置嵌入后，以四层 128 维因果自注意力和词级交叉注意力逐段匹配指令。最后一个位置汇总该路线。单层 Transformer 在同起点可达中心之间比较路线，MLP 给出分数。每个训练片段只计算一次，所有状态共享。排序分支仅读取起始位姿、地图和指令，单独用终点的离散高斯分布计算 KL 散度，按状态平均，权重 0.2。
-- 将路线表示融入各中心查询，以当前状态产生的门控权重将路线分数加入终点预测。保留原四位置监督、进度监督、独立 STOP 和执行预算。仅训练时读取示范标签。评测后分别检查路线排序和融合后定位，二者的图距离指标都不参与正式评分或选轮。
-
-## 训练进度监督与合成路线
-
-R3 以 R1 的候选融合网络为起点，取消 R2 的混合纠错采样。依据 [VLN-CE 论文第 5.2 节](https://arxiv.org/abs/2004.02857) 的消融实验，单独的进度损失有过拟合风险。R3 到 R5 将它与 EnvDrop 合成路线结合。参考 [官方传感器](https://github.com/jacobkrantz/VLN-CE/blob/729d141b2ee10628061ada74dd3a5b9f70faeba5/habitat_extensions/sensors.py#L54-L94)、[CMA 进度头](https://github.com/jacobkrantz/VLN-CE/blob/729d141b2ee10628061ada74dd3a5b9f70faeba5/vlnce_baselines/models/cma_policy.py#L296-L307) 和 [预训练配置](https://github.com/jacobkrantz/VLN-CE/blob/729d141b2ee10628061ada74dd3a5b9f70faeba5/vlnce_baselines/config/r2r_baselines/cma_pm_aug.yaml)。
-
-从数据目录 gt_root 下的 envdrop/envdrop.json.gz 和 envdrop/envdrop_gt.json.gz 读取官方合成数据。限定原训练建筑，使用固定随机种子打乱后保留 24,000 条指令，按小写合并空白后的文本和同建筑起终点坐标对分别去重。选定后核对原任务的起终点对没有重合。对合成数据使用独立 ID、词缓存和监督文件。对齐规则、地图和动作空间与原指令相同，无法对齐的样本不参与训练。只在合成数据上预训练一个 epoch，以控制开销。加载在线网络和训练专用的进度头，重建优化器后在全部对齐人工训练指令上微调。合成数据不参与选轮、阈值校准或移动预算的确定。
-
-取接入图上的起点到目标的 NavMesh 最短距离为 d₀，训练状态到目标的同类距离为 dₜ，目标进度为 1 − dₜ/d₀。走远时允许进度为负。按原作对线性层使用 tanh 的 Kaiming 正态初始化和零偏置，经过 tanh 后用均方误差训练，权重为 1。这里输入是融合后的 512 维 Token。进度真值只写入训练标签，验证和闭环不产生该标签。辅助头的 513 个参数只保存在预训练检查点中，部署策略不使用进度头。正式判定仍为主动 STOP 且距原目标严格小于 3 米。
 
 ## 训练与部署选轮
 
@@ -150,4 +130,4 @@ R1 至 R5 只记录提升幅度，忽略 10 个百分点的暂停条件。若任
 python -m cognitive_vln.map_policy.series runs/map_point_policy_multihop runs/map_point_policy_grounded runs/map_point_policy_recovery runs/map_point_policy_progress runs/map_point_policy_waypoints runs/map_point_policy_paths runs/map_point_policy_regions --out runs/map_point_policy_regions/series.json
 ```
 
-V5/U1 保留区域引导读取。V6/U2 移除区域并从头训练，单独记录在 `runs/map_point_policy_flat`。对照 R5、R6 和 U1 的同一组指令与固定选轮子集。用户指定的单次实验不追加到历史自动序列。
+U2 使用 V7 无区域静态地图和精简后的策略，单独记录在 `runs/map_point_policy_flat`。对照 R4、R5、R6 的同一组指令与固定选轮子集。参见[筛选依据和归因限制](../reports/navigation/diagnostics/pruning/说明.md)。本次对照不追加到历史自动序列。

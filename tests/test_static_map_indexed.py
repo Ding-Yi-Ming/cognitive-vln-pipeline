@@ -1,7 +1,6 @@
 """StaticMap-512 uses generated maps and dummy frozen text features for CI only."""
 
 from dataclasses import replace
-from types import SimpleNamespace
 import copy
 import os
 import pytest
@@ -80,7 +79,6 @@ def test_deterministic_encoding_scope(monkeypatch):
 
 def test_batch_permutation():
     g, s, ids, model, _ = setup()
-    model.inventory.fit(SimpleNamespace(split="train", graphs={"map": g}, schema=s))
     v = clean_view(g)
     i = build_index(g)
     assert not hasattr(v, "label") and not hasattr(v, "bucket")
@@ -105,11 +103,9 @@ def test_batch_permutation():
         "x",
         "valid",
         "coordinates",
-        "decision_flags",
     ):
         changed[key] = g[key][perm]
     changed["edge"] = perm.argsort()[g["edge"][:, edge_perm]]
-    changed["decision_edges"] = perm.argsort()[g["decision_edges"]]
     for key in ("rel", "e", "ev", "group"):
         changed[key] = g[key][edge_perm]
     n = model(clean_view(changed), build_index(changed))
@@ -462,9 +458,6 @@ def fixture_graph(data=None):
     torch.manual_seed(43)
     raw = graph(data or example_scene())
     schema = fit([raw])
-    schema.update(
-        object_labels=["chair"], object_to_label=[schema["labels"].index("chair")]
-    )
     g = inputs(raw, schema, torch.randn(len(raw["ids"]), 8))
     return g, schema, raw["ids"]
 
@@ -580,57 +573,25 @@ def test_prepare_new_root(tmp_path, monkeypatch):
         data.prepare(tmp_path, out)
 
 
-def test_decision_graph_preserves_directions_and_conditions_contents():
-    g, _, ids, model, _ = setup()
-    assert g["decision_flags"][ids.index("g0")].tolist() == [True, False]
-    assert g["decision_flags"][ids.index("g2")].tolist() == [False, True]
-    assert g["decision_edges"].tolist() == [[ids.index("g0")], [ids.index("g2")]]
-    view, index = clean_view(g), build_index(g)
-    result = model(view, index)
-    other = model(replace(view, decision_flags=view.decision_flags.flip(1)), index)
-    assert not torch.equal(result.node_embeddings, other.node_embeddings)
-    result.node_embeddings[:, 0].sum().backward()
-    assert model.role.weight.grad.norm() > 0
-    assert model.decision_edge.weight.grad.norm() > 0
-    with pytest.raises(ValueError, match="Invalid decision topology"):
-        model(replace(view, decision_flags=view.decision_flags & False), index)
-    bad = example()
-    edge = bad["decision_graph"]["edges"]["g0>g2"]
-    edge["geometry_edges"].reverse()
-    with pytest.raises(ValueError, match="Disconnected decision edge"):
-        graph(bad)
-    edge["geometry_edges"].reverse()
-    edge["length_m"] += 1
-    with pytest.raises(ValueError, match="Inconsistent decision"):
-        graph(bad)
+def test_no_decision_overlay_or_semantic_prototype_dependency():
+    from cognitive_vln.static_map.memory import same
 
-
-def test_semantics_are_per_object_and_fit_only_on_train():
-    g, schema, ids, model, _ = setup()
-    # Five objects with identical input text.
-    g["text"][[ids.index(f"s{j}") for j in range(5)]] = 1.0
-    branch = model.inventory
-    data = SimpleNamespace(split="val_unseen", graphs={"tiny": g}, schema=schema)
-    with pytest.raises(ValueError, match="training maps"):
-        branch.fit(data)
-    data.split = "train"
-    branch.fit(data)
-    assert branch.active.sum() == 1
-    with torch.no_grad():
-        branch.context[-1].weight.zero_()
-        branch.context[-1].bias.zero_()
-    index = build_index(g)
-    view = clean_view(g)
-    first = model(view, index)
+    scene = example_scene()
+    normal = graph(scene)
+    del scene["decision_graph"]
+    assert same(normal, graph(scene))
+    g, _, _, model, _ = setup(scene)
+    assert not any(name.startswith("decision_") for name in g)
+    assert not any(
+        name in model._modules for name in ("role", "decision_edge", "inventory")
+    )
+    view, idx = clean_view(g), build_index(g)
+    first = model(view, idx)
     unknown = dict(g, label=torch.full_like(g["label"], -1))
-    second = model(clean_view(unknown), index)
-    assert torch.equal(first.node_embeddings, second.node_embeddings)
-    local = torch.zeros(len(ids), 32)
-    signal = branch(view, local)
-    rows = [ids.index(f"s{j}") for j in range(5)]
-    assert signal[rows].norm(dim=1).gt(0).all()
-    assert not signal[[ids.index("g0")]].any()
-    assert not branch(replace(view, text=-view.text), local).any()
+    second = model(clean_view(unknown), idx)
+    torch.testing.assert_close(first.node_embeddings, second.node_embeddings)
+    with pytest.raises(ValueError, match="Invalid coordinates"):
+        model(replace(view, coordinates=view.coordinates[:-1]), idx)
 
 
 def test_global_attention_reaches_disconnected_node_without_new_edges():

@@ -4,7 +4,6 @@ import torch
 from .data import RELATIONS
 from dataclasses import dataclass
 from torch import Tensor
-from .data import KINDS
 from .map_index import validate_index
 
 
@@ -19,12 +18,6 @@ def inputs(g, schema, vectors):
         for a in g["attrs"]
     ]
     x = {k: g[k] for k in ("x", "valid", "e", "ev", "edge", "rel", "group", "kind")}
-    for name in (
-        "decision_flags",
-        "decision_edges",
-        "decision_features",
-    ):
-        x[name] = g[name]
     x["coordinates"] = g["x"][:, :3]
     x["annotated"] = torch.tensor([bool(v) for v in g["labels"]])
     for key, mask in (("x", "valid"), ("e", "ev")):
@@ -53,9 +46,6 @@ class VisibleView:
     edge_features: Tensor
     node_batch: Tensor
     coordinates: Tensor
-    decision_flags: Tensor
-    decision_edges: Tensor
-    decision_features: Tensor
 
 
 def check_building(v):
@@ -94,9 +84,6 @@ def clean_view(g):
         torch.cat([f, f[rev]]),
         torch.zeros_like(k),
         g["coordinates"],
-        g["decision_flags"],
-        g["decision_edges"],
-        g["decision_features"],
     )
 
 
@@ -118,21 +105,9 @@ def check(v, index):
         or len(v.text) != len(v.kind)
     ):
         raise ValueError("invalid tensors")
-    flags, edges = v.decision_flags, v.decision_edges
-    if (
-        flags.shape != (len(v.kind), 2)
-        or flags.dtype != torch.bool
-        or edges.dtype != torch.long
-        or edges.shape != (2, len(v.decision_features))
-        or v.decision_features.shape[1:] != (6,)
-        or (flags.any(1) & (v.kind != KINDS.index("geometry"))).any()
-        or (edges < 0).any()
-        or (edges >= len(v.kind)).any()
-        or not flags.any(1)[edges].all()
-        or v.coordinates.shape != (len(v.kind), 3)
-    ):
-        raise ValueError("Invalid decision topology")
-    for x in (v.numeric, v.edge_features, v.text, v.coordinates, v.decision_features):
+    if v.coordinates.shape != (len(v.kind), 3):
+        raise ValueError("Invalid coordinates")
+    for x in (v.numeric, v.edge_features, v.text, v.coordinates):
         if not x.is_floating_point() or not torch.isfinite(x).all():
             raise ValueError("nonfinite input")
     keep = v.edge_relation < len(RELATIONS)

@@ -5,7 +5,6 @@ from torch.utils.checkpoint import checkpoint
 from torch_geometric.nn import TransformerConv
 from .data import KINDS, RELATIONS, DISCRETE, FIELDS, EDGE_FIELDS
 from .spatial import GlobalBlock, RotaryXYZ
-from .inventory import Inventory
 from .memory import IndexedMapMemory
 from .views import check
 
@@ -92,11 +91,8 @@ class IndexedMapEncoder(nn.Module):
         super().__init__()
         d, m, e = cfg["hidden_dim"], cfg["memory_dim"], cfg["edge_dim"]
         self.node_features = NodeFeatureEncoder(schema, dim, d)
-        self.inventory = Inventory(schema, dim, cfg)
-        self.role = nn.Linear(2, d, bias=False)
         self.relation = nn.Embedding(2 * len(RELATIONS), e)
         self.edge = nn.Linear(2 * len(EDGE_FIELDS), e)
-        self.decision_edge = nn.Linear(6, e)
         self.position = RotaryXYZ(d // cfg["heads"])
         self.blocks = nn.ModuleList(
             JointBlock(cfg) for _ in range(cfg["graph_global_pairs"])
@@ -109,13 +105,9 @@ class IndexedMapEncoder(nn.Module):
     def forward(self, visible_view, index):
         v = visible_view
         check(v, index)
-        h = self.inventory(v, self.node_features(v))
-        h = h + self.role(v.decision_flags.float())
-        # Published decision paths exchange messages only. The navigation graph
-        # still comes from the original physical edges in the exported index.
-        edges = torch.cat([v.edge_index, v.decision_edges], 1)
-        ordinary = self.relation(v.edge_relation) + self.edge(v.edge_features)
-        attr = torch.cat([ordinary, self.decision_edge(v.decision_features)], 0)
+        h = self.node_features(v)
+        edges = v.edge_index
+        attr = self.relation(v.edge_relation) + self.edge(v.edge_features)
         position = self.position(v.coordinates, v.numeric_valid[:, :3])
         for block in self.blocks:
             if self.training and (len(h) > 2048 or edges.size(1) > 24000):

@@ -1,4 +1,4 @@
-"""EnvDrop pretraining and human instruction fine-tuning with frozen backbones."""
+"""Train the waypoint policy on human instructions with frozen backbones."""
 
 import json
 import math
@@ -9,8 +9,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from ..static_map.common import file_info, load, save
-from .config import config, directory, parser, protocol, read, static_source, write
+from ..static_map.common import file_info, save
+from .config import config, directory, parser, read, static_source, write
 from .dataset import Dataset
 from .evaluate import evaluate, headline
 from .export import bundle, restore
@@ -37,25 +37,7 @@ def grad(modules):
     return torch.stack(values).norm()
 
 
-class ProgressMonitor(torch.nn.Linear):
-    """CMA-style auxiliary supervision, kept outside the deployment policy."""
-
-    def __init__(self, width):
-        super().__init__(width, 1)
-        torch.nn.init.kaiming_normal_(self.weight, nonlinearity="tanh")
-        torch.nn.init.zeros_(self.bias)
-
-    def loss(self, token, records):
-        prediction = self(token[:, 0].float()).squeeze(-1).tanh()
-        target = prediction.new_tensor([x["label"]["progress"] for _, x in records])
-        return torch.nn.functional.mse_loss(prediction, target)
-
-
-def parameters(net, progress):
-    return [*net.parameters(), *progress.parameters()]
-
-
-def step(net, progress, m, batch, optimizer, c):
+def step(net, m, batch, optimizer, c):
     optimizer.zero_grad(set_to_none=True)
     device = m.xyz.device
     batch.to(device)
@@ -71,16 +53,13 @@ def step(net, progress, m, batch, optimizer, c):
     loss = c["stop_loss_weight"] * stop
     if move is not None:
         loss = loss + c["move_loss_weight"] * move
-    auxiliary = progress.loss(y.map_token, batch.records)
-    loss = loss + c["progress_weight"] * auxiliary
-    location, traversal, ranking = path_losses(y.diagnostics, m.travel, batch.records)
+    location, traversal = path_losses(y.diagnostics, m.travel, batch.records)
     loss = loss + c["waypoint_weight"] * location + c["traversal_weight"] * traversal
-    loss = loss + c["ranking_weight"] * ranking
     y.map_token.retain_grad()
     loss.backward()
     norms = [grad(group) for group in net.groups().values()]
     total = torch.nn.utils.clip_grad_norm_(
-        parameters(net, progress), c["clip_grad_norm"], error_if_nonfinite=True
+        net.parameters(), c["clip_grad_norm"], error_if_nonfinite=True
     )
     optimizer.step()
     return (
@@ -88,12 +67,9 @@ def step(net, progress, m, batch, optimizer, c):
             [
                 stop.detach(),
                 move.detach() if move is not None else stop.new_zeros(()),
-                auxiliary.detach(),
                 location.detach(),
                 traversal.detach(),
-                ranking.detach(),
                 *norms,
-                grad([progress]),
                 y.map_token.grad.float().norm(),
                 total,
                 batch.targets["positive"].any(-1).sum(),
@@ -108,8 +84,7 @@ def step(net, progress, m, batch, optimizer, c):
 def fit(c):
     data = Dataset(c, "train", "cuda", small=True)
     net = Policy(c).cuda()
-    progress = ProgressMonitor(c["model"]["hidden_dim"]).cuda()
-    optimizer = torch.optim.AdamW(parameters(net, progress), lr=3e-4)
+    optimizer = torch.optim.AdamW(net.parameters(), lr=3e-4)
     m, batch = next(data.batches())
     rows = []
     for i in range(401):
@@ -120,14 +95,14 @@ def fit(c):
             if metrics["move_top1"] > 0.90 and metrics["stop_f1"] > 0.90:
                 break
         net.train()
-        stats = step(net, progress, m, batch, optimizer, c["training"])
+        stats = step(net, m, batch, optimizer, c["training"])
         if not i:
-            if min(stats[6:-2]) <= 0 or m.local.requires_grad:
+            if min(stats[4:-2]) <= 0 or m.local.requires_grad:
                 raise RuntimeError("Broken policy gradients")
             rows[0]["gradients"] = dict(
                 zip(
-                    (*net.groups(), "progress", "token", "total"),
-                    stats[6:-2],
+                    (*net.groups(), "token", "total"),
+                    stats[4:-2],
                     strict=True,
                 )
             )
@@ -150,12 +125,12 @@ def schedule(i, total, warmup):
     return 0.5 * (1 + math.cos(math.pi * (i - warmup) / max(1, total - warmup)))
 
 
-def train_epoch(net, progress, data, optimizer, scheduler, epoch, count):
+def train_epoch(net, data, optimizer, scheduler, epoch, count):
     settings = data.c["training"]
     net.train()
     values = []
     for i, (m, b) in enumerate(data.batches(True), 1):
-        stats = step(net, progress, m, b, optimizer, settings)
+        stats = step(net, m, b, optimizer, settings)
         scheduler.step()
         values.append(stats + [len(b.records)])
         if i == 1 or i % 200 == 0:
@@ -166,8 +141,8 @@ def train_epoch(net, progress, data, optimizer, scheduler, epoch, count):
                 i,
                 "/",
                 count,
-                "recent stop/move/progress/waypoint/traversal/ranking",
-                np.mean(values[-100:], axis=0)[:6],
+                "recent stop/move/waypoint/traversal",
+                np.mean(values[-100:], axis=0)[:4],
                 flush=True,
             )
     if len(values) != count:
@@ -181,24 +156,22 @@ def train_epoch(net, progress, data, optimizer, scheduler, epoch, count):
         move_supervised=int(covered.sum()),
         stop_loss=float(np.average(a[:, 0], weights=n)),
         move_loss=float(np.average(a[:, 1], weights=covered)),
-        progress_mse=float(np.average(a[:, 2], weights=n)),
-        waypoint_kl=float(np.average(a[:, 3], weights=n)),
-        traversal_bce=float(np.average(a[:, 4], weights=n)),
-        ranking_kl=float(np.average(a[:, 5], weights=n)),
+        waypoint_kl=float(np.average(a[:, 2], weights=n)),
+        traversal_bce=float(np.average(a[:, 3], weights=n)),
         gradients=dict(
             zip(
-                (*net.groups(), "progress", "token", "total"),
-                a[:, 6:-3].mean(0).tolist(),
+                (*net.groups(), "token", "total"),
+                a[:, 4:-3].mean(0).tolist(),
                 strict=True,
             )
         ),
     )
 
 
-def setup(net, progress, data, epochs):
+def setup(net, data, epochs):
     settings = data.c["training"]
     optimizer = torch.optim.AdamW(
-        parameters(net, progress),
+        net.parameters(),
         lr=settings["lr"],
         weight_decay=settings["weight_decay"],
     )
@@ -214,46 +187,6 @@ def setup(net, progress, data, epochs):
     return optimizer, scheduler, count, total, warmup
 
 
-def pretrain(c):
-    start = time.monotonic()
-    out = Path(c["run"])
-    expected = c["training"]["envdrop_examples"]
-    words = directory(c) / "words"
-    metadata = read(words / "envdrop-metadata.json")
-    original = read(words / "metadata.json")
-    if metadata["count"] != expected or any(
-        metadata[k] != original[k] for k in ("weights", "repo", "revision")
-    ):
-        raise ValueError("EnvDrop text features do not match the original corpus")
-    data = Dataset(c, "envdrop", "cuda")
-    if data.episodes != expected:
-        raise ValueError("Incorrect number of augmentation examples")
-    net = Policy(c).cuda()
-    progress = ProgressMonitor(c["model"]["hidden_dim"]).cuda()
-    opt, scheduler, count, _, warmup = setup(net, progress, data, 1)
-    stats = train_epoch(net, progress, data, opt, scheduler, "envdrop", count)
-    result = dict(
-        requested=expected,
-        aligned=data.aligned,
-        buildings=len(data.segments),
-        batches=count,
-        warmup=warmup,
-        seconds=time.monotonic() - start,
-        **stats,
-    )
-    write(out / "pretrain.json", result)
-    save(
-        out / "pretrain.pt",
-        dict(
-            policy=net.state_dict(),
-            progress=progress.state_dict(),
-            protocol=protocol(c),
-            settings=c["training"],
-        ),
-    )
-    print("EnvDrop pretraining", result, flush=True)
-
-
 def train(c):
     from .rollout import ValidationRollout
 
@@ -263,18 +196,11 @@ def train(c):
     if not cov["covered"] or not cov["stop"]:
         raise ValueError("Check supervision")
     net = Policy(c).cuda()
-    progress = ProgressMonitor(c["model"]["hidden_dim"]).cuda()
-    initial = load(out / "pretrain.pt")
-    if initial["protocol"] != protocol(c) or initial["settings"] != settings:
-        raise ValueError("Mismatched pretraining checkpoint")
-    net.load_state_dict(initial["policy"])
-    progress.load_state_dict(initial["progress"])
-    del initial
     training = Dataset(c, "train", "cuda")
     valid = Dataset(c, "val_unseen", "cuda")
     monitor = ValidationRollout(c, valid)
     optimizer, scheduler, count, total, warmup = setup(
-        net, progress, training, settings["max_epochs"]
+        net, training, settings["max_epochs"]
     )
     write(
         out / "training.json",
@@ -285,11 +211,7 @@ def train(c):
             warmup=warmup,
             total_steps=total,
             batches_per_epoch=count,
-            initialization="envdrop",
-            pretraining=read(out / "pretrain.json"),
-            training_only_progress_parameters=sum(
-                p.numel() for p in progress.parameters()
-            ),
+            initialization="random",
             selection=["success", "spl", "ndtw"],
             early_stop="epochs_since_validation_rollout_improvement",
             parameters=net.parameter_counts(),
@@ -316,9 +238,7 @@ def train(c):
         for epoch in range(1, settings["max_epochs"] + 1):
             start = time.monotonic()
             torch.cuda.reset_peak_memory_stats()
-            stats = train_epoch(
-                net, progress, training, optimizer, scheduler, epoch, count
-            )
+            stats = train_epoch(net, training, optimizer, scheduler, epoch, count)
             updates += count
             if (
                 stats["samples"] != cov["move"] + cov["stop"]
@@ -372,13 +292,11 @@ def train(c):
 
 if __name__ == "__main__":
     p = parser()
-    p.add_argument("--stage", choices=("fit", "pretrain", "frozen"), required=True)
+    p.add_argument("--stage", choices=("fit", "frozen"), required=True)
     args = p.parse_args()
     c = config(args.config)
     seed_all(c["seed"])
     if args.stage == "fit":
         fit(c)
-    elif args.stage == "pretrain":
-        pretrain(c)
     else:
         train(c)

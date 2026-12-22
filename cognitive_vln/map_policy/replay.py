@@ -13,7 +13,6 @@ from .targets import (
     ReferenceRoute,
     groups,
     label_waypoints,
-    relative_progress,
     route_targets,
     terminal_start,
 )
@@ -27,7 +26,6 @@ def trace_route(graph, aligner, e, c, *, training):
         nodes, indices = aligner.route(e, start)
         distances = [aligner.surface.distance(graph.xyz[i], e["goal"]) for i in nodes]
         first = terminal_start(distances, indices, c["navigation"]["success_m"])
-        progress = relative_progress(distances) if training else None
         route = ReferenceRoute(graph, nodes)
         if training:
             waypoints, steps = route_targets(nodes, route.offsets)
@@ -45,7 +43,6 @@ def trace_route(graph, aligner, e, c, *, training):
             )
             if training:
                 x["label"].update(
-                    progress=progress[t],
                     route=waypoints,
                     traversed=[i <= t for i in steps],
                 )
@@ -104,11 +101,8 @@ def boundary_tags(c, scene, unseen):
 
 def scene_job(c, scene, groups):
     out = directory(c)
-    if set(groups) == {"envdrop"}:
-        graph = GeometryGraph.load(c, scene)
-    else:
-        graph = GeometryGraph.build(c, scene, "val_unseen" in groups)
-        dump(out / f"{scene}.graph", graph)
+    graph = GeometryGraph.build(c, scene, "val_unseen" in groups)
+    dump(out / f"{scene}.graph", graph)
     surface = Surface(c, next(iter(groups.values()))[0]["asset"])
     aligner = Aligner(graph, surface, c["labels"])
     summary = {}
@@ -125,9 +119,7 @@ def scene_job(c, scene, groups):
             if trajectory not in traces:
                 traces[trajectory] = (
                     e,
-                    trace_route(
-                        graph, aligner, e, c, training=split in {"train", "envdrop"}
-                    ),
+                    trace_route(graph, aligner, e, c, training=split == "train"),
                 )
                 # Attach subgroup labels after all features, labels and paths have been computed.
                 traced = traces[trajectory][1]
