@@ -227,6 +227,7 @@ def example(tmp_path):
         torch.tensor([4, 5]),
         torch.randn(2, 32),
         torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]),
+        torch.tensor([[0, 1, 3, 2], [0, 0, 0, 1]]),
     )
     g = graph()
     state = RouteState(g, 0, [0, 0, 0, 1])
@@ -471,17 +472,22 @@ def test_large_rounds_are_distinct_and_consume_one_event_prefix(example):
             assert any(p.grad.norm() > 0 for p in module.parameters()), name
 
 
-def test_full_map_attention_matches_dense_softmax_and_reaches_every_node(example):
-    from cognitive_vln.map_policy.reader import FullMapRead
+def test_hierarchical_attention_matches_dense_reference_across_chunks(example):
+    from cognitive_vln.map_policy.reader import HierarchicalRead
     import math
 
     torch.manual_seed(67)
-    read = FullMapRead(32, 4).eval()
+    read = HierarchicalRead(32, 4).eval()
+    torch.nn.init.normal_(read.gates, std=0.1)
     nodes = torch.randn(11, 32, requires_grad=True)
     q = torch.randn(3, 32)
     geo = torch.randn(3, 11, 6)
     slices = [slice(0, 2), slice(2, 7), slice(7, 11)]
-    out = read(q, nodes, [(i, geo[:, i]) for i in slices])
+    regions = torch.tensor([3, 5, 1])
+    # Two rooms share a boundary node, the third is a parent without members.
+    groups = [[0, 2, 7], [4, 6, 7]]
+    members = torch.tensor([[0, 2, 7, 4, 6, 7], [0, 0, 0, 1, 1, 1]])
+    out = read(q, nodes, [(i, geo[:, i]) for i in slices], regions, members)
     x = read.node_norm(nodes)
     keys = read.keys(x).view(11, 4, 8)
     values = read.values(x).view(11, 4, 8)
@@ -497,13 +503,66 @@ def test_full_map_attention_matches_dense_softmax_and_reaches_every_node(example
             -1,
         )
 
-    weights = ((query[:, :, None] * join(keys)).sum(-1) / math.sqrt(24)).softmax(-1)
+    score = (query[:, :, None] * join(keys)).sum(-1) / math.sqrt(24)
+    a, b = torch.einsum("bhd,hkd->bhk", query, read.gates).sigmoid().unbind(-1)
+    weights = torch.zeros_like(score)
+    # Reference implementation using explicit per-room softmax.
+    for ids, alpha in [(regions, a), (torch.arange(8, 11), 1 - a)]:
+        room = score[..., ids]
+        weights[..., ids] = (b * alpha)[..., None] * room.softmax(-1)
+        priors = room[..., :2].softmax(-1)
+        for i, group in enumerate(groups):
+            weights[..., group] += ((1 - b) * alpha * priors[..., i])[
+                ..., None
+            ] * score[..., group].softmax(-1)
+    torch.testing.assert_close(weights.sum(-1), torch.ones_like(b))
     reference = read.mix((weights[..., None] * join(values)).sum(2).flatten(1))
     torch.testing.assert_close(out, reference)
     left = torch.autograd.grad(out.sum(), nodes, retain_graph=True)[0]
     right = torch.autograd.grad(reference.sum(), nodes)[0]
     torch.testing.assert_close(left, right)
     assert (left.norm(dim=1) > 0).all()
+    out.sum().backward()
+    assert (read.gates.grad.norm(dim=-1) > 0).all()
+
+
+def test_room_mass_is_independent_of_member_count_and_includes_unassigned():
+    from cognitive_vln.map_policy.reader import hierarchical_weights
+    from cognitive_vln.map_policy.memory_adapter import member_index
+
+    directory = dict(
+        region_member_ptr=torch.tensor([0, 3, 4]),
+        region_member_rows=torch.tensor([0, 1, 2, 3]),
+        unassigned_node_rows=torch.tensor([4]),
+    )
+    members = member_index(directory)
+    assert members.tolist() == [[0, 1, 2, 3, 4], [0, 0, 0, 1, 2]]
+    scores = torch.zeros(1, 1, 9, requires_grad=True)
+    with torch.no_grad():
+        scores[..., 0] = 10000
+        scores[..., 1] = -10000
+    weights = hierarchical_weights(
+        scores, torch.tensor([5, 6]), members, torch.tensor([[[0.25, 0.4]]])
+    )
+    torch.testing.assert_close(
+        weights.flatten(), torch.tensor([0.2, 0, 0, 0.2, 0.2, 0.05, 0.05, 0.15, 0.15])
+    )
+    weights.square().sum().backward()
+    assert scores.grad.isfinite().all()
+
+
+def test_hierarchy_reads_content_and_topology_for_empty_parents():
+    from cognitive_vln.map_policy.reader import hierarchical_weights
+
+    weights = hierarchical_weights(
+        torch.zeros(1, 1, 4),
+        torch.tensor([0, 1]),
+        torch.empty(2, 0, dtype=torch.long),
+        torch.tensor([[[0.75, 0.5]]]),
+    )
+    torch.testing.assert_close(
+        weights.flatten(), torch.tensor([0.375, 0.375, 0.125, 0.125])
+    )
 
 
 def test_slim_policy_preserves_full_map_queries_and_independent_stop(example):
@@ -548,6 +607,7 @@ def test_region_records_share_a_query_without_changing_action_rows(example):
         regions=m.regions.flip(0),
         topology=m.topology.flip(0),
         center_regions=m.center_regions.flip(1),
+        members=torch.stack([m.members[0], 1 - m.members[1]]),
     )
     swapped = net(rev, x)
     torch.testing.assert_close(y.map_token, swapped.map_token)
@@ -560,6 +620,9 @@ def test_region_records_share_a_query_without_changing_action_rows(example):
         regions=m.regions[:0],
         topology=m.topology[:0],
         center_regions=m.center_regions[:, :0],
+        members=torch.stack(
+            [torch.arange(len(m.ids)), torch.zeros(len(m.ids), dtype=torch.long)]
+        ),
         kind=m.kind.clamp_max(1),
     )
     plain = net(no_rooms, x)

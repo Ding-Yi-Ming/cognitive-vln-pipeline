@@ -1,4 +1,4 @@
-"""Three independent query updates over a shared, complete scene directory."""
+"""Hierarchical attention over V3 regions and their indexed members."""
 
 import math
 from dataclasses import replace
@@ -44,8 +44,53 @@ class MapAdapters(nn.Module):
         )
 
 
-class FullMapRead(nn.Module):
-    """One global softmax per head. Chunks bound memory without pruning nodes."""
+def hierarchical_weights(scores, regions, members, gates):
+    """Allocate mass to regions, then normalize within each region across chunks.
+
+    Scores are ordered as the original graph followed by its topology rows.
+    The gates mix content with topology and region summaries with their members.
+    """
+    n = scores.size(-1) - len(regions)
+    if not len(regions):
+        return scores.softmax(-1)
+    content, topology = scores[..., regions], scores[..., n:]
+    semantic, summary = gates.split(1, dim=-1)
+    # Keep all regions readable, including parents with no direct local rows.
+    c = semantic * content.softmax(-1)
+    t = (1 - semantic) * topology.softmax(-1)
+    room = torch.zeros_like(scores[..., :n]).index_copy(-1, regions, c)
+    room = torch.cat([room, t], dim=-1)
+    if not members.size(1):
+        return room
+
+    # One edge per association, including shared boundaries. No dense R x N mask.
+    rows, owner = members
+    logits = scores[..., rows]
+    index = owner.expand_as(logits)
+    # The last group is only active for nodes without a V3 association.
+    maxima = scores.new_full((*scores.shape[:-1], len(regions) + 1), -torch.inf)
+    maxima.scatter_reduce_(-1, index, logits.detach(), reduce="amax")
+    weights = (logits - maxima.gather(-1, index)).exp()
+    denom = torch.zeros_like(maxima).scatter_add_(-1, index, weights)
+    conditional = weights / denom.gather(-1, index)
+    # Renormalize only the local branch over groups with at least one member.
+    empty = maxima.isneginf()
+
+    def prior(values):
+        return (
+            torch.nn.functional.pad(values, (0, 1))
+            .masked_fill(empty, -torch.inf)
+            .softmax(-1)
+        )
+
+    mixture = semantic * prior(content) + (1 - semantic) * prior(topology)
+    mass = conditional * mixture.gather(-1, index)
+    local = torch.zeros_like(scores).scatter_add_(-1, rows.expand_as(mass), mass)
+    return summary * room + (1 - summary) * local
+
+
+class HierarchicalRead(nn.Module):
+    """Each head uses one query for the three levels of the map read."""
 
     def __init__(self, d, heads):
         super().__init__()
@@ -59,35 +104,39 @@ class FullMapRead(nn.Module):
         self.questions = nn.Linear(d, d + heads * 16)
         self.mix = nn.Linear(d + heads * 16, d)
 
-    def forward(self, q, nodes, chunks):
+        # Equal initial branch weights preserve the baseline projection initialization.
+        self.gates = nn.Parameter(torch.zeros(heads, 2, self.width + 16))
+
+    def forward(self, q, nodes, chunks, regions, members):
         b, h, w = len(q), self.heads, self.width
         query = self.questions(self.norm(q)).view(b, h, w + 16)
-        maximum = q.new_full((b, h, 1), -torch.inf, dtype=torch.float32)
-        denom = torch.zeros_like(maximum)
-        moment = maximum.new_zeros(b, h, w + 16)
+        gates = torch.einsum("bhd,hkd->bhk", query, self.gates).float().sigmoid()
+        scores, values = [], []
         for sl, geo in chunks:
             node = self.node_norm(nodes[sl])
             keys = self.keys(node).view(-1, h, w)
-            values = self.values(node).view(-1, h, w)
             spatial = self.spatial(geo)
             raw = torch.einsum("bhd,nhd->bhn", query[..., :w], keys)
             raw = raw + torch.einsum("bhd,bnd->bhn", query[..., w:], spatial)
-            score = raw.float() / math.sqrt(w + 16)
-            peak = torch.maximum(maximum, score.amax(-1, keepdim=True)).detach()
-            rescale = (maximum - peak).exp()
-            weights = (score - peak).exp()
-            with torch.autocast(q.device.type, enabled=False):
-                update = torch.cat(
+            scores.append(raw.float() / math.sqrt(w + 16))
+            values.append((sl, self.values(node).view(-1, h, w), spatial))
+
+        # Only linear-size logits cross chunk boundaries. A region may span chunks.
+        with torch.autocast(q.device.type, enabled=False):
+            weights = hierarchical_weights(
+                torch.cat(scores, -1), regions, members, gates
+            )
+            moment = weights.new_zeros(b, h, w + 16)
+            for sl, node_values, spatial in values:
+                part = weights[..., sl]
+                moment = moment + torch.cat(
                     [
-                        torch.einsum("bhn,nhd->bhd", weights, values.float()),
-                        torch.einsum("bhn,bnd->bhd", weights, spatial.float()),
+                        torch.einsum("bhn,nhd->bhd", part, node_values.float()),
+                        torch.einsum("bhn,bnd->bhd", part, spatial.float()),
                     ],
                     -1,
                 )
-            moment = moment * rescale + update
-            denom = denom * rescale + weights.sum(-1, keepdim=True)
-            maximum = peak
-        return self.mix((moment / denom).flatten(1))
+        return self.mix(moment.flatten(1))
 
 
 class Interaction(nn.Module):
@@ -96,11 +145,11 @@ class Interaction(nn.Module):
         d, h, p = m["hidden_dim"], m["attention_heads"], m["dropout"]
         self.lang_norm = nn.LayerNorm(d)
         self.language = nn.MultiheadAttention(d, h, dropout=p, batch_first=True)
-        self.full_map = FullMapRead(d, h)
+        self.map_read = HierarchicalRead(d, h)
         self.ffn = nn.Sequential(nn.LayerNorm(d), mlp(d, m["ffn_dim"], d, p))
         self.dropout = nn.Dropout(p)
 
-    def forward(self, q, words, mask, nodes, chunks):
+    def forward(self, q, words, mask, nodes, chunks, regions, members):
         language, _ = self.language(
             self.lang_norm(q)[:, None],
             words,
@@ -109,7 +158,7 @@ class Interaction(nn.Module):
             need_weights=False,
         )
         q = q + self.dropout(language[:, 0])
-        q = q + self.dropout(self.full_map(q, nodes, chunks))
+        q = q + self.dropout(self.map_read(q, nodes, chunks, regions, members))
         return q + self.dropout(self.ffn(q))
 
 
@@ -156,6 +205,6 @@ class Reader(nn.Module):
             chunks.append((sl, geo))
 
         for layer in self.rounds:
-            q = layer(q, words, mask, nodes, chunks)
+            q = layer(q, words, mask, nodes, chunks, m.regions, m.members)
         z = self.norm(q + self.fuse(q))
         return z[:, None], dict(read_nodes=len(m.ids), read_topology=len(m.topology))

@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "MapPointPolicy-Region-Waypoints-GRU-v13"
+VERSION = "MapPointPolicy-Hierarchical-GRU-v14"
 
 
 def parser():

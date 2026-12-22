@@ -29,6 +29,17 @@ class SceneMemory:
     regions: Tensor
     topology: Tensor
     center_regions: Tensor
+    members: Tensor
+
+
+def member_index(d):
+    """Use every published V3 association. Unlinked nodes share a separate group."""
+    sizes = d["region_member_ptr"].diff()
+    owners = torch.arange(len(sizes)).repeat_interleave(sizes)
+    extra = d["unassigned_node_rows"]
+    rows = torch.cat([d["region_member_rows"], extra])
+    groups = torch.cat([owners, torch.full_like(extra, len(sizes))])
+    return torch.stack([rows, groups])
 
 
 def center_membership(d, centers):
@@ -136,5 +147,6 @@ class MemoryAdapter:
             d["region_rows"],
             d["region_topology"],
             center_membership(d, centers),
+            member_index(d),
         )
         return SceneMemory(self.scene, d["node_ids"], *(x.to(device) for x in arrays))
