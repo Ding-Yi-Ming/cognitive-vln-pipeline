@@ -1,0 +1,52 @@
+{
+  "references": {
+    "train": {
+      "episodes": 10819,
+      "aligned": 10176,
+      "edges": 159063,
+      "move": 130985,
+      "stop": 38254
+    },
+    "val_unseen": {
+      "episodes": 1839,
+      "aligned": 1812,
+      "edges": 31758,
+      "move": 26097,
+      "stop": 7473
+    },
+    "val_seen": {
+      "episodes": 778,
+      "aligned": 715,
+      "edges": 11470,
+      "move": 9445,
+      "stop": 2740
+    }
+  },
+  "models": {
+    "best_supervised": {
+      "decisions": 23132,
+      "moves": 21305,
+      "success": 435,
+      "missed": 48,
+      "never_entered": 1344,
+      "unattached": 12,
+      "missed_at_decision": 48,
+      "total_length_m": 13543.78039644625,
+      "latency_sum_ms_p50": 6.646492518484592,
+      "latency_sum_ms_p95": 8.802829775959252
+    },
+    "best_rollout": {
+      "decisions": 24204,
+      "moves": 22377,
+      "missed_at_decision": 62,
+      "success": 507,
+      "missed": 64,
+      "never_entered": 1256,
+      "unattached": 12,
+      "missed_only_inside_edge": 2,
+      "total_length_m": 14858.987348435032,
+      "latency_sum_ms_p50": 6.799746071919799,
+      "latency_sum_ms_p95": 9.414120530709624
+    }
+  }
+}

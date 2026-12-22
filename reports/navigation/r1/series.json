@@ -1,0 +1,33 @@
+{
+  "primary": "best_rollout",
+  "episodes": 1839,
+  "completed_rounds": 1,
+  "minimum_rounds": 5,
+  "first_gain_check_round": 6,
+  "runs": [
+    {
+      "run": "map_point_policy_multihop",
+      "revision": "6d2c6230ff9600595850240b01a180be106c3ef9",
+      "epoch": 18,
+      "successes": 697,
+      "rate": 0.379010331702012,
+      "spl": 0.34573947184386816,
+      "ndtw": 0.570162768888912,
+      "change_pp": null,
+      "two_changes_pp": null
+    },
+    {
+      "run": "map_point_policy_grounded",
+      "revision": "1d2d357e23f138b040e05b3a156add784a9c520d",
+      "epoch": 12,
+      "successes": 697,
+      "rate": 0.379010331702012,
+      "spl": 0.34005644380677347,
+      "ndtw": 0.5701778599417962,
+      "change_pp": 0.0,
+      "two_changes_pp": null
+    }
+  ],
+  "best": "map_point_policy_multihop",
+  "decision": "continue"
+}

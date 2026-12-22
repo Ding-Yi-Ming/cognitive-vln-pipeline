@@ -1,0 +1,8 @@
+{
+  "routes": 3384,
+  "steps": 21175,
+  "positive": 68189,
+  "within_train_radius": 3379,
+  "decision_limit": 5,
+  "buildings": 61
+}

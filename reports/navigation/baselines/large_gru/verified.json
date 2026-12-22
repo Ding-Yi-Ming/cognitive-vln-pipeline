@@ -1,0 +1,145 @@
+{
+  "static_gradient_minima": {
+    "node_features": 0.27892532382832197,
+    "relation": 0.00304240625366935,
+    "edge": 0.014822179413415858,
+    "local_encoder": 0.12942747649599295,
+    "region_content_encoder": 0.20615276547728992,
+    "region_topology_encoder": 0.10570441815452497,
+    "region_to_local": 0.07973738723113889,
+    "local_refine": 0.04966307190231613,
+    "local_output": 0.14301520561585662,
+    "content_output": 0.14709566912201585,
+    "topology_output": 0.0554807255536959,
+    "diagnostic_heads": 0.3003225719831029
+  },
+  "policy_gradient_minima": {
+    "language": 0.5886690892558046,
+    "map_adapters": 0.27139650606475574,
+    "history_input": 0.4962750967014282,
+    "gru": 0.5660438878411915,
+    "pose_query": 0.3867552706742669,
+    "map_features": 0.0648452003015813,
+    "round_1": 0.48547018571174083,
+    "round_2": 0.38287001303571433,
+    "round_3": 0.3742134026824472,
+    "fusion": 0.26861920895224267,
+    "move_head": 0.6633260652661961,
+    "stop_head": 0.2528762507847545,
+    "token": 0.014254479857415639,
+    "total": 2.192242474383849
+  },
+  "maps": {
+    "buildings": 90,
+    "nodes": 178857,
+    "regions": 3597
+  },
+  "map_point_policy_hop_best_rollout": {
+    "length_m": 14858.987348435032,
+    "decisions": 24204
+  },
+  "map_point_policy_large_gru_best_supervised": {
+    "length_m": 14743.045357054138,
+    "decisions": 25666
+  },
+  "map_point_policy_large_gru_best_rollout": {
+    "length_m": 14208.44489546403,
+    "decisions": 25007
+  },
+  "scenes": [
+    [
+      "2azQ1b91cZZ",
+      252,
+      76,
+      75,
+      73
+    ],
+    [
+      "8194nk5LbLH",
+      39,
+      9,
+      9,
+      17
+    ],
+    [
+      "EU6Fwq7SyZv",
+      132,
+      56,
+      46,
+      36
+    ],
+    [
+      "QUCTc6BB5sX",
+      255,
+      37,
+      39,
+      28
+    ],
+    [
+      "TbHJrupSAjP",
+      264,
+      73,
+      70,
+      69
+    ],
+    [
+      "X7HyMhZNoso",
+      141,
+      73,
+      75,
+      51
+    ],
+    [
+      "Z6MFQCViBuw",
+      159,
+      19,
+      49,
+      40
+    ],
+    [
+      "oLBMNvg9in8",
+      177,
+      44,
+      45,
+      58
+    ],
+    [
+      "pLe4wQe7qrG",
+      18,
+      5,
+      6,
+      6
+    ],
+    [
+      "x8F5xyUWy9e",
+      102,
+      55,
+      59,
+      43
+    ],
+    [
+      "zsNo4HB9uLZ",
+      300,
+      60,
+      65,
+      55
+    ]
+  ],
+  "subset_counts_in_full": [
+    27,
+    26,
+    28
+  ],
+  "ep2_pairs": {
+    "0to0": 1092,
+    "1to1": 298,
+    "0to1": 240,
+    "1to0": 209
+  },
+  "ep4_pairs": {
+    "0to0": 1124,
+    "1to1": 268,
+    "1to0": 239,
+    "0to1": 208
+  }
+}

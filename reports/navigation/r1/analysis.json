@@ -1,0 +1,752 @@
+{
+  "全部": {
+    "n": 1839,
+    "previous": {
+      "success": 697,
+      "entered": 806,
+      "never_entered": 1021,
+      "missed": 109,
+      "unattached": 12,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 189,
+      "decisions": 12364,
+      "rate": 0.379010331702012
+    },
+    "current": {
+      "success": 697,
+      "entered": 803,
+      "never_entered": 1024,
+      "missed": 106,
+      "unattached": 12,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 175,
+      "decisions": 12399,
+      "rate": 0.379010331702012
+    },
+    "gain": 274,
+    "loss": 274,
+    "delta_pp": 0.0
+  },
+  "选轮子集之外": {
+    "n": 1733,
+    "previous": {
+      "success": 653,
+      "entered": 759,
+      "never_entered": 962,
+      "missed": 106,
+      "unattached": 12,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 170,
+      "decisions": 11638,
+      "rate": 0.376803231390652
+    },
+    "current": {
+      "success": 658,
+      "entered": 755,
+      "never_entered": 966,
+      "missed": 97,
+      "unattached": 12,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 164,
+      "decisions": 11676,
+      "rate": 0.37968840161569534
+    },
+    "gain": 261,
+    "loss": 256,
+    "delta_pp": 0.28851702250432776
+  },
+  "场景 zsNo4HB9uLZ": {
+    "n": 300,
+    "previous": {
+      "success": 89,
+      "entered": 106,
+      "never_entered": 194,
+      "missed": 17,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 17,
+      "decisions": 1760,
+      "rate": 0.2966666666666667
+    },
+    "current": {
+      "success": 114,
+      "entered": 117,
+      "never_entered": 183,
+      "missed": 3,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 20,
+      "decisions": 1775,
+      "rate": 0.38
+    },
+    "gain": 63,
+    "loss": 38,
+    "delta_pp": 8.333333333333334
+  },
+  "参考路线 8–12m（不含12）": {
+    "n": 933,
+    "previous": {
+      "success": 420,
+      "entered": 466,
+      "never_entered": 467,
+      "missed": 46,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 90,
+      "decisions": 6143,
+      "rate": 0.45016077170418006
+    },
+    "current": {
+      "success": 409,
+      "entered": 459,
+      "never_entered": 474,
+      "missed": 50,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 99,
+      "decisions": 6112,
+      "rate": 0.43837084673097537
+    },
+    "gain": 171,
+    "loss": 182,
+    "delta_pp": -1.1789924973204715
+  },
+  "首个应停点附近有物体": {
+    "n": 1293,
+    "previous": {
+      "success": 444,
+      "entered": 518,
+      "never_entered": 775,
+      "missed": 74,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 131,
+      "decisions": 8788,
+      "rate": 0.3433874709976798
+    },
+    "current": {
+      "success": 447,
+      "entered": 514,
+      "never_entered": 779,
+      "missed": 67,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 108,
+      "decisions": 8804,
+      "rate": 0.345707656612529
+    },
+    "gain": 183,
+    "loss": 180,
+    "delta_pp": 0.23201856148491878
+  },
+  "路线沿途全部有物体": {
+    "n": 510,
+    "previous": {
+      "success": 168,
+      "entered": 199,
+      "never_entered": 311,
+      "missed": 31,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 66,
+      "decisions": 3404,
+      "rate": 0.32941176470588235
+    },
+    "current": {
+      "success": 172,
+      "entered": 200,
+      "never_entered": 310,
+      "missed": 28,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 45,
+      "decisions": 3383,
+      "rate": 0.33725490196078434
+    },
+    "gain": 70,
+    "loss": 66,
+    "delta_pp": 0.7843137254901961
+  },
+  "早期未接近终点": {
+    "n": 405,
+    "previous": {
+      "success": 142,
+      "entered": 157,
+      "never_entered": 248,
+      "missed": 15,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 34,
+      "decisions": 2872,
+      "rate": 0.3506172839506173
+    },
+    "current": {
+      "success": 117,
+      "entered": 131,
+      "never_entered": 274,
+      "missed": 14,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 30,
+      "decisions": 2897,
+      "rate": 0.28888888888888886
+    },
+    "gain": 44,
+    "loss": 69,
+    "delta_pp": -6.172839506172839
+  },
+  "参考路线 ≥12m": {
+    "n": 519,
+    "previous": {
+      "success": 88,
+      "entered": 91,
+      "never_entered": 428,
+      "missed": 3,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 57,
+      "decisions": 3889,
+      "rate": 0.16955684007707128
+    },
+    "current": {
+      "success": 81,
+      "entered": 84,
+      "never_entered": 435,
+      "missed": 3,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 48,
+      "decisions": 3923,
+      "rate": 0.15606936416184972
+    },
+    "gain": 39,
+    "loss": 46,
+    "delta_pp": -1.348747591522158
+  },
+  "早期曾接近终点": {
+    "n": 1407,
+    "previous": {
+      "success": 551,
+      "entered": 645,
+      "never_entered": 762,
+      "missed": 94,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 149,
+      "decisions": 9375,
+      "rate": 0.3916133617626155
+    },
+    "current": {
+      "success": 571,
+      "entered": 663,
+      "never_entered": 744,
+      "missed": 92,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 139,
+      "decisions": 9387,
+      "rate": 0.4058280028429282
+    },
+    "gain": 223,
+    "loss": 203,
+    "delta_pp": 1.4214641080312722
+  },
+  "路线沿途部分有物体": {
+    "n": 1290,
+    "previous": {
+      "success": 520,
+      "entered": 597,
+      "never_entered": 693,
+      "missed": 77,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 116,
+      "decisions": 8763,
+      "rate": 0.40310077519379844
+    },
+    "current": {
+      "success": 510,
+      "entered": 587,
+      "never_entered": 703,
+      "missed": 77,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 123,
+      "decisions": 8818,
+      "rate": 0.3953488372093023
+    },
+    "gain": 196,
+    "loss": 206,
+    "delta_pp": -0.7751937984496124
+  },
+  "首个应停点附近无物体": {
+    "n": 519,
+    "previous": {
+      "success": 249,
+      "entered": 284,
+      "never_entered": 235,
+      "missed": 35,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 52,
+      "decisions": 3459,
+      "rate": 0.4797687861271676
+    },
+    "current": {
+      "success": 241,
+      "entered": 280,
+      "never_entered": 239,
+      "missed": 39,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 61,
+      "decisions": 3480,
+      "rate": 0.464354527938343
+    },
+    "gain": 84,
+    "loss": 92,
+    "delta_pp": -1.5414258188824663
+  },
+  "选轮子集": {
+    "n": 106,
+    "previous": {
+      "success": 44,
+      "entered": 47,
+      "never_entered": 59,
+      "missed": 3,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 19,
+      "decisions": 726,
+      "rate": 0.41509433962264153
+    },
+    "current": {
+      "success": 39,
+      "entered": 48,
+      "never_entered": 58,
+      "missed": 9,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 11,
+      "decisions": 723,
+      "rate": 0.36792452830188677
+    },
+    "gain": 13,
+    "loss": 18,
+    "delta_pp": -4.716981132075472
+  },
+  "参考路线 <8m": {
+    "n": 360,
+    "previous": {
+      "success": 185,
+      "entered": 245,
+      "never_entered": 115,
+      "missed": 60,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 36,
+      "decisions": 2215,
+      "rate": 0.5138888888888888
+    },
+    "current": {
+      "success": 198,
+      "entered": 251,
+      "never_entered": 109,
+      "missed": 53,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 22,
+      "decisions": 2249,
+      "rate": 0.55
+    },
+    "gain": 57,
+    "loss": 44,
+    "delta_pp": 3.611111111111111
+  },
+  "场景 TbHJrupSAjP": {
+    "n": 264,
+    "previous": {
+      "success": 120,
+      "entered": 136,
+      "never_entered": 128,
+      "missed": 16,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 24,
+      "decisions": 1795,
+      "rate": 0.45454545454545453
+    },
+    "current": {
+      "success": 101,
+      "entered": 116,
+      "never_entered": 148,
+      "missed": 15,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 20,
+      "decisions": 1724,
+      "rate": 0.38257575757575757
+    },
+    "gain": 35,
+    "loss": 54,
+    "delta_pp": -7.196969696969697
+  },
+  "场景 x8F5xyUWy9e": {
+    "n": 102,
+    "previous": {
+      "success": 63,
+      "entered": 68,
+      "never_entered": 34,
+      "missed": 5,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 10,
+      "decisions": 641,
+      "rate": 0.6176470588235294
+    },
+    "current": {
+      "success": 70,
+      "entered": 76,
+      "never_entered": 26,
+      "missed": 6,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 13,
+      "decisions": 639,
+      "rate": 0.6862745098039216
+    },
+    "gain": 21,
+    "loss": 14,
+    "delta_pp": 6.862745098039215
+  },
+  "场景 2azQ1b91cZZ": {
+    "n": 252,
+    "previous": {
+      "success": 72,
+      "entered": 98,
+      "never_entered": 154,
+      "missed": 26,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 33,
+      "decisions": 1919,
+      "rate": 0.2857142857142857
+    },
+    "current": {
+      "success": 74,
+      "entered": 100,
+      "never_entered": 152,
+      "missed": 26,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 12,
+      "decisions": 1885,
+      "rate": 0.29365079365079366
+    },
+    "gain": 24,
+    "loss": 22,
+    "delta_pp": 0.7936507936507936
+  },
+  "参考路线未对齐": {
+    "n": 27,
+    "previous": {
+      "success": 4,
+      "entered": 4,
+      "never_entered": 11,
+      "missed": 0,
+      "unattached": 12,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 6,
+      "decisions": 117,
+      "rate": 0.14814814814814814
+    },
+    "current": {
+      "success": 9,
+      "entered": 9,
+      "never_entered": 6,
+      "missed": 0,
+      "unattached": 12,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 6,
+      "decisions": 115,
+      "rate": 0.3333333333333333
+    },
+    "gain": 7,
+    "loss": 2,
+    "delta_pp": 18.51851851851852
+  },
+  "场景 QUCTc6BB5sX": {
+    "n": 255,
+    "previous": {
+      "success": 45,
+      "entered": 56,
+      "never_entered": 190,
+      "missed": 11,
+      "unattached": 9,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 17,
+      "decisions": 1656,
+      "rate": 0.17647058823529413
+    },
+    "current": {
+      "success": 44,
+      "entered": 53,
+      "never_entered": 193,
+      "missed": 9,
+      "unattached": 9,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 21,
+      "decisions": 1657,
+      "rate": 0.17254901960784313
+    },
+    "gain": 28,
+    "loss": 29,
+    "delta_pp": -0.39215686274509803
+  },
+  "场景 oLBMNvg9in8": {
+    "n": 177,
+    "previous": {
+      "success": 102,
+      "entered": 107,
+      "never_entered": 70,
+      "missed": 5,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 23,
+      "decisions": 1114,
+      "rate": 0.576271186440678
+    },
+    "current": {
+      "success": 102,
+      "entered": 113,
+      "never_entered": 64,
+      "missed": 11,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 25,
+      "decisions": 1168,
+      "rate": 0.576271186440678
+    },
+    "gain": 28,
+    "loss": 28,
+    "delta_pp": 0.0
+  },
+  "场景 X7HyMhZNoso": {
+    "n": 141,
+    "previous": {
+      "success": 65,
+      "entered": 81,
+      "never_entered": 60,
+      "missed": 16,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 16,
+      "decisions": 972,
+      "rate": 0.46099290780141844
+    },
+    "current": {
+      "success": 59,
+      "entered": 76,
+      "never_entered": 65,
+      "missed": 17,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 5,
+      "decisions": 989,
+      "rate": 0.41843971631205673
+    },
+    "gain": 14,
+    "loss": 20,
+    "delta_pp": -4.25531914893617
+  },
+  "路线沿途均无物体": {
+    "n": 12,
+    "previous": {
+      "success": 5,
+      "entered": 6,
+      "never_entered": 6,
+      "missed": 1,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 1,
+      "decisions": 80,
+      "rate": 0.4166666666666667
+    },
+    "current": {
+      "success": 6,
+      "entered": 7,
+      "never_entered": 5,
+      "missed": 1,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 1,
+      "decisions": 83,
+      "rate": 0.5
+    },
+    "gain": 1,
+    "loss": 0,
+    "delta_pp": 8.333333333333334
+  },
+  "场景 EU6Fwq7SyZv": {
+    "n": 132,
+    "previous": {
+      "success": 58,
+      "entered": 65,
+      "never_entered": 64,
+      "missed": 7,
+      "unattached": 3,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 19,
+      "decisions": 863,
+      "rate": 0.4393939393939394
+    },
+    "current": {
+      "success": 53,
+      "entered": 64,
+      "never_entered": 65,
+      "missed": 11,
+      "unattached": 3,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 21,
+      "decisions": 818,
+      "rate": 0.4015151515151515
+    },
+    "gain": 29,
+    "loss": 34,
+    "delta_pp": -3.787878787878788
+  },
+  "场景 Z6MFQCViBuw": {
+    "n": 159,
+    "previous": {
+      "success": 60,
+      "entered": 66,
+      "never_entered": 93,
+      "missed": 6,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 20,
+      "decisions": 1262,
+      "rate": 0.37735849056603776
+    },
+    "current": {
+      "success": 59,
+      "entered": 66,
+      "never_entered": 93,
+      "missed": 7,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 24,
+      "decisions": 1392,
+      "rate": 0.3710691823899371
+    },
+    "gain": 28,
+    "loss": 29,
+    "delta_pp": -0.6289308176100629
+  },
+  "场景 8194nk5LbLH": {
+    "n": 39,
+    "previous": {
+      "success": 16,
+      "entered": 16,
+      "never_entered": 23,
+      "missed": 0,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 8,
+      "decisions": 290,
+      "rate": 0.41025641025641024
+    },
+    "current": {
+      "success": 14,
+      "entered": 15,
+      "never_entered": 24,
+      "missed": 1,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 14,
+      "decisions": 276,
+      "rate": 0.358974358974359
+    },
+    "gain": 3,
+    "loss": 5,
+    "delta_pp": -5.128205128205129
+  },
+  "场景 pLe4wQe7qrG": {
+    "n": 18,
+    "previous": {
+      "success": 7,
+      "entered": 7,
+      "never_entered": 11,
+      "missed": 0,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 2,
+      "decisions": 92,
+      "rate": 0.3888888888888889
+    },
+    "current": {
+      "success": 7,
+      "entered": 7,
+      "never_entered": 11,
+      "missed": 0,
+      "unattached": 0,
+      "immediate": 0,
+      "budget": 0,
+      "repeated": 0,
+      "decisions": 76,
+      "rate": 0.3888888888888889
+    },
+    "gain": 1,
+    "loss": 1,
+    "delta_pp": 0.0
+  }
+}

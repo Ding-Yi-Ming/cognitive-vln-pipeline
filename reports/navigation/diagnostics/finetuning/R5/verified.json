@@ -1,0 +1,20 @@
+{
+  "revision": "8cf7731916775a10f10d193130c884ae70d23a92",
+  "run": "paths",
+  "static": {
+    "run_id": "576200ed-549d-5ed7-95a7-218e9329f939",
+    "epoch": 21,
+    "checkpoint_hash": "351de1c7-c284-527f-91b7-a675696fa2d3",
+    "config_hash": "37502313-03f2-5ab1-8de1-2fdc90e647cc",
+    "memory_dim": 512
+  },
+  "counts": {
+    "success": 753,
+    "entered": 861,
+    "missed": 108,
+    "never_entered": 966,
+    "unattached": 12,
+    "returns": 16,
+    "revisits": 77
+  }
+}

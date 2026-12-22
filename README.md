@@ -1,5 +1,7 @@
 # Cognitive-VLN
 
+[静态地图与导航历史实验报告](reports/navigation/README.md)汇总历次训练的成功率、静态评测和错误分析。
+
 当前仓库只有一套建图与导航实现，按功能组织：`cognitive_vln/mapping/` 负责传感器采集、几何建图和环境探索，`cognitive_vln/semantic/` 负责语义地图审核、地标检索与闭环导航，`cognitive_vln/pipeline/` 保存共享算法。统一入口为 `python -m cognitive_vln.cli`（或 `cognitive-vln`）。任务整合建图采用新的采集与冻结协议；旧采集和地图必须在对应 Git 历史版本下使用。
 
 当前唯一研究协议：R2R-CE 官方仿真设置、固定任务中的联合导航与语义建图、最后一次全局补漏、冻结后的统一证据地图导航（当前默认仅使用冻结地图；实验性现场增量感知可独立恢复）。旧实验入口和历史场景专用复核文件不再提供。

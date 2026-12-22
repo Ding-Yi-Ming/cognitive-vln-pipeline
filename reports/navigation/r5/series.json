@@ -1,0 +1,77 @@
+{
+  "primary": "best_rollout",
+  "episodes": 1839,
+  "completed_rounds": 5,
+  "minimum_rounds": 5,
+  "first_gain_check_round": 6,
+  "runs": [
+    {
+      "run": "map_point_policy_multihop",
+      "revision": "6d2c6230ff9600595850240b01a180be106c3ef9",
+      "epoch": 18,
+      "successes": 697,
+      "rate": 0.379010331702012,
+      "spl": 0.34573947184386816,
+      "ndtw": 0.570162768888912,
+      "change_pp": null,
+      "two_changes_pp": null
+    },
+    {
+      "run": "map_point_policy_grounded",
+      "revision": "1d2d357e23f138b040e05b3a156add784a9c520d",
+      "epoch": 12,
+      "successes": 697,
+      "rate": 0.379010331702012,
+      "spl": 0.34005644380677347,
+      "ndtw": 0.5701778599417962,
+      "change_pp": 0.0,
+      "two_changes_pp": null
+    },
+    {
+      "run": "map_point_policy_recovery",
+      "revision": "4f6f9fe4dfe352098bdeba9aae3b12640684d84e",
+      "epoch": 4,
+      "successes": 638,
+      "rate": 0.34692767808591624,
+      "spl": 0.31741466519486367,
+      "ndtw": 0.5620372905689293,
+      "change_pp": -3.20826536160957,
+      "two_changes_pp": -3.20826536160957
+    },
+    {
+      "run": "map_point_policy_progress",
+      "revision": "18492e5790dde6ec0743f293a885b8c97358a50a",
+      "epoch": 10,
+      "successes": 672,
+      "rate": 0.36541598694942906,
+      "spl": 0.329266671241435,
+      "ndtw": 0.5676485074766987,
+      "change_pp": 1.848830886351278,
+      "two_changes_pp": -1.3594344752582925
+    },
+    {
+      "run": "map_point_policy_waypoints",
+      "revision": "b7e2584f5f1fe8349e778d582ef450bee6473c34",
+      "epoch": 1,
+      "successes": 870,
+      "rate": 0.4730831973898858,
+      "spl": 0.43286362165184034,
+      "ndtw": 0.6296532555432448,
+      "change_pp": 10.766721044045678,
+      "two_changes_pp": 12.615551930396954
+    },
+    {
+      "run": "map_point_policy_paths",
+      "revision": "8cf7731916775a10f10d193130c884ae70d23a92",
+      "epoch": 18,
+      "successes": 878,
+      "rate": 0.47743338771071236,
+      "spl": 0.4375145647899884,
+      "ndtw": 0.6231336281206581,
+      "change_pp": 0.43501903208265363,
+      "two_changes_pp": 11.201740076128331
+    }
+  ],
+  "best": "map_point_policy_paths",
+  "decision": "continue"
+}

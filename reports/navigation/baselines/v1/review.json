@@ -1,0 +1,385 @@
+{
+  "teacher": {
+    "val_seen": {
+      "building_hit1_delta_pp": {
+        "17DRP5sb8fy": -9.677,
+        "1LXtFkjw3qL": 8.092,
+        "1pXnuDYAj8r": 2.538,
+        "29hnd4uzFmX": 7.792,
+        "2n8kARJN3HM": 6.41,
+        "5LpN3gDmAk7": 6.726,
+        "5q7pvUzZiYa": 10.487,
+        "759xd9YjKW5": 4.802,
+        "7y3sRwLe3Va": 5.0,
+        "82sE5b5pLXE": 6.97,
+        "8WUmhLawc2A": 9.201,
+        "B6ByNegPMKs": 3.604,
+        "D7N2EKCX4Sj": 13.793,
+        "E9uDoFAP3SH": 2.523,
+        "EDJbREhghzL": 9.744,
+        "JF19kD82Mey": -1.01,
+        "JeFG25nYj2p": 19.904,
+        "PX4nDJXEHrG": 10.37,
+        "Pm6F8kyY3z2": 6.977,
+        "S9hNv5qa7GM": 13.846,
+        "SN83YJsR3w2": 0.0,
+        "ULsKaCPVFJR": 8.333,
+        "Uxmj2M2itWa": 8.835,
+        "V2XKFyX4ASd": 6.116,
+        "VLzqgDo317F": 4.464,
+        "Vvot9Ly1tCj": 2.013,
+        "VzqfbhrpDEA": -0.719,
+        "XcA2TqTSSAj": 6.349,
+        "ZMojNkEp431": 10.28,
+        "aayBHfsNo7d": 10.185,
+        "ac26ZMwG7aT": 8.878,
+        "b8cTxDM8gDG": -1.401,
+        "cV4RVeZvu5T": 7.895,
+        "dhjEzFoUFzH": -5.405,
+        "e9zR4mvMWw7": 16.162,
+        "gTV8FGcVJC9": 2.564,
+        "i5noydFURQK": 8.414,
+        "jh4fc5c5qoQ": 4.638,
+        "kEZ7cmS4wCh": 3.333,
+        "mJXqzFtmKg4": 14.815,
+        "p5wJjkQkbXX": 2.778,
+        "pRbA3pwrgk9": 5.405,
+        "qoiz87JEwZ2": 8.974,
+        "r1Q1Z4BcV1o": 8.21,
+        "r47D5H71a5s": 1.778,
+        "rPc6DW4iMge": 3.374,
+        "s8pcmisQ38h": 3.846,
+        "sKLMLpTHeUy": 20.098,
+        "sT4fr6TAbpF": 9.032,
+        "uNb9QFRL6hY": -1.418,
+        "ur6pFq6Qu1A": 5.42,
+        "vyrNrziPKCB": 3.509
+      },
+      "win": 45,
+      "loss": 6,
+      "mean_delta": 6.247057692307692,
+      "map": {
+        "all": {
+          "stop_instead_of_move": 371,
+          "wrong_point": 3104,
+          "correct": 13081,
+          "hit_given_go": 0.8082174853259191
+        },
+        "branch": {
+          "stop_instead_of_move": 344,
+          "wrong_point": 2891,
+          "correct": 12258,
+          "hit_given_go": 0.809162320945277
+        },
+        "straight": {
+          "stop_instead_of_move": 364,
+          "wrong_point": 2490,
+          "correct": 11003,
+          "hit_given_go": 0.815459868079745
+        },
+        "turn": {
+          "stop_instead_of_move": 7,
+          "wrong_point": 614,
+          "correct": 2078,
+          "hit_given_go": 0.7719167904903418
+        },
+        "cross_region": {
+          "stop_instead_of_move": 128,
+          "wrong_point": 1305,
+          "correct": 4714,
+          "hit_given_go": 0.7831865758431633
+        },
+        "final": {
+          "stop_instead_of_move": 206,
+          "wrong_point": 491,
+          "correct": 1225,
+          "hit_given_go": 0.7138694638694638
+        }
+      },
+      "control": {
+        "all": {
+          "stop_instead_of_move": 180,
+          "wrong_point": 4351,
+          "correct": 12025,
+          "hit_given_go": 0.7343063019052272
+        },
+        "branch": {
+          "stop_instead_of_move": 167,
+          "wrong_point": 4015,
+          "correct": 11311,
+          "hit_given_go": 0.738026882422028
+        },
+        "straight": {
+          "stop_instead_of_move": 177,
+          "wrong_point": 3510,
+          "correct": 10170,
+          "hit_given_go": 0.743421052631579
+        },
+        "turn": {
+          "stop_instead_of_move": 3,
+          "wrong_point": 841,
+          "correct": 1855,
+          "hit_given_go": 0.6880563798219584
+        },
+        "cross_region": {
+          "stop_instead_of_move": 46,
+          "wrong_point": 1874,
+          "correct": 4227,
+          "hit_given_go": 0.6928372397967546
+        },
+        "final": {
+          "stop_instead_of_move": 112,
+          "wrong_point": 841,
+          "correct": 969,
+          "hit_given_go": 0.5353591160220994
+        }
+      }
+    },
+    "val_unseen": {
+      "building_hit1_delta_pp": {
+        "2azQ1b91cZZ": 1.69,
+        "8194nk5LbLH": -2.529,
+        "EU6Fwq7SyZv": -0.159,
+        "QUCTc6BB5sX": 1.06,
+        "TbHJrupSAjP": 0.788,
+        "X7HyMhZNoso": -3.14,
+        "Z6MFQCViBuw": -1.809,
+        "oLBMNvg9in8": 0.801,
+        "pLe4wQe7qrG": -2.353,
+        "x8F5xyUWy9e": -5.72,
+        "zsNo4HB9uLZ": -5.032
+      },
+      "win": 4,
+      "loss": 7,
+      "mean_delta": -1.4911818181818182,
+      "map": {
+        "all": {
+          "stop_instead_of_move": 1666,
+          "wrong_point": 10966,
+          "correct": 27781,
+          "hit_given_go": 0.7169845407386378
+        },
+        "branch": {
+          "stop_instead_of_move": 1607,
+          "wrong_point": 10421,
+          "correct": 26450,
+          "hit_given_go": 0.7173659515608473
+        },
+        "cross_region": {
+          "stop_instead_of_move": 816,
+          "wrong_point": 5161,
+          "correct": 12383,
+          "hit_given_go": 0.7058253533971728
+        },
+        "straight": {
+          "stop_instead_of_move": 1648,
+          "wrong_point": 8699,
+          "correct": 22203,
+          "hit_given_go": 0.7184971846482429
+        },
+        "final": {
+          "stop_instead_of_move": 963,
+          "wrong_point": 1720,
+          "correct": 2159,
+          "hit_given_go": 0.5565867491621552
+        },
+        "turn": {
+          "stop_instead_of_move": 18,
+          "wrong_point": 2267,
+          "correct": 5578,
+          "hit_given_go": 0.7110261312938178
+        }
+      },
+      "control": {
+        "all": {
+          "stop_instead_of_move": 808,
+          "wrong_point": 11407,
+          "correct": 28198,
+          "hit_given_go": 0.7119808105037243
+        },
+        "branch": {
+          "stop_instead_of_move": 783,
+          "wrong_point": 10844,
+          "correct": 26851,
+          "hit_given_go": 0.712322589202812
+        },
+        "cross_region": {
+          "stop_instead_of_move": 236,
+          "wrong_point": 5545,
+          "correct": 12579,
+          "hit_given_go": 0.6940520856323108
+        },
+        "straight": {
+          "stop_instead_of_move": 807,
+          "wrong_point": 9054,
+          "correct": 22689,
+          "hit_given_go": 0.7147717607031472
+        },
+        "final": {
+          "stop_instead_of_move": 481,
+          "wrong_point": 2241,
+          "correct": 2120,
+          "hit_given_go": 0.4861270350836964
+        },
+        "turn": {
+          "stop_instead_of_move": 1,
+          "wrong_point": 2353,
+          "correct": 5509,
+          "hit_given_go": 0.7007122869498855
+        }
+      }
+    }
+  },
+  "closed_loop": {
+    "best_supervised": {
+      "total": {
+        "SUBGOAL_REACHED": 11304,
+        "passed_then_stopped_outside": 175,
+        "actions": 108505,
+        "decisions": 13172,
+        "episode_execution_failure": 8,
+        "episode_repeats": 11,
+        "not_successful_with_execution_failure": 8,
+        "immediate_stop": 0,
+        "successful_stop": 605,
+        "never_in_radius": 1047,
+        "NO_ATTACHMENT": 12,
+        "EXECUTION_FAILED": 41
+      },
+      "scene": {
+        "2azQ1b91cZZ": {
+          "passed_then_stopped_outside": 32,
+          "successful_stop": 74,
+          "never_in_radius": 146
+        },
+        "8194nk5LbLH": {
+          "never_in_radius": 23,
+          "successful_stop": 15,
+          "passed_then_stopped_outside": 1
+        },
+        "EU6Fwq7SyZv": {
+          "successful_stop": 66,
+          "passed_then_stopped_outside": 5,
+          "never_in_radius": 58,
+          "NO_ATTACHMENT": 3
+        },
+        "QUCTc6BB5sX": {
+          "never_in_radius": 182,
+          "successful_stop": 45,
+          "passed_then_stopped_outside": 19,
+          "NO_ATTACHMENT": 9
+        },
+        "TbHJrupSAjP": {
+          "never_in_radius": 154,
+          "successful_stop": 76,
+          "passed_then_stopped_outside": 34
+        },
+        "X7HyMhZNoso": {
+          "never_in_radius": 61,
+          "successful_stop": 56,
+          "passed_then_stopped_outside": 24
+        },
+        "Z6MFQCViBuw": {
+          "successful_stop": 45,
+          "never_in_radius": 106,
+          "passed_then_stopped_outside": 8
+        },
+        "oLBMNvg9in8": {
+          "never_in_radius": 81,
+          "successful_stop": 88,
+          "passed_then_stopped_outside": 8
+        },
+        "pLe4wQe7qrG": {
+          "passed_then_stopped_outside": 2,
+          "successful_stop": 5,
+          "never_in_radius": 11
+        },
+        "x8F5xyUWy9e": {
+          "successful_stop": 41,
+          "never_in_radius": 44,
+          "passed_then_stopped_outside": 17
+        },
+        "zsNo4HB9uLZ": {
+          "successful_stop": 94,
+          "passed_then_stopped_outside": 25,
+          "never_in_radius": 181
+        }
+      }
+    },
+    "last": {
+      "total": {
+        "SUBGOAL_REACHED": 11588,
+        "passed_then_stopped_outside": 141,
+        "actions": 108020,
+        "decisions": 13463,
+        "episode_execution_failure": 6,
+        "episode_repeats": 10,
+        "not_successful_with_execution_failure": 6,
+        "immediate_stop": 0,
+        "successful_stop": 660,
+        "never_in_radius": 1026,
+        "NO_ATTACHMENT": 12,
+        "EXECUTION_FAILED": 48
+      },
+      "scene": {
+        "2azQ1b91cZZ": {
+          "passed_then_stopped_outside": 31,
+          "successful_stop": 87,
+          "never_in_radius": 134
+        },
+        "8194nk5LbLH": {
+          "never_in_radius": 19,
+          "successful_stop": 18,
+          "passed_then_stopped_outside": 2
+        },
+        "EU6Fwq7SyZv": {
+          "successful_stop": 54,
+          "never_in_radius": 68,
+          "NO_ATTACHMENT": 3,
+          "passed_then_stopped_outside": 7
+        },
+        "QUCTc6BB5sX": {
+          "never_in_radius": 185,
+          "successful_stop": 44,
+          "passed_then_stopped_outside": 17,
+          "NO_ATTACHMENT": 9
+        },
+        "TbHJrupSAjP": {
+          "never_in_radius": 143,
+          "successful_stop": 112,
+          "passed_then_stopped_outside": 9
+        },
+        "X7HyMhZNoso": {
+          "never_in_radius": 66,
+          "successful_stop": 53,
+          "passed_then_stopped_outside": 22
+        },
+        "Z6MFQCViBuw": {
+          "never_in_radius": 102,
+          "successful_stop": 52,
+          "passed_then_stopped_outside": 5
+        },
+        "oLBMNvg9in8": {
+          "never_in_radius": 83,
+          "successful_stop": 89,
+          "passed_then_stopped_outside": 5
+        },
+        "pLe4wQe7qrG": {
+          "passed_then_stopped_outside": 1,
+          "successful_stop": 6,
+          "never_in_radius": 11
+        },
+        "x8F5xyUWy9e": {
+          "never_in_radius": 43,
+          "successful_stop": 39,
+          "passed_then_stopped_outside": 20
+        },
+        "zsNo4HB9uLZ": {
+          "successful_stop": 106,
+          "never_in_radius": 172,
+          "passed_then_stopped_outside": 22
+        }
+      }
+    }
+  }
+}

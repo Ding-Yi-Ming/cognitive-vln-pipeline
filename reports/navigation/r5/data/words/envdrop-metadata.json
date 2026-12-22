@@ -1,0 +1,10 @@
+{
+  "count": 24000,
+  "repo": "chandar-lab/NeoBERT",
+  "revision": "5424c8efeea6491b151d62dee55a752165407430",
+  "weights": {
+    "path": "models/NeoBERT/model.safetensors",
+    "bytes": 980567608,
+    "mtime_ns": 1797612087443356072
+  }
+}

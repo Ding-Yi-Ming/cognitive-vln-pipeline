@@ -1,0 +1,88 @@
+name: map_point_policy_recovery
+seed: 173
+run: runs/map_point_policy_recovery
+data:
+  episode_root: data/r2r/R2R_VLNCE_v1-3
+  gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
+  scene_root: data/scene_datasets
+  map_root: artifacts/mp3d_reconverted
+  memory_root: runs/static_map_512/seed_173/neobert/memories
+  text_root: models/NeoBERT
+  simulator: .sim/bin/python
+  workers: 4
+model:
+  hidden_dim: 512
+  language_layers: 1
+  language_ffn_dim: 2048
+  interaction_rounds: 3
+  ffn_dim: 2048
+  output_ffn_dim: 1024
+  attention_heads: 8
+  dropout: 0.1
+  chunk: 1024
+  text_dim: 768
+  near_m: 3.0
+  action_dim: 128
+  landmarks: 6
+  landmark_radius_m: 4.0
+navigation:
+  transition: ideal_graph_shortest_path
+  use_rgb: false
+  use_low_level_executor: false
+  recovery_factor: 1.5
+  success_m: 3.0
+candidates:
+  mode: bounded_directed_paths
+  top_k: null
+  radius_m: 3.0
+  min_move_m: 0.30
+  allow_revisit: true
+  shuffle_train_order: true
+history:
+  type: gru
+  event_embed_dim: 256
+  num_layers: 2
+  bidirectional: false
+  mode: high_level_route
+  execution_events: false
+policy:
+  separate_stop_head: true
+  shared_candidate_scorer: true
+  threshold_grid: [0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90]
+labels:
+  move: equivalent_lookahead_waypoints
+  stop: terminal_phase_and_goal_condition
+  anchor_attachment_m: 0.85
+  anchor_alignment_m: 0.60
+  corridor_m: 1.0
+  lookahead_m: 1.50
+  equivalent_distance_m: 0.55
+  route_corridor_m: 0.60
+  sample_m: 0.25
+  turn_deg: 45
+training:
+  freeze_map_encoder: true
+  freeze_text_backbone: true
+  stop_loss_weight: 1.0
+  move_loss_weight: 1.0
+  lr: 0.0001
+  weight_decay: 0.01
+  max_epochs: 20
+  warmup_fraction: 0.05
+  min_epochs_before_early_stop: 5
+  early_stop_patience: 5
+  clip_grad_norm: 1.0
+  segment_steps: 16
+  segments_per_batch: 8
+  precision: bf16
+  rollout_interval: 2
+  validation_routes_per_scene: 10
+  recovery:
+    batch_size: 32
+    decisions: 16
+    expert_ratio: 0.75
+    decay_epochs: 3
+    stop_m: 1.5
+    step_m: 1.5
+    step_tolerance_m: 0.55
+    detour_m: 0.25

@@ -1,0 +1,161 @@
+{
+  "train": {
+    "episodes": 10819,
+    "buildings": 61,
+    "states": 261968,
+    "mapped": 0.9646292676968179,
+    "matched_routes": 1.0,
+    "nonstop": 251149,
+    "valid_nonstop": 227839,
+    "coverage": 0.9071865705218815,
+    "stop": 10819,
+    "valid_stop": 10404,
+    "failures": {
+      "OFF_ROUTE": 8404,
+      "NO_PROGRESS": 4257,
+      "OUTSIDE_EQUIVALENCE": 1798,
+      "NO_ATTACHMENT": 9266
+    },
+    "excluded": 0.09056449642704452,
+    "candidates": {
+      "p50": 28.0,
+      "p95": 135.0
+    },
+    "max_candidates": 507,
+    "branches": {
+      "4": 115701,
+      "6": 13055,
+      "5": 25546,
+      "3": 72521,
+      "2": 15224,
+      "7": 6623,
+      "8": 3354,
+      "0": 9266,
+      "1": 678
+    },
+    "endpoint_error_m": {
+      "p50": 0.2920664995908737,
+      "p95": 0.46465715765953064
+    },
+    "missing_endpoints": 415,
+    "candidate_ms": {
+      "p50": 0.3039250150322914,
+      "p95": 1.2424681335687637
+    },
+    "nearest_m": {
+      "p50": 0.10671799454136516,
+      "p95": 0.7999999523162842
+    },
+    "edge_m": {
+      "p50": 0.24142132699489594,
+      "p95": 1.1313711404800415
+    },
+    "static_bytes": 225403257
+  },
+  "val_unseen": {
+    "episodes": 1839,
+    "buildings": 11,
+    "states": 44583,
+    "mapped": 0.99367471906332,
+    "matched_routes": 1.0,
+    "nonstop": 42744,
+    "valid_nonstop": 40413,
+    "coverage": 0.945466030320045,
+    "stop": 1839,
+    "valid_stop": 1827,
+    "failures": {
+      "NO_PROGRESS": 699,
+      "OFF_ROUTE": 1152,
+      "OUTSIDE_EQUIVALENCE": 210,
+      "NO_ATTACHMENT": 282
+    },
+    "excluded": 0.052553663952627686,
+    "candidates": {
+      "p50": 33.0,
+      "p95": 199.0
+    },
+    "max_candidates": 372,
+    "branches": {
+      "5": 5853,
+      "4": 19596,
+      "3": 11058,
+      "2": 2037,
+      "6": 2889,
+      "7": 1827,
+      "1": 126,
+      "8": 915,
+      "0": 282
+    },
+    "endpoint_error_m": {
+      "p50": 0.2857338786125183,
+      "p95": 0.47079044580459595
+    },
+    "missing_endpoints": 12,
+    "candidate_ms": {
+      "p50": 0.3649890422821045,
+      "p95": 1.5513328835368156
+    },
+    "nearest_m": {
+      "p50": 0.10815906604309188,
+      "p95": 0.7999999523162842
+    },
+    "edge_m": {
+      "p50": 0.18002261221408844,
+      "p95": 1.1313709020614624
+    },
+    "static_bytes": 30891759
+  },
+  "val_seen": {
+    "episodes": 778,
+    "buildings": 53,
+    "states": 19241,
+    "mapped": 0.9511979626838521,
+    "matched_routes": 1.0,
+    "nonstop": 18463,
+    "valid_nonstop": 16556,
+    "coverage": 0.8967123436061312,
+    "stop": 778,
+    "valid_stop": 739,
+    "failures": {
+      "OFF_ROUTE": 619,
+      "NO_ATTACHMENT": 939,
+      "OUTSIDE_EQUIVALENCE": 135,
+      "NO_PROGRESS": 253
+    },
+    "excluded": 0.10113819448053636,
+    "candidates": {
+      "p50": 28.0,
+      "p95": 144.0
+    },
+    "max_candidates": 451,
+    "branches": {
+      "3": 5394,
+      "4": 8266,
+      "2": 1175,
+      "5": 1793,
+      "0": 939,
+      "6": 960,
+      "7": 456,
+      "8": 234,
+      "1": 24
+    },
+    "endpoint_error_m": {
+      "p50": 0.2763046622276306,
+      "p95": 0.43111592531204224
+    },
+    "missing_endpoints": 39,
+    "candidate_ms": {
+      "p50": 0.28531113639473915,
+      "p95": 1.1612377129495144
+    },
+    "nearest_m": {
+      "p50": 0.10654450354746159,
+      "p95": 0.7999999523162842
+    },
+    "edge_m": {
+      "p50": 0.2414209544658661,
+      "p95": 1.1313711404800415
+    },
+    "static_bytes": 216973777
+  }
+}

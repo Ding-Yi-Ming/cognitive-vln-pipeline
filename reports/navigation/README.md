@@ -1,0 +1,39 @@
+# 静态地图与小模型导航实验
+
+下面的主成绩使用同一组 1,839 条未见建筑验证指令。每轮用固定的 106 条子集选出 `best_rollout`，再评测全部指令。起点未接入也计入分母。选轮子集包含在全量结果里。各轮保留单步选轮对照，独立测试建筑只用于静态地图评测。
+
+| 报告 | 主要变化 | 成功数 | 成功率 | SPL | nDTW | 代码 |
+|---|---|---:|---:|---:|---:|---|
+| [R0](r0/) | 多跳选点与独立 STOP | 697 | 37.90% | 34.57% | 57.02% | [6d2c623](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/6d2c6230ff9600595850240b01a180be106c3ef9) |
+| [R1](r1/) | 候选点语义融合 | 697 | 37.90% | 34.01% | 57.02% | [1d2d357](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/1d2d357e23f138b040e05b3a156add784a9c520d) |
+| [R2](r2/) | 偏离路线后的纠错采样 | 638 | 34.69% | 31.74% | 56.20% | [4f6f9fe](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/4f6f9fe4dfe352098bdeba9aae3b12640684d84e) |
+| [R3](r3/) | 合成指令预训练与进度监督 | 672 | 36.54% | 32.93% | 56.76% | [18492e5](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/18492e5790dde6ec0743f293a885b8c97358a50a) |
+| [R4](r4/) | 预测路径上的途经点 | 870 | 47.31% | 43.29% | 62.97% | [b7e2584](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/b7e2584f5f1fe8349e778d582ef450bee6473c34) |
+| [R5](r5/) | 候选路径与指令排序 | 878 | 47.74% | 43.75% | 62.31% | [8cf7731](https://github.com/Ding-Yi-Ming/cognitive-vln-pipeline/commit/8cf7731916775a10f10d193130c884ae70d23a92) |
+
+[全量闭环与单步选轮对照](r5/闭环对比.csv) · [按轮判定记录](r5/series.json) · [配对错误分析](r5/配对错误分析.csv)
+
+## 更早的基线
+
+- [早期实验说明](baselines/说明.md)与[成功率表](baselines/闭环成功率.csv)分别列出连续控制和图上执行结果。两种执行条件不同，不能直接归因于选点模型。
+- [V1 多跳](baselines/MapPointPolicy-v1-results.md) · [一跳与独立停止](baselines/MapPointPolicy-hop-results.md) · [StaticMap512 与 LargeGRU](baselines/StaticMap512-LargeGRU-results.md)
+- [候选排序](../../docs/candidate_ranker_comparison.md) · [候选扩展](../../docs/adaptive_candidate_supplement.md) · [冻结地图消融](../../docs/frozen_candidate_ablation.md)
+- [合成 CPU 基准](../synthetic_cpu_benchmark.json) · [合成训练检查](../synthetic_overfit.json)
+
+## 静态地图
+
+[早期 H3](../static_map_h3_primary.md) · [256 与 512 维](baselines/StaticMap512-comparison.md) · [V2 结果](static/v2/) · [V2 与 V3](static/v3/区域指标对照.csv) · [V3 与 V4](static/v4/区域指标对照.csv)
+
+| 静态版本 | 选中轮次 | 未见验证物体宏 F1 | 邻近 F1 | 物体方位 F1 | 跳数准确率 |
+|---|---:|---:|---:|---:|---:|
+| V2 基线 | 21 | 36.43% | 43.52% | 38.71% | 88.88% |
+| V3 分槽 | 22 | 98.62% | 84.95% | 70.58% | 87.92% |
+| V4 学习融合 | 15 | 96.65% | 57.24% | 61.74% | 87.22% |
+
+V4 在训练建筑的邻近 F1 为 96.90%，在 18 栋保留测试建筑上降到 59.29%。测试集漏判从 V3 的 18 次增加到 377 次。详见[空间错判](static/v4/空间问题错判明细.csv)、[独立读取](static/v4/空间独立读取.csv)和[按房间规模分组](static/v4/房间规模分组.csv)。静态 F1 和导航成功率衡量不同任务。
+
+## 专项分析
+
+[未见场景、指令与失败分析](diagnostics/historical/00-历史分析.md) · [预训练与微调](diagnostics/finetuning/微调前后全量对照.csv) · [R5 和 R6 预训练配对分析](diagnostics/pretraining/说明.md)
+
+历史报告按当时的评测口径和代码提交解读。R6 的预训练补测与正式闭环结果分列。逐条结果保留指令编号和指标，原始文本、模型权重、地图数据和运行日志不随报告发布。空白指标表示未测或未满足统计条件。

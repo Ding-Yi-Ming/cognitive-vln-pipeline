@@ -1,0 +1,146 @@
+{
+  "train": {
+    "buildings": 61,
+    "episodes": 10819,
+    "aligned": 10176,
+    "failures": {
+      "NO_ATTACHMENT": 439,
+      "NO_CORRIDOR_PATH": 42,
+      "OFF_ROUTE": 162
+    },
+    "route_coverage": 0.9405675201035216,
+    "steps": {
+      "min": 5.0,
+      "p50": 14.0,
+      "p95": 29.0,
+      "p99": 41.0,
+      "max": 78.0
+    },
+    "multi_stop_episodes": 10062,
+    "move": 130985,
+    "covered": 130985,
+    "coverage": 1.0,
+    "stop": 38254,
+    "stop_fraction": 0.22603537009790886,
+    "earlier_near_continue": 17346,
+    "degree": {
+      "min": 1.0,
+      "p50": 6.0,
+      "p95": 8.0,
+      "p99": 10.0,
+      "max": 20.0
+    },
+    "edge_length_m": {
+      "min": 0.09999847412109375,
+      "p50": 0.2414213235123806,
+      "p95": 1.1313711196511687,
+      "p99": 1.1899495678760905,
+      "max": 1.7242642239324
+    },
+    "candidates": {
+      "min": 1.0,
+      "p50": 6.0,
+      "p95": 9.0,
+      "p99": 12.0,
+      "max": 20.0
+    },
+    "single_candidate": 168,
+    "static_bytes": 358473465
+  },
+  "val_unseen": {
+    "buildings": 11,
+    "episodes": 1839,
+    "aligned": 1812,
+    "failures": {
+      "OFF_ROUTE": 12,
+      "NO_ATTACHMENT": 12,
+      "NO_CORRIDOR_PATH": 3
+    },
+    "route_coverage": 0.9853181076672104,
+    "steps": {
+      "min": 5.0,
+      "p50": 15.0,
+      "p95": 37.0,
+      "p99": 47.0,
+      "max": 55.0
+    },
+    "multi_stop_episodes": 1809,
+    "move": 26097,
+    "covered": 26097,
+    "coverage": 1.0,
+    "stop": 7473,
+    "stop_fraction": 0.222609472743521,
+    "earlier_near_continue": 4110,
+    "degree": {
+      "min": 1.0,
+      "p50": 6.0,
+      "p95": 8.0,
+      "p99": 10.0,
+      "max": 18.0
+    },
+    "edge_length_m": {
+      "min": 0.09999847412109375,
+      "p50": 0.18002260972159248,
+      "p95": 1.1313709510512138,
+      "p99": 1.1899495774800277,
+      "max": 1.5656852804976285
+    },
+    "candidates": {
+      "min": 1.0,
+      "p50": 6.0,
+      "p95": 9.0,
+      "p99": 11.0,
+      "max": 16.0
+    },
+    "single_candidate": 33,
+    "static_bytes": 49324719
+  },
+  "val_seen": {
+    "buildings": 53,
+    "episodes": 778,
+    "aligned": 715,
+    "failures": {
+      "NO_ATTACHMENT": 39,
+      "OFF_ROUTE": 21,
+      "NO_CORRIDOR_PATH": 3
+    },
+    "route_coverage": 0.9190231362467867,
+    "steps": {
+      "min": 6.0,
+      "p50": 15.0,
+      "p95": 30.299999999999955,
+      "p99": 41.0,
+      "max": 55.0
+    },
+    "multi_stop_episodes": 712,
+    "move": 9445,
+    "covered": 9445,
+    "coverage": 1.0,
+    "stop": 2740,
+    "stop_fraction": 0.2248666393106278,
+    "earlier_near_continue": 1135,
+    "degree": {
+      "min": 1.0,
+      "p50": 6.0,
+      "p95": 8.0,
+      "p99": 10.0,
+      "max": 20.0
+    },
+    "edge_length_m": {
+      "min": 0.09999847412109375,
+      "p50": 0.24142095741347297,
+      "p95": 1.1313711196447376,
+      "p99": 1.1899495678756886,
+      "max": 1.7242642239324
+    },
+    "candidates": {
+      "min": 1.0,
+      "p50": 6.0,
+      "p95": 9.0,
+      "p99": 12.0,
+      "max": 19.0
+    },
+    "single_candidate": 6,
+    "static_bytes": 345080721
+  }
+}

@@ -1,0 +1,66 @@
+{
+  "split": "val_unseen",
+  "checkpoint": "runs/map_point_policy_v1/last.pt",
+  "episodes": 1839,
+  "metrics": {
+    "ne": 6.402049498501891,
+    "success": 0.35889070146818924,
+    "spl": 0.33741416154308546,
+    "length": 8.049220821182267,
+    "ndtw": 0.5639856980959133,
+    "sdtw": 0.3050198351805409,
+    "oracle_success": 0.4355628058727569,
+    "missed_stop": 0.0766721044045677,
+    "early_stop": 0.634584013050571,
+    "actions": 58.7384448069603,
+    "collisions": 0.5802066340402393,
+    "seconds": 0.09242081308971367,
+    "high_level": 7.320826536160957,
+    "failures": 0.026101141924959218,
+    "repeats": 0.021207177814029365
+  },
+  "statuses": {
+    "STOP": 1827,
+    "NO_ATTACHMENT": 12
+  },
+  "missing_distance": 0,
+  "latency_ms": {
+    "candidate": {
+      "p50": 0.36228401586413383,
+      "p95": 1.590717351064086
+    },
+    "transfer": {
+      "p50": 0.5445228889584541,
+      "p95": 0.7782260421663523
+    },
+    "history": {
+      "p50": 0.5572163499891758,
+      "p95": 0.9356817230582236
+    },
+    "language_query": {
+      "p50": 0.8589876815676689,
+      "p95": 1.251609483733773
+    },
+    "map_read": {
+      "p50": 3.8648629561066628,
+      "p95": 6.3739456702023745
+    },
+    "score": {
+      "p50": 0.5726451054215431,
+      "p95": 0.9082367643713951
+    },
+    "output": {
+      "p50": 0.19200704991817474,
+      "p95": 0.742178689688444
+    }
+  },
+  "settings": {
+    "target_reach_m": 0.25,
+    "low_level_step_limit": 80,
+    "episode_high_level_limit": 200,
+    "episode_action_limit": 500,
+    "stalled_steps": 5,
+    "success_m": 3.0
+  },
+  "execution": "Known full NavMesh, discrete turns and forward steps, no visual policy"
+}
