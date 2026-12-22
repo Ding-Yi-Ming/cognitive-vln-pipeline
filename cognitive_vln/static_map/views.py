@@ -64,14 +64,7 @@ class VisibleView:
     decision_features: Tensor
 
 
-@dataclass(frozen=True)
-class HierarchyRoutes:
-    region_rows: Tensor
-    local_message_index: Tensor
-    topology_message_index: Tensor
-
-
-def hierarchy(v):
+def check_building(v):
     """A batch is a list of such views. Never concatenate buildings here."""
     kind, edge, rel = v.kind, v.edge_index, v.edge_relation
     n = len(kind)
@@ -85,31 +78,9 @@ def hierarchy(v):
         or (edge >= n).any()
     ):
         raise ValueError("Expected a valid single map")
-    region, portal = kind == KINDS.index("region"), kind == KINDS.index("portal")
+    region = kind == KINDS.index("region")
     if v.base_region.shape != (n,) or (v.base_region & ~region).any():
         raise ValueError("Invalid region mask")
-    high = region | portal
-    rooms = region.nonzero().flatten()
-    a, b = edge
-    topology = high[a] & high[b]
-    up = ~high[a] & region[b]
-    local = ~region[a] & ~region[b] & ~topology
-    member = up & (rel == RELATIONS.index("membership"))
-    # All memberships are retained. Only unambiguous single owners restrict local edges.
-    owner = torch.full_like(kind, n)
-    last = torch.full_like(kind, -1)
-    base = member & v.base_region[b]
-    owner.scatter_reduce_(0, a[base], b[base], reduce="amin")
-    last.scatter_reduce_(0, a[base], b[base], reduce="amax")
-    approach = (rel == RELATIONS.index("object_approach")) & (
-        kind[b] == KINDS.index("approach")
-    )
-    owner.scatter_reduce_(0, b[approach], owner[a[approach]], reduce="amin")
-    last.scatter_reduce_(0, b[approach], last[a[approach]], reduce="amax")
-    local &= (owner[a] == owner[b]) | (owner[a] != last[a]) | (owner[b] != last[b])
-    return HierarchyRoutes(
-        rooms, local.nonzero().flatten(), topology.nonzero().flatten()
-    )
 
 
 def clean_view(g):
@@ -184,4 +155,4 @@ def check(v, index):
         ),
         index,
     )
-    return hierarchy(v)
+    check_building(v)

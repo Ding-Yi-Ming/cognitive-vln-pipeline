@@ -1,43 +1,42 @@
-# StaticMap-512-v4
+# StaticMap-512-v5
 
 唯一配置为 [static_map_indexed.json](../configs/static_map_indexed.json)。离线训练使用完整地图和冻结 NeoBERT 特征。当前阶段验证保真与按索引访问，不学习压缩预算、指令读取、历史建模或动作决策。
 
 ## 运行
 
-使用[官方地图完整转换](official_training_map.md)生成的 90 栋完整地图。可复用输入一致的原始图和冻结文本特征。所有 L/C/T 向量从完整图重算。下方 maps 对应 artifacts/mp3d_reconverted。
+使用[官方地图完整转换](official_training_map.md)生成的 90 栋完整地图。可复用输入一致的原始图和冻结文本特征。所有节点向量从完整图重算。下方 maps 对应 artifacts/mp3d_reconverted。
 
 安装 requirements-static-map.txt 中的依赖。已有 prepared 缓存时直接训练。如需从官方转换图重建缓存，再安装 requirements-static-map-text.txt 并执行前两步。模型放在 models/NeoBERT，保留 Hugging Face 下载元数据，版本见 text.py。
 
 ```bash
 python -m cognitive_vln.static_map prepare --maps maps --out prepared
 python -m cognitive_vln.static_map cache-text --prepared prepared --models models
-PREPARED=prepared OUT=runs/static_map_latent bash scripts/train_static_map_indexed.sh --train-only
-PREPARED=prepared OUT=runs/static_map_latent bash scripts/train_static_map_indexed.sh --export-only
+PREPARED=prepared OUT=runs/static_map_unified bash scripts/train_static_map_indexed.sh --train-only
+PREPARED=prepared OUT=runs/static_map_unified bash scripts/train_static_map_indexed.sh --export-only
 ```
 
 maps 下使用 train、reference_only/val_unseen、reference_only/test 各自的 manifest.json 与逐建筑 map.json。划分固定为 61、11、18 栋。只在训练集拟合词表、归一化和类别权重。检查节点 ID、文本与缓存行对齐。--train-only 在选轮后停止，--export-only 校验全部轮次并加载选中权重导出。中断续训使用 --resume。恢复时检查配置、代码和数据版本。文件版本依赖属性和已有来源声明，不能证明文件内容未被改写。
 
 ## 表示和监督
 
-每栋图单独计算。先做四层局部图消息传递。在原地图 decision_graph 标出的关键几何点之间再做一层有向注意力。基础节点和物体接近节点各占一位，同一点可以兼有两种角色。每条高层边逐段核对原始已验证几何边的方向、连续性、终点和累计长度。边特征含相对位移、长度、段数和事件存在位。高层边只用于编码，不新增物理通行边。
+### 一栋建筑共用一张节点表
 
-### 区域怎样保留语义和布局
+物体、区域、几何点、接近点和门户都占一行。每个节点输入冻结文本、类别无关的数值和有效位、节点类型及离散属性。原地图的高层节点角色进入相应几何点，原有高层边核对方向、逐段路径及长度后加入消息传递。语义先验沿用训练建筑拟合的每类至多四个文本中心，仅用于生成物体行的输入特征。前向不接收标签、计数答案或导航指令。
 
-1. 对每个区域的全部直接归属物体，在局部表示中加入语义和相对位置。沿用已有的语义识别模块，只用训练建筑的标签与冻结文本拟合每类至多四个中心。编码时用文本、局部上下文和未知类分数计算类别概率。类别总数来自训练词表。原地图文本已包含类别和名称，诊断衡量语义保真度。
-2. 同一区域的每对物体进行一次八头自注意力。每头根据查询物体的状态预测空间关系的权重，结合区域内归一化距离、仰角和水平朝向的正余弦调整注意力。缺失坐标时该对仅用内容打分。关系只在区域内部计算，复杂度随各区物体数平方之和增长。
-3. 每件物体按预测的类别分布得到一个可学习的稠密嵌入。相对位置和交互后的状态通过门控逐维调整嵌入，再按区域求和。同类物体能有不同贡献，保留重复次数的影响。全部直接成员都可参与，不依赖排序或最近实例截断。没有语义支持的物体依然能通过下一步的成员注意力参与编码。
-4. 区域自身和上述汇总共同生成查询，八个头各自对整个成员集合做一次交叉注意力。物体、门户、普通几何点和高层节点共享权重计算。高层节点已融合原图的角色和连接信息。物体、几何和边界的三个有效位只用于目录契约。得到的区域隐状态经四层区域与通路网络生成拓扑 T，两者门控回传后局部再细化一次。
-5. 最终区域内容 C 是区域隐状态的整向量投影与门控物体汇总的逐维相加。两个分支均可写入全部 512 维，模型没有固定的计数列、坐标列或实例槽。节点记忆有 N 行，C 和 T 各有 R 行，宽度均为 512，区域节点行使用 C。无区域时区域表为空，空图拒绝。
+六组相同结构的层依次更新一张表，每组参数独立。
 
-图消息传递使用 8 头 PyG TransformerConv、256 维边特征、残差和 512→2048→512 前馈层。冻结 PyG 在禁用内部根节点投影后仍注册的 lin_skip。区域内的空间交互和成员读取采用单独的门控注意力。
+1. **沿地图关系传递。** 八头 TransformerConv 使用所有原始物理边、归属、跨区域连接和高层关系。保留物理边方向，其余普通关系包含带类型的反向消息。区域归属不作为注意力掩码。高层连接和注意力不增加实际可走边。
+2. **全图自注意力。** 同一栋楼的所有节点在每个头内共同归一化。任意两行可以直接交互，跨楼注意力禁止。使用预归一化、每头 Q/K 归一化、根据米制坐标学习的三维旋转位置编码、缩放残差和 512→2048→512 前馈层。缺失的坐标分量置零，节点输入仍带有效位。大图用激活重算和 PyTorch 融合注意力控制显存，计算量随节点数平方增长，不裁掉远处节点。
 
-### 训练与诊断
+交替注意力参考 [VGGT，CVPR 2025](https://openaccess.thecvf.com/content/CVPR2025/papers/Wang_VGGT_Visual_Geometry_Grounded_Transformer_CVPR_2025_paper.pdf) 和[官方聚合器](https://github.com/facebookresearch/vggt/blob/a288dd0f14786c93483e45524328726ab7b1b4ce/vggt/models/aggregator.py)。原工作交替处理帧内和多帧图像，表 5 的消融对象是三维重建。本项目自行实现图关系和整栋楼自注意力的交替计算，改用按地图节点学习的三维位置投影，保留原项目训练数据、损失和评测协议，从头训练。
 
-物体嵌入矩阵正交初始化。训练开始时用它的转置初始化物体读取权重，并按维度缩放初始化空间问题的类别查询。此后参数独立优化，推理时诊断头只读 C 和问题。类别和数量由全向量投影得到。物体方位使用按类别查询的描述，邻近关系使用两种描述的差异和乘积。问题不提供实际坐标、实例行或答案。导航不加载诊断头。仅用验证集选轮，目标、问题、阈值和正式导航评分不变。和先前实验比较时应注明编码与读取同步变化，另在冻结的 C 上比较同结构独立探针，按房间规模和同类同数量的匹配问题分组报告。
+### 读取与对照
 
-空间条件打分移植自 [CrossOver 的空间注意力实现](https://github.com/GradientSpaces/CrossOver/blob/e46dce2b35b053c124aaf90240d950463f6c997f/modules/layers/transformers.py#L129-L180)（[CVPR 2025](https://openaccess.thecvf.com/content/CVPR2025/papers/Sarkar_CrossOver_3D_Scene_Cross-Modal_Alignment_CVPR_2025_paper.pdf)），使用每头条件权重、对数几何先验、残差和前馈层。按本项目的 Y 轴向上坐标、分区域索引和缺失位置做适配。注意力输出投影前的逐元素 sigmoid 门控参考 [Gated Attention 的实现](https://github.com/qiuzh20/gated_attention/blob/f4c2a5f6ffd6ec709e0c60072c95ed4f5ce5b5d2/modeling_qwen3.py#L340-L365)（[NeurIPS 2025](https://proceedings.neurips.cc/paper_files/paper/2025/hash/904e89bb4e632e75fb47f093b620b257-Abstract-Conference.html)）。本项目使用双向地图注意力，自行设计物体写入、成员汇聚和诊断读取，未移植原工作的整套多模态预训练或因果语言模型。见[许可声明](static_map_notices.txt)。
+最终仅导出 N × 512 的 node_embeddings。区域节点由 region_rows 定位，内容、空间问题、拓扑诊断头都从这些行读。内容诊断头独立预测类别存在分数和非负对数计数。诊断头不进入导航。三类成员的有效位用于目录和在线特征，编码器不按这些位拆图。
 
-C 的类别和数量只统计去重后的直接记录物体，另有区域事实监督。未知类别、无支持目标单列，计数用 log1p。T 的基础区域距离按 1、2、3、至少 4 跳和不可达分桶。父子关系不提供物理捷径。多正例检索排除其他正确答案。固定候选用 FP32 评分。按验证集 clean loss 最小选轮，同分取早，选定后才评测测试集。
+导航对照冻结此表。为固定在线模型和可训练参数，原来分别读 C 和 T 的两个适配器取得同一组区域行，再各自处理。该对照衡量整套静态编码方案的闭环表现，不能分离全局注意力、表合并、参数量和诊断头变化各自的贡献。与 [R5 等历史结果](../reports/navigation/README.md) 比较时使用固定闭环选轮、相同 1,839 条未见建筑指令和原 STOP 规则。
+
+区域类别清单和数量只统计去重后的直接记录物体，另有区域事实监督。未知类别、无支持目标单列，计数用 log1p。拓扑诊断的基础区域距离按 1、2、3、至少 4 跳和不可达分桶。父子关系不提供物理捷径。多正例检索排除其他正确答案。固定候选用 FP32 评分。按验证集 clean loss 最小选轮，同分取早，选定后才评测测试集。
 
 ## 记忆契约
 
@@ -76,7 +75,7 @@ seed_173/neobert 下保存 history.json、last.pt、best_preservation.pt、encod
 
 ## 区域概括的独立验收
 
-FactHead 的输入为 C 与问题。问题列依次是区域目录行、任务编号、物体类序号和参数。区域行仅索引 C。类别取训练集 object_labels，属性取训练集 attrs 序号加 2。导出的逐建筑 predictions 保留 fact_row、fact_query、fact_score 和 fact_answer。事实头仅保存在诊断头中。
+FactHead 的输入为区域节点向量与问题。问题列依次是区域目录行、任务编号、物体类序号和参数。区域行仅索引共享节点表中的对应行。类别取训练集 object_labels，属性取训练集 attrs 序号加 2。导出的逐建筑 predictions 保留 fact_row、fact_query、fact_score 和 fact_answer。事实头仅保存在诊断头中。
 
 - color、material、shape 绑定类别与已记录的值。缺失、未知和词表外值不会自动得到负标签。
 - near 询问两个已记录类别之间是否至少有一对实例的三维中心距离不超过 1.5 米。只计算不同类别，类序号从小到大。该定义不表示通行、视线或朝向。

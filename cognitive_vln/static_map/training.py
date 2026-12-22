@@ -256,7 +256,6 @@ def run(
     enc, head = IndexedMapEncoder(*args).to(device), DiagnosticHeads(*args).to(device)
     if not resume and not export_only:
         enc.inventory.fit(train)
-        head.initialize_readers(enc.inventory.write)
     opt = torch.optim.AdamW(
         [*enc.parameters(), *head.parameters()],
         lr=t["learning_rate"],
@@ -439,10 +438,7 @@ def run(
             access[scene] = dict(
                 **verify(directory, data), load_and_check_s=time.perf_counter() - start
             )
-            vectors = sum(
-                data[k].numel() * 4
-                for k in ("node_embeddings", "region_content", "region_topology")
-            )
+            vectors = data["node_embeddings"].nbytes
             files[scene] = dict(
                 split=name,
                 version=version,

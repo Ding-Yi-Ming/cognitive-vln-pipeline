@@ -1,7 +1,7 @@
 # 多跳几何选点与独立 STOP
 
 先按 [StaticMap-512](static_map.md) 训练、选轮、导出 90 栋地图。默认静态记忆目录为
-`runs/static_map_latent/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。静态编码器与 NeoBERT 在导航阶段冻结。
+`runs/static_map_unified/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。静态编码器与 NeoBERT 在导航阶段冻结。
 MapPointPolicy-Large-GRU 从新初始化的在线参数开始做合成路线预训练，再在人工指令上微调。输入只有完整地图、指令、位姿和已走过的路线。
 模型不调用低层执行器，不使用 RGB、深度或碰撞事件。
 
@@ -20,7 +20,7 @@ python -m cognitive_vln.map_policy.prepare --pilot 15
 python -m cognitive_vln.map_policy.prepare
 python -m cognitive_vln.map_policy.inspect
 python -m cognitive_vln.map_policy.train --stage fit
-.sim/bin/python -m cognitive_vln.map_policy.augmentation --config runs/map_point_policy_latent/data/config.json
+.sim/bin/python -m cognitive_vln.map_policy.augmentation --config runs/map_point_policy_unified/data/config.json
 "${MAP_TEXT_PYTHON:-python}" -m cognitive_vln.map_policy.language --envdrop
 python -m cognitive_vln.map_policy.train --stage pretrain
 python -m cognitive_vln.map_policy.train --stage frozen
@@ -69,7 +69,7 @@ STOP 状态不计算移动损失。参考进度、距离和未来路线不进入
 
 ## 在线结构
 
-L、C、T 各自经过独立的残差适配器。将 256 维事件表示与 512 维所在节点及沿途区域上下文拼接，融合到 512 维。两层单向 GRU 只消费有效前缀，闭环逐步传递两层状态 [2, B, 512]，指令结束后同时移除该指令对应的两行状态。新指令从零状态开始。
+全图版只存一张节点表。L 读取整张表，C 和 T 引用其中相同的区域节点行。三路仍各自经过原在线残差适配器，保留原决策网络、参数量和训练设置。将 256 维事件表示与 512 维所在节点及沿途区域上下文拼接，融合到 512 维。两层单向 GRU 只消费有效前缀，闭环逐步传递两层状态 [2, B, 512]，指令结束后同时移除该指令对应的两行状态。新指令从零状态开始。
 
 冻结的词级特征经 LayerNorm、投影和一层 8 头语言 Transformer 编码。有效词均值仅用于初始化，与历史状态、姿态编码拼接后产生查询。三轮交互参数彼此独立。每轮按顺序读取完整有效词序列、分开标记的 C 和 T、近处与任务相关及通路三路 Local。先读取两类区域记录，再将内容与拓扑的注意力按区域相加作为 Local 偏置。三路共享本轮键值投影，在原有范围内分块累积准确的 softmax 归一化量。门控残差和前馈网络更新查询。最终融合只产生一个 512 维 Token。全局移动分支使用该 Token 和 12 维几何特征打分。STOP 独立读取同一 Token。
 
@@ -119,7 +119,7 @@ AdamW 以新动作序列的实际批次数计算计划步数，线性预热 5% �
 和 epochs.jsonl。全量复测使用已保存阈值和统一预算，不再调参。
 
 ```bash
-D=runs/map_point_policy_latent
+D=runs/map_point_policy_unified
 for name in best_supervised best_rollout; do
   for split in val_unseen val_seen; do
     python -m cognitive_vln.map_policy.evaluate --checkpoint "$D/$name.pt" --split "$split"
@@ -151,5 +151,7 @@ nDTW 和 SDTW 对实际边的折线和参考位置分别按 0.25 米重采样后
 R1 至 R5 只记录提升幅度，忽略 10 个百分点的暂停条件。若任一轮成功数达到 1,472 条（80%），保留达标模型，完成至少 5 轮后结束。若尚未达标，从 R6 结束时首次比较 R6 与 R4，随后逐轮滚动。相对两次改动前净增不足 184 条时暂停。比较使用未舍入的成功数量，下降按负值计入。每次输出写入单独文件，便于回查。
 
 ```bash
-python -m cognitive_vln.map_policy.series runs/map_point_policy_multihop runs/map_point_policy_grounded runs/map_point_policy_recovery runs/map_point_policy_progress runs/map_point_policy_waypoints runs/map_point_policy_paths runs/map_point_policy_regions runs/map_point_policy_latent --out runs/map_point_policy_latent/series.json
+python -m cognitive_vln.map_policy.series runs/map_point_policy_multihop runs/map_point_policy_grounded runs/map_point_policy_recovery runs/map_point_policy_progress runs/map_point_policy_waypoints runs/map_point_policy_paths runs/map_point_policy_regions --out runs/map_point_policy_regions/series.json
 ```
+
+本次全图对照单独记录在 `runs/map_point_policy_unified`，独立和 R5、已完成的 R6 配对比较。历史序列的暂停规则保留。全图实验的结果不追加到已经终止的自动序列。

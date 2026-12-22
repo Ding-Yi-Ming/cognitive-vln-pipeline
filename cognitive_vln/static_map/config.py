@@ -23,9 +23,9 @@ def identity(value):
     )
 
 
-VERSION = "StaticMap-512-v4"
+VERSION = "StaticMap-512-v5"
 INDEX = "static-map-index-v1"
-MEMORY = "static-map-indexed-memory-512-v4"
+MEMORY = "static-map-indexed-memory-512-v5"
 TARGETS = "static-map-indexed-targets-v3"
 ARCH = dict(
     name="static_map_indexed",
@@ -35,18 +35,11 @@ ARCH = dict(
     edge_dim=256,
     ffn_dim=2048,
     dropout=0.1,
-    local_layers=4,
-    region_layers=4,
-    local_refine_layers=1,
-    region_content=dict(
-        pool="conditional_spatial_gated_attention",
-        prototypes_per_class=4,
-        decision_layers=1,
-        object_sum_branch=True,
-        target_scope="direct_recorded_members",
-    ),
-    region_topology=dict(separate_from_content=True),
-    region_feedback=dict(mode="gated_residual"),
+    graph_global_pairs=6,
+    global_init_scale=0.01,
+    prototypes_per_class=4,
+    attention_scope="whole_building",
+    position="learned_rotary_xyz",
 )
 DEFAULT = dict(
     config_version=VERSION,

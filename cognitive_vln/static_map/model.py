@@ -4,24 +4,12 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 from torch_geometric.nn import TransformerConv
 from .data import KINDS, RELATIONS, DISCRETE, FIELDS, EDGE_FIELDS
-from .directory import RegionContentEncoder, RegionToLocalFusion
+from .directory import member_flags
+from .spatial import GlobalBlock, RotaryXYZ
 from .facts import FactHead
 from .inventory import Inventory, ContentReadout
 from .memory import IndexedMapMemory
 from .views import check
-
-
-def layers(cfg, name):
-    return nn.ModuleList(
-        Block(
-            cfg["hidden_dim"],
-            cfg["heads"],
-            cfg["edge_dim"],
-            cfg["dropout"],
-            cfg["ffn_dim"],
-        )
-        for _ in range(cfg[name])
-    )
 
 
 class Block(nn.Module):
@@ -92,65 +80,22 @@ class NodeFeatureEncoder(nn.Module):
         )
 
 
-class LocalGraphEncoder(nn.Module):
-    def __init__(self, cfg, name="local_layers"):
-        super().__init__()
-        self.blocks = layers(cfg, name)
-
-    def forward(self, h, e, a):
-        for block in self.blocks:
-            h = (
-                checkpoint(block, h, e, a, use_reentrant=False)
-                if self.training and e.size(1) > 24000
-                else block(h, e, a)
-            )
-        return h
-
-
-class RegionTopologyEncoder(nn.Module):
-    def __init__(self, cfg):
-        super().__init__()
-        self.blocks = layers(cfg, "region_layers")
-
-    def forward(self, c, h, v, attr, routes):
-        rows = routes.region_rows
-        if not len(rows):
-            return c.clone()
-        high = torch.cat([rows, (v.kind == KINDS.index("portal")).nonzero().flatten()])
-        lookup = torch.full_like(v.kind, -1)
-        lookup[high] = torch.arange(len(high), device=h.device)
-        select = routes.topology_message_index
-        edge = lookup[v.edge_index[:, select]]
-        x = torch.cat([c, h[high[len(rows) :]]])
-        for block in self.blocks:
-            x = block(x, edge, attr[select])
-        return x[: len(rows)]
-
-
-class DecisionEncoder(nn.Module):
-    """Pass messages along published anchor paths. Keep all other geometry intact."""
+class JointBlock(nn.Module):
+    """Graph edges and unrestricted attention update one shared node sequence."""
 
     def __init__(self, cfg):
         super().__init__()
-        d = cfg["hidden_dim"]
-        self.role = nn.Linear(2, d, bias=False)
-        self.edge = nn.Linear(6, cfg["edge_dim"])
-        self.layers = layers({**cfg, **cfg["region_content"]}, "decision_layers")
-        self.gate = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 1), nn.Sigmoid())
+        self.graph = Block(
+            cfg["hidden_dim"],
+            cfg["heads"],
+            cfg["edge_dim"],
+            cfg["dropout"],
+            cfg["ffn_dim"],
+        )
+        self.full = GlobalBlock(cfg)
 
-    def forward(self, h, v):
-        rows = v.decision_flags.any(1).nonzero().flatten()
-        if not len(rows):
-            return h
-        remap = torch.full_like(v.kind, -1)
-        remap[rows] = torch.arange(len(rows), device=h.device)
-        edges = remap[v.decision_edges]
-        features = self.edge(v.decision_features)
-        state = h[rows] + self.role(v.decision_flags[rows].float())
-        for layer in self.layers:
-            state = layer(state, edges, features)
-        updated = h[rows] + self.gate(h[rows]) * (state - h[rows])
-        return h.index_copy(0, rows, updated.to(h.dtype))
+    def forward(self, x, edges, attr, position):
+        return self.full(self.graph(x, edges, attr), position)
 
 
 class IndexedMapEncoder(nn.Module):
@@ -158,50 +103,38 @@ class IndexedMapEncoder(nn.Module):
         super().__init__()
         d, m, e = cfg["hidden_dim"], cfg["memory_dim"], cfg["edge_dim"]
         self.node_features = NodeFeatureEncoder(schema, dim, d)
+        self.inventory = Inventory(schema, dim, cfg)
+        self.role = nn.Linear(2, d, bias=False)
         self.relation = nn.Embedding(2 * len(RELATIONS), e)
         self.edge = nn.Linear(2 * len(EDGE_FIELDS), e)
-        self.local_encoder = LocalGraphEncoder(cfg)
-        self.decision_encoder = DecisionEncoder(cfg)
-        self.region_content_encoder = RegionContentEncoder(cfg)
-        self.inventory = Inventory(schema, dim, cfg)
-        self.region_topology_encoder = RegionTopologyEncoder(cfg)
-        self.region_to_local = RegionToLocalFusion(d)
-        self.local_refine = LocalGraphEncoder(cfg, "local_refine_layers")
-
-        def project():
-            return nn.Sequential(nn.LayerNorm(d), nn.Linear(d, m), nn.LayerNorm(m))
-
-        self.local_output, self.content_output, self.topology_output = (
-            project(),
-            project(),
-            project(),
+        self.decision_edge = nn.Linear(6, e)
+        self.position = RotaryXYZ(d // cfg["heads"])
+        self.blocks = nn.ModuleList(
+            JointBlock(cfg) for _ in range(cfg["graph_global_pairs"])
         )
+        self.output = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, m), nn.LayerNorm(m))
 
     def batch(self, items):
         return [self(v, i) for v, i in items]
 
     def forward(self, visible_view, index):
         v = visible_view
-        routes = check(v, index)
-        rows = routes.region_rows
-        h0 = self.node_features(v)
-        attr = self.relation(v.edge_relation) + self.edge(v.edge_features)
-        mask = routes.local_message_index
-        e, a = v.edge_index[:, mask], attr[mask]
-        h = self.local_encoder(h0, e, a)
-        h = self.decision_encoder(h, v)
-        evidence, signal = self.inventory(v, index, h)
-        c, valid = self.region_content_encoder(h, h0[rows] + evidence, v.kind, index)
-        t = self.region_topology_encoder(c, h, v, attr, routes)
-        u = self.region_to_local(h, c, t, index)
-        local = self.local_output(self.local_refine(u, e, a)).float()
-        c = self.content_output(c).float() + signal
+        check(v, index)
+        h = self.inventory(v, self.node_features(v))
+        h = h + self.role(v.decision_flags.float())
+        # Published decision paths exchange messages only. The navigation graph
+        # still comes from the original physical edges in the exported index.
+        edges = torch.cat([v.edge_index, v.decision_edges], 1)
+        ordinary = self.relation(v.edge_relation) + self.edge(v.edge_features)
+        attr = torch.cat([ordinary, self.decision_edge(v.decision_features)], 0)
+        position = self.position(v.coordinates, v.numeric_valid[:, :3])
+        for block in self.blocks:
+            if self.training and (len(h) > 2048 or edges.size(1) > 24000):
+                h = checkpoint(block, h, edges, attr, position, use_reentrant=False)
+            else:
+                h = block(h, edges, attr, position)
         return IndexedMapMemory(
-            local.index_copy(0, rows, c),
-            c,
-            self.topology_output(t).float(),
-            rows,
-            valid,
+            self.output(h).float(), index["region_rows"], member_flags(v.kind, index)
         )
 
 
@@ -238,16 +171,10 @@ class DiagnosticHeads(nn.Module):
         self.region_pair = pair_head(D)
         self.facts = FactHead(D, schema)
 
-    @torch.no_grad()
-    def initialize_readers(self, write):
-        # Initialization only. The heads do not retain the encoder or share weights.
-        self.contents.read.weight.copy_(write.weight.T)
-        self.contents.read.bias.zero_()
-        self.facts.key.weight.copy_(write.weight.T * write.out_features**0.5)
-
     def hierarchical(self, memory, pairs):
-        return self.contents(memory.region_content), self.region_pair(
-            region_features(memory.region_topology, pairs)
+        rooms = memory.region_content
+        return self.contents(rooms), self.region_pair(
+            region_features(rooms, pairs)
         ).float()
 
     def predict(self, z, endpoints):

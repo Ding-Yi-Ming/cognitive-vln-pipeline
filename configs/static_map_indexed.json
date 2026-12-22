@@ -1,5 +1,5 @@
 {
-  "config_version": "StaticMap-512-v4",
+  "config_version": "StaticMap-512-v5",
   "index_contract_version": "static-map-index-v1",
   "target_protocol": "static-map-indexed-targets-v3",
   "architecture": {
@@ -10,22 +10,11 @@
     "edge_dim": 256,
     "ffn_dim": 2048,
     "dropout": 0.1,
-    "local_layers": 4,
-    "region_layers": 4,
-    "local_refine_layers": 1,
-    "region_content": {
-      "pool": "conditional_spatial_gated_attention",
-      "prototypes_per_class": 4,
-      "decision_layers": 1,
-      "object_sum_branch": true,
-      "target_scope": "direct_recorded_members"
-    },
-    "region_topology": {
-      "separate_from_content": true
-    },
-    "region_feedback": {
-      "mode": "gated_residual"
-    }
+    "graph_global_pairs": 6,
+    "global_init_scale": 0.01,
+    "prototypes_per_class": 4,
+    "attention_scope": "whole_building",
+    "position": "learned_rotary_xyz"
   },
   "training": {
     "seed": 173,
@@ -71,7 +60,7 @@
     "direction": "minimize"
   },
   "export": {
-    "memory_format": "static-map-indexed-memory-512-v4",
+    "memory_format": "static-map-indexed-memory-512-v5",
     "dtype": "float32",
     "include_exact_geometry": true
   }

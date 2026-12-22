@@ -1,12 +1,10 @@
-"""Learned object interactions and additive writes into the whole room vector."""
+"""Training-only prototype fit and per-object semantic input features."""
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from .data import KINDS
-from .directory import memberships
-from .map_index import DIRECT
-from .spatial import SpatialBlock
 
 
 def cluster(text, maximum):
@@ -37,21 +35,9 @@ class Inventory(nn.Module):
     def __init__(self, schema, dim, cfg):
         super().__init__()
         count = len(schema["object_labels"])
-        options = cfg["region_content"]
-        hidden, width = cfg["hidden_dim"], cfg["memory_dim"]
-        self.spatial = SpatialBlock(cfg)
-        self.location = nn.Sequential(
-            nn.Linear(4, hidden), nn.GELU(), nn.Linear(hidden, hidden)
-        )
-        self.semantic = nn.Linear(count, hidden, bias=False)
-        self.norm = nn.LayerNorm(hidden)
-        self.write = nn.Linear(count, width, bias=False)
+        self.write = nn.Linear(count, cfg["hidden_dim"], bias=False)
         nn.init.orthogonal_(self.write.weight)
-        self.modulate = nn.Linear(hidden, width)
-        self.relative = nn.Linear(hidden, width, bias=False)
-        self.gain = nn.Parameter(torch.ones(()))
-        self.summary = nn.Sequential(nn.Linear(width, hidden), nn.LayerNorm(hidden))
-        k = options["prototypes_per_class"]
+        k = cfg["prototypes_per_class"]
         self.register_buffer("centers", torch.zeros(count, k, dim))
         self.register_buffer("active", torch.zeros(count, k, dtype=torch.bool))
         self.log_scale = nn.Parameter(torch.tensor(5.7))
@@ -96,46 +82,22 @@ class Inventory(nn.Module):
                 :, :-1
             ]
 
-    def forward(self, view, index, h):
-        members, owner = memberships(index)
-        regions = index["region_rows"]
-        r = len(regions)
-        direct = (index["region_member_source"] & DIRECT) != 0
-        take = direct & (view.kind[members] == KINDS.index("object"))
-        obj, room = members[take], owner[take]
-        prob = self.probabilities(view.text[obj], h[obj])
-        origin = regions[room]
-        xyz = view.coordinates[obj]
-        valid = view.numeric_valid[obj, :3].all(1)
-        known = valid & view.numeric_valid[origin, :3].all(1)
-        delta = (xyz - view.coordinates[origin]).masked_fill(~known[:, None], 0)
-        location = self.location(torch.cat([delta.float().asinh(), known[:, None]], 1))
-        state = self.norm(h[obj] + self.semantic(prob) + location)
-        interacted = self.spatial(state, xyz, valid, room, r)
-        # Each instance modulates a dense semantic embedding before reduction.
-        # Repeated objects can have different writes, even with identical text.
-        gate = (self.modulate(interacted) + self.relative(location)).float().sigmoid()
-        with torch.autocast(h.device.type, enabled=False):
-            messages = self.write(prob) * (2 * gate)
-            aggregate = messages.new_zeros((r, messages.size(1))).index_add(
-                0, room, messages
-            )
-            signal = aggregate * self.gain * messages.size(1) ** 0.5
-        return self.summary(signal), signal
+    def forward(self, view, h):
+        # Object rows only. All propagation uses the same whole-building blocks.
+        rows = (view.kind == KINDS.index("object")).nonzero().flatten()
+        prob = self.probabilities(view.text[rows], h[rows])
+        semantic = self.write(prob) * h.size(1) ** 0.5
+        return h.index_add(0, rows, semantic.to(h.dtype))
 
 
 class ContentReadout(nn.Module):
-    """Learned projection from the entire room vector. No layout or instance index."""
+    """Presence logits and log counts both read the shared region node."""
 
     def __init__(self, dim, classes):
         super().__init__()
-        self.read = nn.Linear(dim, classes)
-        self.slope = nn.Parameter(torch.full((classes,), 14.0))
-        self.intercept = nn.Parameter(torch.full((classes,), -5.0))
+        self.read = nn.Linear(dim, 2 * classes)
 
     def forward(self, c):
         with torch.autocast(c.device.type, enabled=False):
-            raw = self.read(c.float() / c.size(1) ** 0.5)
-            # Asymmetric extension of log1p keeps gradients for absent objects.
-            logcount = torch.where(raw > 0, raw.clamp_min(0).log1p(), raw)
-            return logcount * self.slope + self.intercept, logcount.clamp_min(0)
+            logits, raw = self.read(c.float()).chunk(2, dim=-1)
+            return logits, F.softplus(raw)

@@ -16,10 +16,12 @@ TYPES = dict(
 @dataclass(frozen=True)
 class IndexedMapMemory:
     node_embeddings: torch.Tensor
-    region_content: torch.Tensor
-    region_topology: torch.Tensor
     region_rows: torch.Tensor
     content_valid: torch.Tensor
+
+    @property
+    def region_content(self):
+        return self.node_embeddings[self.region_rows]
 
 
 def export_memory(m, raw, index, metadata):
@@ -98,17 +100,17 @@ class Directory:
             or n != len(d["node_kind"])
         ):
             raise ValueError("identity")
-        for k, length in [
-            ("node_embeddings", n),
-            ("region_content", r),
-            ("region_topology", r),
-        ]:
-            if (
-                d[k].shape != (length, m["memory_dim"])
-                or d[k].dtype != torch.float32
-                or not torch.isfinite(d[k]).all()
-            ):
-                raise ValueError(k)
+        nodes = d["node_embeddings"]
+        if (
+            nodes.shape != (n, m["memory_dim"])
+            or nodes.dtype != torch.float32
+            or not torch.isfinite(nodes).all()
+            or "region_content" in d
+            or "region_topology" in d
+        ):
+            raise ValueError("Expected a single node embedding table")
+        if d["content_valid"].shape != (r, 3) or d["content_valid"].dtype != torch.bool:
+            raise ValueError("region membership flags")
         for a, b in [("coordinates", "coordinate_valid"), ("sizes", "size_valid")]:
             if (
                 d[a].shape != (n, 3)
@@ -136,9 +138,7 @@ class Directory:
         ):
             raise ValueError("decision graph")
         rows = d["region_rows"]
-        if [d["node_ids"][j] for j in rows] != d["region_ids"] or not torch.equal(
-            d["node_embeddings"][rows], d["region_content"]
-        ):
+        if [d["node_ids"][j] for j in rows] != d["region_ids"]:
             raise ValueError("region alignment")
         base = torch.zeros(n, dtype=torch.bool)
         base[rows] = d["base_region_mask"]
@@ -182,12 +182,13 @@ class Directory:
         return dict(
             scene=self.scene,
             region_ids=ids,
+            node_embeddings=self.data["node_embeddings"][
+                self.data["region_rows"][rows]
+            ],
             rows=rows,
             **{
                 k: self.data[k][rows]
                 for k in (
-                    "region_content",
-                    "region_topology",
                     "region_rows",
                     "base_region_mask",
                     "content_valid",
@@ -243,8 +244,8 @@ def verify(reader, expected):
         if reader.get_region_members([key])["rows"] != rows:
             raise ValueError("members")
         if not same(
-            reader.get_region_directory([key])["region_topology"],
-            expected["region_topology"][[r]],
+            reader.get_region_directory([key])["node_embeddings"],
+            expected["node_embeddings"][expected["region_rows"][[r]]],
         ):
             raise ValueError("directory")
     for k, fn, keys in [

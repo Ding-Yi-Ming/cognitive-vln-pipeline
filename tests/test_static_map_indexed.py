@@ -47,11 +47,7 @@ def test_contract():
         256,
         2048,
     )
-    assert (a["local_layers"], a["region_layers"], a["local_refine_layers"]) == (
-        4,
-        4,
-        1,
-    )
+    assert a["graph_global_pairs"] == 6 and a["attention_scope"] == "whole_building"
     with pytest.raises(ValueError, match="architecture"):
         validate(dict(DEFAULT, architecture=dict(a, hidden_dim=256, memory_dim=256)))
     with pytest.raises(ValueError):
@@ -127,8 +123,8 @@ def test_batch_permutation():
     )
     for j, r in enumerate(n.region_rows):
         torch.testing.assert_close(
-            n.region_topology[j],
-            single.region_topology[single.region_rows == perm[r]][0],
+            n.region_content[j],
+            single.region_content[single.region_rows == perm[r]][0],
             rtol=1e-5,
             atol=1e-5,
         )
@@ -171,18 +167,17 @@ def test_gradients_and_head_isolation():
     assert torch.equal(m.node_embeddings[m.region_rows], m.region_content)
     pairs = torch.tensor([[0], [1]])
     (c, _), t = h.hierarchical(m, pairs)
-    (other, _), _ = h.hierarchical(
-        replace(m, region_topology=m.region_topology * 0), pairs
-    )
+    # Both tasks read only region rows, but both backprop through the same trunk.
+    altered = torch.randn_like(m.node_embeddings)
+    altered[m.region_rows] = m.region_content
+    (other, _), top = h.hierarchical(replace(m, node_embeddings=altered), pairs)
     torch.testing.assert_close(c, other)
-    torch.testing.assert_close(
-        t, h.hierarchical(replace(m, region_content=m.region_content * 0), pairs)[1]
-    )
+    torch.testing.assert_close(t, top)
     for y, mod in [
-        (c, model.content_output),
-        (t, model.topology_output),
-        (m.node_embeddings[ids.index("approach:s0:0")], model.region_topology_encoder),
-        (m.node_embeddings[ids.index("s0")], model.region_content_encoder),
+        (c, model.output),
+        (t, model.output),
+        (m.node_embeddings[ids.index("approach:s0:0")], model.blocks[0].full),
+        (m.node_embeddings[ids.index("s0")], model.blocks[0].graph),
     ]:
         model.zero_grad()
         y.flatten()[0].backward(retain_graph=True)
@@ -215,7 +210,7 @@ def test_empty_groups_and_roomless():
         m = model(clean_view(g), i)
         assert torch.isfinite(m.node_embeddings).all()
         if empty:
-            assert m.region_content.shape == m.region_topology.shape == (0, 16)
+            assert m.region_content.shape == (0, 16)
             assert len(i["unassigned_node_rows"]) == len(ids)
         else:
             assert not m.content_valid[1].any()
@@ -318,6 +313,16 @@ def test_single_run(tmp_path, monkeypatch):
         d.get_node_records(["unknown"])
     with pytest.raises(ValueError):
         load_memory(out / "memories/map_test.pt", dict(scene="wrong"))
+    assert "region_content" not in d.data and "region_topology" not in d.data
+    z = d.data["node_embeddings"]
+    assert (
+        read(out / "export_manifest.json")["files"]["map_test"]["vector_bytes"]
+        == z.nbytes
+    )
+    torch.testing.assert_close(
+        d.get_region_directory(["r"])["node_embeddings"],
+        d.get_node_records(["r"])["node_embeddings"],
+    )
     assert torch.equal(raw["x"][:, :3], d.data["coordinates"])
     assert torch.equal(raw["x"][:, 3:6], d.data["sizes"])
     assert torch.equal(raw["edge"], d.data["edge_references"]["edge"])
@@ -430,7 +435,7 @@ assert 'cognitive_vln.static_map.text' not in sys.modules
     )
 
 
-def test_contents_before_topology_and_paths():
+def test_passages_affect_shared_node_embedding():
     data = example_scene(False)
     data["semantic"]["relations"]["link"] = dict(
         subject="r",
@@ -447,8 +452,7 @@ def test_contents_before_topology_and_paths():
     data["semantic"]["relations"].clear()
     other, _, _ = fixture_graph(data)
     b = model(clean_view(other), build_index(other))
-    torch.testing.assert_close(a.region_content, b.region_content)
-    assert not torch.allclose(a.region_topology, b.region_topology)
+    assert not torch.allclose(a.region_content, b.region_content)
 
 
 def example():
@@ -771,21 +775,12 @@ def test_fact_gradient_and_matched_report():
     )
     assert counts["region_facts"] > 0
     terms["region_facts"].backward()
-    assert any(
-        v.grad is not None and v.grad.norm() > 0
-        for v in enc.content_output.parameters()
-    )
-    assert all(
-        v.grad is None
-        for mod in [enc.local_output, enc.topology_output]
-        for v in mod.parameters()
-    )
+    assert enc.output[1].weight.grad.norm() > 0
+    assert enc.blocks[0].full.qkv.weight.grad.norm() > 0
     x = predictions(head, m, t, p, g, s)
-    changed = replace(
-        m,
-        node_embeddings=torch.randn_like(m.node_embeddings),
-        region_topology=torch.randn_like(m.region_topology),
-    )
+    altered = torch.randn_like(m.node_embeddings)
+    altered[m.region_rows] = m.region_content
+    changed = replace(m, node_embeddings=altered)
     x2 = predictions(head, changed, t, p, g, s)
     torch.testing.assert_close(x["fact_score"], x2["fact_score"])
     metrics = describe(x, len(s["labels"]))
@@ -818,8 +813,8 @@ def test_decision_graph_preserves_directions_and_conditions_contents():
     other = model(replace(view, decision_flags=view.decision_flags.flip(1)), index)
     assert not torch.equal(result.region_content, other.region_content)
     result.region_content[:, 0].sum().backward()
-    assert model.decision_encoder.role.weight.grad.norm() > 0
-    assert model.decision_encoder.edge.weight.grad.norm() > 0
+    assert model.role.weight.grad.norm() > 0
+    assert model.decision_edge.weight.grad.norm() > 0
     with pytest.raises(ValueError, match="Invalid decision topology"):
         model(replace(view, decision_flags=view.decision_flags & False), index)
     bad = example()
@@ -833,7 +828,7 @@ def test_decision_graph_preserves_directions_and_conditions_contents():
         graph(bad)
 
 
-def test_prototypes_use_only_train_and_all_direct_members_count():
+def test_semantics_are_per_object_and_fit_only_on_train():
     g, schema, ids, model, head = setup()
     # Five identical objects in one room. The second room has none.
     g["text"][[ids.index(f"s{j}") for j in range(5)]] = 1.0
@@ -855,90 +850,77 @@ def test_prototypes_use_only_train_and_all_direct_members_count():
     )
     second = model(clean_view(unknown), index)
     assert torch.equal(first.region_content, second.region_content)
-    result = first.region_content
-    head.initialize_readers(branch.write)
-    with torch.no_grad():
-        # Identical gates isolate the effect of repeating an object.
-        branch.modulate.weight.zero_()
-        branch.modulate.bias.zero_()
-        branch.relative.weight.zero_()
-        _, writes = branch(view, index, torch.zeros(len(ids), 32))
-        mass = 5 * (-branch.unknown).sigmoid()
-        torch.testing.assert_close(writes[0], branch.write.weight[:, 0] * 4 * mass)
-        assert not writes[1].any()
-        assert (head.contents(writes)[0] > 0).flatten().tolist() == [True, False]
-        unsupported = replace(view, text=-view.text)
-        assert not branch(unsupported, index, torch.zeros(len(ids), 32))[1].any()
-    assert torch.isfinite(result).all()
+    local = torch.zeros(len(ids), 32)
+    signal = branch(view, local)
+    rows = [ids.index(f"s{j}") for j in range(5)]
+    assert signal[rows].norm(dim=1).gt(0).all()
+    assert not signal[index["region_rows"]].any()
+    assert not branch(replace(view, text=-view.text), local).any()
 
 
-def test_spatial_pairs_and_unknown_coordinates():
-    from cognitive_vln.static_map.spatial import room_pairs, pair_features
-
-    owner = torch.tensor([1, 1, 3])
-    q, k = room_pairs(owner, 5)
-    assert list(zip(q.tolist(), k.tolist())) == [(0, 0), (0, 1), (1, 0), (1, 1), (2, 2)]
-    xyz = torch.tensor([[0.0, 0.0, 0.0], [3.0, 4.0, 0.0], [0.0, 0.0, 0.0]])
-    valid = torch.ones(len(owner), dtype=torch.bool)
-    f, ready = pair_features(xyz, valid, owner, 5, q, k)
-    assert ready.all() and torch.isfinite(f).all()
-    torch.testing.assert_close(f[1], torch.tensor([1.0, -0.8, 0.6, -1.0, 0.0]))
-    valid[0] = False
-    xyz[0] = torch.nan
-    missing, ready = pair_features(xyz, valid, owner, 5, q, k)
-    assert not missing.any()
-    assert ready.tolist() == [False, False, False, True, True]
-
-
-def test_no_position_cutoff_or_fixed_reader_channels():
-    data = example_scene()
+def test_global_attention_crosses_disconnected_rooms_without_new_edges():
+    # "other" has no members, edges, or decision role. Only full attention
+    # connects its embedding to all 27 objects in the first room.
+    data = example_scene(False)
     items = data["semantic"]["entities"]
     for j in range(5, 27):
         items[f"s{j}"] = dict(items["s4"], position=[j, 1, 1])
-    g, s, ids, enc, head = setup(data)
+    g, s, ids, enc, _ = setup(data)
+    target = ids.index("other")
     rows = [ids.index(f"s{j}") for j in range(27)]
-    g["text"][rows] = 1.0
-    enc.inventory.fit(SimpleNamespace(split="train", graphs={"map": g}, schema=s))
-    head.initialize_readers(enc.inventory.write)
     view = clean_view(g)
+    assert not (view.edge_index == target).any()
+    text = view.text.clone().requires_grad_()
     xyz = view.coordinates.clone().requires_grad_()
-    mem = enc(replace(view, coordinates=xyz), build_index(g))
-    region = mem.region_content
-    # The farthest item, as well as every nearer one, affects the room.
-    grad = torch.autograd.grad(region[0].square().sum(), xyz, retain_graph=True)[0]
-    assert torch.isfinite(grad).all() and (grad[rows].norm(dim=1) > 0).all()
-    q = torch.tensor([[0, 4, 0, 3]])
-    for score in [head.contents(region)[0][0, 0], head.facts(region, q)[0]]:
-        grad = torch.autograd.grad(score, region, retain_graph=True)[0]
-        assert grad[0].count_nonzero() == region.shape[1] and not grad[1].any()
-    assert enc.inventory.write.weight.data_ptr() != head.contents.read.weight.data_ptr()
-    region[0].square().sum().backward()
-    for layer in [
-        enc.inventory.write,
-        enc.inventory.spatial.condition,
-        enc.region_content_encoder.query_gate,
-    ]:
-        assert layer.weight.grad.norm() > 0
-
-
-def test_spatial_write_changes_with_layout_at_fixed_inventory():
-    g, s, ids, enc, _ = setup()
-    rows = [ids.index(f"s{j}") for j in range(5)]
-    g["text"][rows] = 1.0
-    enc.inventory.fit(SimpleNamespace(split="train", graphs={"map": g}, schema=s))
-    view = clean_view(g)
     idx = build_index(g)
-    local = torch.zeros(len(ids), 32)
+    mem = enc(replace(view, text=text, coordinates=xyz), idx)
+    grad, dxyz = torch.autograd.grad(mem.node_embeddings[target, 0], (text, xyz))
+    for sensitivity in [grad, dxyz]:
+        assert torch.isfinite(sensitivity).all()
+        assert (sensitivity[rows].norm(dim=1) > 0).all()
+    assert not (view.edge_index == target).any()
+    with torch.no_grad():
+        for layer in enc.blocks:
+            layer.full.attn_scale.zero_()
+    disconnected = enc(replace(view, text=text), idx)
+    grad = torch.autograd.grad(disconnected.node_embeddings[target, 0], text)[0]
+    assert not grad[rows].any()
 
-    def writes(xyz):
-        return enc.inventory(replace(view, coordinates=xyz), idx, local)[1]
 
-    base = writes(view.coordinates)
+def test_rotary_geometry_translation_and_missing_fields():
+    from cognitive_vln.static_map.spatial import RotaryXYZ, rotate
+
+    pos = RotaryXYZ(8)
+    xyz = torch.randn(5, 3)
+    valid = torch.ones_like(xyz, dtype=torch.bool)
+    q, k = torch.randn(2, 3, 5, 8)
+
+    def scores(points):
+        phase = pos(points, valid)
+        return rotate(q, phase) @ rotate(k, phase).transpose(-1, -2)
+
     torch.testing.assert_close(
-        base, writes(view.coordinates + torch.tensor([4.0, 2.0, -7.0]))
+        scores(xyz), scores(xyz + torch.tensor([5.0, 1.0, -3.0]))
     )
-    other = view.coordinates.clone()
-    other[rows[0], 0] += 3
-    revised = writes(other)
-    assert not torch.allclose(base[0], revised[0])
-    torch.testing.assert_close(base[1], revised[1])
+    valid[1] = False
+    xyz[1] = torch.nan
+    assert torch.isfinite(scores(xyz)).all()
+    torch.testing.assert_close(rotate(q, pos(xyz, valid))[:, 1], q[:, 1])
+
+
+def test_all_node_attention_matches_dense_reference():
+    from cognitive_vln.static_map.spatial import GlobalBlock, RotaryXYZ, rotate
+
+    cfg = dict(DEFAULT["architecture"], hidden_dim=32, ffn_dim=128)
+    torch.manual_seed(10)
+    block = GlobalBlock(cfg).eval()
+    x = torch.randn(13, 32)
+    pos = RotaryXYZ(4)(torch.randn(13, 3), torch.ones(13, 3, dtype=torch.bool))
+    q, k, v = (
+        block.qkv(block.norm(x)).reshape(13, 3, 8, 4).permute(1, 2, 0, 3).unbind(0)
+    )
+    q, k = rotate(block.q_norm(q), pos), rotate(block.k_norm(k), pos)
+    weights = (q @ k.transpose(-1, -2) / 2).softmax(-1)
+    update = (weights @ v).transpose(0, 1).reshape_as(x)
+    y = x + block.out(update) * block.attn_scale
+    torch.testing.assert_close(block(x, pos), y + block.ffn_scale * block.ffn(y))

@@ -208,10 +208,14 @@ class MemoryAdapter:
             self.model["route_centers"],
             self.model["path_segments"],
         )
+        # The unchanged online readers learn two projections of the very same
+        # room rows. Only one map is stored and transferred to the device.
+        nodes = d["node_embeddings"].to(device)
+        rooms = nodes[rows.to(device)]
         arrays = (
-            d["node_embeddings"],
-            d["region_content"],
-            d["region_topology"],
+            nodes,
+            rooms,
+            rooms,
             d["coordinates"].masked_fill(~valid[:, None], 0),
             d["node_kind"],
             valid,

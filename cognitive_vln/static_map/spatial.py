@@ -1,80 +1,63 @@
-"""Within-room attention adapted from CrossOver and Gated Attention.
-
-See docs/static_map.md and docs/static_map_notices.txt for sources and licenses.
-"""
+"""Full-building self-attention with a learned 3D rotary position basis."""
 
 import torch
 from torch import nn
-from torch_geometric.utils import softmax
+from torch.nn import functional as F
 
 
-def room_pairs(owner, rooms):
-    """All ordered pairs including self, for a CSR-ordered membership list."""
-    counts = torch.bincount(owner, minlength=rooms)
-    size = counts[owner]
-    q = torch.repeat_interleave(size)
-    start = counts.cumsum(0) - counts
-    offset = torch.arange(len(q), device=q.device) - (size.cumsum(0) - size)[q]
-    return q, start[owner[q]] + offset
+class RotaryXYZ(nn.Module):
+    """Learn directions in metric space. No sequence index or building ID."""
+
+    def __init__(self, width):
+        super().__init__()
+        if width % 2:
+            raise ValueError("Rotary attention needs even head width")
+        self.frequency = nn.Linear(3, width // 2, bias=False)
+
+    def forward(self, xyz, valid):
+        with torch.autocast(xyz.device.type, enabled=False):
+            phase = self.frequency(xyz.float().masked_fill(~valid, 0))
+            return phase.cos(), phase.sin()
 
 
-def pair_features(xyz, valid, owner, rooms, q, k):
-    """Habitat is Y-up. Missing locations contribute no spatial prior."""
-    known = valid[q] & valid[k]
-    delta = (xyz[q] - xyz[k]).masked_fill(~known[:, None], 0).float()
-    length = delta.norm(dim=-1)
-    horizontal = delta[:, [0, 2]].norm(dim=-1)
-    room = owner[q]
-    diameter = length.new_zeros(rooms).scatter_reduce(0, room, length, "amax")
-    safe = length.clamp_min(1e-6)
-    planar = horizontal.clamp_min(1e-6)
-    return torch.stack(
-        [
-            length / diameter[room].clamp_min(1e-6),
-            delta[:, 1] / safe,
-            horizontal / safe,
-            delta[:, 0] / planar,
-            delta[:, 2] / planar,
-        ],
-        1,
-    ), known
+def rotate(x, position):
+    cos, sin = position
+    a, b = x.chunk(2, -1)
+    return torch.cat([a * cos - b * sin, b * cos + a * sin], -1).to(x.dtype)
 
 
-class SpatialBlock(nn.Module):
-    """Conditional geometric bias, then elementwise gating before output projection."""
+class GlobalBlock(nn.Module):
+    """Every node attends to all nodes of this building in one softmax per head."""
 
     def __init__(self, cfg):
         super().__init__()
-        d, f, p = cfg["hidden_dim"], cfg["ffn_dim"], cfg["dropout"]
+        d, f = cfg["hidden_dim"], cfg["ffn_dim"]
         self.heads = cfg["heads"]
         self.width = d // self.heads
-        self.q_gate = nn.Linear(d, 2 * d)
-        self.kv = nn.Linear(d, 2 * d)
-        self.condition = nn.Linear(d, self.heads * 6)
-        self.output = nn.Linear(d, d)
-        self.dropout = nn.Dropout(p)
         self.norm = nn.LayerNorm(d)
+        self.qkv = nn.Linear(d, 3 * d)
+        self.q_norm = nn.LayerNorm(self.width)
+        self.k_norm = nn.LayerNorm(self.width)
+        self.out = nn.Linear(d, d)
+        self.dropout = nn.Dropout(cfg["dropout"])
         self.ffn = nn.Sequential(
-            nn.Linear(d, f), nn.GELU(), nn.Dropout(p), nn.Linear(f, d)
+            nn.LayerNorm(d),
+            nn.Linear(d, f),
+            nn.GELU(),
+            nn.Dropout(cfg["dropout"]),
+            nn.Linear(f, d),
+            nn.Dropout(cfg["dropout"]),
         )
-        self.final = nn.LayerNorm(d)
+        self.attn_scale = nn.Parameter(torch.full((d,), cfg["global_init_scale"]))
+        self.ffn_scale = nn.Parameter(torch.full((d,), cfg["global_init_scale"]))
 
-    def forward(self, x, xyz, valid, owner, rooms):
-        if not len(x):
-            return x
-        q, k = room_pairs(owner, rooms)
-        loc, known = pair_features(xyz, valid, owner, rooms, q, k)
-        cond = self.condition(x).float().view(len(x), self.heads, 6)[q]
-        bias = cond[:, :, 0] + (cond[:, :, 1:] * loc[:, None]).sum(-1)
-        prior = bias.sigmoid().clamp_min(1e-6).log().masked_fill(~known[:, None], 0)
-        shape = (len(x), self.heads, 2 * self.width)
-        query, gate = self.q_gate(x).view(shape).chunk(2, -1)
-        key, value = self.kv(x).view(shape).chunk(2, -1)
-        logits = (query[q] * key[k]).float().sum(-1) / self.width**0.5
-        weights = softmax(logits + prior, q, num_nodes=len(x))
-        update = weights.new_zeros(value.shape).index_add(
-            0, q, self.dropout(weights)[:, :, None] * value[k]
-        )
-        attended = (update * gate.sigmoid()).flatten(1)
-        x = self.norm(x + self.dropout(self.output(attended)))
-        return self.final(x + self.dropout(self.ffn(x)))
+    def forward(self, x, position):
+        qkv = self.qkv(self.norm(x)).view(len(x), 3, self.heads, self.width)
+        q, k, v = qkv.permute(1, 2, 0, 3).unbind(0)
+        q = rotate(self.q_norm(q), position).to(v.dtype)
+        k = rotate(self.k_norm(k), position).to(v.dtype)
+        # Explicit batch axis enables fused attention without an N x N mask.
+        values = F.scaled_dot_product_attention(q[None], k[None], v[None])
+        update = values[0].transpose(0, 1).reshape_as(x)
+        x = x + self.attn_scale * self.dropout(self.out(update))
+        return x + self.ffn_scale * self.ffn(x)
