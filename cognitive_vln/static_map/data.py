@@ -70,7 +70,7 @@ SPLITS = {
     "val_unseen": ("reference_only/val_unseen", 11),
     "test": ("reference_only/test", 18),
 }
-PROTOCOL = "full-static-mp3d-v6"
+PROTOCOL = "full-static-mp3d-v7"
 
 
 def unique(pairs):

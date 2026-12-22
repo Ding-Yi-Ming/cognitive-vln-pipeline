@@ -87,6 +87,7 @@ def test_deterministic_encoding_scope(monkeypatch):
 
 def test_batch_permutation():
     g, s, ids, model, _ = setup()
+    model.inventory.fit(SimpleNamespace(split="train", graphs={"map": g}, schema=s))
     v = clean_view(g)
     i = build_index(g)
     assert not hasattr(v, "label") and not hasattr(v, "bucket")
@@ -114,7 +115,6 @@ def test_batch_permutation():
         "base_region",
         "coordinates",
         "decision_flags",
-        "object_order",
     ):
         changed[key] = g[key][perm]
     changed["edge"] = perm.argsort()[g["edge"][:, edge_perm]]
@@ -838,7 +838,6 @@ def test_prototypes_use_only_train_and_all_direct_members_count():
     # Five identical objects in one room. The second room has none.
     g["text"][[ids.index(f"s{j}") for j in range(5)]] = 1.0
     branch = model.inventory
-    assert branch.slots == 1
     data = SimpleNamespace(split="val_unseen", graphs={"tiny": g}, schema=schema)
     with pytest.raises(ValueError, match="training maps"):
         branch.fit(data)
@@ -857,13 +856,89 @@ def test_prototypes_use_only_train_and_all_direct_members_count():
     second = model(clean_view(unknown), index)
     assert torch.equal(first.region_content, second.region_content)
     result = first.region_content
-    count = (result[:, branch.free] / 3).expm1()
-    torch.testing.assert_close(
-        count, torch.tensor([5.0, 0.0]) * (-branch.unknown).sigmoid()
-    )
-    assert not result[1, branch.free :].any()
-    assert (head.contents(result)[0] > 0).flatten().tolist() == [True, False]
+    head.initialize_readers(branch.write)
+    with torch.no_grad():
+        # Identical gates isolate the effect of repeating an object.
+        branch.modulate.weight.zero_()
+        branch.modulate.bias.zero_()
+        branch.relative.weight.zero_()
+        _, writes = branch(view, index, torch.zeros(len(ids), 32))
+        mass = 5 * (-branch.unknown).sigmoid()
+        torch.testing.assert_close(writes[0], branch.write.weight[:, 0] * 4 * mass)
+        assert not writes[1].any()
+        assert (head.contents(writes)[0] > 0).flatten().tolist() == [True, False]
+        unsupported = replace(view, text=-view.text)
+        assert not branch(unsupported, index, torch.zeros(len(ids), 32))[1].any()
     assert torch.isfinite(result).all()
-    # Unseen text has no support. This does not change memberships or labels.
-    unsupported = model(replace(view, text=-view.text), index)
-    assert not unsupported.region_content[:, branch.free].any()
+
+
+def test_spatial_pairs_and_unknown_coordinates():
+    from cognitive_vln.static_map.spatial import room_pairs, pair_features
+
+    owner = torch.tensor([1, 1, 3])
+    q, k = room_pairs(owner, 5)
+    assert list(zip(q.tolist(), k.tolist())) == [(0, 0), (0, 1), (1, 0), (1, 1), (2, 2)]
+    xyz = torch.tensor([[0.0, 0.0, 0.0], [3.0, 4.0, 0.0], [0.0, 0.0, 0.0]])
+    valid = torch.ones(len(owner), dtype=torch.bool)
+    f, ready = pair_features(xyz, valid, owner, 5, q, k)
+    assert ready.all() and torch.isfinite(f).all()
+    torch.testing.assert_close(f[1], torch.tensor([1.0, -0.8, 0.6, -1.0, 0.0]))
+    valid[0] = False
+    xyz[0] = torch.nan
+    missing, ready = pair_features(xyz, valid, owner, 5, q, k)
+    assert not missing.any()
+    assert ready.tolist() == [False, False, False, True, True]
+
+
+def test_no_position_cutoff_or_fixed_reader_channels():
+    data = example_scene()
+    items = data["semantic"]["entities"]
+    for j in range(5, 27):
+        items[f"s{j}"] = dict(items["s4"], position=[j, 1, 1])
+    g, s, ids, enc, head = setup(data)
+    rows = [ids.index(f"s{j}") for j in range(27)]
+    g["text"][rows] = 1.0
+    enc.inventory.fit(SimpleNamespace(split="train", graphs={"map": g}, schema=s))
+    head.initialize_readers(enc.inventory.write)
+    view = clean_view(g)
+    xyz = view.coordinates.clone().requires_grad_()
+    mem = enc(replace(view, coordinates=xyz), build_index(g))
+    region = mem.region_content
+    # The farthest item, as well as every nearer one, affects the room.
+    grad = torch.autograd.grad(region[0].square().sum(), xyz, retain_graph=True)[0]
+    assert torch.isfinite(grad).all() and (grad[rows].norm(dim=1) > 0).all()
+    q = torch.tensor([[0, 4, 0, 3]])
+    for score in [head.contents(region)[0][0, 0], head.facts(region, q)[0]]:
+        grad = torch.autograd.grad(score, region, retain_graph=True)[0]
+        assert grad[0].count_nonzero() == region.shape[1] and not grad[1].any()
+    assert enc.inventory.write.weight.data_ptr() != head.contents.read.weight.data_ptr()
+    region[0].square().sum().backward()
+    for layer in [
+        enc.inventory.write,
+        enc.inventory.spatial.condition,
+        enc.region_content_encoder.query_gate,
+    ]:
+        assert layer.weight.grad.norm() > 0
+
+
+def test_spatial_write_changes_with_layout_at_fixed_inventory():
+    g, s, ids, enc, _ = setup()
+    rows = [ids.index(f"s{j}") for j in range(5)]
+    g["text"][rows] = 1.0
+    enc.inventory.fit(SimpleNamespace(split="train", graphs={"map": g}, schema=s))
+    view = clean_view(g)
+    idx = build_index(g)
+    local = torch.zeros(len(ids), 32)
+
+    def writes(xyz):
+        return enc.inventory(replace(view, coordinates=xyz), idx, local)[1]
+
+    base = writes(view.coordinates)
+    torch.testing.assert_close(
+        base, writes(view.coordinates + torch.tensor([4.0, 2.0, -7.0]))
+    )
+    other = view.coordinates.clone()
+    other[rows[0], 0] += 3
+    revised = writes(other)
+    assert not torch.allclose(base[0], revised[0])
+    torch.testing.assert_close(base[1], revised[1])

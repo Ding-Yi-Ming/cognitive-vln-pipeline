@@ -1,28 +1,12 @@
-"""Object evidence and compact room-relative instance positions in the C vector."""
+"""Learned object interactions and additive writes into the whole room vector."""
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from .data import KINDS
 from .directory import memberships
 from .map_index import DIRECT
-
-KEY_WIDTH = 8
-SLOT_WIDTH = KEY_WIDTH + 3
-
-
-def layout(dim, classes, maximum):
-    slots = min(maximum, (dim - classes - 2) // SLOT_WIDTH)
-    if slots < 1 or not classes:
-        raise ValueError("Insufficient room memory for the training vocabulary")
-    return dim - classes - slots * SLOT_WIDTH, slots
-
-
-def codebook(classes):
-    # Shared, fixed unit vectors. A mixture encodes uncertainty, zero denotes padding.
-    rng = torch.Generator().manual_seed(173)
-    return F.normalize(torch.randn(classes, KEY_WIDTH, generator=rng), dim=1)
+from .spatial import SpatialBlock
 
 
 def cluster(text, maximum):
@@ -54,19 +38,27 @@ class Inventory(nn.Module):
         super().__init__()
         count = len(schema["object_labels"])
         options = cfg["region_content"]
-        self.free, self.slots = layout(
-            cfg["memory_dim"], count, options["spatial_slots"]
+        hidden, width = cfg["hidden_dim"], cfg["memory_dim"]
+        self.spatial = SpatialBlock(cfg)
+        self.location = nn.Sequential(
+            nn.Linear(4, hidden), nn.GELU(), nn.Linear(hidden, hidden)
         )
+        self.semantic = nn.Linear(count, hidden, bias=False)
+        self.norm = nn.LayerNorm(hidden)
+        self.write = nn.Linear(count, width, bias=False)
+        nn.init.orthogonal_(self.write.weight)
+        self.modulate = nn.Linear(hidden, width)
+        self.relative = nn.Linear(hidden, width, bias=False)
+        self.gain = nn.Parameter(torch.ones(()))
+        self.summary = nn.Sequential(nn.Linear(width, hidden), nn.LayerNorm(hidden))
         k = options["prototypes_per_class"]
         self.register_buffer("centers", torch.zeros(count, k, dim))
         self.register_buffer("active", torch.zeros(count, k, dtype=torch.bool))
-        self.register_buffer("keys", codebook(count))
         self.log_scale = nn.Parameter(torch.tensor(5.7))
         self.unknown = nn.Parameter(torch.tensor(-8.0))
         self.context = nn.Sequential(
             nn.LayerNorm(cfg["hidden_dim"]), nn.Linear(cfg["hidden_dim"], count)
         )
-        self.summary = nn.Linear(count, cfg["hidden_dim"], bias=False)
 
     @torch.no_grad()
     def fit(self, train):
@@ -112,44 +104,38 @@ class Inventory(nn.Module):
         take = direct & (view.kind[members] == KINDS.index("object"))
         obj, room = members[take], owner[take]
         prob = self.probabilities(view.text[obj], h[obj])
+        origin = regions[room]
+        xyz = view.coordinates[obj]
+        valid = view.numeric_valid[obj, :3].all(1)
+        known = valid & view.numeric_valid[origin, :3].all(1)
+        delta = (xyz - view.coordinates[origin]).masked_fill(~known[:, None], 0)
+        location = self.location(torch.cat([delta.float().asinh(), known[:, None]], 1))
+        state = self.norm(h[obj] + self.semantic(prob) + location)
+        interacted = self.spatial(state, xyz, valid, room, r)
+        # Each instance modulates a dense semantic embedding before reduction.
+        # Repeated objects can have different writes, even with identical text.
+        gate = (self.modulate(interacted) + self.relative(location)).float().sigmoid()
         with torch.autocast(h.device.type, enabled=False):
-            count = prob.new_zeros((r, prob.size(1))).index_add(0, room, prob).log1p()
-            origin = regions[room]
-            mask = (view.numeric_valid[obj, :3] & view.numeric_valid[origin, :3]).all(1)
-            delta = (view.coordinates[obj] - view.coordinates[origin]).float()
-            keys = prob @ self.keys
-            values = torch.cat([keys, delta.asinh()], 1)
-            # Stable grouping by room, nearest member first, canonical ties.
-            order = torch.where(mask)[0]
-            for key in (view.object_order[obj], delta.square().sum(1), room):
-                order = order[key[order].argsort(stable=True)]
-            group = room[order]
-            starts = torch.searchsorted(group, group)
-            offset = torch.arange(len(group), device=h.device) - starts
-            keep = offset < self.slots
-            cells = group[keep] * self.slots + offset[keep]
-            saved = prob.new_zeros((r * self.slots, SLOT_WIDTH)).index_copy(
-                0, cells, values[order[keep]]
+            messages = self.write(prob) * (2 * gate)
+            aggregate = messages.new_zeros((r, messages.size(1))).index_add(
+                0, room, messages
             )
-            packed = saved.reshape(r, self.slots * SLOT_WIDTH)
-        # No truncation in the inventory. Only instance locations have a capacity.
-        return self.summary(count), count, packed
+            signal = aggregate * self.gain * messages.size(1) ** 0.5
+        return self.summary(signal), signal
 
 
 class ContentReadout(nn.Module):
-    """Decode the pooled evidence and learn a residual calibration from C alone."""
+    """Learned projection from the entire room vector. No layout or instance index."""
 
-    def __init__(self, dim, classes, maximum):
+    def __init__(self, dim, classes):
         super().__init__()
-        self.offset, _ = layout(dim, classes, maximum)
-        self.classes = classes
+        self.read = nn.Linear(dim, classes)
         self.slope = nn.Parameter(torch.full((classes,), 14.0))
         self.intercept = nn.Parameter(torch.full((classes,), -5.0))
-        self.adjust = nn.Linear(self.offset, 2 * classes)
 
     def forward(self, c):
-        mass = c[:, self.offset : self.offset + self.classes] / 3
-        bias, scale = self.adjust(c[:, : self.offset]).float().chunk(2, 1)
-        score = mass * self.slope + self.intercept + 0.1 * bias
-        logcount = mass * (1 + 0.1 * scale.tanh())
-        return score.float(), logcount.float()
+        with torch.autocast(c.device.type, enabled=False):
+            raw = self.read(c.float() / c.size(1) ** 0.5)
+            # Asymmetric extension of log1p keeps gradients for absent objects.
+            logcount = torch.where(raw > 0, raw.clamp_min(0).log1p(), raw)
+            return logcount * self.slope + self.intercept, logcount.clamp_min(0)

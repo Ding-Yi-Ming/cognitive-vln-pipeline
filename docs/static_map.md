@@ -1,4 +1,4 @@
-# StaticMap-512-v3
+# StaticMap-512-v4
 
 唯一配置为 [static_map_indexed.json](../configs/static_map_indexed.json)。离线训练使用完整地图和冻结 NeoBERT 特征。当前阶段验证保真与按索引访问，不学习压缩预算、指令读取、历史建模或动作决策。
 
@@ -11,8 +11,8 @@
 ```bash
 python -m cognitive_vln.static_map prepare --maps maps --out prepared
 python -m cognitive_vln.static_map cache-text --prepared prepared --models models
-PREPARED=prepared OUT=runs/static_map_regions bash scripts/train_static_map_indexed.sh --train-only
-PREPARED=prepared OUT=runs/static_map_regions bash scripts/train_static_map_indexed.sh --export-only
+PREPARED=prepared OUT=runs/static_map_latent bash scripts/train_static_map_indexed.sh --train-only
+PREPARED=prepared OUT=runs/static_map_latent bash scripts/train_static_map_indexed.sh --export-only
 ```
 
 maps 下使用 train、reference_only/val_unseen、reference_only/test 各自的 manifest.json 与逐建筑 map.json。划分固定为 61、11、18 栋。只在训练集拟合词表、归一化和类别权重。检查节点 ID、文本与缓存行对齐。--train-only 在选轮后停止，--export-only 校验全部轮次并加载选中权重导出。中断续训使用 --resume。恢复时检查配置、代码和数据版本。文件版本依赖属性和已有来源声明，不能证明文件内容未被改写。
@@ -21,19 +21,21 @@ maps 下使用 train、reference_only/val_unseen、reference_only/test 各自的
 
 每栋图单独计算。先做四层局部图消息传递。在原地图 decision_graph 标出的关键几何点之间再做一层有向注意力。基础节点和物体接近节点各占一位，同一点可以兼有两种角色。每条高层边逐段核对原始已验证几何边的方向、连续性、终点和累计长度。边特征含相对位移、长度、段数和事件存在位。高层边只用于编码，不新增物理通行边。
 
-区域按物体、几何与接近点、边界三组做注意力聚合，另对直接归属的关键几何点单独聚合。直接物体有求和分支。加入类别证据后得到区域隐状态，四层区域与通路网络生成 T。两者门控回传，局部再细化一次。输出 N 行节点向量和各 R 行的 C、T，宽度统一为 512。每个图块使用 8 头 PyG TransformerConv、256 维边、残差和 512→2048→512 前馈层。PyG 在禁用内部根节点投影时仍注册 lin_skip，该投影冻结。区域节点行取 C。无区域时区域表为空，空图拒绝。
+### 区域怎样保留语义和布局
 
-### 区域向量的组成
+1. 对每个区域的全部直接归属物体，在局部表示中加入语义和相对位置。沿用已有的语义识别模块，只用训练建筑的标签与冻结文本拟合每类至多四个中心。编码时用文本、局部上下文和未知类分数计算类别概率。类别总数来自训练词表。原地图文本已包含类别和名称，诊断衡量语义保真度。
+2. 同一区域的每对物体进行一次八头自注意力。每头根据查询物体的状态预测空间关系的权重，结合区域内归一化距离、仰角和水平朝向的正余弦调整注意力。缺失坐标时该对仅用内容打分。关系只在区域内部计算，复杂度随各区物体数平方之和增长。
+3. 每件物体按预测的类别分布得到一个可学习的稠密嵌入。相对位置和交互后的状态通过门控逐维调整嵌入，再按区域求和。同类物体能有不同贡献，保留重复次数的影响。全部直接成员都可参与，不依赖排序或最近实例截断。没有语义支持的物体依然能通过下一步的成员注意力参与编码。
+4. 区域自身和上述汇总共同生成查询，八个头各自对整个成员集合做一次交叉注意力。物体、门户、普通几何点和高层节点共享权重计算。高层节点已融合原图的角色和连接信息。物体、几何和边界的三个有效位只用于目录契约。得到的区域隐状态经四层区域与通路网络生成拓扑 T，两者门控回传后局部再细化一次。
+5. 最终区域内容 C 是区域隐状态的整向量投影与门控物体汇总的逐维相加。两个分支均可写入全部 512 维，模型没有固定的计数列、坐标列或实例槽。节点记忆有 N 行，C 和 T 各有 R 行，宽度均为 512，区域节点行使用 C。无区域时区域表为空，空图拒绝。
 
-当前 184 个训练物体类对应的 C 包含以下三部分。前两部分在所有房间中维度含义一致。
+图消息传递使用 8 头 PyG TransformerConv、256 维边特征、残差和 512→2048→512 前馈层。冻结 PyG 在禁用内部根节点投影后仍注册的 lin_skip。区域内的空间交互和成员读取采用单独的门控注意力。
 
-- 108 维学习得到的区域上下文，包括区域自身、成员和高层节点信息。
-- 184 维类别证据。对每个直接成员的预测概率按类相加，保存 3 倍 log1p 结果。证据覆盖全部直接归属物体，跟详细位置的容量无关。
-- 20 组 11 维实例信息，按距房间参考点的三维距离升序，等距按原坐标和稳定节点 ID 排序。每组为类别概率加权的 8 维固定单位向量和 3 维 asinh 相对坐标。缺坐标的实例不占位置，空位补零。密集房间会丢失较远实例的详细位置。
+### 训练与诊断
 
-训练阶段参考 [Prototypical Networks](https://arxiv.org/abs/1703.05175) 的[官方实现](https://github.com/jakesnell/prototypical-networks/blob/c9bb4d258267c11cb6e23f0a19242d24ca98ad8a/protonets/models/few_shot.py#L20-L55)和 [Deep Sets](https://arxiv.org/abs/1703.06114) 的集合求和。原型网络原版按任务计算支持集均值，再用负平方距离分类。本实现对冻结的 NeoBERT 地图文本按训练词表和训练标签拟合每类最多四个固定中心，最远点初始化后做至多八次聚类更新。前向按最近中心的负平方距离、可学温度、局部上下文及未知类别分数得到概率。编码输入不包含标签张量、区域答案或导航终点。原地图文本本身含物体名称与类别，因而指标衡量已有语义的保留，不能当成视觉识别或导航成功率。
+物体嵌入矩阵正交初始化。训练开始时用它的转置初始化物体读取权重，并按维度缩放初始化空间问题的类别查询。此后参数独立优化，推理时诊断头只读 C 和问题。类别和数量由全向量投影得到。物体方位使用按类别查询的描述，邻近关系使用两种描述的差异和乘积。问题不提供实际坐标、实例行或答案。导航不加载诊断头。仅用验证集选轮，目标、问题、阈值和正式导航评分不变。和先前实验比较时应注明编码与读取同步变化，另在冻结的 C 上比较同结构独立探针，按房间规模和同类同数量的匹配问题分组报告。
 
-诊断头按类校准证据，空间问题从 C 中按类别匹配实例，用神经网络预测位置和邻近关系。无法匹配时使用区域向量和问题的通用评分。训练目标、固定问题、判定阈值、选轮方式和导航评分保持不变。与旧版比较时应同时注明表示和读取方式均有变化。
+空间条件打分移植自 [CrossOver 的空间注意力实现](https://github.com/GradientSpaces/CrossOver/blob/e46dce2b35b053c124aaf90240d950463f6c997f/modules/layers/transformers.py#L129-L180)（[CVPR 2025](https://openaccess.thecvf.com/content/CVPR2025/papers/Sarkar_CrossOver_3D_Scene_Cross-Modal_Alignment_CVPR_2025_paper.pdf)），使用每头条件权重、对数几何先验、残差和前馈层。按本项目的 Y 轴向上坐标、分区域索引和缺失位置做适配。注意力输出投影前的逐元素 sigmoid 门控参考 [Gated Attention 的实现](https://github.com/qiuzh20/gated_attention/blob/f4c2a5f6ffd6ec709e0c60072c95ed4f5ce5b5d2/modeling_qwen3.py#L340-L365)（[NeurIPS 2025](https://proceedings.neurips.cc/paper_files/paper/2025/hash/904e89bb4e632e75fb47f093b620b257-Abstract-Conference.html)）。本项目使用双向地图注意力，自行设计物体写入、成员汇聚和诊断读取，未移植原工作的整套多模态预训练或因果语言模型。见[许可声明](static_map_notices.txt)。
 
 C 的类别和数量只统计去重后的直接记录物体，另有区域事实监督。未知类别、无支持目标单列，计数用 log1p。T 的基础区域距离按 1、2、3、至少 4 跳和不可达分桶。父子关系不提供物理捷径。多正例检索排除其他正确答案。固定候选用 FP32 评分。按验证集 clean loss 最小选轮，同分取早，选定后才评测测试集。
 
@@ -65,7 +67,7 @@ seed_173/neobert 下保存 history.json、last.pt、best_preservation.pt、encod
 
 ## 训练采样与保真报告
 
-目标与评测协议分别为 static-map-indexed-targets-v3 和 static_map_indexed_clean_v3。更改监督协议后使用新的输出目录从头训练。图协议为 full-static-mp3d-v6，仅接受同一版本转换且满足当前导航导出、区域归属与剪枝策略的官方地图。接近点按水平投影逐格检查，主点按物体中心水平距离选择。使用新目录重新运行 prepare、cache-text 和训练，旧图缓存及旧权重不可混用。
+目标与评测协议分别为 static-map-indexed-targets-v3 和 static_map_indexed_clean_v3。更改监督协议后使用新的输出目录从头训练。图协议为 full-static-mp3d-v7，仅接受同一版本转换且满足当前导航导出、区域归属与剪枝策略的官方地图。接近点按水平投影逐格检查，主点按物体中心水平距离选择。使用新目录重新运行 prepare、cache-text 和训练，旧图缓存及旧权重不可混用。
 
 - 每栋建筑缓存完整区域距离、成员真值、固定评测候选。训练按基础种子加轮次乘训练建筑数再加清单序号重新抽样，顺序打乱不影响结果。边预算默认 1024，超预算时按关系类型预留名额，再从余下边随机补足。区域对预算为 256。history.json 的 training.sampling 记录逐轮种子与各关系样本数。
 - 仅 connected_passage 反向排除负例。完整官方图的基础区域按直接成员去重计数，无记录为零。显式 entities 为 null 表示清单未知。父组不监督，存在未标注物体时保留已知正例，屏蔽不确定的计数和缺失类别。

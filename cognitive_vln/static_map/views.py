@@ -27,7 +27,6 @@ def inputs(g, schema, vectors):
         "decision_flags",
         "decision_edges",
         "decision_features",
-        "object_order",
     ):
         x[name] = g[name]
     x["coordinates"] = g["x"][:, :3]
@@ -63,7 +62,6 @@ class VisibleView:
     decision_flags: Tensor
     decision_edges: Tensor
     decision_features: Tensor
-    object_order: Tensor
 
 
 @dataclass(frozen=True)
@@ -138,7 +136,6 @@ def clean_view(g):
         g["decision_flags"],
         g["decision_edges"],
         g["decision_features"],
-        g["object_order"],
     )
 
 
@@ -172,7 +169,6 @@ def check(v, index):
         or (edges >= len(v.kind)).any()
         or not flags.any(1)[edges].all()
         or v.coordinates.shape != (len(v.kind), 3)
-        or v.object_order.shape != v.kind.shape
     ):
         raise ValueError("Invalid decision topology")
     for x in (v.numeric, v.edge_features, v.text, v.coordinates, v.decision_features):

@@ -6,78 +6,55 @@ from .data import KINDS
 from .map_index import DIRECT
 
 
-class CountContext(nn.Module):
-    def __init__(self, h):
-        super().__init__()
-        self.phi = nn.Sequential(nn.Linear(h, h), nn.GELU(), nn.Linear(h, h))
-        self.project = nn.Linear(h, h, bias=False)
-
-    def forward(self, x, owner=None, size=1):
-        x = self.phi(x)
-        with torch.autocast(x.device.type, enabled=False):
-            x = x.float()
-            s = (
-                x.sum(0, keepdim=True)
-                if owner is None
-                else x.new_zeros((size, x.size(1))).index_add(0, owner, x)
-            )
-            return self.project(s.sign() * s.abs().log1p())
-
-
 def memberships(i):
     return i["region_member_rows"], torch.repeat_interleave(
         i["region_member_ptr"].diff(), output_size=len(i["region_member_rows"])
     )
 
 
-class TypedAttention(nn.Module):
-    def __init__(self, d):
-        super().__init__()
-        self.score = nn.Linear(d, 1)
-        self.empty = nn.Parameter(torch.zeros(d))
-
-    def forward(self, x, owners, r):
-        valid = torch.zeros(r, dtype=torch.bool, device=x.device)
-        valid[owners] = True
-        pooled = x.new_zeros(r, x.size(-1)).float()
-        if len(x):
-            weights = softmax(self.score(x).float(), owners, num_nodes=r)
-            pooled = pooled.index_add(0, owners, x.float() * weights)
-        return torch.where(valid[:, None], pooled, self.empty), valid
-
-
 class RegionContentEncoder(nn.Module):
-    def __init__(self, d):
-        super().__init__()
-        self.groups = nn.ModuleList(TypedAttention(d) for _ in range(3))
-        self.count = CountContext(d)
-        self.anchors = TypedAttention(d)
-        self.fuse = nn.Sequential(nn.Linear(6 * d + 3, d), nn.GELU(), nn.LayerNorm(d))
+    """A room query attends to all its members with a shared competition per head."""
 
-    def forward(self, h, self_state, kinds, i, decision_flags):
+    def __init__(self, cfg):
+        super().__init__()
+        d = cfg["hidden_dim"]
+        self.heads = cfg["heads"]
+        self.width = d // self.heads
+        self.query_gate = nn.Linear(d, 2 * d)
+        self.key_value = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 2 * d))
+        self.output = nn.Linear(d, d)
+        self.norm = nn.LayerNorm(d)
+        self.ffn = nn.Sequential(
+            nn.Linear(d, cfg["ffn_dim"]),
+            nn.GELU(),
+            nn.Dropout(cfg["dropout"]),
+            nn.Linear(cfg["ffn_dim"], d),
+        )
+        self.final = nn.LayerNorm(d)
+
+    def forward(self, h, self_state, kinds, i):
         rows, owner = memberships(i)
-        types = kinds[rows]
-        obj = (types == KINDS.index("object")) & (
-            (i["region_member_source"] & DIRECT) != 0
-        )
-        geo = (types == KINDS.index("geometry")) | (types == KINDS.index("approach"))
-        boundary = types == KINDS.index("portal")
         r = len(self_state)
-        groups, flags = zip(
-            *(
-                pool(h[rows[m]], owner[m], r)
-                for pool, m in zip(self.groups, (obj, geo, boundary))
-            )
+        # These flags are required by the index contract. They never route attention.
+        types = kinds[rows]
+        masks = (
+            (types == KINDS.index("object"))
+            & ((i["region_member_source"] & DIRECT) != 0),
+            (types == KINDS.index("geometry")) | (types == KINDS.index("approach")),
+            types == KINDS.index("portal"),
         )
-        valid = torch.stack(flags, 1)
-        important = decision_flags[rows].any(1) & (
-            (i["region_member_source"] & DIRECT) != 0
-        )
-        anchors, _ = self.anchors(h[rows[important]], owner[important], r)
-        summed = self.count(h[rows[obj]], owner[obj], r)
-        return self.fuse(
-            torch.cat([self_state, *groups, summed, anchors, valid.float()], 1)
-        ), valid
+        valid = torch.zeros((r, 3), dtype=torch.bool, device=h.device)
+        for j, mask in enumerate(masks):
+            valid[owner[mask], j] = True
+        shape = (self.heads, 2 * self.width)
+        q, gate = self.query_gate(self_state).view(r, *shape).chunk(2, -1)
+        k, v = self.key_value(h[rows]).view(len(rows), *shape).chunk(2, -1)
+        logits = (q[owner] * k).float().sum(-1) / self.width**0.5
+        weights = softmax(logits, owner, num_nodes=r)
+        pooled = weights.new_zeros(q.shape).index_add(0, owner, weights[:, :, None] * v)
+        update = self.output((pooled * gate.sigmoid()).flatten(1))
+        x = self.norm(self_state + update)
+        return self.final(x + self.ffn(x)), valid
 
 
 class RegionToLocalFusion(nn.Module):

@@ -106,7 +106,6 @@ def prepare(ds, root, cfg):
                         "decision_flags",
                         "decision_edges",
                         "decision_features",
-                        "object_order",
                         "coordinates",
                     )
                 },
@@ -257,6 +256,7 @@ def run(
     enc, head = IndexedMapEncoder(*args).to(device), DiagnosticHeads(*args).to(device)
     if not resume and not export_only:
         enc.inventory.fit(train)
+        head.initialize_readers(enc.inventory.write)
     opt = torch.optim.AdamW(
         [*enc.parameters(), *head.parameters()],
         lr=t["learning_rate"],

@@ -162,7 +162,7 @@ class IndexedMapEncoder(nn.Module):
         self.edge = nn.Linear(2 * len(EDGE_FIELDS), e)
         self.local_encoder = LocalGraphEncoder(cfg)
         self.decision_encoder = DecisionEncoder(cfg)
-        self.region_content_encoder = RegionContentEncoder(d)
+        self.region_content_encoder = RegionContentEncoder(cfg)
         self.inventory = Inventory(schema, dim, cfg)
         self.region_topology_encoder = RegionTopologyEncoder(cfg)
         self.region_to_local = RegionToLocalFusion(d)
@@ -173,11 +173,7 @@ class IndexedMapEncoder(nn.Module):
 
         self.local_output, self.content_output, self.topology_output = (
             project(),
-            nn.Sequential(
-                nn.LayerNorm(d),
-                nn.Linear(d, self.inventory.free),
-                nn.LayerNorm(self.inventory.free),
-            ),
+            project(),
             project(),
         )
 
@@ -194,15 +190,12 @@ class IndexedMapEncoder(nn.Module):
         e, a = v.edge_index[:, mask], attr[mask]
         h = self.local_encoder(h0, e, a)
         h = self.decision_encoder(h, v)
-        evidence, count, positions = self.inventory(v, index, h)
-        c, valid = self.region_content_encoder(
-            h, h0[rows], v.kind, index, v.decision_flags
-        )
-        c = c + evidence
+        evidence, signal = self.inventory(v, index, h)
+        c, valid = self.region_content_encoder(h, h0[rows] + evidence, v.kind, index)
         t = self.region_topology_encoder(c, h, v, attr, routes)
         u = self.region_to_local(h, c, t, index)
         local = self.local_output(self.local_refine(u, e, a)).float()
-        c = torch.cat([self.content_output(c).float(), count * 3, positions], 1)
+        c = self.content_output(c).float() + signal
         return IndexedMapMemory(
             local.index_copy(0, rows, c),
             c,
@@ -223,9 +216,7 @@ class DiagnosticHeads(nn.Module):
         super().__init__()
         D = cfg["memory_dim"]
         self.numeric = nn.Linear(D, len(FIELDS) * 2)
-        self.contents = ContentReadout(
-            D, len(schema["object_labels"]), cfg["region_content"]["spatial_slots"]
-        )
+        self.contents = ContentReadout(D, len(schema["object_labels"]))
         self.category = nn.Linear(D, len(schema["labels"]))
         self.node_type = nn.Linear(D, len(KINDS))
         self.attribute_decoder = nn.ModuleList(
@@ -245,7 +236,14 @@ class DiagnosticHeads(nn.Module):
             self.semantic_output = nn.Linear(D, dim)
 
         self.region_pair = pair_head(D)
-        self.facts = FactHead(D, schema, cfg["region_content"]["spatial_slots"])
+        self.facts = FactHead(D, schema)
+
+    @torch.no_grad()
+    def initialize_readers(self, write):
+        # Initialization only. The heads do not retain the encoder or share weights.
+        self.contents.read.weight.copy_(write.weight.T)
+        self.contents.read.bias.zero_()
+        self.facts.key.weight.copy_(write.weight.T * write.out_features**0.5)
 
     def hierarchical(self, memory, pairs):
         return self.contents(memory.region_content), self.region_pair(

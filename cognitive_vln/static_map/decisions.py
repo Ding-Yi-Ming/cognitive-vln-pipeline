@@ -48,21 +48,10 @@ def decision_inputs(data, index, xyz):
     edges = torch.tensor(links, dtype=torch.long).reshape(-1, 2).T.contiguous()
     records = torch.tensor(features, dtype=torch.float32).reshape(-1, 3)
     delta = xyz[edges[1]] - xyz[edges[0]]
-    # Canonical layout order is independent of tensor row order.
-    names = sorted(
-        data["semantic"]["entities"],
-        key=lambda key: (
-            tuple(data["semantic"]["entities"][key].get("position") or ()),
-            key,
-        ),
-    )
-    order = torch.full((len(index),), -1, dtype=torch.long)
-    order[[index[node] for node in names]] = torch.arange(len(names))
     return dict(
         decision_flags=flags,
         decision_edges=edges,
         decision_features=torch.cat(
             [delta / (1 + delta.norm(dim=-1, keepdim=True)), records], 1
         ),
-        object_order=order,
     )
