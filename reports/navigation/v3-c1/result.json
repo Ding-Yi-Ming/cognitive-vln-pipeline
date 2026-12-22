@@ -1,0 +1,12 @@
+{
+  "revision": "0b89883a9c1f9089807fd58524db7101377b76ec",
+  "epoch": 1,
+  "successes": 1068,
+  "episodes": 1839,
+  "success_pct": 58.07504078303426,
+  "net_vs_a1": 98,
+  "net_vs_b1": 101,
+  "outside": 1000,
+  "long": 215,
+  "target_reached": false
+}
