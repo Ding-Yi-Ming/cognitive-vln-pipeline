@@ -2,7 +2,7 @@
 
 使用 [StaticMap-512 V3](static_map.md) 在 R6 选定的第 22 轮编码器和 90 栋地图。默认静态记忆目录为
 `runs/static_map_regions/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。V3 底座与 NeoBERT 冻结，新增的语义图编码层随导航一起训练。
-C6 从 C5 第 4 轮初始化，在出发前为地图上的候选路线打分，沿途结合历史更新选点与独立 STOP。输入只有完整地图、指令、位姿和已走过的路线。
+C7 从 C6 第 5 轮初始化，用同一训练路线的不同指令学习路线匹配、选点和停止时机。输入只有完整地图、指令、位姿和已走过的路线。
 模型不调用低层执行器，不使用 RGB、深度或碰撞事件。
 
 ## 输入与准备
@@ -14,18 +14,18 @@ C6 从 C5 第 4 轮初始化，在出发前为地图上的候选路线打分，�
 需提供同一版 `artifacts/mp3d_reconverted` 官方转换地图、静态编码器导出的
 `memories` 和 `split_manifest.json`、原始 [VLN-CE 指令及轨迹](https://jacobkrantz.github.io/vlnce/data)、
 场景 NavMesh 和本地 NeoBERT。只读取可信的本地缓存。
-C6 沿用 [VLN-CE 数据发行版](https://github.com/jacobkrantz/VLN-CE) 的两组训练文件。
+C7 沿用 [VLN-CE 数据发行版](https://github.com/jacobkrantz/VLN-CE) 的两组训练文件。
 EnvDrop 的 `envdrop.json.gz` 和 `envdrop_gt.json.gz` 放在 `gt_root/envdrop/`。
 [RxR 官方下载](https://drive.google.com/file/d/145xzLjxBaNTbVgBfQ8e9EsBAV8W-SM0t/view) 中
 `train_guide.json.gz` 和 `train_guide_gt.json.gz` 放在 `training.auxiliary.rxr_root`。
-模型初始化需要 `runs/map_point_policy_joint_c5/best_rollout.pt`，训练复用相同 V3 记忆和地图描述。
+模型初始化需要 `runs/map_point_policy_joint_c6/best_rollout.pt`，训练复用相同 V3 记忆和地图描述。
 
 ```bash
 python -m cognitive_vln.map_policy.prepare --pilot 15
 python -m cognitive_vln.map_policy.prepare
 python -m cognitive_vln.map_policy.inspect
 python -m cognitive_vln.map_policy.auxiliary
-D=runs/map_point_policy_joint_c6
+D=runs/map_point_policy_joint_c7
 PYTHONPATH="$PWD" .sim/bin/python -m cognitive_vln.map_policy.auxiliary_replay "$D/data/config.json"
 "${MAP_TEXT_PYTHON:-python}" -m cognitive_vln.map_policy.language --auxiliary
 python -m cognitive_vln.map_policy.train --stage fit
@@ -165,13 +165,23 @@ C3 的 7 轮完整验证中，有 260 条指令每轮都选对第一步，却从
 - [路线候选诊断](../reports/navigation/v3-c5/路线候选诊断.csv)限于 1,812 条可对齐指令，要求终点图距不足 3 米且四段平均空间误差不足 1.5 米。模型使用地图索引中的边长和半精度中心距离，候选覆盖 1,794 条。按 C5 的首选终点选路命中 833 条，分散前五覆盖 1,523 条。[原图边长复算](../reports/navigation/v3-c5/路线候选诊断_原图.csv)分别为 1,797、835、1,525 条。两种数值精度在接近等长的路线和判定边界上可能有差异。覆盖率只用于分析，实际导航由模型独立完成。
 - 运行终点诊断时将输出设为 `$D/goal_audit`。再用 `PYTHONPATH="$PWD" python scripts/audit_map_policy_routes.py "$BASE" "$D"` 比较原起步终点排名和学习到的路线排名。这里 `BASE` 指上个对照实验目录。事后用示范核对候选，所有 1,839 条指令仍参与正式闭环计分。
 
+### C7 同一示范的不同指令
+
+[C6 闭环验证](../reports/navigation/v3-c6/闭环对比.csv)成功 1,162 条。对齐的 604 条参考路线中，有 256 条在三种表述下既有成功也有失败。将每条路线的三条独立指令两两配对，[512 对成败不同的指令](../reports/navigation/v3-c6/同路线不同指令.csv)中有 166 对首个动作不同，266 对首次分歧在之后的移动，80 对首次分歧在之后的停止决策。这是动作分歧位置的统计，无法仅凭分歧认定哪一步造成失败。
+
+- [COSMOS 论文](https://openaccess.thecvf.com/content/CVPR2025/papers/Kim_COSMOS_Cross-Modality_Self-Distillation_for_Vision_Language_Pre-training_CVPR_2025_paper.pdf)和[官方损失实现](https://github.com/ExplainableML/cosmos/blob/c80348f08e9b02c5a81adadd7dce486b3c284b78/src/open_clip/loss.py)使用图文双向对比、跨模态注意力和移动平均教师。C7 把图像改成有序的四段地图路线，用同一条完整示范的其他人工指令提供文字视角。每个监督批次更新后，教师参数取原值的 0.999 和学生参数的 0.001。教师只用于训练，部署和验证都只读取一条指令。
+- 训练集的 10,176 条可对齐 R2R 指令对应 3,389 条路线。配对核对建筑、官方轨迹编号、映射起点、初始朝向和全部参考节点。每轮轮换一种不同的人工说法。地图扰动和随机旋转只施加给学生。教师读取相同的历史和候选顺序，保留干净地图和原始坐标系。EnvDrop 和 RxR 保留已有监督，同时学习路线与指令对齐，不为它们构造同义指令。
+- 路线汇总向量读取指令词，指令汇总向量读取路线各段。归一化前保留各自的残差。两种表征的余弦相似度修正路线评分，跨模态特征也反馈给路线网络，两条连接都从零开始。监督时用原有示范软标签汇总路线表示。除双向对比和所有可达路线上的匹配损失，还将学生的两种跨模态表征分别与教师的两种单模态表征做双向对比，取四项平均。对比温度为 0.07。同起点、同朝向、四个监督节点相同的批内样本共享正例。
+- 额外的动作蒸馏覆盖每个有监督的决策点，包括策略纠错。将停止和条件移动合成动作分布，以教师分给正确动作集合的概率加权 KL 损失，无合法正例的移动不贡献蒸馏损失。跨模态损失和动作蒸馏权重分别为 0.10 和 0.25。新层监督和在线学习率分别为 0.00012 和 0.000012，原 C6 路线评分层并入已有联合层。
+- 全量闭环和起点预测完成后，执行 `python scripts/audit_map_policy_phrasing.py "$D"`。同路线的其他指令和验证集标签只用于事后分组。
+
 ## 训练与部署选轮
 
-C6 沿用 C5 第 4 轮保存的 STOP 阈值 0.25。每轮固定阈值，在完整的 1,839 条 val_unseen 指令上闭环运行，包括未接入起点的失败任务。主权重 `best_rollout.pt` 依次按成功数、SPL 和 nDTW 选取。相同排序用于早停。至少完成 5 轮，连续 3 轮未改进时停止，最多 6 轮。
+C7 沿用 C6 第 5 轮保存的 STOP 阈值 0.25。每轮固定阈值，在完整的 1,839 条 val_unseen 指令上闭环运行，包括未接入起点的失败任务。主权重 `best_rollout.pt` 依次按成功数、SPL 和 nDTW 选取。相同排序用于早停。至少完成 5 轮，连续 3 轮未改进时停止，最多 6 轮。
 单步对照 `best_supervised.pt` 按移动 Top1 和 STOP F1 的调和平均选取，同分看两项验证损失之和。全量名单、预算和逐轮指标分别保存在 `data/val_unseen-episodes.json`、`data/budget.json` 和 `epochs.jsonl`。全量复测核对权重和路径。该划分参与了选轮，应报告为验证集结果。
 
 ```bash
-D=runs/map_point_policy_joint_c6
+D=runs/map_point_policy_joint_c7
 for name in best_supervised best_rollout; do
   for split in val_unseen val_seen; do
     python -m cognitive_vln.map_policy.evaluate --checkpoint "$D/$name.pt" --split "$split"

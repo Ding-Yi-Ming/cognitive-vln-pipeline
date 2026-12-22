@@ -599,8 +599,8 @@ def test_joint_optimizer_trains_graph_and_route(example):
     net = Policy(cfg).train()
     trainer = config("configs/map_point_policy_large_gru.yaml")["training"]
     stats = step(net, m, collate([s]), torch.optim.AdamW(net.parameters()), trainer)
-    assert len(stats) == 6 + len(net.groups()) + 4
-    assert all(math.isfinite(x) for x in stats) and min(stats[:6]) > 0
+    assert len(stats) == 8 + len(net.groups()) + 4
+    assert all(math.isfinite(x) for x in stats) and min(stats[:7]) > 0 and stats[7] == 0
     assert stats[-2:] == [1, 1]
     assert net.plan.location[-1].weight.grad.norm() > 0
     assert net.plan.traversal[-1].weight.grad.norm() > 0
@@ -1107,7 +1107,7 @@ def test_route_scorer_uses_map_paths_and_preserves_reachable_mask(example):
     ]
     for _, row in batch.records:
         row["label"]["route"] = [0, 0, 2, 2]
-    loss = proposal_loss(out.diagnostics, memory, batch.records, 3, 0.5)
+    loss, _, _ = proposal_loss(out.diagnostics, memory, batch.records, 3, 0.5)
     assert torch.isfinite(loss) and loss > 0
     loss.backward()
     for layer in (
@@ -1117,3 +1117,39 @@ def test_route_scorer_uses_map_paths_and_preserves_reachable_mask(example):
         scorer.score[-1][-1],
     ):
         assert torch.isfinite(layer.weight.grad).all() and layer.weight.grad.norm() > 0
+
+
+def test_alignment_cross_view_labels_never_enter_inference(example):
+    from cognitive_vln.map_policy.distillation import alignment_loss
+    from cognitive_vln.map_policy.proposals import proposal_loss
+
+    cfg, memory, segment = example
+    net = Policy(cfg).eval()
+    batch = collate([segment])
+    inputs = batch.inputs
+    for _, row in batch.records:
+        row["label"]["route"] = [0, 0, 2, 2]
+    student = net(memory, inputs)
+    teacher = net(memory, dict(inputs, words=torch.randn_like(inputs["words"])))
+    assert not torch.allclose(
+        student.diagnostics["word_view"], teacher.diagnostics["word_view"]
+    )
+    torch.testing.assert_close(
+        student.diagnostics["path_view"], teacher.diagnostics["path_view"]
+    )
+    _, heat, landmarks = proposal_loss(
+        student.diagnostics, memory, batch.records, 3, 0.5
+    )
+    loss = alignment_loss(
+        student.diagnostics, teacher.diagnostics, inputs, heat, landmarks
+    )
+    assert loss.isfinite() and loss > 0
+    loss.backward()
+    align = net.joint.ground.proposals.alignment
+    assert align.read_path.in_proj_weight.grad.norm() > 0
+    assert align.read_words.in_proj_weight.grad.norm() > 0
+    for _, row in batch.records:
+        row["label"]["route"] = [3, 3, 3, 3]
+    alternate = net(memory, inputs)
+    torch.testing.assert_close(student.move_logits, alternate.move_logits)
+    torch.testing.assert_close(student.stop_logit, alternate.stop_logit)

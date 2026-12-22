@@ -162,3 +162,79 @@ def test_balanced_online_sampling_backfills_without_reusing_instructions():
     remaining = [s for s in pool if s.eid % 3]
     assert len({s.eid for s in select_starts(remaining, entries, settings, rng)}) == 12
     assert len(select_starts(pool[:2], entries, settings, rng)) == 2
+
+
+def test_alternate_commands_are_training_only_and_pose_specific(tmp_path, monkeypatch):
+    import json
+    from cognitive_vln.map_policy.distillation import alternate_words
+
+    with pytest.raises(ValueError, match="Only training"):
+        alternate_words(SimpleNamespace(split="val_unseen"))
+    data = tmp_path / "data"
+    data.mkdir()
+    group = []
+    roster = {}
+    for i in range(4):
+        row = dict(start=1, t=0, initial_rotation=[0, i // 2, 0, 1 - i // 2])
+        group.append(
+            SimpleNamespace(eid=str(i), samples=[row], words=torch.tensor([i]))
+        )
+        roster[str(i)] = dict(scene="s", start=1, node_ids=["x", "y"])
+    (data / "train-episodes.json").write_text(json.dumps(roster))
+    train = SimpleNamespace(
+        c={"run": str(tmp_path)}, split="train", segments={"s": group}
+    )
+
+    def wordings(c, split):
+        assert split == "train"
+        return {"s": [dict(id=str(i), trajectory=i // 2) for i in range(4)]}
+
+    monkeypatch.setattr("cognitive_vln.map_policy.distillation.episodes", wordings)
+    result = alternate_words(train)
+    assert {k: [int(x.item()) for x in v] for k, v in result.items()} == {
+        "0": [1],
+        "1": [0],
+        "2": [3],
+        "3": [2],
+    }
+    group[2].samples[0]["initial_rotation"] = group[3].samples[0][
+        "initial_rotation"
+    ] = [0, 0, 0, 1]
+    assert [int(v.item()) for v in alternate_words(train)["0"]] == [1]
+    group[2].samples[0]["initial_rotation"] = [0, 1, 0, 0]
+    with pytest.raises(ValueError, match="multiple human"):
+        alternate_words(train)
+    group[2].samples[0]["initial_rotation"] = [0, 0, 0, 1]
+    roster["1"]["node_ids"] = ["x", "z", "y"]
+    (data / "train-episodes.json").write_text(json.dumps(roster))
+    with pytest.raises(ValueError, match="multiple human"):
+        alternate_words(train)
+
+
+def test_distillation_keeps_teacher_detached_and_masks_empty_moves():
+    from cognitive_vln.map_policy.distillation import decision_distillation
+
+    valid = torch.tensor([[True, False], [False, False], [True, True]])
+    batch = SimpleNamespace(
+        inputs={"valid": valid},
+        targets={
+            "stop": torch.tensor([False, True, False]),
+            "positive": torch.tensor([[True, False], [False, False], [False, False]]),
+        },
+    )
+
+    def policy(stop):
+        return SimpleNamespace(
+            stop_logit=torch.tensor(stop, requires_grad=True),
+            move_logits=torch.randn(3, 2, requires_grad=True),
+        )
+
+    student = policy([1.0, -2.0, 1.0])
+    teacher = policy([-5.0, 3.0, -3.0])
+    loss = decision_distillation(student, teacher, batch, 0.25)
+    assert loss > 0 and loss.isfinite()
+    loss.backward()
+    assert student.stop_logit.grad[0] > 0 and student.stop_logit.grad[1] < 0
+    assert student.stop_logit.grad[2] == 0
+    assert torch.isfinite(student.move_logits.grad).all()
+    assert teacher.stop_logit.grad is None and teacher.move_logits.grad is None

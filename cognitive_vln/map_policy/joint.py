@@ -98,6 +98,7 @@ class RouteGrounding(nn.Module):
             keys, text, text, key_padding_mask=padding, need_weights=False
         )[0]
         cells = self.cells(torch.cat([keys, grounded, keys * grounded], -1))
+        unimodal = text
         cells, text = self.refine(m, cells, text, padding)
         queries = self.clause(
             stage, text, text, key_padding_mask=padding, need_weights=False
@@ -106,7 +107,7 @@ class RouteGrounding(nn.Module):
             self.route(queries + stage) @ cells.transpose(1, 2)
         ).float() / math.sqrt(keys.size(-1))
         evidence, update, diagnostics = self.proposals(
-            m, start, x["initial_rotation"][first], cells, text, padding
+            m, start, x["initial_rotation"][first], cells, text, padding, unimodal
         )
         diagnostics["proposal_first"] = first
         return (scores + evidence)[episode], (cells + update)[episode], diagnostics

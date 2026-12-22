@@ -9,6 +9,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .alignment import RouteTextAlignment
 from .reader import mlp
 from .targets import ROUTE_POINTS
 from .waypoints import distribution_kl
@@ -58,6 +59,7 @@ class RouteProposals(nn.Module):
         self.compare = nn.TransformerDecoderLayer(
             h, heads, 4 * h, dropout, "gelu", batch_first=True, norm_first=True
         )
+        self.alignment = RouteTextAlignment(h, heads, dropout)
         self.score = nn.Sequential(nn.LayerNorm(h), mlp(h, h, 3, dropout))
         # Both connections start at zero so the initial policy exactly matches C5.
         self.gain = nn.Parameter(torch.zeros(ROUTE_POINTS))
@@ -65,7 +67,7 @@ class RouteProposals(nn.Module):
         nn.init.zeros_(self.feedback.weight)
         nn.init.zeros_(self.feedback.bias)
 
-    def forward(self, m, start, rotation, cells, text, padding):
+    def forward(self, m, start, rotation, cells, text, padding, unimodal):
         paths = m.paths[start]
         lengths = m.travel[start].float()
         valid = lengths.isfinite()
@@ -74,6 +76,7 @@ class RouteProposals(nn.Module):
                 m.xyz[paths].float(), m.xyz[start].float(), rotation.float(), lengths
             )
         nodes = self.node(m.local)[paths] + self.pose(geometry) + self.order
+        bias, context, aligned = self.alignment(nodes, unimodal, padding)
         words = self.words(
             nodes.flatten(1, 2),
             text,
@@ -88,10 +91,11 @@ class RouteProposals(nn.Module):
             tgt_key_padding_mask=~valid,
             memory_key_padding_mask=~valid,
         )
+        features = features + context
         raw = self.score(features).float()
         # Joint likelihood of imitation, reaching the goal and agreement in order.
         logits = raw[..., 0] + F.logsigmoid(raw[..., 1:]).sum(-1)
-        logits = logits.masked_fill(~valid, -torch.inf)
+        logits = (logits + bias).masked_fill(~valid, -torch.inf)
         with torch.autocast(cells.device.type, enabled=False):
             evidence = stage_votes(logits, paths, m.travel)
         update = self.feedback(features).masked_fill(~valid[..., None], 0)
@@ -99,6 +103,7 @@ class RouteProposals(nn.Module):
             evidence * self.gain[None, :, None],
             update,
             {
+                **aligned,
                 "proposal_logits": logits,
                 "proposal_scores": raw,
                 "proposal_paths": paths,
@@ -134,4 +139,5 @@ def proposal_loss(diagnostics, m, records, radius, sigma):
         scores[..., 1:], torch.stack([hit, match], -1), reduction="none"
     ).mean(-1)
     quality = ((quality * valid).sum(-1) / valid.sum(-1).clamp_min(1)).mean()
-    return 0.5 * (imitation(valid) + imitation(reduced)) + quality
+    loss = 0.5 * (imitation(valid) + imitation(reduced)) + quality
+    return loss, (-error / sigma).masked_fill(~valid, -torch.inf).softmax(-1), target
