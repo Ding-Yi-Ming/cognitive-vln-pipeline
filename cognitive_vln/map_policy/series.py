@@ -10,6 +10,16 @@ EPISODES = 1839
 MIN_ROUNDS = 5
 
 
+def module_retention(net_successes):
+    """Decide what to retain after a full paired rollout, starting with B1."""
+    if type(net_successes) is not int or abs(net_successes) > EPISODES:
+        raise ValueError("Expected the difference in full rollout success counts")
+    if net_successes <= 0:
+        return "discard"
+    # One percentage point, using counts before any display rounding.
+    return "promote" if 100 * net_successes >= EPISODES else "review"
+
+
 def decision(counts):
     if not counts or any(type(n) is not int or not 0 <= n <= EPISODES for n in counts):
         raise ValueError("Expected ordered success counts including baseline")
