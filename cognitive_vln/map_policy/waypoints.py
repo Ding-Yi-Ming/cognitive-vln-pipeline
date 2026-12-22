@@ -137,6 +137,26 @@ def distribution_kl(scores, heat):
     return F.kl_div(logp, heat, reduction="none").sum(-1)
 
 
+def start_goal_loss(scores, heat):
+    """Bidirectional retrieval over the starts and centers of one building.
+
+    Heat rows have unit mass. In the reverse direction, multiple instructions
+    can describe the same place. Normalize over those instructions and give
+    each center weight proportional to its total target mass.
+    """
+    if len(scores) == 0:
+        return scores.sum()
+    forward = distribution_kl(scores, heat).mean()
+    if len(scores) == 1:
+        return forward
+    mass = heat.sum(0)
+    # Zero-support centers have no reverse target. Keep their contribution
+    # exactly zero even when the whole column is unreachable.
+    reverse_heat = heat.T / mass.masked_fill(mass == 0, 1)[:, None]
+    reverse = (distribution_kl(scores.T, reverse_heat) * mass).sum() / len(scores)
+    return (forward + reverse) / 2
+
+
 def path_losses(diagnostics, travel, records):
     """Use only supervision records. No waypoint targets enter a policy forward."""
     scores = diagnostics["route_logits"]
@@ -150,6 +170,9 @@ def path_losses(diagnostics, travel, records):
         (-0.5 * dist.square()).masked_fill(~scores.isfinite(), -torch.inf).softmax(-1)
     )
     with torch.autocast(scores.device.type, enabled=False):
+        # t is absolute within the demonstration, including segmented batches.
+        starts = [i for i, (_, row) in enumerate(records) if row["t"] == 0]
+        goal = start_goal_loss(scores[starts, -1], heat[starts, -1])
         region_heat = heat @ diagnostics["center_regions"]
         mass = region_heat.sum(-1, keepdim=True)
         region_heat = region_heat / mass.clamp_min(1e-8)
@@ -161,4 +184,4 @@ def path_losses(diagnostics, travel, records):
     coverage = F.binary_cross_entropy_with_logits(
         diagnostics["traversed_logits"], passed
     )
-    return location, coverage
+    return location, coverage, goal

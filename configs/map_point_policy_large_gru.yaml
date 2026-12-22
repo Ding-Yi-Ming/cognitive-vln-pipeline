@@ -1,6 +1,6 @@
-name: map_point_policy_v3_a1
+name: map_point_policy_goal_b1
 seed: 173
-run: runs/map_point_policy_v3_a1
+run: runs/map_point_policy_goal_b1
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
@@ -77,3 +77,4 @@ training:
   validation_routes_per_scene: 10
   waypoint_weight: 0.2
   traversal_weight: 0.2
+  start_goal_weight: 0.2

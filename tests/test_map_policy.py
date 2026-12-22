@@ -580,8 +580,8 @@ def test_slim_optimizer_only_trains_policy_and_waypoint_losses(example):
     net = Policy(cfg).train()
     trainer = config("configs/map_point_policy_large_gru.yaml")["training"]
     stats = step(net, m, collate([s]), torch.optim.AdamW(net.parameters()), trainer)
-    assert len(stats) == 4 + len(net.groups()) + 4
-    assert all(math.isfinite(x) for x in stats) and min(stats[:4]) > 0
+    assert len(stats) == 5 + len(net.groups()) + 4
+    assert all(math.isfinite(x) for x in stats) and min(stats[:5]) > 0
     assert stats[-2:] == [1, 1]
     assert net.plan.location[-1].weight.grad.norm() > 0
     assert net.plan.traversal[-1].weight.grad.norm() > 0

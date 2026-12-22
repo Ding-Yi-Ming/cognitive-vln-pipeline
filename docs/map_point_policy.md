@@ -2,7 +2,7 @@
 
 使用 [StaticMap-512 V3](static_map.md) 在 R6 选定的第 22 轮编码器和 90 栋地图。默认静态记忆目录为
 `runs/static_map_regions/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。静态编码器与 NeoBERT 在导航阶段冻结。
-MapPointPolicy-Region-Waypoints-GRU 从随机初始化的在线参数开始，直接在人工指令上训练。输入只有完整地图、指令、位姿和已走过的路线。
+MapPointPolicy-Goal-Waypoints-GRU 从随机初始化的在线参数开始，直接在人工指令上训练。输入只有完整地图、指令、位姿和已走过的路线。
 模型不调用低层执行器，不使用 RGB、深度或碰撞事件。
 
 ## 输入与准备
@@ -88,6 +88,18 @@ V3 已有的直接归属边把中心关联到区域，多个归属平分权重�
 
 只在训练样本中生成四个位置与经过状态的标签。按参考节点到中心的有向距离构造标准差为 1 米的归一化离散高斯分布，以 KL 散度监督位置，以二分类交叉熵监督经过状态，两项权重均为 0.2。位置损失中，融合、中心、区域三项 KL 按 4∶1∶1 加权平均。区域标签由中心标签按归属求和并归一化，缺少归属时省略该项并重新归一化。验证和部署不读取这些标签。图上中心与对齐参考终点的距离用于诊断采样精度，正式成功率仍按原始任务目标和 NavMesh 计算。
 
+### B1 起点的指令与终点匹配
+
+B1 保留 A1 的导航网络和训练批次，新增权重为 0.2 的双向定位损失。原有四个路线位置的监督覆盖整条参考路线，新增损失仅使用每条指令的起点与最后一个路线位置。训练时模型在起点只读到初始历史。轨迹切段后仍用绝对步号识别起点，每轮核对起点数等于对齐的训练指令数。
+
+[CrossOver 论文第 3.4 节](https://openaccess.thecvf.com/content/CVPR2025/papers/Sarkar_CrossOver_3D_Scene_Cross-Modal_Alignment_CVPR_2025_paper.pdf)和[官方实现](https://github.com/GradientSpaces/CrossOver/blob/e46dce2b35b053c124aaf90240d950463f6c997f/optim/loss/contrastive_loss.py#L113-L138)对两种模态做双向匹配，用对角线表示一一配对的正例。这里复用 A1 的终点打分及其尺度，每行是一条指令，每列是同栋楼的一个中心。一个目标可以对应多种说法，多个附近中心也可以同时获得监督。
+
+- 从指令找终点。按行使用 A1 的一米高斯软标签，对所有从起点可达的中心计算 KL 散度。
+- 从终点找指令。按列把同一批各起点的软标签归一化，对指令分布计算 KL 散度。每列按该列的标签总量加权，忽略没有目标质量的列。
+- 两个方向取平均。批次中只有一个起点时仅用正向损失，没有起点时跳过。训练日志记录每轮起点数和按起点数加权的平均损失。
+
+推理和验证使用原有输入及独立 STOP。只在评分后对比起点定位、不同描述及同一起点不同目的地的选择。模型仍按相同的闭环标准选轮。
+
 ## 训练与部署选轮
 
 AdamW 以新动作序列的实际批次数计算计划步数，线性预热 5% 后余弦衰减。
@@ -101,7 +113,7 @@ AdamW 以新动作序列的实际批次数计算计划步数，线性预热 5% �
 和 epochs.jsonl。全量复测使用已保存阈值和统一预算，不再调参。
 
 ```bash
-D=runs/map_point_policy_v3_a1
+D=runs/map_point_policy_goal_b1
 for name in best_supervised best_rollout; do
   for split in val_unseen val_seen; do
     python -m cognitive_vln.map_policy.evaluate --checkpoint "$D/$name.pt" --split "$split"
@@ -138,4 +150,4 @@ python -m cognitive_vln.map_policy.series runs/map_point_policy_multihop runs/ma
 
 U3 在 `runs/map_point_policy_region_slim` 直接用人工指令从头训练精简策略，比较 [U2 无区域版本](../reports/navigation/flat/对照说明.md) 和 [R6 区域版本](../reports/navigation/r6/对照说明.md)。与 U2 保持指令、划分、固定选轮子集、训练设置、动作和评价标准一致。V3 还包括高层连接和分槽物体信息，因此 U3 相对 U2 的差异只能归因到整套地图表示与读取的变化。两者均不追加到历史自动序列。
 
-A1 以 U3 为直接对照，只改路线预测中的区域读取和对应监督。按固定子集选轮后比较 1,839 条正式闭环，至少净增 92 次成功才保留新增模块。
+A1 以 U3 为直接对照，只改路线预测中的区域读取和对应监督。B1 以 A1 为直接对照。按固定子集选轮后比较 1,839 条正式闭环，至少净增 92 次成功才保留新增模块。

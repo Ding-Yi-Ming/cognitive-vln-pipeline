@@ -36,9 +36,9 @@ scripts/download_models.sh
 
 ### 静态地图编码器
 
-[StaticMap-512 V3](docs/static_map.md) 是 [R6](reports/navigation/r6/) 使用的区域地图编码器。U3 对照与当前 A1 实验均冻结其第 22 轮权重，每个区域提供一条内容记录和一条拓扑记录，各为 512 维。
+[StaticMap-512 V3](docs/static_map.md) 是 [R6](reports/navigation/r6/) 使用的区域地图编码器。U3、A1 和 B1 实验均冻结其第 22 轮权重，每个区域提供一条内容记录和一条拓扑记录，各为 512 维。
 
-[精简导航策略](docs/map_point_policy.md) 结合指令、位姿和历史，用原有三轮注意力直接读取整栋楼的物理节点、区域内容和区域拓扑。A1 利用每个几何中心的直接区域归属，将区域证据加到三个途经点与终点的预测上。所有候选共享查询结果，独立判断 STOP。无区域对照见 [U2](reports/navigation/flat/对照说明.md)。
+[精简导航策略](docs/map_point_policy.md) 结合指令、位姿和历史，用原有三轮注意力直接读取整栋楼的物理节点、区域内容和区域拓扑。A1 利用每个几何中心的直接区域归属，将区域证据加到三个途经点与终点的预测上。B1 对出发时的指令和目的地增加双向匹配监督。所有候选共享查询结果，独立判断 STOP。无区域对照见 [U2](reports/navigation/flat/对照说明.md)。
 
 ### 官方训练地图转换（独立离线数据准备）
 

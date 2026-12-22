@@ -63,12 +63,15 @@ def test_masked_heatmap_and_traversal_label_gradients():
     records = [
         (
             "route",
-            {"label": dict(route=[0, 0, 1, 1], traversed=[True, True, False, False])},
+            {
+                "t": 0,
+                "label": dict(route=[0, 0, 1, 1], traversed=[True, True, False, False]),
+            },
         )
     ]
     logits = torch.tensor([[[0.0, 0.0, -math.inf]] * 4], requires_grad=True)
     passed = torch.zeros(1, 4, requires_grad=True)
-    location, traversal = path_losses(
+    location, traversal, goal = path_losses(
         dict(
             route_logits=logits,
             traversed_logits=passed,
@@ -83,7 +86,8 @@ def test_masked_heatmap_and_traversal_label_gradients():
     p = 1 / (1 + math.exp(-2))
     expected = p * math.log(2 * p) + (1 - p) * math.log(2 * (1 - p))
     assert location.item() == pytest.approx(expected)
-    (location + traversal).backward()
+    assert goal.item() == pytest.approx(expected)
+    (location + traversal + goal).backward()
     assert logits.grad.isfinite().all() and (logits.grad[..., 2] == 0).all()
     assert logits.grad[0, 0, 0] < 0 < logits.grad[0, 3, 0]
     assert passed.grad[0, 0] < 0 < passed.grad[0, 3]
@@ -150,7 +154,7 @@ def test_empty_region_target_skips_supervision_without_nan():
     torch = pytest.importorskip("torch")
     from cognitive_vln.map_policy.waypoints import path_losses
 
-    records = [(0, {"label": dict(route=[0] * 4, traversed=[False] * 4)})]
+    records = [(0, {"t": 16, "label": dict(route=[0] * 4, traversed=[False] * 4)})]
     local = torch.zeros(1, 4, 2, requires_grad=True)
     regional = torch.full((1, 4, 3), -math.inf, requires_grad=True)
     diag = dict(
@@ -160,7 +164,77 @@ def test_empty_region_target_skips_supervision_without_nan():
         center_regions=torch.zeros(2, 3),
         traversed_logits=torch.zeros(1, 4),
     )
-    loc, _ = path_losses(diag, torch.tensor([[0.0, math.inf]]), records)
+    loc, _, goal = path_losses(diag, torch.tensor([[0.0, math.inf]]), records)
+    assert goal.item() == 0
     assert loc.item() == pytest.approx(math.log(2))
     loc.backward()
     assert regional.grad.eq(0).all() and local.grad.isfinite().all()
+
+
+def test_goal_retrieval_matches_symmetric_cross_entropy_for_unique_goals():
+    torch = pytest.importorskip("torch")
+    from cognitive_vln.map_policy.waypoints import start_goal_loss
+
+    scores = torch.tensor(
+        [[3.0, -1.0, 1.0], [0.0, 2.0, 1.0], [1.0, 2.0, 4.0]], requires_grad=True
+    )
+    target = torch.arange(3)
+    expected = (
+        sum(torch.nn.functional.cross_entropy(x, target) for x in (scores, scores.T))
+        / 2
+    )
+    loss = start_goal_loss(scores, torch.eye(3))
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(loss, scores)[0], torch.autograd.grad(expected, scores)[0]
+    )
+
+
+def test_goal_retrieval_shares_positive_mass_and_ignores_missing_centers():
+    torch = pytest.importorskip("torch")
+    from cognitive_vln.map_policy.waypoints import start_goal_loss
+
+    scores = torch.tensor(
+        [[0.0, 0.0, -math.inf], [0.0, 0.0, -math.inf], [-math.inf, 0.0, -math.inf]],
+        requires_grad=True,
+    )
+    heat = torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    loss = start_goal_loss(scores, heat)
+    # First two routes share a goal. The third cannot reach that goal.
+    assert loss.item() == pytest.approx((2 * math.log(2) + math.log(3)) / 6)
+    loss.backward()
+    assert scores.grad.isfinite().all()
+    assert scores.grad[~scores.isfinite()].eq(0).all()
+    torch.testing.assert_close(scores.grad[0], scores.grad[1])
+    assert scores.grad[0, 0] < 0 and scores.grad[2, 1] < 0
+    soft = torch.tensor([[0.75, 0.25, 0.0], [0.75, 0.25, 0.0], [0.0, 1.0, 0.0]])
+    calibrated = soft.log().requires_grad_()
+    loss = start_goal_loss(calibrated, soft)
+    assert abs(loss.item()) < 1e-6
+    loss.backward()
+    assert calibrated.grad.abs().max() < 1e-6
+
+
+def test_goal_supervision_uses_only_absolute_start_and_last_waypoint():
+    torch = pytest.importorskip("torch")
+    from cognitive_vln.map_policy.waypoints import path_losses
+
+    scores = torch.zeros(3, 4, 2, requires_grad=True)
+    rows = [
+        (
+            str(i),
+            {"t": t, "label": {"route": [0, 0, 0, i % 2], "traversed": [False] * 4}},
+        )
+        for i, t in enumerate([0, 0, 16])
+    ]
+    diag = {
+        "route_logits": scores,
+        "point_logits": scores,
+        "region_logits": scores,
+        "center_regions": torch.eye(2),
+        "traversed_logits": torch.zeros(3, 4),
+    }
+    _, _, loss = path_losses(diag, torch.tensor([[0.0, 3.0], [3.0, 0.0]]), rows)
+    loss.backward()
+    assert scores.grad[:, :-1].eq(0).all() and scores.grad[2].eq(0).all()
+    assert scores.grad[0, -1, 0] < 0 < scores.grad[1, -1, 0]
