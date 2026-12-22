@@ -1,6 +1,6 @@
-name: map_point_policy_joint_c4
+name: map_point_policy_joint_c5
 seed: 173
-run: runs/map_point_policy_joint_c4
+run: runs/map_point_policy_joint_c5
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
@@ -60,7 +60,7 @@ labels:
   turn_deg: 45
 training:
   freeze_map_backbone: true
-  initialize: runs/map_point_policy_joint_c3/best_rollout.pt
+  initialize: runs/map_point_policy_joint_c4/best_rollout.pt
   auxiliary:
     rxr_root: data/rxr/RxR_VLNCE_v0/train
     max_per_text: 3
@@ -68,19 +68,22 @@ training:
     batch_size: 16
     envdrop_weight: 0.40
     rxr_weight: 0.80
-  comparison_lr: 0.00008
+  arrival_lr: 0.00008
   backbone_lr: 0.0000008
   online:
     group_size: 8
     batch_size: 4
-    replay_batch: 8
     instructions_per_scene: 12
     updates: 2
     max_decisions: 18
     temperature: 1.5
     clip: 0.2
-    kl: 0.01
-    lr: 0.000003
+    kl: 0.03
+    lr: 0.000001
+    arrival_lr: 0.00015
+    stop_weight: 0.25
+    score_weight: 0.15
+    rank_weight: 0.02
   feature_dropout: 0.08
   move_smoothing: 0.02
   probe_probability: 0.08

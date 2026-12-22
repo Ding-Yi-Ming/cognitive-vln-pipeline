@@ -219,13 +219,13 @@ def setup(net, data, epochs, mix=None):
                 "params": [
                     p
                     for name, p in net.joint.named_parameters()
-                    if not name.startswith("compare.")
+                    if not name.startswith("arrival.")
                 ],
                 "lr": settings["lr"],
             },
             {
-                "params": net.joint.compare.parameters(),
-                "lr": settings["comparison_lr"],
+                "params": net.joint.arrival.parameters(),
+                "lr": settings["arrival_lr"],
             },
             {
                 "params": [
@@ -258,13 +258,13 @@ def initialize(net, c):
     state = load(path)
     if (
         state["protocol"] != protocol(c)
-        or state["format"] != "MapPointPolicy-Joint-GRU-v19"
+        or state["format"] != "MapPointPolicy-Joint-GRU-v20"
     ):
-        raise ValueError("Expected the C3 policy and unchanged graph data")
+        raise ValueError("Expected the C4 policy and unchanged graph data")
     parent = state["policy"]
-    fresh = {"joint.compare." + k: v for k, v in net.joint.compare.state_dict().items()}
+    fresh = {"joint.arrival." + k: v for k, v in net.joint.arrival.state_dict().items()}
     if set(parent).intersection(fresh):
-        raise ValueError("Parent already has a comparison head")
+        raise ValueError("Parent already has an arrival head")
     net.load_state_dict({**parent, **fresh}, strict=True)
     return dict(
         path=str(path),

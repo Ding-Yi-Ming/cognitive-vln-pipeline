@@ -109,3 +109,56 @@ def test_closed_loop_keeps_every_instruction_even_with_no_start(monkeypatch, tmp
     rows[10] = rows[11]
     with pytest.raises(ValueError, match="roster"):
         rollout.ValidationRollout(c, data)
+
+
+def test_stopping_earlier_can_succeed_when_the_observed_path_fails():
+    from cognitive_vln.map_policy.train_reward import score_path
+
+    surface = SimpleNamespace(distance=lambda pos, goal: abs(pos - goal))
+    final, at_decisions = score_path(
+        surface, 6, 3, 0, 10, 12, True, [(0, 0), (3, 3), (5, 5), (7, 9), (10, 12)]
+    )
+    assert final[1:] == [0, 0]
+    assert at_decisions == [[0, 0], [0, 0], [1, 1], [1, 2 / 3], [0, 0]]
+    final, at_decisions = score_path(surface, 6, 3, 0, 6, 6, False, [(0, 0)])
+    assert final[1:] == [0, 0] and at_decisions == [[0, 0]]
+
+
+def test_prefix_scoring_ranks_success_and_efficiency_within_an_instruction():
+    from cognitive_vln.map_policy.online import prefix_losses
+
+    stop = torch.full((3,), math.log(1 / 3), requires_grad=True)
+    scores = torch.zeros((3, 2), requires_grad=True)
+    output = SimpleNamespace(stop_logit=stop, diagnostics={"prefix_scores": scores})
+    labels = torch.tensor([[0.0, 0.0], [1.0, 1.0], [1.0, 0.25]])
+    weights = torch.full((3,), 1 / 3)
+    losses = prefix_losses(output, labels, weights, 0.25)
+    torch.testing.assert_close(losses[:2], torch.full((2,), math.log(2)))
+    rank = torch.autograd.grad(losses[2], scores, retain_graph=True)[0]
+    assert rank[1, 0] < rank[2, 0] < rank[0, 0]
+    losses.sum().backward()
+    assert stop.grad[0] > 0 and (stop.grad[1:] < 0).all()
+    failed = prefix_losses(output, labels * 0, weights, 0.25)
+    assert failed[2] == 0 and failed[:2].isfinite().all()
+    assert (torch.autograd.grad(failed.sum(), stop)[0] > 0).all()
+
+
+def test_balanced_online_sampling_backfills_without_reusing_instructions():
+    import random
+    from cognitive_vln.map_policy.online import select_starts
+
+    entries = {i: {"length_m": v} for i, v in enumerate([7.99, 8, 12] * 9)}
+    pool = [
+        SimpleNamespace(
+            eid=i, words=None, samples=[dict(t=0, start=0, initial_rotation=[])]
+        )
+        for i in entries
+    ]
+    rng = random.Random(0)
+    settings = {"instructions_per_scene": 12}
+    selected = select_starts(pool, entries, settings, rng)
+    assert len({s.eid for s in selected}) == 12
+    assert [sum(s.eid % 3 == i for s in selected) for i in range(3)] == [4, 4, 4]
+    remaining = [s for s in pool if s.eid % 3]
+    assert len({s.eid for s in select_starts(remaining, entries, settings, rng)}) == 12
+    assert len(select_starts(pool[:2], entries, settings, rng)) == 2

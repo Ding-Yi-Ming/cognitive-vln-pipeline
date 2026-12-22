@@ -143,10 +143,10 @@ class Policy(nn.Module):
         plan["prior_logits"] = prior.masked_fill(
             ~plan["route_logits"].isfinite(), -torch.inf
         )
-        diagnostics.update(plan)
         timer.mark("waypoints")
         scores, stop = self.head(z, x["geometry"], x["valid"])
         residual, finish = self.joint(m, x, z, task, plan, cells)
+        diagnostics.update(plan)
         scores = scores + residual
         stop = stop + finish
         timer.mark("score")

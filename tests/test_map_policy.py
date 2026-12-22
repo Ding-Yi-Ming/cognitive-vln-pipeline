@@ -1044,7 +1044,16 @@ def test_closed_loop_replay_matches_sampled_actions_and_restores_gru(example):
     b = collate([s.trace for s in trajectories])
     actions = torch.tensor([a for s in trajectories for a in s.moves])
     prior = torch.tensor([p for s in trajectories for p in s.logp])
-    current = replay(net, memory, b, actions, 0.90, 1.0)
+    current, output = replay(net, memory, b, actions, 0.90, 1.0)
+    assert output.diagnostics["prefix_scores"].shape == (len(actions), 2)
+    for path, trace in zip(paths, trajectories, strict=True):
+        assert len(path["decisions"]) == len(trace.moves)
+        assert path["decisions"][0] == [path["path"][0], 0.0]
+        for (pos, length), row in zip(
+            path["decisions"], trace.trace.samples, strict=True
+        ):
+            assert pos == list(row["position"])
+            assert length <= path["length_m"] + 1e-5
     torch.testing.assert_close(current, prior, rtol=1e-4, atol=1e-5)
     (-current.mean()).backward()
     assert not net.history.gru.training and net.history.gru.dropout == 0.25

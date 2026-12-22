@@ -53,6 +53,7 @@ def training_rewards(c):
                     r["path"][-1],
                     r["length_m"],
                     r["status"] == "STOP",
+                    r["decisions"],
                 ]
                 for r in paths
             ]
@@ -159,6 +160,9 @@ def sample(net, m, graph, starts, threshold, temperature, budget, max_steps):
             lane.logp.append(p)
             cmd = "STOP" if a == 0 else "NO_WAYPOINT" if a == 1 else "GO_TO"
             node = lane.trace.samples[-1]["rows"][a - 2] if a >= 2 else None
+            paths[i]["decisions"].append(
+                [states[i].position.tolist(), float(states[i].distance)]
+            )
             events = transition(graph, states[i], paths[i], cmd, node, budget)
             lane.trace.events.extend(events)
             if paths[i]["status"] is None:
@@ -180,25 +184,53 @@ def replay(net, m, batch, actions, threshold, temperature):
         if torch.is_grad_enabled():
             gru.train()
             gru.dropout = 0.0
-        value = log_policy(
-            net(m, batch.inputs), batch.inputs["valid"], threshold, temperature
-        )
+        output = net(m, batch.inputs)
+        value = log_policy(output, batch.inputs["valid"], threshold, temperature)
     finally:
         gru.train(training)
         gru.dropout = dropout
-    return value.gather(1, actions[:, None]).flatten()
+    return value.gather(1, actions[:, None]).flatten(), output
+
+
+def prefix_losses(output, labels, weights, threshold):
+    """One instruction per group. All-failure groups still teach negative STOP."""
+    stop = output.stop_logit.float() - math.log(threshold / (1 - threshold))
+    scores = output.diagnostics["prefix_scores"]
+    stop_loss = F.binary_cross_entropy_with_logits(stop, labels[:, 0], reduction="none")
+    score_loss = F.binary_cross_entropy_with_logits(
+        scores, labels, reduction="none"
+    ).mean(-1)
+    # Within a group, prefer successful decisions with less wasted travel.
+    # Weight both distributions by inverse path length to avoid favoring long traces.
+    quality = labels.sum(-1) * weights
+    target = F.normalize(quality, p=1, dim=0)
+    order = F.log_softmax(scores.mean(-1) + weights.log(), dim=0)
+    rank_loss = -(target * order).sum() * weights.sum()
+    return torch.stack(
+        [(weights * stop_loss).sum(), (weights * score_loss).sum(), rank_loss]
+    )
 
 
 def update_group(
-    net, ref, optimizer, m, samples, rewards, settings, threshold, temperature
+    net, ref, optimizer, m, samples, rewards, labels, settings, threshold, temperature
 ):
     device = m.xyz.device
     adv = relative_advantages(rewards[:, 0], settings["group_size"])
     # Replay bounded chunks, accumulating a single group gradient even for long paths.
     chunks = []
-    size = settings["replay_batch"]
+    size = settings["group_size"]
+    if len(labels) != len(samples) or any(
+        len(y) != len(s.moves) for y, s in zip(labels, samples)
+    ):
+        raise ValueError("Each decision needs a counterfactual STOP target")
+    coefficients = rewards.new_tensor(
+        [settings[k] for k in ("stop_weight", "score_weight", "rank_weight")]
+    )
     for i in range(0, len(samples), size):
         part = samples[i : i + size]
+        if len({s.trace.eid for s in part}) != 1 or len(part) != size:
+            raise ValueError("Prefix ranking requires a full group for one instruction")
+        targets = rewards.new_tensor([y for path in labels[i : i + size] for y in path])
         batch = collate([s.trace for s in part]).to(device)
         actions = torch.tensor([a for s in part for a in s.moves], device=device)
         old = torch.tensor([p for s in part for p in s.logp], device=device)
@@ -207,20 +239,22 @@ def update_group(
             len(samples) * torch.tensor([len(s.moves) for s in part], device=device)[ep]
         )
         with torch.no_grad():
-            reference = replay(ref, m, batch, actions, threshold, temperature)
-        chunks.append((batch, actions, old, reference, adv[i + ep], weights))
-    sums = torch.zeros(4, device=device)
+            reference = replay(ref, m, batch, actions, threshold, temperature)[0]
+        chunks.append((batch, actions, old, reference, adv[i + ep], weights, targets))
+    sums = torch.zeros(7, device=device)
     for _ in range(settings["updates"]):
         optimizer.zero_grad(set_to_none=True)
-        for batch, actions, old, reference, a, weights in chunks:
-            current = replay(net, m, batch, actions, threshold, temperature)
+        for batch, actions, old, reference, a, weights, targets in chunks:
+            current, output = replay(net, m, batch, actions, threshold, temperature)
             loss, kl = objective(
                 current, old, reference, a, settings["clip"], settings["kl"]
             )
-            value = (loss * weights).sum()
+            auxiliary = prefix_losses(output, targets, weights, threshold)
+            value = (loss * weights).sum() + coefficients @ auxiliary
             value.backward()
             with torch.no_grad():
                 clipped = ((current - old).exp() - 1).abs() > settings["clip"]
+                sums[4:] += auxiliary
                 sums[:3] += torch.stack(
                     [value, (kl * weights).sum(), (clipped * weights).sum()]
                 )
@@ -232,11 +266,14 @@ def update_group(
 
 
 def select_starts(segments, entries, settings, rng):
-    # One sample per instruction, with up to half the slots reserved for long routes.
+    # Allocate equal quotas and backfill sparse distance bands without replacement.
     pool = [s for s in segments if s.samples[0]["t"] == 0]
     count = min(settings["instructions_per_scene"], len(pool))
-    long = [s for s in pool if entries[s.eid]["length_m"] >= 12]
-    chosen = rng.sample(long, min(len(long), count // 2))
+    bands = [[], [], []]
+    for s in pool:
+        length = entries[s.eid]["length_m"]
+        bands[int(length >= 8) + int(length >= 12)].append(s)
+    chosen = [s for band in bands for s in rng.sample(band, min(len(band), count // 3))]
     used = {s.eid for s in chosen}
     chosen += rng.sample([s for s in pool if s.eid not in used], count - len(chosen))
     rng.shuffle(chosen)
@@ -256,7 +293,19 @@ class OnlineTraining:
         self.reference = copy.deepcopy(net).requires_grad_(False).eval()
         self.reference.history.gru.flatten_parameters()
         self.optimizer = torch.optim.AdamW(
-            net.parameters(),
+            [
+                {
+                    "params": [
+                        p
+                        for name, p in net.named_parameters()
+                        if not name.startswith("joint.arrival.")
+                    ]
+                },
+                {
+                    "params": net.joint.arrival.parameters(),
+                    "lr": self.settings["arrival_lr"],
+                },
+            ],
             lr=self.settings["lr"],
             weight_decay=data.c["training"]["weight_decay"],
         )
@@ -275,7 +324,7 @@ class OnlineTraining:
         rng.shuffle(scenes)
         metrics = []
         totals = []
-        routes = long = decisions = truncated = 0
+        routes = short = long = decisions = truncated = successful = missed = 0
         with training_rewards(c) as measure:
             for j, scene in enumerate(scenes, 1):
                 graph = GeometryGraph.load(c, scene)
@@ -284,6 +333,7 @@ class OnlineTraining:
                     self.data.segments[scene], self.entries, settings, rng
                 )
                 routes += len(selected)
+                short += sum(self.entries[s.eid]["length_m"] < 8 for s in selected)
                 long += sum(self.entries[s.eid]["length_m"] >= 12 for s in selected)
                 n = settings["batch_size"]
                 for i in range(0, len(selected), n):
@@ -302,8 +352,14 @@ class OnlineTraining:
                         self.budget,
                         settings["max_decisions"],
                     )
+                    final, labels = zip(*measure(scene, paths), strict=True)
                     rewards = torch.tensor(
-                        measure(scene, paths), device=m.xyz.device, dtype=torch.float32
+                        final, device=m.xyz.device, dtype=torch.float32
+                    )
+                    successful += sum(y[0] for path in labels for y in path)
+                    missed += sum(
+                        not result[1] and any(y[0] for y in path)
+                        for result, path in zip(final, labels, strict=True)
                     )
                     metrics.append(
                         update_group(
@@ -313,6 +369,7 @@ class OnlineTraining:
                             m,
                             samples,
                             rewards,
+                            labels,
                             settings,
                             self.threshold,
                             temperature,
@@ -334,11 +391,19 @@ class OnlineTraining:
                         flush=True,
                     )
         reward, success, spl = torch.cat(totals).mean(0).tolist()
-        loss, kl, clipped, gradient = torch.stack(metrics).mean(0).tolist()
+        loss, kl, clipped, gradient, stop_bce, score_bce, rank = (
+            torch.stack(metrics).mean(0).tolist()
+        )
         return {
             "temperature": temperature,
             "instructions": routes,
             "long_instructions": long,
+            "short_instructions": short,
+            "successful_decisions": successful,
+            "missed_trajectories": missed,
+            "stop_bce": stop_bce,
+            "score_bce": score_bce,
+            "rank_loss": rank,
             "trajectories": routes * settings["group_size"],
             "decisions": decisions,
             "truncated": truncated,

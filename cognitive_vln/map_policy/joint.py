@@ -131,6 +131,48 @@ class RouteComparison(nn.Module):
         return self.rank(contrast).squeeze(-1).masked_fill(~valid, 0)
 
 
+class PrefixScorer(nn.Module):
+    """Predict success and SPL for stopping now, without observing future moves."""
+
+    def __init__(self, width, dropout):
+        super().__init__()
+        # Summarize every stage in order, retaining local agreement between the
+        # start-of-route prediction and the history-conditioned distribution.
+        self.stage = mlp(2 * width + 6, width, width, dropout)
+        inputs = (2 + ROUTE_POINTS) * width + 1
+        self.context = nn.Sequential(
+            nn.LayerNorm(inputs), mlp(inputs, 2 * width, width, dropout)
+        )
+        self.scores = nn.Linear(width, 2)
+        self.delta = nn.Linear(width + 2, 1)
+        nn.init.zeros_(self.delta.weight)
+        nn.init.zeros_(self.delta.bias)
+
+    def forward(
+        self, state, cells, route, plan, distance, pending, expectation, near, length
+    ):
+        prior = plan["prior_logits"].float().softmax(-1)
+        local = torch.exp(-distance[:, None] / 2)
+        evidence = torch.stack(
+            [
+                pending,
+                expectation,
+                near,
+                (prior * local).sum(-1),
+                (route * prior).sum(-1),
+                route.amax(-1),
+            ],
+            -1,
+        )
+        stages = self.stage(torch.cat([route @ cells, prior @ cells, evidence], -1))
+        here = (local @ cells).squeeze(1) / local.sum(-1).clamp_min(1e-6)
+        context = self.context(
+            torch.cat([state, here, stages.flatten(1), length[:, None]], -1)
+        )
+        scores = self.scores(context)
+        return self.delta(torch.cat([context, scores], -1)).squeeze(-1), scores.float()
+
+
 class JointNavigation(nn.Module):
     def __init__(self, model):
         super().__init__()
@@ -146,6 +188,7 @@ class JointNavigation(nn.Module):
         self.move = mlp(5 * h, 2 * h, 1, p)
         self.finish = mlp(2 * h + 3 * ROUTE_POINTS, h, 1, p)
         self.compare = RouteComparison(h, p)
+        self.arrival = PrefixScorer(h, p)
 
     def forward(self, m, x, token, task, plan, cells):
         current = x["anchors"][x["episode"], x["step"]]
@@ -159,6 +202,11 @@ class JointNavigation(nn.Module):
         stop = self.finish(
             torch.cat([state, end, pending, expectation, near], -1)
         ).squeeze(-1)
+        length = x["events"][x["episode"], x["step"], 7]
+        delta, plan["prefix_scores"] = self.arrival(
+            state, cells, route, plan, distance, pending, expectation, near, length
+        )
+        stop = stop.float() + delta.float()
         ids = x["candidates"].clamp_min(0)
         if ids.size(1) == 0:
             return x["geometry"].new_empty(ids.shape), stop.float()

@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "MapPointPolicy-Joint-GRU-v20"
+VERSION = "MapPointPolicy-Joint-GRU-v21"
 DATA_VERSION = "MapPointPolicy-Joint-GRU-v19"
 
 
@@ -105,7 +105,8 @@ def config(path):
         online["group_size"] >= 2
         and 0 < online["clip"] < 1
         and online["kl"] > 0
-        and online["lr"] > 0
+        and 0 < online["lr"] <= online["arrival_lr"]
+        and all(online[k] > 0 for k in ("stop_weight", "score_weight", "rank_weight"))
         and online["temperature"] >= 1
         and all(
             type(online[k]) is int and online[k] > 0
@@ -114,7 +115,6 @@ def config(path):
                 "updates",
                 "instructions_per_scene",
                 "batch_size",
-                "replay_batch",
                 "max_decisions",
             )
         )
@@ -122,7 +122,7 @@ def config(path):
         raise ValueError("Invalid online training settings")
     aux = t["auxiliary"]
     if not (
-        t["lr"] <= t["comparison_lr"]
+        t["lr"] <= t["arrival_lr"]
         and aux["max_per_text"] >= 1
         and aux["batch_size"] > 0
         and 0 < aux["envdrop_weight"] <= aux["rxr_weight"] <= 1

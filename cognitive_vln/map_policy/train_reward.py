@@ -24,6 +24,17 @@ def outcome(distance, shortest, length, stopped, radius):
     return [bonus + spl - penalty, int(success), spl]
 
 
+def score_path(surface, goal, radius, start, final, length, stopped, decisions):
+    """Score the actual finish and counterfactual stops at legal decisions only."""
+    shortest = surface.distance(start, goal)
+    result = outcome(surface.distance(final, goal), shortest, length, stopped, radius)
+    labels = [
+        outcome(surface.distance(pos, goal), shortest, travelled, True, radius)[1:]
+        for pos, travelled in decisions
+    ]
+    return result, labels
+
+
 def serve(c):
     # Training labels never go to the sampling network. Reuse a mesh for adjacent batches.
     train = episodes(c, "train")
@@ -34,18 +45,12 @@ def serve(c):
         if scene != previous:
             surface = Surface(c, train[scene][0]["asset"])
             previous = scene
-        results = []
-        for eid, start, final, length, stopped in requests:
-            goal = roster[scene, eid]["goal"]
-            results.append(
-                outcome(
-                    surface.distance(final, goal),
-                    surface.distance(start, goal),
-                    length,
-                    stopped,
-                    c["navigation"]["success_m"],
-                )
+        results = [
+            score_path(
+                surface, roster[scene, eid]["goal"], c["navigation"]["success_m"], *args
             )
+            for eid, *args in requests
+        ]
         print(json.dumps(results, allow_nan=False), flush=True)
 
 
