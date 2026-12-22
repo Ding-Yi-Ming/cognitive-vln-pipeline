@@ -29,19 +29,6 @@ class SceneMemory:
     regions: Tensor
     topology: Tensor
     center_regions: Tensor
-    members: Tensor
-    decision_flags: Tensor
-    overview: Tensor | None = None
-
-
-def member_index(d):
-    """Use every published V3 association. Unlinked nodes share a separate group."""
-    sizes = d["region_member_ptr"].diff()
-    owners = torch.arange(len(sizes)).repeat_interleave(sizes)
-    extra = d["unassigned_node_rows"]
-    rows = torch.cat([d["region_member_rows"], extra])
-    groups = torch.cat([owners, torch.full_like(extra, len(sizes))])
-    return torch.stack([rows, groups])
 
 
 def center_membership(d, centers):
@@ -138,18 +125,16 @@ class MemoryAdapter:
             self.model["route_centers"],
         )
         arrays = (
-            # Discard V3 inventory rows before handing memory to the policy.
-            d["node_embeddings"].index_fill(0, d["region_rows"], 0),
+            d["node_embeddings"],
             d["coordinates"].masked_fill(~valid[:, None], 0),
             d["node_kind"],
             valid,
             approach,
             centers,
             travel,
+            # The V3 directory validates that local[regions] already holds content.
             d["region_rows"],
             d["region_topology"],
             center_membership(d, centers),
-            member_index(d),
-            d["decision_flags"],
         )
         return SceneMemory(self.scene, d["node_ids"], *(x.to(device) for x in arrays))

@@ -121,7 +121,7 @@ class Reader(nn.Module):
         self.pose = mlp(9, 128, d, p)
         self.language = Language(m)
         self.query = mlp(3 * d, d, d, p)
-        # The pooled overview keeps the room kind. The extra row stores topology.
+        # Region content already has a node kind. The second record is topology.
         self.kind_embedding = nn.Embedding(len(KINDS) + 1, d)
         self.approach = nn.Linear(1, d, bias=False)
         self.rounds = nn.ModuleList(

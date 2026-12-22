@@ -181,7 +181,6 @@ def example(tmp_path):
             text_dim=8,
             dropout=0.0,
             chunk=2,
-            overview_tokens=8,
         ),
         seed=173,
         data={"memory_root": str(tmp_path / "memories")},
@@ -228,8 +227,6 @@ def example(tmp_path):
         torch.tensor([4, 5]),
         torch.randn(2, 32),
         torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]),
-        torch.tensor([[0, 1, 3, 2], [0, 0, 0, 1]]),
-        torch.zeros(6, 2, dtype=torch.bool),
     )
     g = graph()
     state = RouteState(g, 0, [0, 0, 0, 1])
@@ -514,14 +511,7 @@ def test_slim_policy_preserves_full_map_queries_and_independent_stop(example):
     x = collate([s]).inputs
     net = Policy(cfg).eval()
     assert set(net.groups()).isdisjoint({"grounding", "paths", "progress"})
-    assert set(net._modules) == {
-        "maps",
-        "history",
-        "reader",
-        "head",
-        "plan",
-        "overview",
-    }
+    assert set(net._modules) == {"maps", "history", "reader", "head", "plan"}
     assert "segment_row" not in x and not hasattr(m, "paths")
     table = m.local.clone().requires_grad_()
     from dataclasses import replace
@@ -530,11 +520,9 @@ def test_slim_policy_preserves_full_map_queries_and_independent_stop(example):
     y = net(replace(m, local=table, topology=topology), x)
     assert y.diagnostics["read_nodes"] == len(m.ids)
     assert y.diagnostics["read_topology"] == len(m.regions)
-    local_grad, top_grad = torch.autograd.grad(
+    for grad in torch.autograd.grad(
         y.stop_logit[0] + y.move_logits[0, 0], (table, topology)
-    )
-    assert local_grad[m.regions].eq(0).all()
-    for grad in (local_grad[m.members[0]], top_grad):
+    ):
         assert grad.isfinite().all() and (grad.norm(dim=1) > 0).all()
     empty = dict(
         x,
@@ -560,7 +548,6 @@ def test_region_records_share_a_query_without_changing_action_rows(example):
         regions=m.regions.flip(0),
         topology=m.topology.flip(0),
         center_regions=m.center_regions.flip(1),
-        members=torch.stack([m.members[0], 1 - m.members[1]]),
     )
     swapped = net(rev, x)
     torch.testing.assert_close(y.map_token, swapped.map_token)
@@ -573,9 +560,6 @@ def test_region_records_share_a_query_without_changing_action_rows(example):
         regions=m.regions[:0],
         topology=m.topology[:0],
         center_regions=m.center_regions[:, :0],
-        members=torch.stack(
-            [torch.arange(len(m.ids)), torch.zeros(len(m.ids), dtype=torch.long)]
-        ),
         kind=m.kind.clamp_max(1),
     )
     plain = net(no_rooms, x)
@@ -696,70 +680,3 @@ def test_physical_graph_needs_no_semantic_directory(tmp_path):
     assert not set(s.snapshot(0)) & {"rooms", "counts"}
     event, node = s.advance(1)
     assert event.shape == (13,) and node == 1
-
-
-def test_region_overview_is_static_and_navigation_trained(example):
-    from dataclasses import replace
-
-    cfg, m, s = example
-    net = Policy(cfg).eval()
-    x = collate([s]).inputs
-    encoded = net.encode_map(m)
-    tokens = encoded.overview
-    assert tokens.shape == (2, 8, 32)
-    assert tokens.std(dim=1).mean() > 0
-    assert not hasattr(m, "labels")
-    # Poison every fixed inventory field. Neither the overviews nor the
-    # policy may use these old region rows.
-    changed = m.local.clone()
-    changed[m.regions] = 5000 * torch.randn_like(changed[m.regions])
-    alternate = replace(m, local=changed)
-    torch.testing.assert_close(net.encode_map(alternate).overview, tokens)
-    torch.testing.assert_close(net(m, x).map_token, net(alternate, x).map_token)
-    for field in ("stop_logit", "move_logits"):
-        out = net(m, x)
-        gradients = torch.autograd.grad(
-            getattr(out, field)[0].sum(), net.overview.queries.weight
-        )[0]
-        assert gradients.isfinite().all() and (gradients.norm(dim=1) > 0).all()
-    with torch.inference_mode():
-        direct = net(m, x)
-        cached = net(encoded, x)
-        torch.testing.assert_close(direct.move_logits, cached.move_logits)
-        torch.testing.assert_close(direct.stop_logit, cached.stop_logit)
-        shuffled = replace(encoded, overview=tokens.flip(1))
-        torch.testing.assert_close(net(shuffled, x).move_logits, cached.move_logits)
-        without = net(replace(encoded, overview=tokens * 0), x)
-        assert not torch.allclose(
-            without.diagnostics["region_logits"], cached.diagnostics["region_logits"]
-        )
-    net.train()
-    with pytest.raises(ValueError, match="inference-only"):
-        net(encoded, x)
-
-
-def test_overview_pooling_matches_per_room_attention(example):
-    from dataclasses import replace
-
-    cfg, m, _ = example
-    net = Policy(cfg).eval()
-    # Include unassigned rows, an empty room and then a shared member.
-    m = replace(m, members=torch.tensor([[0, 3, 1, 2], [0, 2, 0, 2]]))
-    pool = net.overview
-    calls = []
-    handle = pool.norm.register_forward_hook(lambda _, args, y: calls.append(y))
-    tokens = pool(m)
-    handle.remove()
-    rows = calls[0]
-    for i, indices in enumerate([[0, 2, 4], [5]]):
-        z = rows[indices]
-        score = pool.queries.weight @ pool.keys(z).T / (z.size(1) ** 0.5)
-        expected = pool.output(score.softmax(-1) @ z)
-        torch.testing.assert_close(tokens[i], expected)
-    extra = replace(m, members=torch.tensor([[1, 0, 1, 2, 3], [1, 0, 0, 2, 2]]))
-    other = pool(extra)
-    torch.testing.assert_close(other[0], tokens[0])
-    assert not torch.allclose(other[1], tokens[1])
-    torch.testing.assert_close(
-        pool(replace(extra, members=extra.members.flip(1))), other
-    )

@@ -1,6 +1,6 @@
-name: map_point_policy_overview_a3
+name: map_point_policy_v3_a1
 seed: 173
-run: runs/map_point_policy_overview_a3
+run: runs/map_point_policy_v3_a1
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
@@ -23,7 +23,6 @@ model:
   text_dim: 768
   action_dim: 128
   route_centers: 192
-  overview_tokens: 8
 navigation:
   transition: ideal_graph_shortest_path
   use_rgb: false
@@ -60,8 +59,7 @@ labels:
   sample_m: 0.25
   turn_deg: 45
 training:
-  freeze_map_backbone: true
-  train_region_overview: true
+  freeze_map_encoder: true
   freeze_text_backbone: true
   stop_loss_weight: 1.0
   move_loss_weight: 1.0

@@ -292,8 +292,7 @@ class ValidationRollout:
             if scene not in self.graphs:
                 self.graphs[scene] = GeometryGraph.load(self.c, scene)
             graph = self.graphs[scene]
-            with torch.inference_mode():
-                memory = net.encode_map(self.memories[scene])
+            memory = self.memories[scene]
             if memory.ids != graph.ids:
                 raise ValueError("Stale graph")
             for r in runs_for_scene(
