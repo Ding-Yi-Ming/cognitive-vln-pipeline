@@ -17,7 +17,13 @@ from .dataset import Dataset
 from .diagnostics import starts
 from .export import bundle, restore
 from .initialization import initialize
-from .losses import losses, outcome_loss, path_supervision, retention_loss
+from .losses import (
+    losses,
+    outcome_loss,
+    path_supervision,
+    progress_loss,
+    retention_loss,
+)
 from .maps import MapTraining
 from .policy import Policy
 from .rollout import ValidationRollout
@@ -75,11 +81,13 @@ def update(net, maps, reference, m, batch, c, optimizer):
     if move is None:
         move = stop.new_zeros(())
     path = path_supervision(m, y.diagnostics, batch, settings)
+    progress = progress_loss(y.diagnostics, batch, settings)
     outcome = outcome_loss(y.diagnostics, batch, settings)
     loss = (
         stop
         + move
         + settings["path_weight"] * path
+        + settings["progress_weight"] * progress
         + settings["outcome_weight"] * outcome
         + settings["retention_weight"] * keep
     )
@@ -97,6 +105,7 @@ def update(net, maps, reference, m, batch, c, optimizer):
             stop.detach(),
             move.detach(),
             path.detach(),
+            progress.detach(),
             outcome.detach(),
             keep.detach(),
             norm,
@@ -209,7 +218,7 @@ def train(c):
                         step,
                         "/",
                         expected,
-                        "stop move path arrival retention grad_policy grad_map",
+                        "stop move path progress arrival retention grad_policy grad_map",
                         torch.stack(stats[-100:]).mean(0).tolist(),
                         flush=True,
                     )

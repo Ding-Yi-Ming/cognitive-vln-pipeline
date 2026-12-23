@@ -88,6 +88,7 @@ def config(path):
                 "correction_rollouts_per_scene",
                 "lr",
                 "path_weight",
+                "progress_weight",
                 "outcome_weight",
                 "patience",
                 "segments_per_batch",

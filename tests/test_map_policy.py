@@ -545,7 +545,10 @@ def test_training_recovers_from_early_stop_and_respects_directed_edges(example):
     _, _, seg = example
     for i, s in enumerate(seg.samples):
         s["label"].update(
-            route=[0, 0, 2, 2], terminal=frozenset([2]), hits=frozenset([2])
+            route=[0, 0, 2, 2],
+            traversed=[True, True, bool(i), bool(i)],
+            terminal=frozenset([2]),
+            hits=frozenset([2]),
         )
     g = graph()
     dist = dijkstra(reversed_arcs(g), indices=[0, 2], directed=True)

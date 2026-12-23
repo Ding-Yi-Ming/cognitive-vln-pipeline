@@ -123,6 +123,17 @@ def path_supervision(m, plan, batch, settings):
     return (whole + stages) / 2
 
 
+def progress_loss(plan, batch, settings):
+    """Supervise the four ordered route points using the prefix at this decision."""
+    scores = plan["traversed_logits"].float()
+    target = scores.new_tensor([row["label"]["traversed"] for _, row in batch.records])
+    loss = nn.functional.binary_cross_entropy_with_logits(
+        scores, target, reduction="none"
+    ).mean(-1)
+    weights = sample_weights(batch, settings)
+    return (loss * weights).sum() / weights.sum().clamp_min(1)
+
+
 def outcome_loss(plan, batch, settings):
     """Only hypothetical arrivals. Current STOP has exactly one target."""
     y = batch.targets["outcome"][:, 1:]

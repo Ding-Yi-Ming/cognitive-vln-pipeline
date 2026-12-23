@@ -34,6 +34,7 @@ class Rollin:
     state: RouteState
     costs: np.ndarray
     visited_by_expert: frozenset = frozenset()
+    lookahead: float = 1.5
     probed: bool = False
     overshot: bool = False
     cursor: int = 0
@@ -53,40 +54,62 @@ class Rollin:
                 ]
             ),
         ]
+        self.progress = float(self.offsets[self.cursor])
 
-    def observe(self):
-        # Follow the ordered route. A later crossing cannot skip an entire loop.
-        end = np.searchsorted(
-            self.offsets, self.offsets[self.cursor] + 3.35, side="right"
+    def horizon(self):
+        """Local endpoint shared by recovery planning and progress recognition."""
+        mark = self.progress + self.state.graph.radius
+        next_index = max(self.cursor + 1, int(np.abs(self.offsets - mark).argmin()))
+        return min(next_index, len(self.ref) - 1)
+
+    def follow(self, waypoint):
+        """Advance the ordered demonstration along the actual, directed hops."""
+        start = self.cursor
+        origin = self.ref[start]
+        approved = self.state.node == origin["node"] and any(
+            origin["rows"][i] == waypoint.hops[-1] for i in origin["label"]["positive"]
         )
-        d = self.costs[self.cursor : end, self.state.node]
-        best = int(np.argmin(d))
-        if d[best] <= 0.70:
-            self.cursor += best
-        return float(self.costs[self.cursor, self.state.node])
+        # A shortcut can rejoin the ordered route before walking its original
+        # arc length. Always recognize arrival at the point we sent the agent to.
+        # Keep the same bounded window across all hops of this one action.
+        end = self.horizon() + 1
+        for node in waypoint.hops:
+            self.history.append(self.state.advance(node))
+            distances = self.costs[self.cursor : end, node]
+            best = int(distances.argmin())
+            if distances[best] <= 0.70:
+                self.cursor += best
+                self.progress = max(self.progress, float(self.offsets[self.cursor]))
 
-    def teacher(self, row, gap):
+        # The demonstration already certified this endpoint against a continuous
+        # route prefix. On sparse graphs it can lie between two reference nodes.
+        if approved and self.state.node != self.ref[self.cursor]["node"]:
+            mark = self.offsets[start] + min(waypoint.length, self.lookahead)
+            self.progress = min(self.offsets[-1], max(self.progress, mark))
+            self.cursor = int(np.searchsorted(self.offsets, self.progress, "right") - 1)
+
+    def teacher(self, row):
         ref = self.ref[self.cursor]
         label = ref["label"]
         if (
-            gap < 1e-5
+            self.state.node == ref["node"]
             and row["rows"] == ref["rows"]
             and (label["positive"] or label["stop"])
         ):
             return label["stop"], label["positive"]
         if label["stop"] and self.state.node in label["hits"]:
             return True, []
-        # Once displaced, guide towards the next local route landmark. A long
-        # detour should first return to the route, not cut straight to the goal.
-        mark = self.offsets[self.cursor] + max(0.0, 1.5 - gap)
-        target = max(self.cursor, int(np.abs(self.offsets - mark).argmin()))
-        if not math.isfinite(self.costs[target, self.state.node]):
+        # Score via a future point of this ordered route. Its remaining suffix
+        # is shared by every action. Preserve detours and genuine return visits.
+        target = self.horizon()
+        remaining = self.costs[target]
+        current = remaining[self.state.node]
+        if not math.isfinite(current):
             return False, []
-        dist = self.costs[target, row["rows"]]
+        dist = remaining[row["rows"]]
         length = row["geometry"][:, 7]
-        progress = self.costs[target, self.state.node] - dist
-        score = dist + 0.45 * np.abs(length - 1.5)
-        valid = (progress > 1e-4) & np.isfinite(score)
+        score = length + dist + 0.45 * np.abs(length - min(current, self.lookahead))
+        valid = (dist < current - 1e-4) & np.isfinite(score)
         if not valid.any():
             return False, []
         return False, np.flatnonzero(
@@ -106,8 +129,8 @@ class Rollin:
         return rng.choice(options) if options else None
 
     def advance(self, row, choice, stopped, rng, stats, budget, probe_probability=0.0):
-        gap = self.observe()
-        stop, positive = self.teacher(row, gap)
+        gap = self.costs[self.cursor, self.state.node]
+        stop, positive = self.teacher(row)
         if not stop and not positive:
             stats["no_teacher"] += 1
             return False
@@ -133,6 +156,7 @@ class Rollin:
                 "correction": True,
                 "missed_stop": bool(stop and not stopped),
                 "route": target["route"],
+                "traversed": target["traversed"],
                 "terminal": target["terminal"],
                 "hits": target["hits"],
             }
@@ -174,8 +198,7 @@ class Rollin:
         waypoint = self.state.waypoints[row["rows"][choice]]
         if len(self.history) - 1 + len(waypoint.hops) > budget:
             return False
-        for node in waypoint.hops:
-            self.history.append(self.state.advance(node))
+        self.follow(waypoint)
         if early:
             stats["continued_after_stop"] += 1
         return True
@@ -278,6 +301,7 @@ def collect(net, data, epoch, stop_threshold):
                     state,
                     costs[inverse[offset : offset + len(seg.samples)]],
                     visited_by_expert=visited,
+                    lookahead=cfg["labels"]["lookahead_m"],
                 )
             )
             offset += len(seg.samples)
