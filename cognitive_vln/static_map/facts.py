@@ -8,7 +8,7 @@ import math
 import torch
 from torch import nn
 from .data import DISCRETE, KINDS
-from .inventory import spatial_basis
+from .spatial import SpatialKeys, position_basis
 from .map_index import BOUNDARY, DIRECT, DERIVED
 
 FAMILIES = (
@@ -30,10 +30,12 @@ class FactHead(nn.Module):
     def __init__(self, dim, schema):
         super().__init__()
         classes = len(schema["object_labels"])
-        self.keys = nn.Parameter(spatial_basis(classes, dim))
-        self.binding = nn.Sequential(nn.Linear(dim, 96), nn.GELU(), nn.LayerNorm(96))
-        self.place = nn.Linear(96, 9)
-        self.proximity = nn.Sequential(nn.Linear(192, 64), nn.GELU(), nn.Linear(64, 1))
+        self.keys = SpatialKeys(classes, dim)
+        self.position = nn.Linear(4, 3, bias=False)
+        with torch.no_grad():
+            self.position.weight.copy_(position_basis().T)
+        self.place = nn.Sequential(nn.Linear(3, 64), nn.GELU(), nn.Linear(64, 9))
+        self.proximity = nn.Sequential(nn.Linear(1, 32), nn.GELU(), nn.Linear(32, 1))
         self.family = nn.Embedding(len(FAMILIES), 32)
         self.subject = nn.Embedding(classes + 1, 32)
         self.argument = nn.Embedding(max(9, classes, len(schema["attrs"]) + 2), 32)
@@ -41,7 +43,26 @@ class FactHead(nn.Module):
             nn.Linear(dim + 96, 128), nn.GELU(), nn.Linear(128, 1)
         )
 
-    def forward(self, content, questions):
+    def locations(self, content, room, category, count):
+        # The inventory estimate comes solely from C. Reconstruct each
+        # occurrence once per requested pair of room and category.
+        pair, scatter = torch.stack([room, category], 1).unique(
+            dim=0, return_inverse=True
+        )
+        r, a = pair.T
+        n = count[r, a]
+        width = int(n.max())
+        rank = torch.arange(width, device=n.device)
+        valid = rank[None] < n[:, None]
+        row, repeat = torch.where(valid)
+        keys = self.keys(a[row], repeat)
+        code = (keys * content[r[row], None]).sum(-1)
+        point = self.position(code).clamp(-6, 6).sinh()
+        result = point.new_zeros((len(n), width, 3))
+        result[row, repeat] = point
+        return result[scatter], valid[scatter]
+
+    def forward(self, content, questions, logcount):
         r, family, subject, argument = questions.unbind(1)
         q = torch.cat(
             (
@@ -53,22 +74,30 @@ class FactHead(nn.Module):
             1,
         )
         score = self.score(q).flatten().float()
+        count = logcount.detach().expm1().round().clamp(1, content.size(1)).long()
         for name in ("near", "object_cell"):
             select = (family == FAMILIES.index(name)).nonzero().flatten()
             if not len(select):
                 continue
-            room = content[r[select]]
+            room = r[select]
             a, b = subject[select], argument[select]
-            left = self.binding(room * self.keys[a])
+            left, valid = self.locations(content, room, a, count)
             if name == "object_cell":
-                prediction = self.place(left).gather(1, b[:, None]).flatten()
+                logits = (
+                    self.place(left)
+                    .gather(2, b[:, None, None].expand(-1, left.size(1), 1))
+                    .squeeze(-1)
+                )
+                prediction = logits.masked_fill(~valid, -torch.inf).amax(-1)
             else:
-                right = self.binding(room * self.keys[b])
-                pair = torch.cat([(left - right).abs(), left * right], -1)
-                prediction = self.proximity(pair).flatten()
-            score = score.index_copy(
-                0, select, prediction.float() + 0.1 * score[select]
-            )
+                right, other = self.locations(content, room, b, count)
+                diff = left[:, :, None] - right[:, None, :]
+                distance = diff.norm(dim=-1).masked_fill(
+                    ~(valid[:, :, None] & other[:, None, :]), torch.inf
+                )
+                nearest = distance.amin((1, 2))
+                prediction = self.proximity(nearest[:, None]).flatten()
+            score = score.index_copy(0, select, prediction.float())
         return score
 
 

@@ -23,7 +23,7 @@ def identity(value):
     )
 
 
-VERSION = "StaticMap-512-Nav1"
+VERSION = "StaticMap-512-Nav2"
 INDEX = "static-map-index-v1"
 MEMORY = "static-map-indexed-memory-512-v3"
 TARGETS = "static-map-indexed-targets-v3"
@@ -39,7 +39,8 @@ ARCH = dict(
     region_layers=4,
     local_refine_layers=1,
     region_content=dict(
-        pool="learned_spatial_sum",
+        pool="learned_spatial_regression",
+        ridge=0.003,
         prototypes_per_class=4,
         decision_layers=1,
         object_sum_branch=True,
@@ -60,7 +61,9 @@ DEFAULT = dict(
         epochs=24,
         learning_rate=0.00035,
         transfer_lr=0.000006,
-        branch_weight=0.25,
+        branch_weight=0.12,
+        spatial_lr=0.0025,
+        pair_lr=0.0001,
         weight_decay=0.0001,
         warmup_fraction=0.05,
         clip_norm=1.0,
@@ -143,7 +146,7 @@ def validate(cfg):
         t["precision"] not in ("fp32", "bf16")
         or not 0 < t["warmup_fraction"] < 1
         or min(t["clip_norm"], t["learning_rate"]) <= 0
-        or t["transfer_lr"] <= 0
+        or min(t["transfer_lr"], t["spatial_lr"], t["pair_lr"]) <= 0
         or t["branch_weight"] < 0
         or t["weight_decay"] < 0
         or any(w < 0 or not math.isfinite(w) for w in cfg["loss_weights"].values())

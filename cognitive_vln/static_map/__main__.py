@@ -17,7 +17,7 @@ def main():
     p.add_argument("--device", default="cuda")
     p = sub.add_parser("train")
     p.add_argument("--prepared", type=Path, required=True)
-    p.add_argument("--out", type=Path, default=Path("runs/static_map_navigation_c9"))
+    p.add_argument("--out", type=Path, default=Path("runs/static_map_spatial_c9"))
     p.add_argument("--config", default="configs/static_map_indexed.json")
     p.add_argument("--device", default="cuda")
     p.add_argument(

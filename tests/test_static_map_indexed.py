@@ -869,7 +869,9 @@ def test_prototypes_use_only_train_and_all_direct_members_count():
 
 
 def test_spatial_pool_keeps_far_members_and_ignores_member_order():
-    g, schema, ids, model, _ = setup()
+    from cognitive_vln.static_map.spatial import write_positions
+
+    g, schema, ids, model, head = setup(memory_dim=512)
     g["text"][[ids.index(f"s{j}") for j in range(5)]] = 1.0
     model.inventory.fit(
         SimpleNamespace(split="train", graphs={"tiny": g}, schema=schema)
@@ -893,17 +895,52 @@ def test_spatial_pool_keeps_far_members_and_ignores_member_order():
         region_member_ptr=torch.tensor([0, 21]),
     )
     hidden = torch.zeros(22, 32)
-    _, classes, spatial = model.inventory(view, index, hidden)
+
+    def encode():
+        _, classes, spatial = model.inventory(view, index, hidden)
+        return write_positions(3 * classes, model.content_mix, *spatial, model.ridge)
+
+    original = encode()
     index["region_member_rows"] = rows.flip(0)
-    other = model.inventory(view, index, hidden)
-    torch.testing.assert_close(other[1], classes)
-    torch.testing.assert_close(other[2], spatial)
+    torch.testing.assert_close(encode(), original)
     view.coordinates[20, 1] = 3
-    new = model.inventory(view, index, hidden)
-    torch.testing.assert_close(new[1], classes)
-    assert not torch.allclose(new[2], spatial)
-    new[2][:, 0].sum().backward()
-    assert model.inventory.position[0].weight.grad.norm() > 0
+    new = encode()
+    assert not torch.allclose(new, original)
+    _, predicted = head.contents(new)
+    count = predicted.expm1().round().long()
+    assert count.item() == 21
+    query = torch.tensor([0])
+    result, valid = head.fact_head.locations(new, query, query, count)
+    assert valid.all()
+    torch.testing.assert_close(result[0], view.coordinates[:21], atol=0.05, rtol=0.05)
+    new[:, 0].sum().backward()
+    assert model.inventory.position.weight.grad.norm() > 0
+    assert model.inventory.spatial_keys.weight.grad.norm() > 0
+
+
+def test_regression_keeps_separate_rooms_and_missing_geometry():
+    from cognitive_vln.static_map.spatial import write_positions
+
+    layer = torch.nn.Linear(32, 32, bias=False)
+    base = torch.randn(4, 32)
+    keys = torch.randn(5, 4, 32)
+    values = torch.randn(5, 4)
+    room = torch.tensor([0, 2, 0, 2, 2])
+    result = write_positions(base, layer, room, keys, values, 0.003)
+    for index in range(len(base)):
+        take = room == index
+        subset = write_positions(
+            base[index : index + 1],
+            layer,
+            room[take] * 0,
+            keys[take],
+            values[take],
+            0.003,
+        )
+        torch.testing.assert_close(subset[0], result[index])
+    torch.testing.assert_close(result[[1, 3]], base[[1, 3]])
+    result.square().sum().backward()
+    assert torch.isfinite(layer.weight.grad).all()
 
 
 def test_passages_exclude_parents_and_ambiguous_portals():

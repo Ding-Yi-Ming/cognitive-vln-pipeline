@@ -204,12 +204,12 @@ FRESH = {
     "encoder": (
         "passage.",
         "inventory.position.",
-        "inventory.spatial_keys",
+        "inventory.spatial_keys.",
         "inventory.semantic",
         "content_output.",
         "content_mix.",
     ),
-    "heads": ("contents.", "facts."),
+    "heads": ("contents.", "facts.", "fact_head."),
 }
 
 
@@ -242,20 +242,34 @@ def initialize_trunk(enc, head, checkpoint, contract):
 
 
 def parameter_groups(enc, head, t, transfer):
-    slow, fast = [], []
+    groups = {k: [] for k in ("learning_rate", "transfer_lr", "spatial_lr", "pair_lr")}
     for key, module in (("encoder", enc), ("heads", head)):
         for name, p in module.named_parameters():
             if not p.requires_grad:
                 continue
             inherited = transfer and not name.startswith(FRESH[key])
-            # Keep the initially aligned projections close during pretraining.
             aligned = name.startswith(
-                ("inventory.semantic", "content_mix.", "contents.read.")
+                (
+                    "inventory.semantic",
+                    "inventory.spatial_keys.",
+                    "content_mix.",
+                    "contents.read.",
+                    "fact_head.keys.",
+                )
             )
-            (slow if inherited or aligned else fast).append(p)
+            if name.startswith(("fact_head.place.", "fact_head.proximity.")):
+                rate = "spatial_lr"
+            elif name.startswith("region_pair."):
+                rate = "pair_lr"
+            elif inherited or aligned:
+                rate = "transfer_lr"
+            else:
+                rate = "learning_rate"
+            groups[rate].append(p)
     return [
-        dict(params=fast, multiplier=1.0),
-        dict(params=slow, multiplier=t["transfer_lr"] / t["learning_rate"]),
+        dict(params=params, multiplier=t[key] / t["learning_rate"])
+        for key, params in groups.items()
+        if params
     ]
 
 

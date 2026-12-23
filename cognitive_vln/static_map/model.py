@@ -7,6 +7,7 @@ from .data import KINDS, RELATIONS, DISCRETE, FIELDS, EDGE_FIELDS
 from .directory import RegionContentEncoder, RegionToLocalFusion
 from .facts import FactHead
 from .passage import PassageEncoder
+from .spatial import write_positions
 from .inventory import Inventory, ContentReadout
 from .memory import IndexedMapMemory
 from .views import check
@@ -179,6 +180,7 @@ class IndexedMapEncoder(nn.Module):
         )
         self.passage = PassageEncoder(d, cfg["region_topology"], cfg["dropout"])
         self.content_mix = nn.Linear(m, m, bias=False)
+        self.ridge = cfg["region_content"]["ridge"]
         # Reduce interference at initialization only. No dimensions reserved
         # for counts, geometry or context, and all projections are trainable.
         with torch.no_grad():
@@ -209,7 +211,8 @@ class IndexedMapEncoder(nn.Module):
         local = self.local_output(self.local_refine(u, e, a)).float()
         context = self.content_output(c).float()
         with torch.autocast(c.device.type, enabled=False):
-            c = self.content_mix(spatial + 0.3 * context) + 3 * semantic
+            base = self.content_mix(0.45 * context) + 3 * semantic
+            c = write_positions(base, self.content_mix, *spatial, self.ridge)
         return IndexedMapMemory(
             local.index_copy(0, rows, c),
             c,
@@ -250,7 +253,11 @@ class DiagnosticHeads(nn.Module):
             self.semantic_output = nn.Linear(D, dim)
 
         self.region_pair = pair_head(D)
-        self.facts = FactHead(D, schema)
+        self.fact_head = FactHead(D, schema)
+
+    def facts(self, content, questions):
+        _, estimate = self.contents(content)
+        return self.fact_head(content, questions, estimate)
 
     def hierarchical(self, memory, pairs):
         return self.contents(memory.region_content), self.region_pair(

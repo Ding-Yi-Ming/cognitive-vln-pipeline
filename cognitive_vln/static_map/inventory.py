@@ -6,17 +6,13 @@ from torch import nn
 from .data import KINDS
 from .directory import memberships
 from .map_index import DIRECT
+from .spatial import SpatialKeys, occurrence, position_basis
 
 
 def initial_basis(classes, dim):
     """Dense initialization, shared only at step zero by two trainable maps."""
     rng = torch.Generator().manual_seed(173)
     return nn.init.orthogonal_(torch.empty(classes, dim), generator=rng)
-
-
-def spatial_basis(classes, dim):
-    rng = torch.Generator().manual_seed(174)
-    return torch.randint(2, (classes, dim), generator=rng).float().mul_(2).sub_(1)
 
 
 def cluster(text, maximum):
@@ -50,10 +46,10 @@ class Inventory(nn.Module):
         options = cfg["region_content"]
         width = cfg["memory_dim"]
         self.semantic = nn.Parameter(initial_basis(count, width))
-        self.spatial_keys = nn.Parameter(spatial_basis(count, width))
-        self.position = nn.Sequential(
-            nn.Linear(3, 64), nn.GELU(), nn.Linear(64, width), nn.LayerNorm(width)
-        )
+        self.spatial_keys = SpatialKeys(count, width)
+        self.position = nn.Linear(3, 4, bias=False)
+        with torch.no_grad():
+            self.position.weight.copy_(position_basis())
         k = options["prototypes_per_class"]
         self.register_buffer("centers", torch.zeros(count, k, dim))
         self.register_buffer("active", torch.zeros(count, k, dtype=torch.bool))
@@ -113,17 +109,14 @@ class Inventory(nn.Module):
             origin = regions[room]
             mask = (view.numeric_valid[obj, :3] & view.numeric_valid[origin, :3]).all(1)
             delta = (view.coordinates[obj] - view.coordinates[origin]).float()
-            # Combine each object's semantic distribution and position before
-            # pooling. An object with missing geometry still contributes to count.
-            values = (prob[mask] @ self.spatial_keys) * self.position(
-                delta[mask].asinh()
-            )
-            spatial = values.new_zeros((r, values.size(1))).index_add(
-                0, room[mask], values
-            )
-            support = prob.new_zeros(r).index_add(0, room, mask.float())
-            spatial = spatial / support.clamp_min(1).sqrt()[:, None]
-            return self.summary(count), count @ self.semantic, spatial
+            # The rank separates repeated objects within a predicted class.
+            # The original probabilities, including uncertainty, supply the keys.
+            usable = mask & (prob.sum(-1) > 0.5)
+            location, category, owner = delta[usable], prob[usable], room[usable]
+            rank = occurrence(owner, category.argmax(-1), location, category.size(1))
+            keys = self.spatial_keys(category, rank)
+            values = self.position(location.asinh())
+            return self.summary(count), count @ self.semantic, (owner, keys, values)
 
 
 class ContentReadout(nn.Module):

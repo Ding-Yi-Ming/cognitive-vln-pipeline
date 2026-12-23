@@ -1,1 +1,1 @@
-"""StaticMap-512-Nav1. Standalone CPU memory is available in memory.py."""
+"""StaticMap-512-Nav2. Standalone CPU memory is available in memory.py."""
