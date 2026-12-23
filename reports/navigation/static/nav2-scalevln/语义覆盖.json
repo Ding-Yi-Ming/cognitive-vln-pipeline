@@ -6,7 +6,18 @@
     "statistics/HM3DSem-v0.2.zip/Per_Scene_Region_Weighted_Votes.csv"
   ],
   "join": "Full train scene name from graphs/manifest.json, then region identifier within HM3DSem. HM3DSem region IDs are not navmesh patch IDs.",
-  "sorted_scene_names_sha256": "b2064b2e3547329f2c97d8e30c5d9d14a238256e6120c703a40e297e0605c922",
+  "room_type_single_proposals": {
+    "Bedroom": 403,
+    "Office": 92,
+    "Living room": 129,
+    "Bathroom": 367,
+    "Kitchen": 136,
+    "Laundry room": 26,
+    "Hall/stairwell": 89,
+    "Garage": 13,
+    "Dining room": 11,
+    "Rec room": 15
+  },
   "train_scenes": 660,
   "scenes_with_building_room_count": 660,
   "scenes_with_region_objects": 120,
