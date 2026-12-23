@@ -69,6 +69,37 @@ def test_equivalent_landing_does_not_force_a_return_to_origin():
     assert not stop and positive and all(row["rows"][i] in (3, 4) for i in positive)
 
 
+def test_low_cost_arrivals_are_neutral_but_return_shortcuts_stay_supervised():
+    from cognitive_vln.map_policy.route_supervision import annotate_traces
+
+    lane = fork((0, 1, 3, 4))
+    origin = lane.ref[0]
+    origin["label"]["positive"] = [origin["rows"].index(3)]
+    annotate_traces(lane.state.graph, [lane.ref])
+    # Both 1 and 4 continue efficiently towards 4. Going to 2 is a detour.
+    assert origin["label"]["neutral_moves"] == {1, 4}
+    assert not origin["label"]["optional_stop"]
+    lane = fork((0, 1, 2, 1, 3, 4))
+    annotate_traces(lane.state.graph, [lane.ref])
+    assert not lane.ref[0]["label"].get("neutral_moves")
+
+
+def test_alternatives_use_actual_arc_direction_and_terminal_phase():
+    from cognitive_vln.map_policy.route_supervision import alternatives
+
+    lane = fork((0, 1, 3, 4))
+    row = lane.ref[0]
+    row["label"]["hits"] = {0, 4}
+    row["label"]["positive"] = [row["rows"].index(1)]
+    costs = np.array([2.4, 1.6, np.inf, 0.8, 0.0])
+    alternatives(row, lane.ref[1], costs, 2.4, on_route=True)
+    assert not row["label"]["optional_stop"]
+    alternatives(row, lane.ref[-1], costs, 2.4, on_route=True)
+    assert row["label"]["optional_stop"]
+    assert row["label"]["neutral_moves"] == {3, 4}
+    assert 2 not in row["label"]["neutral_moves"]
+
+
 def test_rejoining_at_the_planned_endpoint_after_a_shortcut():
     lane = fork((0, 1, 2, 1, 3, 4))
     # The route doubles back at 2. A direct walk to 3 is shorter than its arc.

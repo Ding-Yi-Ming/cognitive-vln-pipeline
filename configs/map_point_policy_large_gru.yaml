@@ -1,6 +1,6 @@
-name: map_point_policy_d5
+name: map_point_policy_d6
 seed: 173
-run: runs/map_point_policy_d5
+run: runs/map_point_policy_d6
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed

@@ -1,3 +1,5 @@
+import math
+
 import torch
 from torch import nn
 
@@ -40,7 +42,12 @@ def sample_weights(batch, settings):
     return weights
 
 
-def losses(output, batch, settings=None):
+def decision_margin(logits, threshold):
+    """A zero training margin denotes the deployed STOP boundary."""
+    return logits.float() - math.log(threshold / (1 - threshold))
+
+
+def losses(output, batch, settings=None, threshold=0.5):
     targets = batch.targets
     valid = targets["reliable"]
     stop = targets["stop"]
@@ -50,13 +57,18 @@ def losses(output, batch, settings=None):
     weights = sample_weights(batch, settings)
     binary = None
     if valid.any():
+        # Within the final approach the metric can accept stopping before
+        # the last ordered anchor. Keep the movement example in that case.
+        stop_weights = weights * valid * ~targets["optional_stop"]
         per_row = nn.functional.binary_cross_entropy_with_logits(
-            output.stop_logit[valid].float(), stop[valid].float(), reduction="none"
+            decision_margin(output.stop_logit, threshold),
+            stop.float(),
+            reduction="none",
         )
-        binary = (per_row * weights[valid]).sum() / weights[valid].sum()
+        binary = (per_row * stop_weights).sum() / stop_weights.sum().clamp_min(1e-8)
     move = selection_loss(
         output.move_logits,
-        batch.inputs["valid"],
+        batch.inputs["valid"] & ~targets["neutral"],
         pos,
         valid & ~stop,
         weights,
@@ -78,10 +90,11 @@ def paired_first_moves(logits, batch):
             continue
         pose = (sample["start"], tuple(sample["initial_rotation"]))
         pos = {sample["rows"][j] for j in label["positive"]}
+        allowed = pos.union(label.get("neutral_moves", ()))
         for j, other, targets in starts:
-            if pose == other and pos.isdisjoint(targets):
+            if pose == other and allowed.isdisjoint(targets):
                 pairs.extend(((i, j), (j, i)))
-        starts.append((i, pose, pos))
+        starts.append((i, pose, allowed))
     if not pairs:
         return logits.new_zeros(())
     left, right = torch.tensor(pairs, device=logits.device).T
@@ -134,10 +147,10 @@ def progress_loss(plan, batch, settings):
     return (loss * weights).sum() / weights.sum().clamp_min(1)
 
 
-def outcome_loss(plan, batch, settings):
+def outcome_loss(plan, batch, settings, threshold=0.5):
     """Only hypothetical arrivals. Current STOP has exactly one target."""
     y = batch.targets["outcome"][:, 1:]
-    logits = plan["outcome"][:, 1:]
+    logits = decision_margin(plan["outcome"][:, 1:], threshold)
     losses = nn.functional.binary_cross_entropy_with_logits(
         logits, y.clamp_min(0), reduction="none"
     )
@@ -151,26 +164,29 @@ def outcome_loss(plan, batch, settings):
 
 
 def retention_loss(output, reference, batch, settings, threshold):
-    """Preserve decisions only where the starting policy agrees with an expert."""
+    """Assess whether to retain STOP and the conditional move independently."""
     target = batch.targets
     valid = batch.inputs["valid"]
-    positive = target["positive"]
+    acceptable = target["positive"] | target["neutral"]
     stop = target["stop"]
     with torch.no_grad():
-        correct = (reference.stop_logit.sigmoid() >= threshold) == stop
+        weights = sample_weights(batch, settings) * target["reliable"]
+        correct = (reference.stop_logit.float().sigmoid() >= threshold) == stop
+        keep_stop = weights * (correct | target["optional_stop"])
         if valid.size(1):
-            chosen = reference.move_logits.argmax(1, keepdim=True)
-            correct &= stop | positive.gather(1, chosen).squeeze(1)
-        else:
-            correct &= stop
-        weights = sample_weights(batch, settings) * correct * target["reliable"]
+            chosen = reference.move_logits.masked_fill(~valid, -torch.inf).argmax(
+                1, keepdim=True
+            )
+            keep_move = weights * ~stop * acceptable.gather(1, chosen).squeeze(1)
         p = reference.stop_logit.float().sigmoid()
     # KL for Bernoulli STOP and the conditional choice of a legal destination.
     bce = nn.functional.binary_cross_entropy_with_logits
     kl = bce(output.stop_logit.float(), p, reduction="none") - bce(
         reference.stop_logit.float(), p, reduction="none"
     )
+    result = (kl * keep_stop).sum() / keep_stop.sum().clamp_min(1)
     if valid.size(1):
         q = reference.move_logits.float().masked_fill(~valid, -1e9).softmax(-1) * valid
-        kl = kl + _relative_entropy(output.move_logits, q, valid) * (~stop)
-    return (kl * weights).sum() / weights.sum().clamp_min(1)
+        move = _relative_entropy(output.move_logits, q, valid)
+        result = result + (move * keep_move).sum() / keep_move.sum().clamp_min(1)
+    return result

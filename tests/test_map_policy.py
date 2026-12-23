@@ -372,6 +372,8 @@ def test_multi_positive_bce_and_continue_mask():
         targets={
             "stop": torch.tensor([False, True]),
             "positive": pos,
+            "neutral": torch.zeros_like(pos),
+            "optional_stop": torch.zeros(2, dtype=torch.bool),
             "reliable": torch.tensor([True, True]),
         },
     )
@@ -581,6 +583,76 @@ def test_repeated_stop_is_downweighted_only_in_training(example):
     s.samples[1]["label"]["repeat_stop"] = True
     assert losses(y, b, t)[0] < original
     torch.testing.assert_close(losses(y, b)[0], original)
+
+
+def test_neutral_and_optional_masks_follow_candidates_and_never_reach_policy(
+    example, monkeypatch
+):
+    from cognitive_vln.map_policy.losses import decision_margin
+
+    _, _, segment = example
+    monkeypatch.setattr(np.random, "permutation", lambda n: np.arange(n)[::-1])
+    label = segment.samples[0]["label"]
+    label.update(positive=[0], neutral_moves=frozenset([2]), optional_stop=True)
+    b = collate([segment], shuffle=True)
+    assert not {"optional_stop", "neutral"} & b.inputs.keys()
+    assert b.inputs["candidates"][0].tolist() == [2, 3]
+    assert b.targets["neutral"].tolist() == [[True, False], [False, False]]
+    assert b.targets["positive"][0].tolist() == [False, True]
+    assert b.targets["optional_stop"].tolist() == [True, False]
+    boundary = math.log(0.25 / 0.75)
+    y = SimpleNamespace(
+        stop_logit=torch.full((2,), boundary, requires_grad=True),
+        move_logits=torch.tensor([[9.0, 0.0], [0.0, 0.0]], requires_grad=True),
+    )
+    stop, move = losses(y, b, threshold=0.25)
+    torch.testing.assert_close(decision_margin(y.stop_logit, 0.25), torch.zeros(2))
+    assert stop.item() == pytest.approx(math.log(2))
+    assert move.item() == 0
+    (stop + move).backward()
+    assert y.stop_logit.grad[0] == 0 and y.stop_logit.grad[1] < 0
+    assert y.move_logits.grad.eq(0).all()
+
+
+def test_neutral_movement_not_a_negative_or_a_positive():
+    batch = SimpleNamespace(
+        inputs={"valid": torch.tensor([[True, True, True, False]])},
+        targets={
+            "neutral": torch.tensor([[False, True, False, False]]),
+            "positive": torch.tensor([[True, False, False, False]]),
+            "stop": torch.tensor([False]),
+            "optional_stop": torch.tensor([True]),
+            "reliable": torch.tensor([True]),
+        },
+    )
+    y = SimpleNamespace(
+        stop_logit=torch.ones(1, requires_grad=True),
+        move_logits=torch.tensor([[1.0, 9.0, 0.0, -torch.inf]], requires_grad=True),
+    )
+    stop, move = losses(y, batch, threshold=0.25)
+    (stop + move).backward()
+    assert stop.item() == 0 and y.stop_logit.grad.item() == 0
+    assert move.item() == pytest.approx(math.log1p(math.exp(-1)))
+    assert y.move_logits.grad[0, 0] < 0 < y.move_logits.grad[0, 2]
+    assert y.move_logits.grad[0, 1] == y.move_logits.grad[0, 3] == 0
+
+
+def test_training_check_catches_conflicting_stop_and_held_instruction(example):
+    from cognitive_vln.map_policy.dataset import supervise_trace
+    from cognitive_vln.map_policy.train import check_batch
+
+    _, _, segment = example
+    supervise_trace(
+        {"samples": segment.samples, "first_stop": 1},
+        frozenset({segment.samples[-1]["node"]}),
+    )
+    batch = collate([segment])
+    assert check_batch(batch, set())["states"] == 2
+    with pytest.raises(ValueError, match="Training mismatch"):
+        check_batch(batch, {segment.eid})
+    batch.targets["optional_stop"][0] = True
+    with pytest.raises(ValueError, match="Training mismatch"):
+        check_batch(batch, set())
 
 
 def test_world_frame_changes_preserve_relative_decision_inputs(example):

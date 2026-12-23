@@ -7,25 +7,13 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import torch
-from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
 from .candidates import RouteState
 from .config import directory, read
 from .dataset import Segment, collate
 from .geometry_graph import GeometryGraph
-
-
-def reversed_arcs(graph):
-    # A shortest path from r on this graph is a path TO r on the real graph.
-    arcs = [
-        (v, u, e.length) for u, links in graph.links.items() for v, e in links.items()
-    ]
-    n = len(graph.xyz)
-    return csr_matrix(
-        ([a[2] for a in arcs], ([a[0] for a in arcs], [a[1] for a in arcs])),
-        shape=(n, n),
-    )
+from .route_supervision import COST_TOLERANCE, alternatives, horizon, reversed_arcs
 
 
 @dataclass
@@ -52,9 +40,9 @@ class Rollin:
 
     def horizon(self):
         """Local endpoint shared by recovery planning and progress recognition."""
-        mark = self.progress + self.state.graph.radius
-        next_index = max(self.cursor + 1, int(np.abs(self.offsets - mark).argmin()))
-        return min(next_index, len(self.ref) - 1)
+        return horizon(
+            self.offsets, self.cursor, self.progress, self.state.graph.radius
+        )
 
     def follow(self, waypoint):
         """Advance the ordered demonstration along the actual, directed hops."""
@@ -122,7 +110,7 @@ class Rollin:
         if not valid.any():
             return False, []
         return False, np.flatnonzero(
-            valid & (score <= score[valid].min() + 0.18)
+            valid & (score <= score[valid].min() + COST_TOLERANCE)
         ).tolist()
 
     def detour(self, row, rng):
@@ -169,6 +157,16 @@ class Rollin:
                 "terminal": target["terminal"],
                 "hits": target["hits"],
             }
+            j = self.horizon()
+            alternatives(
+                row,
+                self.ref[j],
+                self.costs[j],
+                self.offsets[j] - self.progress,
+                on_route=self.state.node == self.ref[self.cursor]["node"],
+            )
+            if early and row["label"].get("optional_stop"):
+                stats["early_stop_inside_terminal_approach"] += 1
             self.samples.append(row)
             stats["labels"] += 1
             if self.visited_by_expert and self.state.node not in self.visited_by_expert:

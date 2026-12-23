@@ -138,7 +138,7 @@ def test_stage_votes_preserve_endpoint_and_legal_prefix():
     assert pred.grad.isfinite().all() and pred.grad.norm() > 0
 
 
-def test_retention_only_preserves_correct_reference_decisions():
+def test_retention_checks_reference_stop_and_movement_separately():
     torch = pytest.importorskip("torch")
     from cognitive_vln.map_policy.losses import retention_loss
 
@@ -148,6 +148,8 @@ def test_retention_only_preserves_correct_reference_decisions():
             "stop": torch.tensor([False, False, False, True]),
             "reliable": torch.ones(4, dtype=torch.bool),
             "positive": torch.tensor([[True, False]] * 3 + [[False, False]]),
+            "neutral": torch.zeros(4, 2, dtype=torch.bool),
+            "optional_stop": torch.zeros(4, dtype=torch.bool),
         },
     )
     ref = SimpleNamespace(
@@ -163,5 +165,8 @@ def test_retention_only_preserves_correct_reference_decisions():
     loss = retention_loss(output, ref, batch, None, 0.25)
     loss.backward()
     assert output.stop_logit.grad[0] > 0 > output.stop_logit.grad[3]
-    assert output.stop_logit.grad[1:3].eq(0).all()
-    assert output.move_logits.grad[0, 0] < 0 and output.move_logits.grad[1:].eq(0).all()
+    # Wrong move but correct continue: preserve only the continue decision.
+    assert output.stop_logit.grad[1] > 0 and output.move_logits.grad[1].eq(0).all()
+    # Wrong STOP but correct conditional move: preserve only the latter.
+    assert output.stop_logit.grad[2] == 0 and output.move_logits.grad[2, 0] < 0
+    assert output.move_logits.grad[0, 0] < 0 and output.move_logits.grad[3].eq(0).all()

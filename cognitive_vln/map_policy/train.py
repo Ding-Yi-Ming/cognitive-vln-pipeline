@@ -74,15 +74,16 @@ def update(net, maps, reference, m, batch, c, optimizer):
     m = maps.encode(m)
     with torch.autocast(m.xyz.device.type, dtype=torch.bfloat16, enabled=m.xyz.is_cuda):
         y = net(m, batch.inputs)
-    keep = retention_loss(y, fixed, batch, settings, c["policy"]["stop_threshold"])
-    stop, move = losses(y, batch, settings)
+    threshold = c["policy"]["stop_threshold"]
+    keep = retention_loss(y, fixed, batch, settings, threshold)
+    stop, move = losses(y, batch, settings, threshold)
     if stop is None:
         raise ValueError("No supervised states")
     if move is None:
         move = stop.new_zeros(())
     path = path_supervision(m, y.diagnostics, batch, settings)
     progress = progress_loss(y.diagnostics, batch, settings)
-    outcome = outcome_loss(y.diagnostics, batch, settings)
+    outcome = outcome_loss(y.diagnostics, batch, settings, threshold)
     loss = (
         stop
         + move
@@ -121,6 +122,47 @@ def initial_policy(c):
     net.cuda().eval()
     print("initialization", info, flush=True)
     return maps, net, info
+
+
+def check_batch(batch, held):
+    """Inspect a real shuffled batch before transfer. Never consume sampler RNG."""
+    x, y = batch.inputs, batch.targets
+    if (
+        set(x) & set(y)
+        or (y["neutral"] & (y["positive"] | ~x["valid"])).any()
+        or not y["reliable"].all()
+    ):
+        raise ValueError("Invalid training masks or supervision in inputs")
+    corrections = 0
+    for i, (key, row) in enumerate(batch.records):
+        label = row["label"]
+        corrections += int(label.get("correction", False))
+        ids = x["candidates"][i]
+        expected = {row["rows"][j] for j in label["positive"]}
+        if (
+            key in held
+            or row["node"] != x["anchors"][x["episode"][i], x["step"][i]].item()
+            or row["t"] != x["step"][i].item()
+            or set(ids[x["valid"][i]].tolist()) != set(row["rows"])
+            or set(ids[y["positive"][i]].tolist()) != expected
+            or set(ids[y["neutral"][i]].tolist()) != label.get("neutral_moves", set())
+            or bool(y["stop"][i]) != label["stop"]
+            or label["stop"] == bool(expected)
+            or bool(y["optional_stop"][i]) != label.get("optional_stop", False)
+            or (
+                (y["stop"][i] or y["optional_stop"][i])
+                and row["node"] not in label["hits"]
+            )
+        ):
+            raise ValueError(f"Training mismatch in {batch.scene}/{key} at {row['t']}")
+    return {
+        "scene": batch.scene,
+        "states": len(batch.records),
+        "corrections": corrections,
+        "neutral": int(y["neutral"].sum()),
+        "optional_stop": int(y["optional_stop"].sum()),
+        "stop": int(y["stop"].sum()),
+    }
 
 
 def run_identity(c, info):
@@ -236,8 +278,38 @@ def train(c):
             corrective = 0
             stats = []
             seen = {}
+            checked = []
+            sample = random.Random(c["seed"] + epoch).randint(1, expected)
+            probes = (net.places.score.weight, maps.model.content_output[1].weight)
+            need_correction = bool(extra)
             for step, (m, b) in enumerate(training.batches(True, extra), 1):
+                inspect = step in (1, sample, expected) or (
+                    need_correction
+                    and any(x["label"].get("correction") for _, x in b.records)
+                )
+                if inspect:
+                    audit = check_batch(b, training.held)
+                    need_correction = need_correction and not audit["corrections"]
+                    before = [p.detach().clone() for p in probes]
                 values = update(net, maps, reference, m, b, c, optimizer)
+                if inspect:
+                    if any(
+                        p.grad is not None
+                        for p in maps.model.parameters()
+                        if not p.requires_grad
+                    ):
+                        raise ValueError("Frozen map layer received gradients")
+                    changes = [
+                        (p.detach() - old).abs().max().item()
+                        for p, old in zip(probes, before, strict=True)
+                    ]
+                    audit.update(
+                        batch=step,
+                        max_delta_policy_map=changes,
+                        losses_and_gradients=values.tolist(),
+                    )
+                    checked.append(audit)
+                    print("supervision check", epoch, audit, flush=True)
                 sched.step()
                 stats.append(values)
                 item = seen.setdefault("r2r", {"routes": 0, "states": 0})
@@ -291,6 +363,7 @@ def train(c):
                 "samples": seen,
                 "first_decisions": diagnostic,
                 "corrections": stats_online,
+                "supervision_checks": checked,
                 "peak_bytes": torch.cuda.max_memory_allocated(),
                 "batches": len(stats),
                 "means": values.mean(0).tolist(),

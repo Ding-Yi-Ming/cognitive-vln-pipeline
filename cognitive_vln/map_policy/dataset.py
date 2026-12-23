@@ -13,7 +13,9 @@ from torch.nn.utils.rnn import pad_sequence
 from ..static_map.common import load
 from .candidates import CANDIDATE_DIM, EVENT_DIM
 from .config import SPLITS, directory, protocol, read
+from .geometry_graph import GeometryGraph
 from .memory_adapter import MemoryAdapter
+from .route_supervision import annotate_traces
 
 
 @dataclass
@@ -126,6 +128,7 @@ class Dataset:
                     raise ValueError("Stale training outcome table")
             segments = []
             seen = set()
+            traces = []
             for eid, text, trace in rows:
                 self.episodes += 1
                 original, features = words[eid]
@@ -142,6 +145,7 @@ class Dataset:
                 xs = trace["samples"]
                 if split == "train" and "terminal" not in xs[0]["label"]:
                     supervise_trace(trace, frozenset(outcomes[eid]))
+                    traces.append(xs)
                 if small and (id(trace) in seen or len(seen) >= 4):
                     continue
                 seen.add(id(trace))
@@ -152,6 +156,8 @@ class Dataset:
                     events = trace["events"][: chunk[-1]["t"] + 1]
                     segments.append(Segment(scene, eid, features, events, chunk))
             if segments:
+                if traces:
+                    annotate_traces(GeometryGraph.load(c, scene), traces)
                 adapter = MemoryAdapter(c, scene)
                 ids = adapter.d["node_ids"]
                 for segment in segments:
@@ -218,6 +224,8 @@ def collate(segments, shuffle=False):
     candidates = np.full((n, k), -1, dtype="int64")
     valid = np.zeros((n, k), bool)
     positive = np.zeros((n, k), bool)
+    neutral = np.zeros((n, k), bool)
+    optional_stop = np.zeros(n, bool)
     stop = np.zeros(n, bool)
     reliable = np.zeros(n, bool)
     outcomes = np.full((n, k + 1), -1, dtype="f")
@@ -234,6 +242,11 @@ def collate(segments, shuffle=False):
             mask = np.zeros(m, bool)
             mask[y["positive"]] = True
             positive[i, :m] = mask[perm]
+            optional_stop[i] = y.get("optional_stop", False)
+            if y.get("neutral_moves"):
+                neutral[i, :m] = [
+                    node in y["neutral_moves"] for node in candidates[i, :m]
+                ]
             if "hits" in y:
                 # Once STOP is correct there is no demonstrated next action.
                 # Only label counterfactual arrivals at a real terminal transition.
@@ -275,6 +288,8 @@ def collate(segments, shuffle=False):
         {
             "outcome": torch.from_numpy(outcomes),
             "positive": torch.from_numpy(positive),
+            "neutral": torch.from_numpy(neutral),
+            "optional_stop": torch.from_numpy(optional_stop),
             "stop": torch.from_numpy(stop),
             "reliable": torch.from_numpy(reliable),
         },
