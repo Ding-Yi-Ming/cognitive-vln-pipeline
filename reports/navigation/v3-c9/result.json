@@ -1,0 +1,30 @@
+{
+  "revision": "904b5616cecab5d6f3f60dea4ae8cd18ee39cdc9",
+  "epoch": 1,
+  "successes": 1117,
+  "episodes": 1839,
+  "success_pct": 60.73953235454051,
+  "net_vs_c8": -55,
+  "improved": 119,
+  "regressed": 174,
+  "frozen": false,
+  "map_updates": 16775,
+  "auxiliary_routes": {
+    "envdrop": 69429,
+    "rxr": 16012
+  },
+  "long": 235,
+  "target_reached": false,
+  "verification": {
+    "completed_stages": 15,
+    "epochs": 6,
+    "map_parameters_changed": true,
+    "deployment_scenes": 72,
+    "export_matches_best_rollout": true,
+    "matching_reloaded_trajectories_per_checkpoint": 1839,
+    "matching_reloaded_decisions": {
+      "best_rollout": 12011,
+      "best_supervised": 12011
+    }
+  }
+}
