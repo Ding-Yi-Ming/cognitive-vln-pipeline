@@ -21,7 +21,7 @@ from scipy.ndimage import distance_transform_edt
 from ..io import write_json
 from ..pipeline.cli import annotation
 from ..mapping.geometry import Floor, geometry, LAYER_HEIGHT_M
-from .official_surface import audit_islands, bridge_components, link_gaps
+from .official_surface import audit_islands, bridge_components, link_gaps, resolve_fragments, separate_cells
 from ..mapping.reference_audit import open_pathfinder
 from ..mapping.object_vocabulary import known_object_category, normalize_label, object_category, OFFICIAL_OBJECTS
 from ..mapping.landmark_tiers import is_core_review_category
@@ -271,14 +271,17 @@ def make_floors(points, links, active, cell, offset=0):
     return floors
 
 
-def build_regions(floors, nodes, house):
+def build_regions(floors, nodes, house, extra):
     """One native region per official room and geometric height layer."""
     regions, owners = {}, {}
     for f in floors:
+        detached = separate_cells(f, nodes, extra)
         for cell in np.argwhere(f.nav):
             c = tuple(map(int, cell))
             room_id = room_at(np.asarray(f.xyz(c)), house["rooms"])
             rid = f"mp3d_r{room_id}_f{f.id}" if room_id is not None else f"unlabelled_f{f.id}"
+            if c in detached:
+                rid += f"_component{detached[c]}"
             room = house["rooms"].get(room_id)
             label = ROOMS.get(room["label"], "area") if room else "area"
             row = regions.setdefault(rid, dict(category=label, label=label, features=[], floor=f.id,
@@ -666,10 +669,12 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, episodes=(), split="train")
         raise ValueError("invalid cell or robot radius")
     # Do not choose geometry based on ground-truth goals, routes or instructions.
     floors, nodes, edges, island_by_floor, islands, gaps = surface_graph(pf, cell)
+    new_links, extra = resolve_fragments(pf, floors, nodes, edges, island_by_floor, cell)
+    gaps += new_links
     for edge in edges.values():
         edge["evidence"] = ("official_navmesh_shortest_path" if "surface_path" in edge
                             else "official_navmesh_bidirectional_step")
-    regions = build_regions(floors, nodes, house)
+    regions = build_regions(floors, nodes, house, extra)
     refresh_dimensions(nodes, edges, {})
     entities, excluded, stages = build_entities(house, regions, nodes, floors, radius)
     relations = bind_automatic_relations(nodes, edges, entities, regions)
@@ -690,14 +695,15 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, episodes=(), split="train")
     anchors, unmatched, door_ids = add_portals(data, house)
     refresh_dimensions(nodes, edges, entities)
     rebuild_route_graph(data, portal_anchors=anchors)
-    audit_islands(data, island_by_floor)
+    audit_islands(data, island_by_floor, extra)
     missing = []
     for row in episodes:
         for field, p in [("start", row["start_position"]), ("goal", row["goals"][0]["position"])]:
             if min(dist(p, node["position"]) for node in nodes.values()) > .94:
                 missing.append({"episode_id":str(row["episode_id"]), "endpoint":field})
     audit = dict(protocol=PROTOCOL, split=split, islands=islands, official_islands=pf.num_islands,
-        island_by_floor=island_by_floor, raster_cells=sum(item["cells"] for item in islands.values()),
+        island_by_floor=island_by_floor, detached_components=extra,
+        raster_cells=sum(int(f.nav.sum()) for f in floors),
         surface_links=gaps, official_rooms=len(house["rooms"]),
         official_objects=len(house["objects"])+len(house.get("invalid_objects",{})),
         invalid_official_objects=house.get("invalid_objects",{}), excluded_categories=excluded, entities_without_approach=sum(not o["targets"] for o in entities.values()),
@@ -786,7 +792,7 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, episodes=(), split="train")
         portal.pop("position_source", None)
     if any(compact["source"].get(k) != v for k, v in NAVIGATION_POLICIES.items()):
         raise ValueError("official conversion did not produce a compact navigation map")
-    audit["region_connectivity"] = audit_islands(compact, island_by_floor)
+    audit["region_connectivity"] = audit_islands(compact, island_by_floor, extra)
     return compact, audit
 
 
@@ -897,7 +903,10 @@ def write_scene(job):
     if house["name"] != base.stem:
         raise ValueError(f"house identity mismatch: {house['name']} != {base.stem}")
     pf = open_pathfinder(base.with_suffix(".navmesh"))
-    data, audit = convert(house, pf, scene, cell=cell, radius=radius, episodes=episodes, split=split)
+    try:
+        data, audit = convert(house, pf, scene, cell=cell, radius=radius, episodes=episodes, split=split)
+    except Exception as exc:
+        raise RuntimeError(f"Official map conversion failed for {scene}: {exc}") from exc
     root = output/base.stem
     write_json(root/"map.json", data)
     write_json(root/"conversion-audit.json", audit)

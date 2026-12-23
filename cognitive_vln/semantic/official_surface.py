@@ -1,12 +1,13 @@
 """Offline MP3D surface coverage. Never connect two different NavMesh islands."""
 
 from collections import defaultdict
-from math import dist
+from math import dist, floor
 
 import numpy as np
 from scipy.spatial import cKDTree
 
 from ..mapping.coverage import assert_connected_graph
+from ..mapping.geometry import LAYER_HEIGHT_M, component_sets
 from .annotation import audit_region_connectivity
 
 
@@ -55,12 +56,10 @@ def add_surface_link(nodes, edges, u, v, curve):
         )
 
 
-def bridge_components(pf, nodes, edges, island_by_floor, cell):
-    """Join only separated pieces of one island, within one action's range."""
+def disconnected(nodes, edges, island_by_floor):
     by_island = defaultdict(list)
     for name, row in nodes.items():
         by_island[island_by_floor[row["floor"]]].append(name)
-    count, limit = 0, 3.0
     for island, names in by_island.items():
         owner = {}
         parts = []
@@ -76,8 +75,14 @@ def bridge_components(pf, nodes, edges, island_by_floor, cell):
                     part.append(u)
                     pending.extend(edges[key]["to"] for key in nodes[u]["adjacent"])
             parts.append(part)
-        if len(parts) < 2:
-            continue
+        if len(parts) > 1:
+            yield island, names, parts, owner
+
+
+def bridge_components(pf, nodes, edges, island_by_floor, cell):
+    """Join only separated pieces of one island, within one action's range."""
+    count, limit = 0, 3.0
+    for island, names, parts, owner in disconnected(nodes, edges, island_by_floor):
         from habitat_sim import ShortestPath
 
         query = ShortestPath()
@@ -119,6 +124,142 @@ def bridge_components(pf, nodes, edges, island_by_floor, cell):
             parts[j].extend(parts[i])
             parts[i].clear()
     return count
+
+
+def crossing(pf, query, island, positions, left, right, cell):
+    """Find a real passage, or exhaust every directed pair before separating."""
+    tree = cKDTree([positions[name] for name in right])
+    # Inspect nearby endpoints first. A missing local link alone never
+    # establishes that two parts cannot reach each other.
+    best = None
+    reachable = False
+    for u in left:
+        a = positions[u]
+        distances, indices = tree.query(a, k=len(right))
+        for delta, j in zip(np.atleast_1d(distances), np.atleast_1d(indices)):
+            if best and delta > best[2][1]:
+                break
+            v = right[j]
+            b = positions[v]
+            query.requested_start = np.asarray(a, dtype="f")
+            query.requested_end = np.asarray(b, dtype="f")
+            forward = pf.find_path(query)
+            query.requested_start = np.asarray(b, dtype="f")
+            query.requested_end = np.asarray(a, dtype="f")
+            backward = pf.find_path(query)
+            reachable |= forward or backward
+            if not forward or not backward:
+                continue
+            limit = best[2][1] + cell if best else float("inf")
+            curve = local_path(pf, query, island, a, b, cell, limit)
+            reverse = local_path(pf, query, island, b, a, cell, limit)
+            if curve and reverse and abs(curve[1] - reverse[1]) <= cell:
+                if best is None or curve[1] < best[2][1]:
+                    best = u, v, curve
+    if reachable and best is None:
+        raise ValueError(f"No verifiable reciprocal crossing from {left[0]}")
+    return best
+
+
+def add_detour(pf, query, island, floors, owners, nodes, edges, u, v, curve, cell):
+    """Subdivide a native path at real samples where the grid missed a strip."""
+    path, length = curve
+    if length <= 3:
+        add_surface_link(nodes, edges, u, v, curve)
+        return 1
+    cumulative = np.cumsum([0.0] + list(map(dist, path, path[1:])))
+    chain = [u]
+    for t in np.linspace(0, length, int(np.ceil(length / 2)) + 1)[1:-1]:
+        point = path[int(np.argmin(abs(cumulative - t)))]
+        # The nearest median height can select a different raster band at
+        # a stair. Use exactly the same binning as raster_navmesh.
+        band = floor(point[1] / LAYER_HEIGHT_M + 0.5)
+        layers = [
+            layer
+            for layer in floors
+            if owners[layer.id] == island
+            and floor(layer.y / LAYER_HEIGHT_M + 0.5) == band
+        ]
+        if len(layers) != 1:
+            raise ValueError(f"No unique raster level for {u} to {v}")
+        f = layers[0]
+        c = f.index(point)
+        if (
+            not all(0 <= i < k for i, k in zip(c, f.nav.shape))
+            or f.contains(c)
+            or f.occupied[c]
+        ):
+            raise ValueError(f"Cannot place a transit sample for {u} to {v}")
+        # Preserve the observed subcell offset. Only the explicitly verified
+        # path admits motion at this sample, never a new raster neighbour.
+        f.nav[c] = f.free[c] = True
+        f.clearance[c] = 0.0
+        f.heights[c] = point[1]
+        f.offsets[c] = np.asarray(point)[[0, 2]] - (f.origin + c + 0.5) * cell
+        name = f"transit_{u}_{v}_{len(chain)}"
+        nodes[name] = dict(
+            position=point,
+            floor=f.id,
+            cell=list(map(int, c)),
+            clearance_m=0.0,
+            adjacent=[],
+        )
+        chain.append(name)
+    chain.append(v)
+    for start, end in zip(chain, chain[1:]):
+        a, b = nodes[start]["position"], nodes[end]["position"]
+        forward = local_path(pf, query, island, a, b, cell, 3.0)
+        reverse = local_path(pf, query, island, b, a, cell, 3.0)
+        if not forward or not reverse or abs(forward[1] - reverse[1]) > cell:
+            raise ValueError(f"Cannot certify local passage {start} to {end}")
+        add_surface_link(nodes, edges, start, end, forward)
+    return len(chain) - 1
+
+
+def resolve_fragments(pf, floors, nodes, edges, owners, cell):
+    """Keep unreachable components without creating a fictitious shortcut."""
+    extra, links = {}, 0
+    for island, _, parts, _ in list(disconnected(nodes, edges, owners)):
+        from habitat_sim import ShortestPath
+
+        query = ShortestPath()
+        while len(parts) > 1:
+            positions = {n: nodes[n]["position"] for part in parts for n in part}
+            parts.sort(key=len, reverse=True)
+            part = parts.pop()
+            rest = [n for group in parts for n in group]
+            match = crossing(pf, query, island, positions, part, rest, cell)
+            if match:
+                first_new = len(nodes)
+                links += add_detour(
+                    pf, query, island, floors, owners, nodes, edges, *match, cell
+                )
+                dest = next(group for group in parts if match[1] in group)
+                dest.extend(part)
+                dest.extend(list(nodes)[first_new:])
+            else:
+                ident = max([*owners, *extra.values()]) + 1
+                extra.update(dict.fromkeys(part, ident))
+    return links, extra
+
+
+def separate_cells(floor, nodes, extra):
+    """Do not put unreachable cells in the same semantic room token."""
+    seeds = {
+        tuple(r["cell"]): extra[n]
+        for n, r in nodes.items()
+        if n in extra and r["floor"] == floor.id
+    }
+    result = {}
+    if seeds:
+        for part in component_sets(floor):
+            labels = {seeds[tuple(c)] for c in part if tuple(c) in seeds}
+            if len(labels) > 1:
+                raise ValueError("Conflicting physical component labels")
+            if labels:
+                ident = labels.pop()
+                result.update({tuple(c): ident for c in part})
+    return result
 
 
 def link_gaps(pf, nodes, edges, island_by_floor, cell):
@@ -172,11 +313,18 @@ def link_gaps(pf, nodes, edges, island_by_floor, cell):
     return count
 
 
-def audit_islands(data, island_by_floor):
+def audit_islands(data, island_by_floor, extra):
     """Check both physical and decision connectivity within each real island."""
     geo, high, sem = data["geometry"], data["decision_graph"], data["semantic"]
-    by_node = {n: island_by_floor[r["floor"]] for n, r in geo["nodes"].items()}
-    by_room = {k: island_by_floor[r["floor"]] for k, r in sem["regions"].items()}
+    by_node = {
+        n: extra.get(n, island_by_floor[r["floor"]]) for n, r in geo["nodes"].items()
+    }
+    by_room = {}
+    for k, room in sem["regions"].items():
+        labels = {by_node[n] for n in room["nodes"]}
+        if len(labels) > 1:
+            raise ValueError(f"Room spans disconnected surfaces: {k}")
+        by_room[k] = labels.pop() if labels else island_by_floor[room["floor"]]
     groups = defaultdict(dict)
     for name, row in geo["nodes"].items():
         groups[by_node[name]][name] = row
@@ -208,7 +356,7 @@ def audit_islands(data, island_by_floor):
                 semantic=dict(regions=regions, relations=relations[ident]),
             )
         )
-    if not groups or set(groups) != set(island_by_floor):
+    if not groups or set(groups) != set(island_by_floor) | set(extra.values()):
         raise ValueError("Missing island in navigation graph")
     return dict(
         connected=len(groups) == 1,
