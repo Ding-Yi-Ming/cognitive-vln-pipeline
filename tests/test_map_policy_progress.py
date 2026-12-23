@@ -3,9 +3,27 @@ import pytest
 import torch
 from scipy.sparse.csgraph import dijkstra
 
+from cognitive_vln.map_policy.action_alignment import action_chains, ordered_actions
 from cognitive_vln.map_policy.candidates import RouteState
 from cognitive_vln.map_policy.corrections import Rollin, reversed_arcs
-from cognitive_vln.map_policy.dataset import Segment, collate, complete_demonstration
+from cognitive_vln.map_policy.dataset import Segment, collate
+from cognitive_vln.map_policy.prepare import require_complete
+from cognitive_vln.map_policy.targets import certify_movement
+
+
+def test_readiness_requires_whole_corpus_and_move_labels():
+    report = {
+        k: dict(episodes=n, aligned=n, covered=10, move=10)
+        for k, n in (("train", 10819), ("val_seen", 778), ("val_unseen", 1839))
+    }
+    require_complete(report)
+    for field in ("episodes", "aligned", "covered"):
+        report["val_unseen"][field] -= 1
+        with pytest.raises(ValueError, match="val_unseen"):
+            require_complete(report)
+        report["val_unseen"][field] += 1
+
+
 from cognitive_vln.map_policy.geometry_graph import Edge, GeometryGraph
 from cognitive_vln.map_policy.losses import progress_loss
 
@@ -72,23 +90,48 @@ def test_repeated_node_does_not_end_a_loop_prematurely():
     assert lane.cursor == 4 and lane.teacher(lane.state.snapshot(4)) == (True, [])
 
 
-def test_demonstrated_chain_preserves_alternatives_and_requires_identical_hops():
+def test_demonstrated_chain_requires_identical_hops_and_a_legal_suffix():
     lane = fork()
     x = lane.ref[0]
     other = x["rows"].index(2)
     x["label"]["positive"] = [other]
-    choices = {r["node"]: lane.state.graph.waypoints(r["node"]) for r in lane.ref}
-    complete_demonstration(lane.ref, choices, 1.5)
-    assert x["label"]["positive"] == [other, x["rows"].index(3)]
-    assert lane.ref[2]["label"]["positive"] == [lane.ref[2]["rows"].index(4)]
-    assert not lane.ref[-1]["label"]["positive"]
-    complete_demonstration(lane.ref, choices, 1.5)
-    assert len(x["label"]["positive"]) == 2
+    g = lane.state.graph
+    choices = action_chains([0, 1, 3, 4], g.waypoints)
+    certify_movement(x, g.waypoints(0), choices[0], 1.5)
+    assert x["label"]["positive"] == [x["rows"].index(3)]
+    assert x["label"]["destinations"] == {3: 2}
+    assert choices[-1] == {}
     loop = fork((0, 1, 2, 1, 3, 4))
-    choices = {r["node"]: loop.state.graph.waypoints(r["node"]) for r in loop.ref}
-    complete_demonstration(loop.ref, choices, 1.5)
+    choices = action_chains([r["node"] for r in loop.ref], g.waypoints)
     first = loop.ref[0]
+    certify_movement(first, g.waypoints(0), choices[0], 1.5)
     assert [first["rows"][j] for j in first["label"]["positive"]] == [2]
+
+
+def test_ordered_solver_preserves_a_return_and_consumes_each_edge():
+    import math
+    from types import SimpleNamespace
+
+    lane = fork((0, 1, 2, 1, 3, 4))
+    g = lane.state.graph
+    surface = SimpleNamespace(distance=math.dist)
+    target = [0, 1, 2, 1, 3, 4]
+    args = (g, surface, g.xyz[target], 0, g.xyz[4], 0.3)
+    assert ordered_actions(*args, 5, 3.0) == target
+    assert ordered_actions(*args, 4, 3.0) is None
+    assert action_chains([0, 1, 0, 1, 3, 4], g.waypoints)[0] == {1: 1}
+
+
+def test_internal_edge_updates_history_but_cannot_be_a_decision():
+    xyz = np.array([[0, 0, 0], [0.12, 0, 0], [1, 0, 0], [2, 0, 0]])
+    g = GeometryGraph(
+        xyz, list("abcd"), range(4), {"radius_m": 3.0, "min_move_m": 0.30}
+    )
+    for i in range(3):
+        g.add(i, i + 1, Edge([xyz[i], xyz[i + 1]], xyz[i + 1, 0] - xyz[i, 0]))
+    choices = action_chains([0, 1, 2, 3], g.waypoints)
+    assert choices == [{2: 2, 3: 3}, {}, {3: 3}, {}]
+    assert not any(action_chains([0, 1], g.waypoints))
 
 
 def test_stage_supervision_never_enters_policy_inputs():

@@ -6,6 +6,8 @@ from heapq import heappop, heappush
 import numpy as np
 from scipy.spatial import cKDTree
 
+from .action_alignment import action_chains, anchor_visits, ordered_actions
+
 
 class AlignmentError(ValueError):
     pass
@@ -70,7 +72,7 @@ class Aligner:
             raise AlignmentError("OFF_ROUTE")
         return nodes
 
-    def route(self, e, start):
+    def anchor_hits(self, e):
         loc = np.asarray(e["locations"])
         anchors = e["anchors"]
         if len(anchors) < 2 or math.dist(e["start"], anchors[0]) > 1.0e-3:
@@ -93,6 +95,11 @@ class Aligner:
             > self.labels["anchor_alignment_m"]
         ):
             raise AlignmentError("BAD_END")
+        return hits
+
+    def route(self, e, start):
+        hits = self.anchor_hits(e)
+        anchors, loc = e["anchors"], e["locations"]
         nodes = [start]
         indices = [0]
         for a, b, anchor in zip(hits, hits[1:], anchors[1:]):
@@ -102,6 +109,41 @@ class Aligner:
             nodes.extend(self.connect(nodes[-1], v, segment)[1:])
             indices.append(len(nodes) - 1)
         return nodes, indices
+
+    def demonstration(self, e, start, budget, radius):
+        """Certify an anchor proposal or solve the entire ordered action problem."""
+        graph = self.graph
+        limit = self.labels["corridor_m"]
+        try:
+            nodes, indices = self.route(e, start)
+        except AlignmentError as error:
+            if str(error) not in {"NO_ATTACHMENT", "NO_CORRIDOR_PATH", "OFF_ROUTE"}:
+                raise
+            reason = str(error)
+        else:
+            choices = action_chains(nodes, graph.waypoints)
+            trail = [graph.xyz[start]]
+            for a, b in zip(nodes, nodes[1:]):
+                trail.extend(graph.edge(a, b).path[1:])
+            if (
+                choices[0]
+                and len(nodes) - 1 <= budget
+                and self.surface.distance(graph.xyz[nodes[-1]], e["goal"]) < radius
+                and ordered_match(trail, e["locations"], self.surface, limit)
+            ):
+                return nodes, indices, choices, ""
+            reason = "INCOMPLETE_ACTION_CHAIN" if not choices[0] else "OFF_ROUTE"
+
+        nodes = ordered_actions(
+            graph, self.surface, e["locations"], start, e["goal"], limit, budget, radius
+        )
+        if not nodes:
+            raise AlignmentError("NO_EXECUTABLE_ROUTE")
+        indices = anchor_visits(graph, self.surface, nodes, e["anchors"])
+        choices = action_chains(nodes, graph.waypoints)
+        if not choices[0]:
+            raise ValueError("Ordered alignment lost a legal boundary")
+        return nodes, indices, choices, reason
 
 
 def ordered_match(path, reference, surface, limit):

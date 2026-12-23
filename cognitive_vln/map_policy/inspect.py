@@ -1,13 +1,21 @@
 """Summarize alignment, multi-hop waypoint labels and training-only budget calibration."""
 
-import math
 import pickle
 from collections import Counter
 from pathlib import Path
 
 import numpy as np
 
-from .config import SPLITS, config, directory, parser, read, write
+from .config import (
+    CALIBRATED_EDGES,
+    SPLITS,
+    action_budget,
+    config,
+    directory,
+    parser,
+    read,
+    write,
+)
 from .geometry_graph import GeometryGraph
 
 
@@ -31,6 +39,8 @@ def inspect(c, jobs):
             continue
         episodes = {}
         invalid = Counter()
+        repairs = Counter()
+        in_transit = 0
         lengths, degrees, steps, counts = [], [], [], []
         stop = move = covered = earlier = multi = 0
         missing = Counter()
@@ -47,8 +57,10 @@ def inspect(c, jobs):
             ]:
                 raise ValueError("Episode mismatch")
             checked = set()
-            for eid, _, trace in rows:
+            for (eid, _, trace), raw in zip(rows, jobs[scene][split]):
                 nodes = trace["nodes"]
+                if eid in episodes:
+                    raise ValueError("Duplicate episode")
                 episodes[eid] = dict(
                     scene=scene,
                     reason=trace["invalid"],
@@ -63,27 +75,40 @@ def inspect(c, jobs):
                     invalid[trace["invalid"]] += 1
                     continue
                 first = trace["first_stop"]
+                if trace["repaired"]:
+                    repairs[trace["repaired"]] += 1
+                in_transit += len(nodes) - len(trace["samples"])
+                times = [x["t"] for x in trace["samples"]]
                 if (
-                    not (
-                        0
-                        < first
-                        < len(nodes)
-                        == len(trace["events"])
-                        == len(trace["samples"])
-                    )
+                    not (0 < first < len(nodes) == len(trace["events"]))
+                    or times != sorted(set(times))
+                    or times[0] != 0
+                    or times[-1] != len(nodes) - 1
+                    or first not in times
+                    or len(nodes) - 1 > action_budget(c)
+                    or nodes != [row[1] for row in trace["events"]]
                     or first < trace["indices"][-2]
                 ):
                     raise ValueError("Invalid terminal phase")
                 steps.append(len(nodes) - 1)
+                if eid != raw["id"] or trace["start"] != nodes[0]:
+                    raise ValueError("Start attachment disagrees with demonstration")
+                if id(trace) not in checked:
+                    for i, node in enumerate(nodes):
+                        if i and node not in graph.links[nodes[i - 1]]:
+                            raise ValueError("Non-adjacent history event")
                 earlier += trace["earlier_near"]
                 multi += int(len(nodes) - first > 1)
-                for i, x in enumerate(trace["samples"]):
+                for x in trace["samples"]:
+                    i = x["t"]
                     y = x["label"]
                     counts.append(len(x["rows"]))
                     if id(trace) not in checked:
                         options = graph.waypoints(nodes[i])
                         if (
                             x["node"] != nodes[i]
+                            or x["start"] != trace["start"]
+                            or x["initial_rotation"] != raw["rotation"]
                             or x["rows"] != list(options)
                             or not np.allclose(
                                 x["geometry"][:, 7],
@@ -91,11 +116,21 @@ def inspect(c, jobs):
                             )
                         ):
                             raise ValueError("Candidate mismatch")
-                        if (
-                            i + 1 < len(nodes)
-                            and nodes[i + 1] not in graph.links[nodes[i]]
-                        ):
-                            raise ValueError("Non-adjacent reference event")
+                        if not y["stop"]:
+                            destinations = y["destinations"]
+                            if not destinations or set(destinations) != {
+                                x["rows"][k] for k in y["positive"]
+                            }:
+                                raise ValueError("Uncertified action")
+                            for v, j in destinations.items():
+                                if (
+                                    j not in times
+                                    or j <= i
+                                    or options[v].hops != tuple(nodes[i + 1 : j + 1])
+                                ):
+                                    raise ValueError(
+                                        "Policy cannot execute demonstrated movement"
+                                    )
                     if y["stop"] != (i >= first):
                         raise ValueError("Invalid STOP target")
                     if y["stop"]:
@@ -122,6 +157,8 @@ def inspect(c, jobs):
             episodes=len(episodes),
             aligned=len(steps),
             failures=dict(invalid),
+            realigned=dict(repairs),
+            intermediate_events=in_transit,
             route_coverage=len(steps) / len(episodes),
             steps=percentiles(steps),
             multi_stop_episodes=multi,
@@ -149,10 +186,9 @@ def inspect(c, jobs):
                 out / "budget.json",
                 dict(
                     max_train_edges=max(steps),
+                    calibrated_train_edges=CALIBRATED_EDGES,
                     recovery_factor=c["navigation"]["recovery_factor"],
-                    max_moves=math.ceil(
-                        max(steps) * c["navigation"]["recovery_factor"]
-                    ),
+                    max_moves=action_budget(c),
                 ),
             )
     write(out / "coverage.json", report)

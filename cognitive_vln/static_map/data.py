@@ -175,6 +175,16 @@ def graph(data):
         add("geometry", name, row)
     for name, row in sem["entities"].items():
         add("object", name, row)
+    for name, row in data["context_landmarks"].items():
+        if {
+            "anchor",
+            "targets",
+            "threshold",
+            "connections",
+            "decision_anchor",
+        } & row.keys():
+            raise ValueError("Context landmarks cannot define navigation actions")
+        add("object", name, row)
     for name, row in regions.items():
         points = [geo["nodes"][n]["position"] for n in row.get("nodes", [])]
         center = [sum(col) / len(points) for col in zip(*points)] if points else None
@@ -210,6 +220,9 @@ def graph(data):
             link(name, node, "region_anchor")
         if row.get("parent_region") is not None:
             link(name, row["parent_region"], "region_parent")
+    for name, row in data["context_landmarks"].items():
+        if row["region"] is not None:
+            link(name, row["region"], "membership")
     for name, row in sem["entities"].items():
         if row["region"] is not None:
             link(name, row["region"], "membership")

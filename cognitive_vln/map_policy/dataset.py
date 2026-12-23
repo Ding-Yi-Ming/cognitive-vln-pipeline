@@ -13,7 +13,6 @@ from torch.nn.utils.rnn import pad_sequence
 from ..static_map.common import load
 from .candidates import CANDIDATE_DIM, EVENT_DIM
 from .config import SPLITS, directory, protocol, read
-from .geometry_graph import GeometryGraph
 from .memory_adapter import MemoryAdapter
 
 
@@ -73,40 +72,6 @@ def pair_starts(segments):
     return [seg for block in blocks for seg in block]
 
 
-def complete_demonstration(samples, choices, lookahead):
-    """Keep a legal chain of demonstrated actions when the exact path allows it.
-
-    A history advances on every edge, but a decision can execute multiple edges.
-    Work backwards from legal stops so a short move cannot strand the next step.
-    Existing near-route alternatives stay valid.
-    """
-    nodes = [r["node"] for r in samples]
-    possible = [False] * len(nodes)
-    for i in reversed(range(len(nodes))):
-        x = samples[i]
-        y = x["label"]
-        if y["stop"]:
-            possible[i] = True
-            continue
-        paths = choices[x["node"]]
-        if x["rows"] != list(paths):
-            raise ValueError("Candidate order differs from recorded training graph")
-        options = set()
-        for j in range(i + 1, len(nodes)):
-            if not possible[j]:
-                continue
-            path = paths.get(nodes[j])
-            if path is not None and path.hops == tuple(nodes[i + 1 : j + 1]):
-                options.add(nodes[j])
-        if not options:
-            continue
-        possible[i] = True
-        if not any(x["rows"][p] in options for p in y["positive"]):
-            best = min(options, key=lambda v: (abs(paths[v].length - lookahead), v))
-            y["positive"] = [*y["positive"], x["rows"].index(best)]
-            y["reason"] = ""
-
-
 def supervise_trace(trace, hits):
     """Certify arrival from the terminal portion of each training demonstration."""
     terminal = frozenset(
@@ -117,9 +82,16 @@ def supervise_trace(trace, hits):
         label = row["label"]
         if label["stop"] and row["node"] not in hits:
             raise ValueError("STOP target outside training success region")
+        arrivals = label.get("destinations")
         label.update(
             repeat_stop=t > trace["first_stop"],
-            terminal=terminal,
+            terminal=(
+                terminal
+                if arrivals is None
+                else frozenset(
+                    n for n, j in arrivals.items() if j >= trace["first_stop"]
+                )
+            ),
             hits=hits,
         )
 
@@ -148,8 +120,6 @@ class Dataset:
                 outcomes = read(out / "outcomes" / (scene + ".json"))
                 if outcomes.keys() != words.keys():
                     raise ValueError("Stale training outcome table")
-                graph = GeometryGraph.load(c, scene)
-                choices = {}
             segments = []
             seen = set()
             for eid, text, trace in rows:
@@ -161,11 +131,6 @@ class Dataset:
                     continue
                 xs = trace["samples"]
                 if split == "train" and "terminal" not in xs[0]["label"]:
-                    for r in xs:
-                        u = r["node"]
-                        if u not in choices:
-                            choices[u] = graph.waypoints(u)
-                    complete_demonstration(xs, choices, c["labels"]["lookahead_m"])
                     supervise_trace(trace, frozenset(outcomes[eid]))
                 if small and (id(trace) in seen or len(seen) >= 4):
                     continue

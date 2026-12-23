@@ -487,6 +487,7 @@ def example():
     )
     return dict(
         schema_version=7,
+        context_landmarks={},
         settings=dict(geometry_mode="official_navmesh"),
         source=dict(object_label_source="official_mp3d"),
         semantic=sem,
@@ -513,6 +514,23 @@ def example_scene(portal=True):
     if portal:
         data["semantic"]["portals"]["p"] = dict(connections=["r", "other"], anchors=[])
     return data
+
+
+def test_read_only_landmark_has_semantic_membership_without_any_action():
+    data = example_scene()
+    context = dict(name="sink", category="sink", position=[1, 1, 0], region="r")
+    data["context_landmarks"]["washbasin"] = context
+    raw = graph(data)
+    index = build_index(raw)
+    item = raw["ids"].index("washbasin")
+    assert "sink" in raw["texts"][item]
+    assert item in index["region_member_rows"]
+    assert item not in index["object_approach_index"]
+    assert item not in raw["decision_edges"]
+    assert not raw["decision_flags"][item].any()
+    context["anchor"] = "g0"
+    with pytest.raises(ValueError, match="cannot define navigation actions"):
+        graph(data)
 
 
 def fixture_graph(data=None):

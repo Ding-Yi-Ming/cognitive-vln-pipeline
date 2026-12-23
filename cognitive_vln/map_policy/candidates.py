@@ -114,6 +114,7 @@ class RouteState:
         ).astype("f")
         return dict(
             t=t,
+            distance_m=self.distance,
             start=self.start,
             initial_rotation=self.initial_rotation,
             node=self.node,

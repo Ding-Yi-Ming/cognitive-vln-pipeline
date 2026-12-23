@@ -21,7 +21,11 @@ def initialize(net, c, alignment):
         or checkpoint["config"]["policy"] != c["policy"]
         or alignment["parent"] != old["static_source"]["run_id"]
         or alignment["source"] != current["static_source"]["run_id"]
-        or {**old["data"], "memory_root": current["data"]["memory_root"]} != c["data"]
+        or {
+            **old["data"],
+            **{k: current["data"][k] for k in ("memory_root", "map_root", "map_text")},
+        }
+        != c["data"]
         or any(
             old[k] != current[k]
             for k in ("model", "history", "labels", "candidates", "navigation", "seed")

@@ -108,6 +108,19 @@ def label_waypoints(state, surface, route, t, stop, c):
     )
 
 
+def certify_movement(x, paths, choices, lookahead):
+    """An expert action must also have a certified suffix from its actual landing."""
+    y = x["label"]
+    if y["stop"] or not choices or list(paths) != x["rows"]:
+        raise ValueError("Invalid movement certificate")
+    positive = [i for i in y["positive"] if x["rows"][i] in choices]
+    if not positive:
+        best = min(choices, key=lambda n: (abs(paths[n].length - lookahead), n))
+        positive = [x["rows"].index(best)]
+    destinations = {x["rows"][i]: choices[x["rows"][i]] for i in positive}
+    y.update(positive=positive, destinations=destinations, reason="")
+
+
 def groups(graph, state, x, next_node, threshold):
     tags = ["single"] if len(x["rows"]) == 1 else []
     if len(graph.neighbors(state.node)) >= 3:

@@ -6,11 +6,12 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 from .candidates import RouteState
-from .config import directory, read
+from .config import action_budget, directory, read
 from .geometry_graph import GeometryGraph, Surface
-from .route_alignment import Aligner, AlignmentError
+from .route_alignment import Aligner, AlignmentError, ordered_match
 from .targets import (
     ReferenceRoute,
+    certify_movement,
     groups,
     label_waypoints,
     route_targets,
@@ -23,10 +24,20 @@ def trace_route(graph, aligner, e, c, *, training):
     try:
         start = aligner.attach(e["start"])
         trace["start"] = start
-        nodes, indices = aligner.route(e, start)
+        nodes, indices, choices, repaired = aligner.demonstration(
+            e, start, action_budget(c), c["navigation"]["success_m"]
+        )
         distances = [aligner.surface.distance(graph.xyz[i], e["goal"]) for i in nodes]
         first = terminal_start(distances, indices, c["navigation"]["success_m"])
+        first = next(
+            i for i in range(first, len(nodes)) if choices[i] or i == len(nodes) - 1
+        )
         route = ReferenceRoute(graph, nodes)
+        # Verify the emitted witness independently of the search's bit masks.
+        if not ordered_match(
+            route.points, e["locations"], aligner.surface, c["labels"]["corridor_m"]
+        ):
+            raise ValueError("Executed actions left the ordered reference corridor")
         if training:
             waypoints, steps = route_targets(nodes, route.offsets)
         events = []
@@ -36,11 +47,17 @@ def trace_route(graph, aligner, e, c, *, training):
             if t:
                 state.advance(u)
             events.append(state.event)
+            if not choices[t] and t != len(nodes) - 1:
+                continue  # Traversed inside a command, never a policy decision.
             x = state.snapshot(t)
             v = nodes[t + 1] if t + 1 < len(nodes) else None
             x["label"] = label_waypoints(
                 state, aligner.surface, route, t, t >= first, c["labels"]
             )
+            if t < first:
+                certify_movement(
+                    x, state.waypoints, choices[t], c["labels"]["lookahead_m"]
+                )
             if training:
                 x["label"].update(
                     route=waypoints,
@@ -49,6 +66,7 @@ def trace_route(graph, aligner, e, c, *, training):
             x["label"]["tags"] = groups(graph, state, x, v, c["labels"]["turn_deg"])
             samples.append(x)
         trace.update(
+            repaired=repaired,
             nodes=nodes,
             indices=indices,
             events=events,
@@ -123,9 +141,8 @@ def scene_job(c, scene, groups):
                 )
                 # Attach subgroup labels after all features, labels and paths have been computed.
                 traced = traces[trajectory][1]
-                for x, u, v in zip(
-                    traced["samples"], traced["nodes"], traced["nodes"][1:]
-                ):
+                for x in traced["samples"][:-1]:
+                    u, v = traced["nodes"][x["t"] : x["t"] + 2]
                     if (graph.ids[u], graph.ids[v]) in tags:
                         x["label"]["tags"].append("cross_region")
             original, trace = traces[trajectory]

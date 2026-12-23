@@ -9,12 +9,10 @@ from functools import lru_cache
 from pathlib import Path
 
 from .auxiliary import SOURCES
-from .candidates import RouteState
 from .config import directory, read, write
 from .geometry_graph import GeometryGraph, Surface
-from .replay import dump
+from .replay import dump, trace_route
 from .route_alignment import Aligner, AlignmentError
-from .targets import ReferenceRoute, label_waypoints, route_targets, terminal_start
 
 
 def decision_steps(first, rng):
@@ -27,32 +25,17 @@ def decision_steps(first, rng):
 
 
 def sparse_trace(graph, aligner, e, c, rng):
-    start = aligner.attach(e["start"])
-    nodes, indices = aligner.route(e, start)
-    distances = [aligner.surface.distance(graph.xyz[i], e["goal"]) for i in nodes]
-    first = terminal_start(distances, indices, c["navigation"]["success_m"])
-    route = ReferenceRoute(graph, nodes)
-    targets, steps = route_targets(nodes, route.offsets)
-    state = RouteState(graph, start, e["rotation"])
+    trace = trace_route(graph, aligner, e, c, training=True)
+    if trace["invalid"]:
+        raise AlignmentError(trace["invalid"])
+    decisions = trace["samples"]
+    first = next(i for i, x in enumerate(decisions) if x["label"]["stop"])
     keep = decision_steps(first, rng)
-    samples, events = [], []
-    for t, u in enumerate(nodes[: first + 1]):
-        if t:
-            state.advance(u)
-        events.append(state.event)
-        if t not in keep:
-            continue
-        y = label_waypoints(state, aligner.surface, route, t, t == first, c["labels"])
-        if not y["stop"] and not y["positive"]:
-            if not t:
-                raise AlignmentError("NO_FIRST_MOVE")
-            continue
-        x = state.snapshot(t)
+    samples = [decisions[i] for i in sorted(keep)]
+    for x in samples:
         x.pop("candidate_ms")
         x.pop("candidate_ids")
-        x["label"] = dict(y, route=targets, traversed=[j <= t for j in steps])
-        samples.append(x)
-    return dict(samples=samples, events=events)
+    return dict(samples=samples, events=trace["events"][: trace["first_stop"] + 1])
 
 
 def scene_job(c, scene, source, expected):

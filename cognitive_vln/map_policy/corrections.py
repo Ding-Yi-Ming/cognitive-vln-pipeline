@@ -45,15 +45,9 @@ class Rollin:
     def __post_init__(self):
         self.history.append(self.state.event)
         self.ref = self.segment.samples
-        self.offsets = np.r_[
-            0.0,
-            np.cumsum(
-                [
-                    self.state.graph.edge(u["node"], v["node"]).length
-                    for u, v in zip(self.ref, self.ref[1:])
-                ]
-            ),
-        ]
+        # Several edges can be consumed by a single command. Only its
+        # endpoint is a decision, but the distance includes the whole path.
+        self.offsets = np.asarray([row["distance_m"] for row in self.ref])
         self.progress = float(self.offsets[self.cursor])
 
     def horizon(self):
@@ -73,6 +67,21 @@ class Rollin:
         # arc length. Always recognize arrival at the point we sent the agent to.
         # Keep the same bounded window across all hops of this one action.
         end = self.horizon() + 1
+        arrival = origin["t"] + len(waypoint.hops)
+        if approved:
+            for j in range(start + 1, len(self.ref)):
+                if self.ref[j]["t"] > arrival:
+                    break
+                if (
+                    self.ref[j]["t"] == arrival
+                    and self.ref[j]["node"] == waypoint.hops[-1]
+                    and origin["label"].get("destinations", {}).get(waypoint.hops[-1])
+                    == arrival
+                ):
+                    self.history.extend(self.state.advance(n) for n in waypoint.hops)
+                    self.cursor = j
+                    self.progress = float(self.offsets[j])
+                    return
         for node in waypoint.hops:
             self.history.append(self.state.advance(node))
             distances = self.costs[self.cursor : end, node]

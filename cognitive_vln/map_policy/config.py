@@ -4,7 +4,16 @@ from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
 VERSION = "UnifiedRoutePolicy-v1"
-DATA_VERSION = "UnifiedRouteTraining-v1"
+DATA_VERSION = "UnifiedRouteTraining-v2"
+# Freeze the calibration from the original training set. Re-exporting the
+# geometry must not buy extra actions or reduce the evaluation budget.
+CALIBRATED_EDGES = 78
+
+
+def action_budget(c):
+    import math
+
+    return math.ceil(CALIBRATED_EDGES * c["navigation"]["recovery_factor"])
 
 
 def parser():

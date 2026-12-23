@@ -34,6 +34,7 @@ def coverage(objects, job):
 
 def audit(root):
     data = root / "data"
+    map_root = Path(json.loads((data / "config.json").read_text())["data"]["map_root"])
     jobs = json.loads((data / "jobs.json").read_text())
     entries = json.loads((data / "val_unseen-episodes.json").read_text())
     with gzip.open(
@@ -46,13 +47,12 @@ def audit(root):
     for scene, splits in jobs.items():
         if not splits.get("val_unseen"):
             continue
-        path = (
-            Path("artifacts/mp3d_reconverted/reference_only/val_unseen")
-            / scene
-            / "map.json"
-        )
+        path = map_root / "reference_only/val_unseen" / scene / "map.json"
         objects = defaultdict(dict)
-        for i, obj in json.loads(path.read_text())["semantic"]["entities"].items():
+        source = json.loads(path.read_text())
+        for i, obj in (
+            source["semantic"]["entities"] | source["context_landmarks"]
+        ).items():
             for raw in [obj["name"], obj["category"], *obj["aliases"]]:
                 name = phrase(raw)
                 if len(name.strip()) >= 3:

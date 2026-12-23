@@ -1,15 +1,16 @@
 from pathlib import Path
-import torch
-from .common import load
 
-from .views import inputs
+import torch
+
+from .common import load
+from .config import VERSION, identity, validate
 from .evaluation import precision
-from .targets import to_device
-from .config import identity, VERSION, validate
-from .memory import export_memory, load_memory as load_memory
-from .model import IndexedMapEncoder
-from .views import clean_view
 from .map_index import build_index
+from .memory import export_memory
+from .memory import load_memory as load_memory
+from .model import IndexedMapEncoder
+from .targets import to_device
+from .views import clean_view, inputs
 
 
 def open_encoder(path, device="cpu"):
@@ -42,8 +43,16 @@ class StaticMapEncoder:
 
     @torch.inference_mode()
     def encode_graph(self, raw, vectors, text_metadata, node_ids, texts, map_version):
+        # These two observations depend on the corpus, not the encoder.
+        measured = {"max_tokens_observed", "padding_test_cosine"}
         if (
-            text_metadata != self.text
+            {k: v for k, v in text_metadata.items() if k not in measured}
+            != {k: v for k, v in self.text.items() if k not in measured}
+            or text_metadata.keys() != self.text.keys()
+            or (
+                "padding_test_cosine" in text_metadata
+                and not text_metadata["padding_test_cosine"] >= 0.9999
+            )
             or raw["ids"] != node_ids
             or raw["texts"] != texts
             or len(set(node_ids)) != len(node_ids)

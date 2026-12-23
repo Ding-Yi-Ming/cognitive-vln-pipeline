@@ -6,6 +6,7 @@ import pytest
 
 from cognitive_vln.map_policy.geometry_graph import Edge, GeometryGraph
 from cognitive_vln.map_policy.replay import trace_route
+from cognitive_vln.map_policy.route_alignment import Aligner
 from cognitive_vln.map_policy.targets import route_targets
 
 
@@ -42,8 +43,11 @@ def test_route_index_keeps_direction_and_shortest_parallel_edge():
 def test_waypoints_only_label_training_replay():
     c = {
         "candidates": {"radius_m": 3.0, "min_move_m": 0.30},
-        "navigation": {"success_m": 3.0},
+        "navigation": {"success_m": 3.0, "recovery_factor": 1.5},
         "labels": {
+            "anchor_alignment_m": 0.6,
+            "anchor_attachment_m": 0.85,
+            "corridor_m": 1.0,
             "lookahead_m": 1.5,
             "sample_m": 0.25,
             "route_corridor_m": 0.6,
@@ -55,12 +59,14 @@ def test_waypoints_only_label_training_replay():
     graph = GeometryGraph(xyz, list("abcdef"), range(6), c["candidates"])
     for i in range(5):
         graph.add(i, i + 1, Edge([xyz[i], xyz[i + 1]], 1.0))
-    aligner = SimpleNamespace(
-        attach=lambda p: 0,
-        route=lambda e, s: (list(range(6)), [0, 5]),
-        surface=SimpleNamespace(distance=math.dist),
-    )
-    e = {"start": xyz[0], "goal": xyz[5], "rotation": [0.0, 0.0, 0.0, 1.0]}
+    aligner = Aligner(graph, SimpleNamespace(distance=math.dist), c["labels"])
+    e = {
+        "start": xyz[0],
+        "goal": xyz[5],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "locations": xyz.tolist(),
+        "anchors": xyz[[0, 5]].tolist(),
+    }
     a = trace_route(graph, aligner, e, c, training=True)
     b = trace_route(graph, aligner, e, c, training=False)
     assert len(a["samples"]) == len(b["samples"]) == 6

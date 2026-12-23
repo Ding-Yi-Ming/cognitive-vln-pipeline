@@ -10,7 +10,7 @@ from cognitive_vln.mapping.geometry import Floor
 from cognitive_vln.semantic.official_training_map import (
     habitat_xyz, read_house, room_at, raster_navmesh, verified_cell_links,
     connected_parts, make_floors, object_targets, training_scenes, convert, main,
-    landmark_facts, sample_by_area,
+    landmark_facts, sample_by_area, door_intersection, annotated_doorways,
 )
 
 
@@ -50,6 +50,32 @@ P abc 0 0 0 1 -1 1 0 0 0 0 0
 
 
 class OfficialTrainingMap(unittest.TestCase):
+    def test_doorway_requires_an_actual_two_way_crossing(self):
+        door = dict(center=np.array([0., 1., 0.]), axes=np.eye(3),
+                    radii=np.array([.08, 1., .42]), region=1, category=7,
+                    lo=np.array([-.08, 0, -.42]), hi=np.array([.08, 2, .42]))
+        path = [[-.5, 0., 0.], [.5, 0., 0.]]
+        point = [0., 0., 0.]
+        self.assertEqual(door_intersection(door, path, point), point)
+        for other in (np.add(path, [0., 0., .6]), np.add(path, [0., 3., 0.]),
+                      [[.1,0.,0.], [.5,0.,0.]]):
+            self.assertIsNone(door_intersection(door, other, point))
+        nodes = {"a":dict(regions=["r"], position=path[0]),
+                 "b":dict(regions=["s"], position=path[1])}
+        edges = {"a>b":{"from":"a","to":"b","path":path},
+                 "b>a":{"from":"b","to":"a","path":path[::-1]}}
+        regions = {"r":dict(official_room_id=1, portals=[]),
+                   "s":dict(official_room_id=2, portals=[])}
+        data = dict(geometry=dict(nodes=nodes,edges=edges),semantic=dict(regions=regions,portals={}))
+        house = dict(objects={5:door}, categories={7:("door","door")})
+        cross = {"c":dict(floor=0,candidates=["r","s"],edges={"a>b":point})}
+        self.assertFalse(annotated_doorways(data,house,cross))
+        cross["c"]["edges"]["b>a"] = point
+        self.assertEqual(annotated_doorways(data,house,cross), {5})
+        self.assertEqual(regions["r"]["portals"], regions["s"]["portals"])
+        self.assertEqual(len(data["semantic"]["portals"]), 1)
+        self.assertEqual(len(edges), 2)
+
     def test_rank_strata_reproducible(self):
         areas = {str(i): i+1 for i in range(61)}
         selected = sample_by_area(areas, 13, 173)
@@ -182,7 +208,7 @@ class OfficialTrainingMap(unittest.TestCase):
                 self.assertNotIn("confidence", event)
                 self.assertNotEqual(event["type"], "visible_landmark")
 
-    def test_conversion_audits_unbound_objects_before_dropping_them(self):
+    def test_unbound_object_is_context_without_a_navigation_binding(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "fixture.house"
             p.write_text(HOUSE)
@@ -193,8 +219,33 @@ class OfficialTrainingMap(unittest.TestCase):
         self.assertEqual(audit["unbound_entities_removed"], 1)
         self.assertEqual(audit["exported_entities"], 0)
         self.assertFalse(data["semantic"]["entities"])
+        context = data["context_landmarks"]["s00000"]
+        self.assertEqual(context["region"], "mp3d_r0_f0")
+        self.assertEqual(context["category"], "chair")
+        self.assertFalse(set(context) & {"targets", "anchor", "threshold"})
         self.assertTrue(all(not row["features"] for row in data["semantic"]["regions"].values()))
         self.assertTrue(all(not r["entities"] for r in data["semantic"]["regions"].values()))
+
+    def test_disjoint_islands_keep_their_own_anchors_without_virtual_passages(self):
+        class Islands(FlatPathfinder):
+            num_islands = 2
+
+            def build_navmesh_vertices(self, island):
+                return np.asarray(super().build_navmesh_vertices(island)) + [3 * island, 0, 0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "fixture.house"
+            p.write_text(HOUSE.replace("3 chair 3 chair", "3 door 3 door"))
+            data, audit = convert(read_house(p), Islands(), "mp3d/fixture/fixture.glb")
+        self.assertEqual(len(audit["region_connectivity"]["islands"]), 2)
+        self.assertFalse(audit["region_connectivity"]["connected"])
+        self.assertEqual(data["context_landmarks"]["s00000"]["category"], "door")
+        self.assertFalse(data["semantic"]["portals"])
+        floors = {i: n["floor"] for i, n in data["geometry"]["nodes"].items()}
+        for g in ("geometry", "decision_graph"):
+            self.assertEqual(set(floors[n] for n in data[g]["nodes"]), {0, 1})
+            for edge in data[g]["edges"].values():
+                self.assertEqual(floors[edge["from"]], floors[edge["to"]])
 
     def test_no_validation_split(self):
         with self.assertRaises(ValueError):

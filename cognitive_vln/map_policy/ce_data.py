@@ -14,7 +14,7 @@ def episodes(c, split):
         eps = json.load(f)["episodes"]
     with gzip.open(Path(root["gt_root"]) / split / (split + "_gt.json.gz")) as f:
         gt = json.load(f)
-    if len(eps) != len(gt):
+    if len(eps) != len(gt) or {str(e["episode_id"]) for e in eps} != gt.keys():
         raise ValueError("GT count mismatch")
     return group_episodes(eps, gt, split)
 
@@ -64,6 +64,7 @@ def corpus(c):
         or not set(groups["val_seen"]) <= set(manifest["train"])
         or set(groups["val_unseen"]) != set(manifest["val_unseen"])
         or set(groups["val_unseen"]) & set(manifest["train"])
+        or set(manifest["test"]) & (set(groups["train"]) | set(groups["val_unseen"]))
     ):
         raise ValueError("Navigation and static building splits disagree")
     return groups

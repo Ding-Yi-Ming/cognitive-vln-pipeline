@@ -1,13 +1,13 @@
-name: map_point_policy_d4
+name: map_point_policy_d5
 seed: 173
-run: runs/map_point_policy_d4
+run: runs/map_point_policy_d5
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
   scene_root: data/scene_datasets
-  map_root: artifacts/mp3d_reconverted
-  memory_root: runs/static_map_spatial_c9/seed_173/neobert/memories
-  map_text: runs/map_point_policy_regions/prepared
+  map_root: artifacts/mp3d_complete
+  memory_root: runs/map_point_policy_d5/nav2/memories
+  map_text: runs/map_point_policy_d5/map_text
   text_root: models/NeoBERT
   simulator: .sim/bin/python
   workers: 4

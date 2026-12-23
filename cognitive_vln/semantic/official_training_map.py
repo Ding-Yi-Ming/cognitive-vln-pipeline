@@ -21,14 +21,14 @@ from scipy.ndimage import distance_transform_edt
 from ..io import write_json
 from ..pipeline.cli import annotation
 from ..mapping.geometry import Floor, geometry, LAYER_HEIGHT_M
-from ..mapping.coverage import assert_connected_graph
+from .official_surface import audit_islands, link_gaps
 from ..mapping.reference_audit import open_pathfinder
 from ..mapping.object_vocabulary import known_object_category, normalize_label, object_category, OFFICIAL_OBJECTS
 from ..mapping.landmark_tiers import is_core_review_category
 from ..mapping.semantic import refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL, CORE_LANDMARK_POLICY
 from .map import rebuild_route_graph, summarize
 from .portal_review import crossing_candidates, _binding
-from .annotation import approach_fact, audit_region_connectivity, bind_automatic_relations
+from .annotation import approach_fact, bind_automatic_relations
 from .approach_refine import NEAR_M, align_primary
 from .compact_map import compact_navigation_map
 from .large_physical_approaches import ordered_contacts, safe_landing, surface_ray_cells
@@ -36,7 +36,7 @@ from .navigation_protocol import NAVIGATION_POLICIES, NAVIGATION_PROTOCOL, OFFIC
 from .online_semantic_transfer import _attribute
 from .verified_instance_labeling import _category as physical_category
 
-SEMANTIC_POLICY = "mp3d_named_landmarks_v2"
+SEMANTIC_POLICY = "mp3d_localized_landmarks_v3"
 ROOMS = dict(zip("abcdefghijklmnoprstuvwxyz", (
     "bathroom", "bedroom", "closet", "dining room", "entryway", "family room",
     "garage", "hallway", "library", "laundry room", "kitchen", "living room",
@@ -235,10 +235,10 @@ def connected_parts(points, links):
     return sorted(parts, key=lambda p: (-len(p), min(p)))
 
 
-def make_floors(points, links, active, cell):
+def make_floors(points, links, active, cell, offset=0):
     """Reuse native Floor with explicit links, actual heights and cross-layer pairs."""
     bands = sorted({k[0] for k in active})
-    ids = {band: i for i, band in enumerate(bands)}
+    ids = {band: i + offset for i, band in enumerate(bands)}
     floors = []
     for band in bands:
         keys = sorted(k for k in active if k[0] == band)
@@ -369,7 +369,6 @@ def object_targets(obj, candidates, nodes, floors, radius, *, stats=None, blocke
     for n in sorted(candidates):
         row = nodes[n]
         floor = floors[row["floor"]]
-        # The official floors contain only the largest verified connected component.
         if floor.links is None or not safe_landing(row, floor, blocked[floor.id]):
             continue
         p = np.asarray(row["position"], dtype=float)
@@ -486,11 +485,120 @@ def refresh_features(regions, entities):
         region["features"] = sorted(counts, key=lambda c: (not is_core_review_category(c), -counts[c], c))[:3]
 
 
+def context_landmarks(house, regions, nodes, physical, exported, pruning):
+    """Keep localized annotations independently of safe landing selection.
+
+    The official instance ID is the identity. A target winning node/name
+    competition does not invalidate a different annotated object. Neither
+    a door nor a staircase here establishes a physical passage.
+    """
+    by_room = defaultdict(list)
+    for rid, region in regions.items():
+        if region["official_room_id"] is not None:
+            by_room[region["official_room_id"]].extend((n, rid) for n in region["nodes"])
+    result = {}
+    for number, obj in sorted(house["objects"].items()):
+        eid = f"s{number:05d}"
+        if eid in exported or eid in pruning["reflections"]:
+            continue
+        raw, coarse = house["categories"].get(obj["category"], ("", ""))
+        name = normalize_label(raw)
+        if name in {"", "-", "unknown", "remove", "delete", "void", "unlabeled",
+                    "object", "objects", "misc"} or normalize_label(coarse) == "void":
+            continue
+        known = physical.get(eid)
+        category, aliases, attributes = ((known["category"], known["aliases"], known["attributes"])
+                                         if known else (name, [], {}))
+        if raw != category and raw not in aliases:
+            aliases = [*aliases, raw]
+        # Only the actual annotated room can own this record. Different layers
+        # of a room may belong to disjoint islands, so use full 3D proximity.
+        owner = min(((dist(nodes[n]["position"], obj["center"]), rid)
+                     for n, rid in by_room[obj["region"]]), default=(None, None))[1]
+        lo, hi = obj["lo"], obj["hi"]
+        result[eid] = dict(name=category, category=category, aliases=aliases,
+            position=obj["center"].tolist(), region=owner, attributes=attributes,
+            landmark_extent=dict(bounds_xyz=[lo.tolist(), hi.tolist()], size_xyz_m=(hi-lo).tolist()))
+    return result
+
+
+def door_intersection(obj, path, boundary):
+    """A measured path must cross the plane of a door-sized, upright annotation."""
+    axes, radii = obj["axes"], obj["radii"]
+    vertical = int(np.abs(axes[:, 1]).argmax())
+    if abs(axes[vertical, 1]) < .9 or radii[vertical] < .70:
+        return None
+    normal, along = sorted((i for i in range(3) if i != vertical), key=lambda i: radii[i])
+    if radii[along] < .22 or radii[normal] >= radii[along]:
+        return None
+    center = obj["center"]
+    axis = axes[normal, ::2]
+    if dist(center[::2], boundary[::2]) > radii[along] + .5:
+        return None
+    points = np.asarray(path)
+    signed = (points[:, ::2] - center[::2]) @ axis
+    if signed[0] * signed[-1] >= 0:
+        return None
+    for i, (a, b) in enumerate(zip(signed, signed[1:])):
+        if a * b > 0 or abs(a - b) < 1e-6:
+            continue
+        point = points[i] + (points[i+1] - points[i]) * (a / (a-b))
+        offset = abs(float((point[::2] - center[::2]) @ axes[along, ::2]))
+        if (offset <= radii[along] + .05 and obj["lo"][1] <= point[1] + .30
+                and obj["hi"][1] >= point[1] + 1.35 and dist(point, boundary) <= .40):
+            return point.tolist()
+    return None
+
+
+def annotated_doorways(data, house, crossings):
+    """Attach door evidence to existing region crossings without creating edges."""
+    sem, geo = data["semantic"], data["geometry"]
+    options = []
+    for key, crossing in crossings.items():
+        rooms = {sem["regions"][rid]["official_room_id"] for rid in crossing["candidates"]}
+        for i, obj in house["objects"].items():
+            raw, group = house["categories"].get(obj["category"], ("", ""))
+            if group != "door" or obj["region"] not in rooms:
+                continue
+            if normalize_label(raw) not in {"door", "doors", "door frame", "doorframe", "doorway",
+                                            "double door", "sliding door", "glass door", "archway"}:
+                continue
+            hits = {}
+            for edge, boundary in crossing["edges"].items():
+                point = door_intersection(obj, geo["edges"][edge]["path"], boundary)
+                if point is not None:
+                    hits[edge] = point
+            for edge, point in hits.items():
+                error = dist(point[::2], obj["center"][::2])
+                options.append((error, i, edge, key, hits, raw))
+    used = set()
+    for _, i, edge, key, hits, raw in sorted(options, key=lambda row: row[:4]):
+        c = crossings[key]
+        point = hits[edge]
+        if i in used or any(p["floor"] == c["floor"] and dist(point, p["position"]) <= .60
+                            for p in sem["portals"].values()):
+            continue
+        binding = _binding(point, edge, hits, geo)
+        if not binding:
+            continue
+        arc = geo["edges"][edge]
+        if f'{arc["to"]}>{arc["from"]}' not in binding["geometry_edges"]:
+            continue
+        ident = f"mp3d_doorway_{i}"
+        used.add(i)
+        sem["portals"][ident] = dict(kind="doorway", description=raw, floor=c["floor"],
+            position=point, threshold_position=point, connections=c["candidates"], scope="between_regions",
+            binding_status="verified_crossing", material="unknown", motion="unknown", **binding)
+        for rid in c["candidates"]:
+            sem["regions"][rid]["portals"].append(ident)
+    return used
+
+
 def add_portals(data, house):
     """Bind official portal annotations only to real region-crossing graph edges."""
     sem, geo = data["semantic"], data["geometry"]
     crossings = crossing_candidates(data, include_interior=False)
-    anchors, unmatched = set(), []
+    unmatched = []
     for pid, p in sorted(house["portals"].items()):
         pair = set(p["regions"])
         candidates = []
@@ -518,29 +626,48 @@ def add_portals(data, house):
             source=PROTOCOL, official_portal_id=pid, binding_status="verified_crossing",
             position_source="official_portal_and_navmesh", motion="unknown", material="unknown", **binding)
         sem["portals"][ident] = row
-        anchors.update(row["anchors"])
         for rid in row["connections"]:
             sem["regions"][rid]["portals"].append(ident)
-    return sorted(anchors), unmatched
+    doors = annotated_doorways(data, house, crossings)
+    anchors = {n for portal in sem["portals"].values() for n in portal["anchors"]}
+    return sorted(anchors), unmatched, sorted(doors)
 
 
-def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=(), split="train"):
+def surface_graph(pf, cell):
+    floors, island_by_floor, counts = [], [], {}
+    for island in sorted(range(pf.num_islands), key=lambda i: (-pf.island_area(i), i)):
+        points = raster_navmesh(pf, island, cell)
+        links = verified_cell_links(pf, points)
+        parts = connected_parts(points, links)
+        layers = make_floors(points, links, set(points), cell, len(floors))
+        island_by_floor.extend([island] * len(layers))
+        floors.extend(layers)
+        counts[island] = dict(area_m2=float(pf.island_area(island)), cells=len(points),
+                              raster_components=len(parts))
+    if not floors:
+        raise ValueError("no verified NavMesh cells")
+    nodes, edges = geometry(floors)
+    gaps = link_gaps(pf, nodes, edges, island_by_floor, cell)
+    # Detour can report the same island for a sliver on which neither a
+    # neighbour step nor a surface path exists. Keep the observed raster,
+    # but never let start attachment select a vertex with no physical motion.
+    for name, node in list(nodes.items()):
+        if not node["adjacent"]:
+            counts[island_by_floor[node["floor"]]].setdefault("isolated", []).append(node["position"])
+            del nodes[name]
+    return floors, nodes, edges, island_by_floor, counts, gaps
+
+
+def convert(house, pf, scene, *, cell=.1, radius=.1, episodes=(), split="train"):
     if split not in {"train","val_unseen","test"} or (split != "train" and episodes):
         raise ValueError("invalid official split or held-out endpoints")
     if not .04 <= cell <= .25 or not 0 < radius <= .5:
         raise ValueError("invalid cell or robot radius")
     # Do not choose geometry based on ground-truth goals, routes or instructions.
-    if island is None:
-        island = max(range(pf.num_islands), key=lambda i: pf.island_area(i))
-    points = raster_navmesh(pf, island, cell)
-    links = verified_cell_links(pf, points)
-    parts = connected_parts(points, links)
-    if not parts:
-        raise ValueError("no verified NavMesh cells")
-    floors = make_floors(points, links, parts[0], cell)
-    nodes, edges = geometry(floors)
+    floors, nodes, edges, island_by_floor, islands, gaps = surface_graph(pf, cell)
     for edge in edges.values():
-        edge["evidence"] = "official_navmesh_bidirectional_step"
+        edge["evidence"] = ("official_navmesh_shortest_path" if "surface_path" in edge
+                            else "official_navmesh_bidirectional_step")
     regions = build_regions(floors, nodes, house)
     refresh_dimensions(nodes, edges, {})
     entities, excluded, stages = build_entities(house, regions, nodes, floors, radius)
@@ -559,23 +686,23 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=(), s
                                  narrow_spacing_m=.55, geometry_mode="official_navmesh"),
         semantic_observation_audit=dict(semantic_complete=False, visual_visibility_verified=False),
         exploration_audit={}, hazard_observations=[], geometry_repair_audit=[])
-    anchors, unmatched = add_portals(data, house)
+    anchors, unmatched, door_ids = add_portals(data, house)
     refresh_dimensions(nodes, edges, entities)
     rebuild_route_graph(data, portal_anchors=anchors)
-    assert_connected_graph(nodes, edges, data["decision_graph"])
+    audit_islands(data, island_by_floor)
     missing = []
     for row in episodes:
         for field, p in [("start", row["start_position"]), ("goal", row["goals"][0]["position"])]:
             if min(dist(p, node["position"]) for node in nodes.values()) > .94:
                 missing.append({"episode_id":str(row["episode_id"]), "endpoint":field})
-    audit = dict(protocol=PROTOCOL, split=split, selected_island=island, official_islands=pf.num_islands,
-        official_island_area_m2=float(pf.island_area(island)), raster_cells=len(points),
-        retained_cells=len(parts[0]), dropped_disconnected_cells=len(points)-len(parts[0]),
-        components=len(parts), official_rooms=len(house["rooms"]),
+    audit = dict(protocol=PROTOCOL, split=split, islands=islands, official_islands=pf.num_islands,
+        island_by_floor=island_by_floor, raster_cells=sum(item["cells"] for item in islands.values()),
+        surface_links=gaps, official_rooms=len(house["rooms"]),
         official_objects=len(house["objects"])+len(house.get("invalid_objects",{})),
         invalid_official_objects=house.get("invalid_objects",{}), excluded_categories=excluded, entities_without_approach=sum(not o["targets"] for o in entities.values()),
         entities_without_region=sum(o["region"] is None for o in entities.values()),
         official_portals=len(house["portals"]), unmatched_portal_ids=unmatched,
+        door_objects_at_verified_crossings=door_ids,
         training_episodes=len(episodes), endpoints_without_near_graph_node=missing,
         visual_visibility_verified=False, **summarize(data))
     # The official OBB extent is a geometric approximation, not an observed mask.
@@ -597,6 +724,11 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=(), s
     pruning = {}
     compact = compact_navigation_map(data, pruning_audit=pruning)
     final = compact["semantic"]
+    context = context_landmarks(house, regions, nodes, entities, final["entities"], pruning)
+    compact["context_landmarks"] = context
+    audit["context_landmarks"] = len(context)
+    audit["context_without_region"] = sum(r["region"] is None for r in context.values())
+    audit["context_categories"] = dict(Counter(r["category"] for r in context.values()))
     refresh_features(final["regions"], final["entities"])
     for rid, row in final["regions"].items():
         original = regions[rid]
@@ -653,8 +785,7 @@ def convert(house, pf, scene, *, cell=.1, radius=.1, island=None, episodes=(), s
         portal.pop("position_source", None)
     if any(compact["source"].get(k) != v for k, v in NAVIGATION_POLICIES.items()):
         raise ValueError("official conversion did not produce a compact navigation map")
-    assert_connected_graph(compact["geometry"]["nodes"], compact["geometry"]["edges"], compact["decision_graph"])
-    audit["region_connectivity"] = audit_region_connectivity(compact)
+    audit["region_connectivity"] = audit_islands(compact, island_by_floor)
     return compact, audit
 
 

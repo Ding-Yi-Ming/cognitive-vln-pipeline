@@ -3,7 +3,7 @@
 NAVIGATION_PROTOCOL = "navigation_only_geometry_semantics_v1"
 REGION_POLICY = "bound_nodes_then_geometry_v1"
 PRUNING_POLICY = "bounded_reflectors_and_nearby_names_v1"
-OFFICIAL_PROTOCOL = "official_mp3d_training_map_v4"
+OFFICIAL_PROTOCOL = "official_mp3d_training_map_v5"
 
 NAVIGATION_POLICIES = dict(
     navigation_map_protocol=NAVIGATION_PROTOCOL,

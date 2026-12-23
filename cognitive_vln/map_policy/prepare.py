@@ -10,6 +10,23 @@ from ..static_map.common import file_info, load, read
 from .ce_data import corpus
 from .config import config, directory, parser, protocol, write
 from .memory_adapter import MemoryAdapter
+from .series import EPISODES
+
+
+def require_complete(report):
+    """Keep failures visible in coverage.json and never publish a partial corpus."""
+    for name, expected in (
+        ("train", 10819),
+        ("val_unseen", EPISODES),
+        ("val_seen", 778),
+    ):
+        row = report[name]
+        if (
+            row["episodes"] != expected
+            or row["aligned"] != expected
+            or row["covered"] != row["move"]
+        ):
+            raise ValueError(f"Unresolved demonstrations on {name}: {row}")
 
 
 def main():
@@ -94,6 +111,8 @@ def main():
     from .inspect import inspect
 
     report = inspect(c, jobs)
+    if not args.pilot:
+        require_complete(report)
     write(out / "ready.json", protocol(c))
     print(report, flush=True)
 
