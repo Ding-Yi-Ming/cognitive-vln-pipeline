@@ -1263,69 +1263,6 @@ def test_landmark_supervision_ignores_unreachable_and_ambiguous_stages(example):
     assert not scores.grad[:, [2, 4]].any()
 
 
-def test_region_reader_uses_ordered_rooms_and_ignores_padding(example):
-    from dataclasses import replace
-
-    cfg, m, sample = example
-    reader = Policy(cfg).joint.ground.region_route.eval()
-    x = collate([sample]).inputs
-    words = torch.cat([x["words"], torch.randn(1, 1, 8)], 1)
-    pad = torch.tensor([[False, False, False, True]])
-
-    def read(mem, text):
-        return reader(mem, x["start"][:1], x["initial_rotation"][:1], text, pad)
-
-    delta, scores = read(m, words)
-    assert delta.count_nonzero() == 0
-    assert scores.shape == (1, 4, 3)
-    words[:, -1] += 123
-    torch.testing.assert_close(scores, read(m, words)[1])
-    paths = m.paths.clone()
-    paths[0, 0, 1] = 2
-    assert not torch.allclose(scores, read(replace(m, paths=paths), words)[1])
-    descriptions = m.descriptions.clone()
-    descriptions[m.regions] = descriptions[m.regions.flip(0)]
-    assert not torch.allclose(
-        scores, read(replace(m, descriptions=descriptions), words)[1]
-    )
-    isolated = reader(m, torch.tensor([2]), x["initial_rotation"][:1], words, pad)
-    assert isolated[1].isfinite().all(1).tolist() == [[False, True, False]]
-
-
-def test_region_training_preserves_policy_and_learns_from_navigation(example):
-    from cognitive_vln.map_policy.train import tune_regions, region_step
-    from cognitive_vln.map_policy.region_route import region_objective
-
-    cfg, memory, sample = example
-    for s in sample.samples:
-        s["label"]["route"] = [0, 0, 2, 2]
-    net = Policy(cfg)
-    module = tune_regions(net)
-    assert module.training and not net.head.training and not net.reader.training
-    original = {k: p.detach().clone() for k, p in net.named_parameters()}
-    batch = collate([sample])
-    before = net(memory, batch.inputs)
-    settings = config("configs/map_point_policy_large_gru.yaml")["training"]
-    opt = torch.optim.AdamW(module.parameters(), lr=settings["region_lr"])
-    stats = region_step(net, memory, batch, opt, settings, 1.0)
-    assert min(stats[2:6]) > 0
-    assert module.update.weight.grad.norm() > 0
-    assert module.text[-1].weight.grad.norm() > 0
-    for k, p in net.named_parameters():
-        if not k.startswith("joint.ground.region_route."):
-            assert p.grad is None and torch.equal(p, original[k])
-    after = net(memory, batch.inputs)
-    assert not torch.equal(
-        before.diagnostics["route_logits"], after.diagnostics["route_logits"]
-    )
-    assert not torch.equal(before.move_logits, after.move_logits)
-    batch.records[0][1]["t"] = 1
-    plan, point, region = region_objective(
-        after.diagnostics, memory.travel, batch.records
-    )
-    assert plan > 0 and point == region == 0
-
-
 def test_direct_route_ablation_removes_parameters_and_matches_neutral_heads(example):
     from scripts.ablate_map_policy import REMOVED, core_policy, inherit, update
 
@@ -1349,9 +1286,7 @@ def test_direct_route_ablation_removes_parameters_and_matches_neutral_heads(exam
         torch.testing.assert_close(
             original.diagnostics["route_logits"], slim.diagnostics["route_logits"]
         )
-    assert not {"prefix_scores", "proposal_logits", "description_logits"}.intersection(
-        slim.diagnostics
-    )
+    assert not {"prefix_scores", "proposal_logits"}.intersection(slim.diagnostics)
     broken = full.state_dict()
     del broken["joint.ground.strength"]
     with pytest.raises(RuntimeError, match="Missing key"):
@@ -1387,6 +1322,8 @@ def test_d1_scratch_initialization_reads_no_navigation_weights(
     path = "configs/map_point_policy_large_gru.yaml"
     fresh = d1.study_config(path, tmp_path, scratch=True)
     inherited = d1.study_config(path, tmp_path)
+    assert fresh["training"]["freeze_map_backbone"] is True
+    assert inherited["training"]["freeze_map_backbone"] is True
     assert fresh["training"]["initialize"] is None
     assert inherited["training"]["initialize"].endswith("best_rollout.pt")
     assert fresh["training"]["lr"] == fresh["training"]["backbone_lr"]

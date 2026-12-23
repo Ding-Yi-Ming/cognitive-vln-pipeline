@@ -31,7 +31,6 @@ FORMAT = "MapPolicy-D1"
 REMOVED = (
     "joint.ground.refine.",
     "joint.ground.proposals.",
-    "joint.ground.region_route.",
     "joint.compare.",
     "joint.arrival.",
 )
@@ -358,7 +357,6 @@ def study_config(path, out, *, scratch=False):
         "precision",
         "segments_per_batch",
         "segment_steps",
-        "freeze_map_backbone",
         "freeze_text_backbone",
         "clip_grad_norm",
         "warmup_fraction",
@@ -375,6 +373,7 @@ def study_config(path, out, *, scratch=False):
         "start_goal_weight",
     ]
     c["training"] = {k: t[k] for k in keys}
+    c["training"]["freeze_map_backbone"] = True
     c["training"]["move_smoothing"] = 0.0
     if scratch:
         # All policy layers start fresh, so none need a fine-tuning rate.

@@ -10,7 +10,6 @@ from .candidates import CANDIDATE_DIM
 from .proposals import RouteProposals
 from .reader import mlp
 from .refinement import MapRefinement
-from .region_route import RegionRoute
 from .targets import ROUTE_POINTS
 from .waypoints import expected_advance, spatial
 
@@ -111,21 +110,16 @@ class CenterEncoder(nn.Module):
 class RouteGrounding(CenterEncoder):
     """Predict the complete ordered route from the start and the instruction."""
 
-    def __init__(self, d, h, heads, p, text_dim):
+    def __init__(self, d, h, heads, p):
         super().__init__(d, h, heads, p)
         self.refine = MapRefinement(d, h, heads, p)
         self.proposals = RouteProposals(d, h, heads, p)
-        self.region_route = RegionRoute(text_dim, h, heads, p)
 
     def forward(self, m, x, task, descriptions):
         episode = x["episode"]
         first, start, cells, text, padding = self.encode_centers(m, x, task)
         unimodal = text
         cells, text = self.refine(m, cells, text, padding)
-        delta, description_logits = self.region_route(
-            m, start, x["initial_rotation"][first], x["words"][episode[first]], padding
-        )
-        cells = cells + delta
         scores = self.score_centers(cells, text, padding)
         evidence, update, diagnostics = self.proposals(
             m,
@@ -137,7 +131,6 @@ class RouteGrounding(CenterEncoder):
             unimodal,
             descriptions,
         )
-        diagnostics["description_logits"] = description_logits
         diagnostics["proposal_first"] = first
         return (scores + evidence)[episode], (cells + update)[episode], diagnostics
 
@@ -267,7 +260,7 @@ class JointNavigation(LocalDecisions):
     def __init__(self, model):
         d, h, p = model["hidden_dim"], model["action_dim"], model["dropout"]
         graph = SemanticGraph(d, h, p)
-        ground = RouteGrounding(d, h, model["attention_heads"], p, model["text_dim"])
+        ground = RouteGrounding(d, h, model["attention_heads"], p)
         super().__init__(model, graph, ground)
         self.compare = RouteComparison(h, p)
         self.arrival = PrefixScorer(h, p)
