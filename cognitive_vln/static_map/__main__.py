@@ -17,9 +17,12 @@ def main():
     p.add_argument("--device", default="cuda")
     p = sub.add_parser("train")
     p.add_argument("--prepared", type=Path, required=True)
-    p.add_argument("--out", type=Path, default=Path("runs/static_map_regions"))
+    p.add_argument("--out", type=Path, default=Path("runs/static_map_navigation_c9"))
     p.add_argument("--config", default="configs/static_map_indexed.json")
     p.add_argument("--device", default="cuda")
+    p.add_argument(
+        "--initialize", type=Path, help="V3 best_preservation.pt with its data contract"
+    )
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--resume", action="store_true")
     mode.add_argument("--export-only", action="store_true")
@@ -46,6 +49,7 @@ def main():
             a.resume,
             a.train_only,
             a.export_only,
+            a.initialize,
         )
 
 

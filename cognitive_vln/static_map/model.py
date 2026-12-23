@@ -6,6 +6,7 @@ from torch_geometric.nn import TransformerConv
 from .data import KINDS, RELATIONS, DISCRETE, FIELDS, EDGE_FIELDS
 from .directory import RegionContentEncoder, RegionToLocalFusion
 from .facts import FactHead
+from .passage import PassageEncoder
 from .inventory import Inventory, ContentReadout
 from .memory import IndexedMapMemory
 from .views import check
@@ -173,13 +174,16 @@ class IndexedMapEncoder(nn.Module):
 
         self.local_output, self.content_output, self.topology_output = (
             project(),
-            nn.Sequential(
-                nn.LayerNorm(d),
-                nn.Linear(d, self.inventory.free),
-                nn.LayerNorm(self.inventory.free),
-            ),
+            project(),
             project(),
         )
+        self.passage = PassageEncoder(d, cfg["region_topology"], cfg["dropout"])
+        self.content_mix = nn.Linear(m, m, bias=False)
+        # Reduce interference at initialization only. No dimensions reserved
+        # for counts, geometry or context, and all projections are trainable.
+        with torch.no_grad():
+            basis = self.inventory.semantic
+            self.content_mix.weight.copy_(torch.eye(m) - basis.T @ basis)
 
     def batch(self, items):
         return [self(v, i) for v, i in items]
@@ -194,15 +198,18 @@ class IndexedMapEncoder(nn.Module):
         e, a = v.edge_index[:, mask], attr[mask]
         h = self.local_encoder(h0, e, a)
         h = self.decision_encoder(h, v)
-        evidence, count, positions = self.inventory(v, index, h)
+        evidence, semantic, spatial = self.inventory(v, index, h)
         c, valid = self.region_content_encoder(
             h, h0[rows], v.kind, index, v.decision_flags
         )
         c = c + evidence
         t = self.region_topology_encoder(c, h, v, attr, routes)
+        t = self.passage(t, index)
         u = self.region_to_local(h, c, t, index)
         local = self.local_output(self.local_refine(u, e, a)).float()
-        c = torch.cat([self.content_output(c).float(), count * 3, positions], 1)
+        context = self.content_output(c).float()
+        with torch.autocast(c.device.type, enabled=False):
+            c = self.content_mix(spatial + 0.3 * context) + 3 * semantic
         return IndexedMapMemory(
             local.index_copy(0, rows, c),
             c,
@@ -223,9 +230,7 @@ class DiagnosticHeads(nn.Module):
         super().__init__()
         D = cfg["memory_dim"]
         self.numeric = nn.Linear(D, len(FIELDS) * 2)
-        self.contents = ContentReadout(
-            D, len(schema["object_labels"]), cfg["region_content"]["spatial_slots"]
-        )
+        self.contents = ContentReadout(D, len(schema["object_labels"]))
         self.category = nn.Linear(D, len(schema["labels"]))
         self.node_type = nn.Linear(D, len(KINDS))
         self.attribute_decoder = nn.ModuleList(
@@ -245,7 +250,7 @@ class DiagnosticHeads(nn.Module):
             self.semantic_output = nn.Linear(D, dim)
 
         self.region_pair = pair_head(D)
-        self.facts = FactHead(D, schema, cfg["region_content"]["spatial_slots"])
+        self.facts = FactHead(D, schema)
 
     def hierarchical(self, memory, pairs):
         return self.contents(memory.region_content), self.region_pair(

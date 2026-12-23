@@ -4,7 +4,8 @@ import random, resource, time
 from pathlib import Path
 import torch
 import os, math
-from .common import load, save, dump, read
+from .common import load, save, dump, read, file_info
+from .passage import branch_loss
 from .dataset import Dataset, file_version
 from .data import KINDS, RELATIONS, FIELDS
 from .scoring import strict_matmul
@@ -106,7 +107,6 @@ def prepare(ds, root, cfg):
                         "decision_flags",
                         "decision_edges",
                         "decision_features",
-                        "object_order",
                         "coordinates",
                     )
                 },
@@ -137,13 +137,15 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, epoch):
     random.shuffle(order)
     rows = []
     lr = []
+    branch_total, branch_examples = 0.0, 0
     modules = dict(enc.named_children(), diagnostic_heads=head)
     grads = {k: [] for k in modules}
     for j, scene in enumerate(order):
         lr.append(
             learning_rate((epoch - 1) * len(order) + j + 1, t["epochs"] * len(order), t)
         )
-        opt.param_groups[0]["lr"] = lr[-1]
+        for group in opt.param_groups:
+            group["lr"] = lr[-1] * group["multiplier"]
         opt.zero_grad(set_to_none=True)
         idx, fixed = cache[scene]
         seed = t["seed"] + epoch * len(ds.scenes) + ds.scenes.index(scene)
@@ -158,10 +160,14 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, epoch):
             link_queries=len(sampled["random"]["query"]),
             approach_queries=len(sampled["instance_pairs"]["hard"]),
         )
-        mem, _, total, terms, counts, _ = one(
+        mem, targets, total, terms, counts, _ = one(
             enc, head, ds.graphs[scene], idx, sampled, cfg, weights, device
         )
-        total.backward()
+        extra, used = branch_loss(mem.region_topology, targets["region_pairs"])
+        (total + t["branch_weight"] * extra).backward()
+        branch_total += float(extra.detach() * used)
+        branch_examples += int(used)
+        del extra, targets
         for k in grads:
             values = [
                 p.grad.norm() for p in modules[k].parameters() if p.grad is not None
@@ -183,6 +189,8 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, epoch):
         del mem, total
     return dict(
         **summarize(rows),
+        branch_examples=branch_examples,
+        branch_loss=branch_total / branch_examples if branch_examples else None,
         seconds=time.perf_counter() - start,
         lr=lr,
         finite=True,
@@ -190,6 +198,65 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, epoch):
         gradient_norms={k: sum(v) / len(v) if v else None for k, v in grads.items()},
         **peak(),
     )
+
+
+FRESH = {
+    "encoder": (
+        "passage.",
+        "inventory.position.",
+        "inventory.spatial_keys",
+        "inventory.semantic",
+        "content_output.",
+        "content_mix.",
+    ),
+    "heads": ("contents.", "facts."),
+}
+
+
+def initialize_trunk(enc, head, checkpoint, contract):
+    """Transfer the selected V3 trunk only when the maps and text match."""
+    parent = read(checkpoint.parent / "data_contract.json")
+    for field in ("train", "val", "schema", "split", "text"):
+        if identity(parent[field]) != identity(contract[field]):
+            raise ValueError(f"V3 initialization mismatch: {field}")
+    state = load(checkpoint)
+    if (
+        state["version"] != "StaticMap-512-v3"
+        or state["version"] != parent["version"]
+        or state["run_id"] != parent["run_id"]
+        or state["epoch"] != best(read(checkpoint.parent / "history.json"))
+    ):
+        raise ValueError("expected selected V3 weights")
+    for key, module in (("encoder", enc), ("heads", head)):
+        current = module.state_dict()
+        existing = {
+            k: v
+            for k, v in state[key].items()
+            if not k.startswith(FRESH[key]) and k != "inventory.keys"
+        }
+        expected = {k for k in current if not k.startswith(FRESH[key])}
+        if set(existing) != expected:
+            raise ValueError(f"incomplete V3 trunk: {key}")
+        module.load_state_dict({**current, **existing})
+    return dict(run_id=state["run_id"], epoch=state["epoch"])
+
+
+def parameter_groups(enc, head, t, transfer):
+    slow, fast = [], []
+    for key, module in (("encoder", enc), ("heads", head)):
+        for name, p in module.named_parameters():
+            if not p.requires_grad:
+                continue
+            inherited = transfer and not name.startswith(FRESH[key])
+            # Keep the initially aligned projections close during pretraining.
+            aligned = name.startswith(
+                ("inventory.semantic", "content_mix.", "contents.read.")
+            )
+            (slow if inherited or aligned else fast).append(p)
+    return [
+        dict(params=fast, multiplier=1.0),
+        dict(params=slow, multiplier=t["transfer_lr"] / t["learning_rate"]),
+    ]
 
 
 def run(
@@ -200,6 +267,7 @@ def run(
     resume=False,
     train_only=False,
     export_only=False,
+    initialize=None,
 ):
     validate(cfg)
     root = Path(root)
@@ -215,6 +283,7 @@ def run(
     src = code_identity()
     contract = dict(
         version=VERSION,
+        initialization=file_info(initialize) if initialize else None,
         config=cfg,
         code=src,
         train=train.versions,
@@ -256,9 +325,14 @@ def run(
     args = schema, train.meta["dimension"], cfg["architecture"]
     enc, head = IndexedMapEncoder(*args).to(device), DiagnosticHeads(*args).to(device)
     if not resume and not export_only:
-        enc.inventory.fit(train)
+        if initialize:
+            origin = initialize_trunk(enc, head, Path(initialize), contract)
+            dump(root / "transfer.json", origin)
+            print("initialized V3", origin, flush=True)
+        else:
+            enc.inventory.fit(train)
     opt = torch.optim.AdamW(
-        [*enc.parameters(), *head.parameters()],
+        parameter_groups(enc, head, t, initialize is not None),
         lr=t["learning_rate"],
         weight_decay=t["weight_decay"],
     )

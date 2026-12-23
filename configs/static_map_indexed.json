@@ -1,5 +1,5 @@
 {
-  "config_version": "StaticMap-512-v3",
+  "config_version": "StaticMap-512-Nav1",
   "index_contract_version": "static-map-index-v1",
   "target_protocol": "static-map-indexed-targets-v3",
   "architecture": {
@@ -14,15 +14,17 @@
     "region_layers": 4,
     "local_refine_layers": 1,
     "region_content": {
-      "pool": "typed_attention_with_inventory",
-      "spatial_slots": 20,
+      "pool": "learned_spatial_sum",
       "prototypes_per_class": 4,
       "decision_layers": 1,
       "object_sum_branch": true,
       "target_scope": "direct_recorded_members"
     },
     "region_topology": {
-      "separate_from_content": true
+      "separate_from_content": true,
+      "walk_steps": 8,
+      "walk_width": 96,
+      "walk_layers": 2
     },
     "region_feedback": {
       "mode": "gated_residual"
@@ -31,7 +33,9 @@
   "training": {
     "seed": 173,
     "epochs": 24,
-    "learning_rate": 0.0003,
+    "learning_rate": 0.00035,
+    "transfer_lr": 6e-06,
+    "branch_weight": 0.25,
     "weight_decay": 0.0001,
     "warmup_fraction": 0.05,
     "clip_norm": 1.0,

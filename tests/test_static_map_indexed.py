@@ -114,7 +114,6 @@ def test_batch_permutation():
         "base_region",
         "coordinates",
         "decision_flags",
-        "object_order",
     ):
         changed[key] = g[key][perm]
     changed["edge"] = perm.argsort()[g["edge"][:, edge_perm]]
@@ -838,7 +837,6 @@ def test_prototypes_use_only_train_and_all_direct_members_count():
     # Five identical objects in one room. The second room has none.
     g["text"][[ids.index(f"s{j}") for j in range(5)]] = 1.0
     branch = model.inventory
-    assert branch.slots == 1
     data = SimpleNamespace(split="val_unseen", graphs={"tiny": g}, schema=schema)
     with pytest.raises(ValueError, match="training maps"):
         branch.fit(data)
@@ -857,13 +855,109 @@ def test_prototypes_use_only_train_and_all_direct_members_count():
     second = model(clean_view(unknown), index)
     assert torch.equal(first.region_content, second.region_content)
     result = first.region_content
-    count = (result[:, branch.free] / 3).expm1()
+    count = head.contents(result)[1].flatten().expm1()
     torch.testing.assert_close(
         count, torch.tensor([5.0, 0.0]) * (-branch.unknown).sigmoid()
     )
-    assert not result[1, branch.free :].any()
     assert (head.contents(result)[0] > 0).flatten().tolist() == [True, False]
     assert torch.isfinite(result).all()
     # Unseen text has no support. This does not change memberships or labels.
     unsupported = model(replace(view, text=-view.text), index)
-    assert not unsupported.region_content[:, branch.free].any()
+    torch.testing.assert_close(
+        head.contents(unsupported.region_content)[1], torch.zeros_like(result[:, :1])
+    )
+
+
+def test_spatial_pool_keeps_far_members_and_ignores_member_order():
+    g, schema, ids, model, _ = setup()
+    g["text"][[ids.index(f"s{j}") for j in range(5)]] = 1.0
+    model.inventory.fit(
+        SimpleNamespace(split="train", graphs={"tiny": g}, schema=schema)
+    )
+    view = clean_view(g)
+    # Exercise the pooling operation with 21 members of a single class.
+    rows = torch.arange(21)
+    origin = 21
+    view = replace(
+        view,
+        kind=view.kind[ids.index("s0")].expand(22),
+        text=view.text[ids.index("s0")].expand(22, -1),
+        numeric_valid=torch.ones(22, 3, dtype=torch.bool),
+        coordinates=torch.zeros(22, 3),
+    )
+    view.coordinates[:21, 0] = torch.arange(21)
+    index = dict(
+        region_rows=torch.tensor([origin]),
+        region_member_source=torch.full_like(rows, DIRECT),
+        region_member_rows=rows,
+        region_member_ptr=torch.tensor([0, 21]),
+    )
+    hidden = torch.zeros(22, 32)
+    _, classes, spatial = model.inventory(view, index, hidden)
+    index["region_member_rows"] = rows.flip(0)
+    other = model.inventory(view, index, hidden)
+    torch.testing.assert_close(other[1], classes)
+    torch.testing.assert_close(other[2], spatial)
+    view.coordinates[20, 1] = 3
+    new = model.inventory(view, index, hidden)
+    torch.testing.assert_close(new[1], classes)
+    assert not torch.allclose(new[2], spatial)
+    new[2][:, 0].sum().backward()
+    assert model.inventory.position[0].weight.grad.norm() > 0
+
+
+def test_passages_exclude_parents_and_ambiguous_portals():
+    from cognitive_vln.static_map.passage import connectivity, walks, PassageEncoder
+
+    index = dict(
+        region_rows=torch.tensor([1, 3, 4, 6, 8]),
+        base_region_mask=torch.tensor([True, True, True, True, False]),
+        node_region_ptr=torch.zeros(10, dtype=torch.long),
+        region_passage_index=torch.tensor(
+            [
+                [0, 3, 0],
+                [1, 1, 0],
+                [1, 0, 1],
+                [2, 0, 2],
+                [0, 2, 3],
+                [2, 2, 4],
+                [3, 2, 5],
+                [3, 8, 6],
+            ]
+        ).T,
+    )
+    adj = connectivity(index)
+    assert adj.nonzero().tolist() == [[0, 1], [1, 0], [1, 2], [2, 1]]
+    prob, _ = walks(adj, 3)
+    torch.testing.assert_close(prob[0, 2], torch.tensor([0.0, 0.5, 0.0]))
+    block = PassageEncoder(16, DEFAULT["architecture"]["region_topology"], 0).eval()
+    x = torch.randn(5, 16)
+    out = block(x, index)
+    assert torch.equal(out[3:], x[3:])
+    changed = x.clone()
+    changed[3:] += 50
+    torch.testing.assert_close(block(changed, index)[:3], out[:3])
+    out[0, 1].backward()
+    assert block.layers[-1].edge_out.weight.grad.norm() > 0
+
+
+def test_branch_loss_counts_shortest_ties_and_skips_uninformative_choices():
+    import math
+    from cognitive_vln.static_map.passage import branch_loss
+
+    pairs = dict(
+        pairs=torch.tensor([[0, 0, 0, 0, 1, 2], [1, 2, 3, 4, 4, 4]]),
+        bucket=torch.tensor([0, 0, 0, 1, 0, 0]),
+    )
+    z = torch.eye(5, requires_grad=True)
+    loss, n = branch_loss(z, pairs)
+    assert n == 1
+    assert loss.item() == pytest.approx(math.log(3 / 2))
+    loss.backward()
+    assert torch.isfinite(z.grad).all()
+    assert z.grad[4, 1] == z.grad[4, 2] < 0 < z.grad[4, 3]
+    empty = {k: v[..., :0] for k, v in pairs.items()}
+    loss, n = branch_loss(z, empty)
+    assert loss == 0 and n == 0
+    loss.backward()
+    assert torch.isfinite(z.grad).all()

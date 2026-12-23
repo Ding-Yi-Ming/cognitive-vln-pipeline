@@ -23,7 +23,7 @@ def identity(value):
     )
 
 
-VERSION = "StaticMap-512-v3"
+VERSION = "StaticMap-512-Nav1"
 INDEX = "static-map-index-v1"
 MEMORY = "static-map-indexed-memory-512-v3"
 TARGETS = "static-map-indexed-targets-v3"
@@ -39,14 +39,15 @@ ARCH = dict(
     region_layers=4,
     local_refine_layers=1,
     region_content=dict(
-        pool="typed_attention_with_inventory",
-        spatial_slots=20,
+        pool="learned_spatial_sum",
         prototypes_per_class=4,
         decision_layers=1,
         object_sum_branch=True,
         target_scope="direct_recorded_members",
     ),
-    region_topology=dict(separate_from_content=True),
+    region_topology=dict(
+        separate_from_content=True, walk_steps=8, walk_width=96, walk_layers=2
+    ),
     region_feedback=dict(mode="gated_residual"),
 )
 DEFAULT = dict(
@@ -57,7 +58,9 @@ DEFAULT = dict(
     training=dict(
         seed=173,
         epochs=24,
-        learning_rate=0.0003,
+        learning_rate=0.00035,
+        transfer_lr=0.000006,
+        branch_weight=0.25,
         weight_decay=0.0001,
         warmup_fraction=0.05,
         clip_norm=1.0,
@@ -134,12 +137,14 @@ def validate(cfg):
         t["pair_budget"],
         t["region_pair_budget"],
     ):
-        if type(x) != int or x < 1:
+        if type(x) is not int or x < 1:
             raise ValueError("positive integer required")
     if (
         t["precision"] not in ("fp32", "bf16")
         or not 0 < t["warmup_fraction"] < 1
         or min(t["clip_norm"], t["learning_rate"]) <= 0
+        or t["transfer_lr"] <= 0
+        or t["branch_weight"] < 0
         or t["weight_decay"] < 0
         or any(w < 0 or not math.isfinite(w) for w in cfg["loss_weights"].values())
     ):

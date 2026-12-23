@@ -1,10 +1,10 @@
-# StaticMap-512-v3
+# StaticMap-512-Nav1
 
 唯一配置为 [static_map_indexed.json](../configs/static_map_indexed.json)。离线训练使用完整地图和冻结 NeoBERT 特征。当前阶段验证保真与按索引访问，不学习压缩预算、指令读取、历史建模或动作决策。
 
 ## 冻结地图对照
 
-[U3](map_point_policy.md) 直接使用 [R6 静态地图](../reports/navigation/static/v3/区域指标对照.csv) 选中的第 22 轮权重和 90 栋地图的原始导出。复核时按原划分重建图，使用同一冻结文本缓存和编码器比对所有节点向量、区域内容和拓扑。下列训练命令用于独立复现 V3，请使用单独的输出目录以保留对照权重。
+[U3](map_point_policy.md) 直接使用 [R6 静态地图](../reports/navigation/static/v3/区域指标对照.csv) 选中的第 22 轮权重和 90 栋地图的原始导出。复核时按原划分重建图，使用同一冻结文本缓存和编码器比对所有节点向量、区域内容和拓扑。V3 对照沿用提交 c179125 的实现。Nav1 独立训练和导出，不覆盖原有结果。
 
 ## 运行
 
@@ -15,9 +15,14 @@
 ```bash
 python -m cognitive_vln.static_map prepare --maps maps --out prepared
 python -m cognitive_vln.static_map cache-text --prepared prepared --models models
-PREPARED=prepared OUT=runs/static_map_regions_reproduction bash scripts/train_static_map_indexed.sh --train-only
-PREPARED=prepared OUT=runs/static_map_regions_reproduction bash scripts/train_static_map_indexed.sh --export-only
+export PREPARED=runs/map_point_policy_regions/prepared
+export OUT=runs/static_map_navigation_c9
+PARENT=runs/static_map_regions/seed_173/neobert/best_preservation.pt
+bash scripts/train_static_map_indexed.sh --initialize "$PARENT" --train-only
+bash scripts/train_static_map_indexed.sh --initialize "$PARENT" --export-only
 ```
+
+上例从 V3 第 22 轮迁移局部图、区域主干、训练类别中心和可复用的诊断头。使用与 V3 相同的 prepared 文件，核对来源、划分、词表、文本与训练记录。续训与导出需使用同一初始化文件。若独立重建缓存并从零训练，设置 PREPARED=prepared 并在两步都省略 --initialize。
 
 maps 下使用 train、reference_only/val_unseen、reference_only/test 各自的 manifest.json 与逐建筑 map.json。划分固定为 61、11、18 栋。只在训练集拟合词表、归一化和类别权重。检查节点 ID、文本与缓存行对齐。--train-only 在选轮后停止，--export-only 校验全部轮次并加载选中权重导出。中断续训使用 --resume。恢复时检查配置、代码和数据版本。文件版本依赖属性和已有来源声明，不能证明文件内容未被改写。
 
@@ -29,15 +34,17 @@ maps 下使用 train、reference_only/val_unseen、reference_only/test 各自的
 
 ### 区域向量的组成
 
-当前 184 个训练物体类对应的 C 包含以下三部分。前两部分在所有房间中维度含义一致。
+C 是一个可学习的 512 维向量。上下文、类别和相对位置都使用完整向量，不为类别或物体预留指定维度。各直接成员的类别概率按房间累加后做 log1p，再用可训练矩阵投影。空间分支将同一物体的类别向量与相对坐标经网络得到的表示逐元素相乘，按房间求和并除以有效物体数的平方根。缺坐标物体仍参与语义分支。不再按距离截断实例。聚合可能损失同类物体的实例细节，不能保证逐个恢复位置。
 
-- 108 维学习得到的区域上下文，包括区域自身、成员和高层节点信息。
-- 184 维类别证据。对每个直接成员的预测概率按类相加，保存 3 倍 log1p 结果。证据覆盖全部直接归属物体，跟详细位置的容量无关。
-- 20 组 11 维实例信息，按距房间参考点的三维距离升序，等距按原坐标和稳定节点 ID 排序。每组为类别概率加权的 8 维固定单位向量和 3 维 asinh 相对坐标。缺坐标的实例不占位置，空位补零。密集房间会丢失较远实例的详细位置。
+初始化时使用稠密正交矩阵对齐类别写入和读出，空间与上下文的混合矩阵按互补投影初始化，后续允许独立训练。类别特征初始放大 3 倍，上下文乘 0.3。新模块的峰值学习率为 0.00035，迁移的权重及上述三组投影使用 0.000006。空间问题仅用 C 和问题中的类别生成条件向量，学习相对方位和两类物体的邻近关系。对比时需同时考虑编码器和诊断头的变化。
 
 V3 对冻结的 NeoBERT 地图文本按训练词表和训练标签拟合每类最多四个固定中心，最远点初始化后做至多八次聚类更新。前向按最近中心的负平方距离、可学温度、局部上下文及未知类别分数得到概率。编码输入不包含标签张量、区域答案或导航终点。原地图文本本身含物体名称与类别，因而指标衡量已有语义的保留，不能当成视觉识别或导航成功率。
 
-诊断头按类校准证据，空间问题从 C 中按类别匹配实例，用神经网络预测位置和邻近关系。无法匹配时使用区域向量和问题的通用评分。训练目标、固定问题、判定阈值、选轮方式和导航评分保持不变。与旧版比较时应同时注明表示和读取方式均有变化。
+### 区域通路
+
+在原有区域网络和局部回传之间，加入两层宽度为 96 的区域通路网络。参考 [GRASS 论文](https://proceedings.iclr.cc/paper_files/paper/2025/hash/647af5f6b2538524f6c047c1d9170fd9-Abstract-Conference.html)和[官方实现](https://github.com/grass-gnn/grass/blob/ed24fbcd4d958e1b929e907b891a869d929297a4/grass/gnn.py)的随机游走结构特征、按通道加性注意力和双向边更新。这里按建筑计算 1 至 8 步精确转移概率和返回概率，使用确定的可达范围、LayerNorm 和残差回传，不做原实现的随机重连。范围只控制编码器的信息传播，不改变可选动作。通路来自原图的直接连通边或恰好关联两个基础区域的门口。
+
+本项目另加选路辅助损失。给定相距两跳或三跳的起点和目标，用相邻出口与目标的 T 向量余弦相似度打分，温度为 0.07。所有能缩短距离的出口都算正确，跳过没有错项的样本。训练时按建筑给出权重 0.25，单独记录问题数和按样本平均的损失。固定验证和选轮不含这项损失。此阶段不使用导航指令或导航轨迹。
 
 C 的类别和数量只统计去重后的直接记录物体，另有区域事实监督。未知类别、无支持目标单列，计数用 log1p。T 的基础区域距离按 1、2、3、至少 4 跳和不可达分桶。父子关系不提供物理捷径。多正例检索排除其他正确答案。固定候选用 FP32 评分。按验证集 clean loss 最小选轮，同分取早，选定后才评测测试集。
 

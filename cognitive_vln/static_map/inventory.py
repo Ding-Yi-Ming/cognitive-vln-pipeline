@@ -1,28 +1,22 @@
-"""Object evidence and compact room-relative instance positions in the C vector."""
+"""Learnable, order-independent pooling of room contents and relative positions."""
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from .data import KINDS
 from .directory import memberships
 from .map_index import DIRECT
 
-KEY_WIDTH = 8
-SLOT_WIDTH = KEY_WIDTH + 3
 
-
-def layout(dim, classes, maximum):
-    slots = min(maximum, (dim - classes - 2) // SLOT_WIDTH)
-    if slots < 1 or not classes:
-        raise ValueError("Insufficient room memory for the training vocabulary")
-    return dim - classes - slots * SLOT_WIDTH, slots
-
-
-def codebook(classes):
-    # Shared, fixed unit vectors. A mixture encodes uncertainty, zero denotes padding.
+def initial_basis(classes, dim):
+    """Dense initialization, shared only at step zero by two trainable maps."""
     rng = torch.Generator().manual_seed(173)
-    return F.normalize(torch.randn(classes, KEY_WIDTH, generator=rng), dim=1)
+    return nn.init.orthogonal_(torch.empty(classes, dim), generator=rng)
+
+
+def spatial_basis(classes, dim):
+    rng = torch.Generator().manual_seed(174)
+    return torch.randint(2, (classes, dim), generator=rng).float().mul_(2).sub_(1)
 
 
 def cluster(text, maximum):
@@ -54,13 +48,15 @@ class Inventory(nn.Module):
         super().__init__()
         count = len(schema["object_labels"])
         options = cfg["region_content"]
-        self.free, self.slots = layout(
-            cfg["memory_dim"], count, options["spatial_slots"]
+        width = cfg["memory_dim"]
+        self.semantic = nn.Parameter(initial_basis(count, width))
+        self.spatial_keys = nn.Parameter(spatial_basis(count, width))
+        self.position = nn.Sequential(
+            nn.Linear(3, 64), nn.GELU(), nn.Linear(64, width), nn.LayerNorm(width)
         )
         k = options["prototypes_per_class"]
         self.register_buffer("centers", torch.zeros(count, k, dim))
         self.register_buffer("active", torch.zeros(count, k, dtype=torch.bool))
-        self.register_buffer("keys", codebook(count))
         self.log_scale = nn.Parameter(torch.tensor(5.7))
         self.unknown = nn.Parameter(torch.tensor(-8.0))
         self.context = nn.Sequential(
@@ -117,39 +113,37 @@ class Inventory(nn.Module):
             origin = regions[room]
             mask = (view.numeric_valid[obj, :3] & view.numeric_valid[origin, :3]).all(1)
             delta = (view.coordinates[obj] - view.coordinates[origin]).float()
-            keys = prob @ self.keys
-            values = torch.cat([keys, delta.asinh()], 1)
-            # Stable grouping by room, nearest member first, canonical ties.
-            order = torch.where(mask)[0]
-            for key in (view.object_order[obj], delta.square().sum(1), room):
-                order = order[key[order].argsort(stable=True)]
-            group = room[order]
-            starts = torch.searchsorted(group, group)
-            offset = torch.arange(len(group), device=h.device) - starts
-            keep = offset < self.slots
-            cells = group[keep] * self.slots + offset[keep]
-            saved = prob.new_zeros((r * self.slots, SLOT_WIDTH)).index_copy(
-                0, cells, values[order[keep]]
+            # Combine each object's semantic distribution and position before
+            # pooling. An object with missing geometry still contributes to count.
+            values = (prob[mask] @ self.spatial_keys) * self.position(
+                delta[mask].asinh()
             )
-            packed = saved.reshape(r, self.slots * SLOT_WIDTH)
-        # No truncation in the inventory. Only instance locations have a capacity.
-        return self.summary(count), count, packed
+            spatial = values.new_zeros((r, values.size(1))).index_add(
+                0, room[mask], values
+            )
+            support = prob.new_zeros(r).index_add(0, room, mask.float())
+            spatial = spatial / support.clamp_min(1).sqrt()[:, None]
+            return self.summary(count), count @ self.semantic, spatial
 
 
 class ContentReadout(nn.Module):
-    """Decode the pooled evidence and learn a residual calibration from C alone."""
+    """Decode presence and counts from the entire learned room vector."""
 
-    def __init__(self, dim, classes, maximum):
+    def __init__(self, dim, classes):
         super().__init__()
-        self.offset, _ = layout(dim, classes, maximum)
-        self.classes = classes
+        self.read = nn.Linear(dim, classes, bias=False)
+        with torch.no_grad():
+            self.read.weight.copy_(initial_basis(classes, dim))
         self.slope = nn.Parameter(torch.full((classes,), 14.0))
         self.intercept = nn.Parameter(torch.full((classes,), -5.0))
-        self.adjust = nn.Linear(self.offset, 2 * classes)
+        self.adjust = nn.Linear(dim, 2 * classes)
+        nn.init.zeros_(self.adjust.weight)
+        nn.init.zeros_(self.adjust.bias)
 
     def forward(self, c):
-        mass = c[:, self.offset : self.offset + self.classes] / 3
-        bias, scale = self.adjust(c[:, : self.offset]).float().chunk(2, 1)
-        score = mass * self.slope + self.intercept + 0.1 * bias
-        logcount = mass * (1 + 0.1 * scale.tanh())
-        return score.float(), logcount.float()
+        with torch.autocast(c.device.type, enabled=False):
+            mass = self.read(c.float()) / 3
+            bias, scale = self.adjust(c.float()).chunk(2, 1)
+            score = mass * self.slope + self.intercept + 0.1 * bias
+            logcount = mass * (1 + 0.1 * scale.tanh())
+            return score, logcount
