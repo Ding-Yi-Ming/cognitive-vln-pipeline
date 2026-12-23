@@ -1,0 +1,28 @@
+{
+  "revision": "7a88a59b8bb1087436d21af2ba099c55d8f536af",
+  "seed": 173,
+  "initialization": "C8 epoch 6",
+  "frozen": [
+    "Nav2",
+    "NeoBERT"
+  ],
+  "trainable": 26797932,
+  "reinforcement_learning": false,
+  "split": "val_unseen",
+  "epochs": 6,
+  "epoch": 2,
+  "successes": 1067,
+  "episodes": 1839,
+  "success_pct": 58.02066340402393,
+  "improved_vs_pruning": 183,
+  "regressed_vs_pruning": 223,
+  "net_vs_pruning": -40,
+  "net_vs_c8_nav2": -121,
+  "target_reached": false,
+  "verification": {
+    "replay_matched": 1839,
+    "decisions_matched": 12125,
+    "policy_tensors": 283,
+    "frozen_map_scenes": 72
+  }
+}
