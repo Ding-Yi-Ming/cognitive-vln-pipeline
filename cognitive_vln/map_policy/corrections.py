@@ -133,7 +133,7 @@ class Rollin:
                 "correction": True,
                 "missed_stop": bool(stop and not stopped),
                 "route": target["route"],
-                "suffix": target["suffix"],
+                "terminal": target["terminal"],
                 "hits": target["hits"],
             }
             self.samples.append(row)

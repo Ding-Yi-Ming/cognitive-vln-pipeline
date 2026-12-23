@@ -177,6 +177,10 @@ def example(tmp_path):
             "hidden_dim": 32,
             "action_dim": 16,
             "language_ffn_dim": 128,
+            "ffn_dim": 128,
+            "output_ffn_dim": 64,
+            "interaction_rounds": 3,
+            "chunk": 2,
             "attention_heads": 4,
             "text_dim": 8,
             "dropout": 0.0,
@@ -270,7 +274,13 @@ def test_independent_stop_padding_order_and_export(example, tmp_path):
         assert any(p.grad is not None and p.grad.norm() > 0 for p in mod.parameters())
     assert not m.local.requires_grad
     path = tmp_path / "policy.pt"
-    torch.save(bundle(net, cfg, 2, {"threshold": 0.45}), path)
+    maps = {
+        "source": "run",
+        "alignment": {"source": "run"},
+        "encoder": {"weight": torch.ones(1)},
+        "scenes": {"a": (m.ids, m.regions, m.local, m.topology)},
+    }
+    torch.save(bundle(net, cfg, 2, {"threshold": 0.45}, maps), path)
     net2, saved = restore(path, cfg, "cpu")
     assert (
         saved["policy"]["stop_threshold"] == 0.45
@@ -445,13 +455,13 @@ def test_waypoint_centers_are_permutation_equivariant_and_mask_unreachable(examp
         x,
     )
     torch.testing.assert_close(
-        pred.diagnostics["path_logp"].view(2, 2, 3)[:, :, perm],
-        other.diagnostics["path_logp"].view(2, 2, 3),
+        pred.diagnostics["proposal_logits"][:, perm],
+        other.diagnostics["proposal_logits"],
     )
     torch.testing.assert_close(pred.stop_logit, other.stop_logit)
     torch.testing.assert_close(pred.move_logits, other.move_logits)
-    isolated = net(m, dict(x, anchors=torch.full_like(x["anchors"], 2)))
-    assert isolated.diagnostics["path_logp"][:, [0, 2, 3, 4, 5]].isneginf().all()
+    isolated = net(m, dict(x, start=torch.full_like(x["start"], 2)))
+    assert isolated.diagnostics["proposal_logits"][:, [0, 2]].isneginf().all()
     assert isolated.stop_logit.isfinite().all()
     assert isolated.move_logits[x["valid"]].isfinite().all()
 
@@ -534,7 +544,9 @@ def test_training_recovers_from_early_stop_and_respects_directed_edges(example):
 
     _, _, seg = example
     for i, s in enumerate(seg.samples):
-        s["label"].update(route=[0, 0, 2, 2], suffix=[2] * 4, hits=frozenset([2]))
+        s["label"].update(
+            route=[0, 0, 2, 2], terminal=frozenset([2]), hits=frozenset([2])
+        )
     g = graph()
     dist = dijkstra(reversed_arcs(g), indices=[0, 2], directed=True)
     assert dist[1, 0] == 2.5 and np.isinf(dist[0, 2])
@@ -761,7 +773,7 @@ def test_object_index_only_uses_valid_nearby_objects():
     assert (nearby_objects(xyz, kind * 0, valid) == -1).all()
 
 
-def test_suffix_starts_at_current_visit_and_outcomes_never_enter_policy(example):
+def test_terminal_outcomes_never_enter_policy(example):
     from cognitive_vln.map_policy.dataset import supervise_trace
     from cognitive_vln.map_policy.losses import outcome_loss, path_supervision
 
@@ -770,10 +782,10 @@ def test_suffix_starts_at_current_visit_and_outcomes_never_enter_policy(example)
         row["label"]["route"] = [0, 0, 2, 2]
     trace = {"samples": s.samples, "events": s.events, "first_stop": 1}
     supervise_trace(trace, frozenset([2]))
-    assert s.samples[-1]["label"]["suffix"] == [2] * 4
+    assert s.samples[-1]["label"]["terminal"] == {2}
     batch = collate([s], shuffle=True)
     assert (
-        not {"suffix", "hits", "outcome", "route", "stop", "positive"}
+        not {"terminal", "hits", "outcome", "route", "stop", "positive"}
         & batch.inputs.keys()
     )
     y = batch.targets["outcome"]
@@ -784,7 +796,9 @@ def test_suffix_starts_at_current_visit_and_outcomes_never_enter_policy(example)
     output = net(m, batch.inputs)
     settings = config("configs/map_point_policy_large_gru.yaml")["training"]
     stop, move = losses(output, batch, settings)
-    grad = torch.autograd.grad(move, net.routes.score[-1].weight, retain_graph=True)[0]
+    grad = torch.autograd.grad(
+        move, net.routes.proposals.score[-1][-1].weight, retain_graph=True
+    )[0]
     assert grad.norm() > 0
     path = path_supervision(m, output.diagnostics, batch, settings)
     outcome = outcome_loss(output.diagnostics, batch, settings)
@@ -792,11 +806,11 @@ def test_suffix_starts_at_current_visit_and_outcomes_never_enter_policy(example)
     assert all(p.grad is not None and p.grad.isfinite().all() for p in net.parameters())
     assert net.parameter_counts()["total"] == sum(p.numel() for p in net.parameters())
     assert m.local.grad is None
-    s.samples[0]["label"].update(hits={0}, suffix=[0] * 4)
+    s.samples[0]["label"].update(hits={0}, terminal=frozenset([0]))
     second = net(m, collate([s]).inputs)
     torch.testing.assert_close(output.stop_logit, second.stop_logit)
     torch.testing.assert_close(
-        output.diagnostics["path_logp"], second.diagnostics["path_logp"]
+        output.diagnostics["proposal_logits"], second.diagnostics["proposal_logits"]
     )
 
 
@@ -812,3 +826,37 @@ def test_no_actions_and_no_region_members(example):
     assert out.move_logits.shape == (1, 0)
     assert out.stop_logit.isfinite().all()
     assert out.diagnostics["outcome"].shape == (1, 1)
+
+
+def test_crossing_goal_early_does_not_force_an_arrival(example):
+    from cognitive_vln.map_policy.dataset import supervise_trace
+
+    _, _, segment = example
+    # Both candidates are in range. Only node 2 ends the demonstrated route.
+    supervise_trace({"samples": segment.samples, "first_stop": 1}, frozenset({0, 2, 3}))
+    batch = collate([segment])
+    assert batch.inputs["candidates"][0].tolist() == [3, 2]
+    assert batch.targets["outcome"][0].tolist() == [0, -1, 1]
+    segment.samples[0]["label"]["positive"] = [0]
+    assert collate([segment]).targets["outcome"][0].tolist() == [0, -1, -1]
+
+
+def test_route_memory_is_anchored_and_arrivals_share_readout(example):
+    cfg, m, s = example
+    net = Policy(cfg).eval()
+    batch = collate([s])
+    y = net(m, batch.inputs)
+    torch.testing.assert_close(
+        y.diagnostics["prior_logits"][0], y.diagnostics["prior_logits"][1]
+    )
+    torch.testing.assert_close(y.stop_logit, y.diagnostics["outcome"][:, 0])
+    assert y.diagnostics["proposal_logits"].shape == (1, 3)
+    assert y.diagnostics["route_logits"].shape == (2, 4, 3)
+    # Changing only the end of the prefix cannot change initial route hypotheses.
+    s.events[-1] = s.events[0]
+    z = net(m, collate([s]).inputs)
+    torch.testing.assert_close(
+        y.diagnostics["proposal_logits"], z.diagnostics["proposal_logits"]
+    )
+    torch.testing.assert_close(y.move_logits[0], z.move_logits[0])
+    assert not torch.allclose(y.history_state, z.history_state)

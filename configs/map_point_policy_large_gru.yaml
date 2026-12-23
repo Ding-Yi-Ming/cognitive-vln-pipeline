@@ -1,6 +1,6 @@
-name: map_point_policy_d2
+name: map_point_policy_d3
 seed: 173
-run: runs/map_point_policy_d2
+run: runs/map_point_policy_d3
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
@@ -13,9 +13,14 @@ data:
   workers: 4
 model:
   hidden_dim: 512
+  language_layers: 1
   language_ffn_dim: 2048
+  interaction_rounds: 3
+  ffn_dim: 2048
+  output_ffn_dim: 1024
   attention_heads: 8
   dropout: 0.1
+  chunk: 1024
   text_dim: 768
   action_dim: 128
   route_centers: 192
@@ -68,7 +73,7 @@ training:
     rxr_weight: 0.8
   freeze_text_backbone: true
   repeat_stop_weight: 0.18
-  correction_start: 2
+  correction_start: 1
   correction_rollouts_per_scene: 32
   correction_steps: 14
   correction_weight: 0.65
@@ -80,10 +85,15 @@ training:
   segment_steps: 16
   segments_per_batch: 8
   precision: bf16
-  freeze_map_backbone: true
-  lr: 0.0001
-  max_epochs: 20
-  min_epochs: 8
-  patience: 5
-  path_weight: 0.5
-  outcome_weight: 0.25
+  freeze_map_backbone: false
+  lr: 5.0e-06
+  max_epochs: 10
+  min_epochs: 5
+  patience: 4
+  path_weight: 0.25
+  outcome_weight: 0.12
+  initialize: runs/map_point_policy_joint_c8/best_rollout.pt
+  alignment: runs/static_map_spatial_c9/train_alignment.pt
+  map_lr: 3.0e-07
+  backbone_lr: 7.0e-07
+  retention_weight: 1.0

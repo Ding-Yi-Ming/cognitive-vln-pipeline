@@ -36,10 +36,10 @@ def starts(net, data, threshold):
             batch = collate(segments).to(memory.xyz.device)
             out = net(memory, batch.inputs)
             plan = out.diagnostics
-            logp = plan["path_logp"]
+            logp = plan["proposal_logits"]
             xyz = memory.xyz
             ref = xyz[memory.centers.new_tensor(targets)]
-            delta = (xyz[plan["paths"]] - ref[:, None]).norm(dim=-1)
+            delta = (xyz[plan["proposal_paths"].long()] - ref[:, None]).norm(dim=-1)
             # Spatial proxies on aligned graph nodes, never formal success.
             eligible = logp.isfinite()
             covered = (delta.mean(-1) < 1.5) & (delta[:, :, -1] < 3.0) & eligible
@@ -56,7 +56,6 @@ def starts(net, data, threshold):
                 torch.stack(
                     [
                         torch.ones_like(go),
-                        covered[:, : len(memory.centers)].any(1),
                         covered.any(1),
                         ranked[:, 0],
                         ranked.any(1),
@@ -75,7 +74,6 @@ def starts(net, data, threshold):
         zip(
             (
                 "aligned",
-                "direct_covered",
                 "covered",
                 "top1",
                 "top5",

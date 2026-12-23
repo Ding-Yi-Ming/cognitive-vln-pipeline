@@ -77,9 +77,8 @@ def predict(c, root, checkpoint):
                     continue
                 batch = collate(seq).to("cuda")
                 out = model(mem, batch.inputs)
-                paths = out.diagnostics["path_logp"].view(len(seq), 2, -1)
-                scores = paths.logsumexp(1).cpu().numpy()
-                route_scores = paths.amax(1).cpu().numpy()
+                scores = out.diagnostics["route_logits"][:, -1].cpu().numpy()
+                route_scores = out.diagnostics["proposal_logits"].cpu().numpy()
                 for segment, z, routes in zip(seq, scores, route_scores, strict=True):
                     if np.isnan(routes).any() or not np.array_equal(
                         np.isfinite(z), np.isfinite(routes)

@@ -3,8 +3,8 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "DirectedRoutePolicy-v1"
-DATA_VERSION = "DirectedRouteTraining-v1"
+VERSION = "UnifiedRoutePolicy-v1"
+DATA_VERSION = "UnifiedRouteTraining-v1"
 
 
 def parser():
@@ -20,6 +20,11 @@ def config(path):
     fixed = {
         "model": {
             "hidden_dim": 512,
+            "interaction_rounds": 3,
+            "ffn_dim": 2048,
+            "output_ffn_dim": 1024,
+            "chunk": 1024,
+            "language_layers": 1,
             "language_ffn_dim": 2048,
             "attention_heads": 8,
             "text_dim": 768,
@@ -65,7 +70,10 @@ def config(path):
                 raise ValueError(f"Unsupported protocol: {group}.{key}")
     t = c["training"]
     if (
-        not t["freeze_map_backbone"]
+        t["freeze_map_backbone"] is not False
+        or not 0 < t["map_lr"] <= t["backbone_lr"] <= t["lr"]
+        or not 0 < t["retention_weight"]
+        or not 1 <= t["min_epochs"] <= t["max_epochs"]
         or t["precision"] != "bf16"
         or c["navigation"]["recovery_factor"] <= 1
         or not 0 < c["policy"]["stop_threshold"] < 1
@@ -94,7 +102,7 @@ def config(path):
         aux["max_per_text"] >= 1
         and aux["batch_size"] > 0
         and 0 < aux["envdrop_weight"] <= aux["rxr_weight"] <= 1
-        and 0 < len(aux["epoch_parts"]) < t["min_epochs"] <= t["max_epochs"]
+        and len(aux["epoch_parts"]) > 0
         and all(isinstance(v, int) and v > 0 for v in aux["epoch_parts"])
     ):
         raise ValueError("Invalid auxiliary schedule")

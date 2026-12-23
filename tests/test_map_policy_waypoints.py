@@ -114,54 +114,48 @@ def test_directed_route_samples_agree_with_independent_arclength():
         assert found[start].tolist() == expected
 
 
-def test_same_goal_different_walks_and_no_invented_reverse():
+def test_stage_votes_preserve_endpoint_and_legal_prefix():
     torch = pytest.importorskip("torch")
-    from cognitive_vln.map_policy.memory_adapter import route_index
-    from cognitive_vln.map_policy.proposals import hypotheses, route_log_probs
+    from cognitive_vln.map_policy.proposals import stage_votes
+    from cognitive_vln.map_policy.waypoints import expected_advance
 
-    ids, cost, paths = route_index(
-        torch.ones(4, dtype=torch.bool),
-        torch.tensor([[0, 1, 0, 2], [1, 3, 2, 3]]),
-        torch.tensor([2.5, 2.5, 3.0, 3.0]),
-        4,
+    costs = torch.tensor([[0.0, 3.0], [torch.inf, 0.0]])
+    paths = torch.tensor([[[0, 0, 0, 0], [0, 0, 1, 1]]])
+    pred = torch.tensor([[0.2, 0.8]], requires_grad=True)
+    prob = stage_votes(pred.log(), paths, costs).exp()
+    torch.testing.assert_close(prob[:, -1], pred)
+    assert prob[0, 0, 0] > prob[0, 2, 0]
+    current = torch.tensor([0])
+    gain = expected_advance(costs, current, torch.tensor([[0, 1]]), prob)
+    assert gain[0, 1, 0] < 0 < gain[0, 1, -1] and gain[0, 0].eq(0).all()
+    gain.sum().backward()
+    assert pred.grad.isfinite().all() and pred.grad.norm() > 0
+
+
+def test_retention_only_preserves_correct_reference_decisions():
+    torch = pytest.importorskip("torch")
+    from cognitive_vln.map_policy.losses import retention_loss
+
+    batch = SimpleNamespace(
+        inputs={"valid": torch.tensor([[True, True]] * 3 + [[False, False]])},
+        targets={
+            "stop": torch.tensor([False, False, False, True]),
+            "reliable": torch.ones(4, dtype=torch.bool),
+            "positive": torch.tensor([[True, False]] * 3 + [[False, False]]),
+        },
     )
-    m = SimpleNamespace(
-        centers=ids,
-        travel=cost,
-        paths=paths,
-        xyz=torch.tensor(
-            [[0.0, 0.0, 0.0], [2.0, 0.0, 1.0], [2.0, 0.0, -2.0], [4.0, 0.0, 0.0]]
+    ref = SimpleNamespace(
+        stop_logit=torch.tensor([-3.0, -3.0, 3.0, 2.0]),
+        move_logits=torch.tensor(
+            [[3.0, 0.0], [0.0, 3.0], [3.0, 0.0], [-torch.inf, -torch.inf]]
         ),
     )
-    walks, lengths, via = hypotheses(m, torch.tensor([0, 3]))
-    dest = int((ids == 3).nonzero().item())
-    assert lengths[0, dest] == 5 and lengths[0, 4 + dest] == 6
-    assert 1 in walks[0, dest] and 2 in walks[0, dest + 4]
-    assert ids[via[0, dest + 4]] == 2
-    assert lengths[1].isfinite().sum() == 1
-    mass = (
-        route_log_probs(torch.zeros_like(lengths), lengths).exp().view(2, 2, 4).sum(1)
+    output = SimpleNamespace(
+        stop_logit=torch.zeros(4, requires_grad=True),
+        move_logits=torch.zeros(4, 2, requires_grad=True),
     )
-    torch.testing.assert_close(mass[0], torch.full((4,), 0.25))
-    assert mass[1, dest] == 1
-
-
-def test_mixture_intervention_changes_move_with_fixed_conditionals():
-    torch = pytest.importorskip("torch")
-    from cognitive_vln.map_policy.policy import marginal_actions
-
-    score = torch.tensor(
-        [[[4.0, -1.0, 100.0], [-1.0, 4.0, 100.0]], [[2.0, 3.0, 4.0], [1.0, 0.0, 2.0]]],
-        requires_grad=True,
-    )
-    mask = torch.tensor([[True, True, False], [False] * 3])
-    p = torch.tensor([[0.85, 0.15], [0.2, 0.8]], requires_grad=True)
-    a = marginal_actions(p.log(), score, mask)
-    b = marginal_actions(p.flip(1).log(), score, mask)
-    assert a[0].argmax() == 0 and b[0].argmax() == 1
-    assert a[~mask].isneginf().all()
-    torch.testing.assert_close(a.exp().sum(1), torch.tensor([1.0, 0.0]))
-    (-a[0, 0]).backward()
-    assert torch.isfinite(score.grad).all() and torch.isfinite(p.grad).all()
-    assert score.grad[1].count_nonzero() == 0
-    assert marginal_actions(p.log(), score[:, :, :0], mask[:, :0]).shape == (2, 0)
+    loss = retention_loss(output, ref, batch, None, 0.25)
+    loss.backward()
+    assert output.stop_logit.grad[0] > 0 > output.stop_logit.grad[3]
+    assert output.stop_logit.grad[1:3].eq(0).all()
+    assert output.move_logits.grad[0, 0] < 0 and output.move_logits.grad[1:].eq(0).all()

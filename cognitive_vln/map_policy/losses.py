@@ -1,8 +1,6 @@
 import torch
 from torch import nn
 
-from .proposals import route_log_probs
-
 
 def selection_loss(logits, valid, positives, supervised, weights=None, smoothing=0.0):
     if (positives & ~valid).any():
@@ -96,38 +94,72 @@ def paired_first_moves(logits, batch):
     return nn.functional.softplus(worse - better).mean()
 
 
-def path_supervision(m, plan, batch, settings):
-    """Score one joint path. Sparse auxiliary traces only certify the endpoint."""
-    pred = plan["path_logp"]
-    labels = [row["label"] for _, row in batch.records]
-    goal = m.centers.new_tensor([y["route"][-1] for y in labels])
-    distance = m.travel[goal].float().repeat(1, 2)
-    error = distance
-    if "suffix" in labels[0]:
-        suffix = m.centers.new_tensor([y["suffix"] for y in labels])
-        delta = m.xyz[plan["paths"]] - m.xyz[suffix][:, None]
-        error = error + delta.norm(dim=-1)[:, :, :-1].mean(-1)
-    # A displaced trajectory may no longer reach any center near the goal.
-    # Do not supervise an impossible route, still supervise its legal actions.
-    valid = pred.isfinite() & distance.isfinite()
-    mask = valid.any(-1)
-    heat = (-error / 0.75).masked_fill(~valid, -1e9)
-    target = route_log_probs(heat, plan["lengths"]).exp()
-    safe = pred.masked_fill(~valid, 0)
-    weights = sample_weights(batch, settings) * mask
-    kl = (target * (target.clamp_min(1e-12).log() - safe)).sum(-1)
+def _relative_entropy(scores, target, valid):
+    # Empty support is ignored by the caller. Keep the entire backward pass finite.
+    logp = scores.float().masked_fill(~valid, -1e9).log_softmax(-1)
+    return (target * (target.clamp_min(1e-30).log() - logp)).sum(-1)
+
+
+def _route_loss(scores, distance, weights):
+    valid = scores.isfinite() & distance.isfinite()
+    target = (-distance / 0.75).masked_fill(~valid, -1e9).softmax(-1) * valid
+    # Normalize predictions over all reachable alternatives, including those
+    # to which the expert has assigned zero mass.
+    kl = _relative_entropy(scores, target, scores.isfinite())
+    weights = weights.expand_as(kl) * valid.any(-1)
     return (kl * weights).sum() / weights.sum().clamp_min(1)
 
 
+def path_supervision(m, plan, batch, settings):
+    """Match the same ordered demonstration at the start and after each arrival."""
+    target = m.centers.new_tensor([row["label"]["route"] for _, row in batch.records])
+    weights = sample_weights(batch, settings)
+    distance = m.travel[target].float()
+    first = plan["proposal_first"]
+    delta = m.xyz[plan["proposal_paths"].long()] - m.xyz[target[first]][:, None]
+    error = distance[first, -1] + delta[:, :, :-1].norm(dim=-1).mean(-1)
+    whole = _route_loss(plan["proposal_logits"], error, weights[first])
+    stages = _route_loss(plan["route_logits"], distance, weights[:, None])
+    return (whole + stages) / 2
+
+
 def outcome_loss(plan, batch, settings):
-    y = batch.targets["outcome"]
-    keep = y >= 0
+    """Only hypothetical arrivals. Current STOP has exactly one target."""
+    y = batch.targets["outcome"][:, 1:]
+    logits = plan["outcome"][:, 1:]
     losses = nn.functional.binary_cross_entropy_with_logits(
-        plan["outcome"], y.clamp_min(0), reduction="none"
+        logits, y.clamp_min(0), reduction="none"
     )
-    # Balance positions, independent of how densely each room is sampled.
-    current = losses[:, 0]
-    future = (losses[:, 1:] * keep[:, 1:]).sum(-1) / keep[:, 1:].sum(-1).clamp_min(1)
-    weights = sample_weights(batch, settings) * keep[:, 0]
-    value = (current + future) / (1.0 + keep[:, 1:].any(-1).float())
-    return (value * weights).sum() / weights.sum().clamp_min(1)
+    pos, neg = y == 1, y == 0
+    # First average inside each class, then over states with certified targets.
+    value = (losses * pos).sum(-1) / pos.sum(-1).clamp_min(1)
+    value += (losses * neg).sum(-1) / neg.sum(-1).clamp_min(1)
+    classes = pos.any(-1).float() + neg.any(-1).float()
+    weights = sample_weights(batch, settings) * (classes > 0)
+    return (value / classes.clamp_min(1) * weights).sum() / weights.sum().clamp_min(1)
+
+
+def retention_loss(output, reference, batch, settings, threshold):
+    """Preserve decisions only where the starting policy agrees with an expert."""
+    target = batch.targets
+    valid = batch.inputs["valid"]
+    positive = target["positive"]
+    stop = target["stop"]
+    with torch.no_grad():
+        correct = (reference.stop_logit.sigmoid() >= threshold) == stop
+        if valid.size(1):
+            chosen = reference.move_logits.argmax(1, keepdim=True)
+            correct &= stop | positive.gather(1, chosen).squeeze(1)
+        else:
+            correct &= stop
+        weights = sample_weights(batch, settings) * correct * target["reliable"]
+        p = reference.stop_logit.float().sigmoid()
+    # KL for Bernoulli STOP and the conditional choice of a legal destination.
+    bce = nn.functional.binary_cross_entropy_with_logits
+    kl = bce(output.stop_logit.float(), p, reduction="none") - bce(
+        reference.stop_logit.float(), p, reduction="none"
+    )
+    if valid.size(1):
+        q = reference.move_logits.float().masked_fill(~valid, -1e9).softmax(-1) * valid
+        kl = kl + _relative_entropy(output.move_logits, q, valid) * (~stop)
+    return (kl * weights).sum() / weights.sum().clamp_min(1)

@@ -3,6 +3,7 @@ from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 from .candidates import EVENT_DIM
+from .targets import ROUTE_POINTS
 
 
 class History(nn.Module):
@@ -15,10 +16,7 @@ class History(nn.Module):
         self.events = nn.Sequential(
             nn.Linear(EVENT_DIM, 128), nn.GELU(), nn.Linear(128, event_dim)
         )
-        self.attend = nn.MultiheadAttention(
-            d, model["attention_heads"], batch_first=True
-        )
-        self.fusion = nn.Sequential(nn.Linear(event_dim + 2 * d, d), nn.LayerNorm(d))
+        self.fusion = nn.Linear(event_dim + d + model["action_dim"] + ROUTE_POINTS, d)
         self.gru = nn.GRU(
             d,
             d,
@@ -28,14 +26,16 @@ class History(nn.Module):
             bidirectional=history["bidirectional"],
         )
 
-    def forward(self, x, memory, words, mask, state=None):
+    def forward(self, x, memory, cells, prior, state=None):
         local = memory.local[x["anchors"].clamp_min(0)]
         events = self.events(x["events"])
-        # Each arrival can read the instruction, never a later arrival.
-        aligned, _ = self.attend(
-            local, words, words, key_padding_mask=~mask, need_weights=False
-        )
-        inputs = self.fusion(torch.cat([events, local, aligned], -1))
+        # The same GRU receives each arrival and its match to the anchored route.
+        costs = memory.travel[x["anchors"].clamp_min(0)].float()
+        reachable = costs.isfinite()
+        weights = (-costs).masked_fill(~reachable, -1e9).softmax(-1) * reachable
+        along = weights @ cells
+        support = weights @ prior.softmax(-1).transpose(1, 2)
+        inputs = self.fusion(torch.cat([events, local, along, support], -1))
         # A single arrival per live lane needs no sorting or packing.
         with torch.autocast(inputs.device.type, enabled=False):
             if inputs.size(1) == 1:

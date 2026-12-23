@@ -14,7 +14,6 @@ from ..static_map.common import load
 from .candidates import CANDIDATE_DIM, EVENT_DIM
 from .config import SPLITS, directory, protocol, read
 from .memory_adapter import MemoryAdapter
-from .targets import ROUTE_POINTS
 
 
 @dataclass
@@ -74,15 +73,10 @@ def pair_starts(segments):
 
 
 def supervise_trace(trace, hits):
-    """Ordered samples of the suffix in the expert graph, including return visits."""
-    events = trace["events"]
-    offset = np.cumsum([float(e[0][6]) for e in events])
-    nodes = np.asarray([e[1] for e in events])
-    fractions = np.arange(1, ROUTE_POINTS + 1) / ROUTE_POINTS
-    marks = offset[:, None] + (offset[-1] - offset[:, None]) * fractions
-    later = np.searchsorted(offset, marks).clip(0, len(events) - 1)
-    before = (later - 1).clip(0)
-    ids = np.where(marks - offset[before] <= offset[later] - marks, before, later)
+    """Certify arrival from the terminal portion of each training demonstration."""
+    terminal = frozenset(
+        row["node"] for row in trace["samples"] if row["label"]["stop"]
+    )
     for row in trace["samples"]:
         t = row["t"]
         label = row["label"]
@@ -90,7 +84,7 @@ def supervise_trace(trace, hits):
             raise ValueError("STOP target outside training success region")
         label.update(
             repeat_stop=t > trace["first_stop"],
-            suffix=nodes[ids[t]].tolist(),
+            terminal=terminal,
             hits=hits,
         )
 
@@ -129,7 +123,7 @@ class Dataset:
                 if trace["invalid"]:
                     continue
                 xs = trace["samples"]
-                if split == "train" and "suffix" not in xs[0]["label"]:
+                if split == "train" and "terminal" not in xs[0]["label"]:
                     supervise_trace(trace, frozenset(outcomes[eid]))
                 if small and (id(trace) in seen or len(seen) >= 4):
                     continue
@@ -218,13 +212,21 @@ def collate(segments, shuffle=False):
             y = x["label"]
             reliable[i] = True
             stop[i] = y["stop"]
-            if "hits" in y:
-                hits = y["hits"]
-                outcomes[i, 0] = x["node"] in hits
-                outcomes[i, 1 : m + 1] = [j in hits for j in candidates[i, :m]]
             mask = np.zeros(m, bool)
             mask[y["positive"]] = True
             positive[i, :m] = mask[perm]
+            if "hits" in y:
+                # Passing close to a goal before the final approach is ambiguous.
+                # A terminal example or a demonstrated step into one certifies it.
+                outcomes[i, 0] = y["stop"]
+                ids = candidates[i, :m]
+                arriving = any(x["rows"][j] in y["terminal"] for j in y["positive"])
+                if y["stop"] or arriving:
+                    for k, node in enumerate(ids):
+                        if node not in y["hits"]:
+                            outcomes[i, k + 1] = 0
+                        elif y["stop"] or (positive[i, k] and node in y["terminal"]):
+                            outcomes[i, k + 1] = 1
     inputs = {
         "words": words,
         "mask": torch.arange(words.size(1))[None, :]

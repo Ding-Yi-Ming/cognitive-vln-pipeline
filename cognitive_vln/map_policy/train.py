@@ -4,6 +4,7 @@ import json
 import math
 import random
 import time
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
@@ -15,8 +16,9 @@ from .corrections import collect
 from .dataset import Dataset
 from .diagnostics import starts
 from .export import bundle, restore
-from .losses import losses, outcome_loss, path_supervision
-from .mixing import TrainingMix
+from .initialization import initialize
+from .losses import losses, outcome_loss, path_supervision, retention_loss
+from .maps import MapTraining
 from .policy import Policy
 from .rollout import ValidationRollout
 from .series import validation_rank
@@ -34,11 +36,39 @@ def schedule(i, total, warmup):
     return 0.5 * (1 + math.cos(math.pi * (i - warmup) / max(1, total - warmup)))
 
 
-def update(net, m, batch, settings, optimizer, weight):
+def make_optimizer(net, maps, settings):
+    # The merged decoder and route-conditioned history have new connections.
+    # Inherited features and offline region encoding move more slowly.
+    trunk, joint = [], []
+    for name, param in net.named_parameters():
+        group = (
+            joint
+            if name.startswith(("places.mix.", "places.score.", "history.fusion."))
+            else trunk
+        )
+        group.append(param)
+    regions = [p for p in maps.model.parameters() if p.requires_grad]
+    return torch.optim.AdamW(
+        [
+            {"params": trunk, "lr": settings["backbone_lr"]},
+            {"params": joint, "lr": settings["lr"]},
+            {"params": regions, "lr": settings["map_lr"]},
+        ],
+        weight_decay=settings["weight_decay"],
+    )
+
+
+def update(net, maps, reference, m, batch, c, optimizer):
+    settings = c["training"]
     batch.to(m.xyz.device)
     optimizer.zero_grad(set_to_none=True)
+    old, original = reference
+    with torch.no_grad():
+        fixed = old(original[m.scene], batch.inputs)
+    m = maps.encode(m)
     with torch.autocast(m.xyz.device.type, dtype=torch.bfloat16, enabled=m.xyz.is_cuda):
         y = net(m, batch.inputs)
+    keep = retention_loss(y, fixed, batch, settings, c["policy"]["stop_threshold"])
     stop, move = losses(y, batch, settings)
     if stop is None:
         raise ValueError("No supervised states")
@@ -51,45 +81,72 @@ def update(net, m, batch, settings, optimizer, weight):
         + move
         + settings["path_weight"] * path
         + settings["outcome_weight"] * outcome
+        + settings["retention_weight"] * keep
     )
-    (weight * loss).backward()
+    loss.backward()
+    clip = settings["clip_grad_norm"]
     norm = torch.nn.utils.clip_grad_norm_(
-        net.parameters(), settings["clip_grad_norm"] * weight, error_if_nonfinite=True
+        net.parameters(), clip, error_if_nonfinite=True
+    )
+    map_norm = torch.nn.utils.clip_grad_norm_(
+        maps.model.parameters(), clip, error_if_nonfinite=True
     )
     optimizer.step()
     return torch.stack(
-        [stop.detach(), move.detach(), path.detach(), outcome.detach(), norm]
+        [
+            stop.detach(),
+            move.detach(),
+            path.detach(),
+            outcome.detach(),
+            keep.detach(),
+            norm,
+            map_norm,
+        ]
     )
 
 
 def train(c):
     root = Path(c["run"])
     settings = c["training"]
-    net = Policy(c).cuda()
-    threshold = c["policy"]["stop_threshold"]
-    info = {
-        "source": None,
-        "inherited_tensors": 0,
-        "threshold": threshold,
-        "parameters": net.parameter_counts(),
-    }
+    maps = MapTraining(c, "cuda")
+    net = Policy(c)
+    info = initialize(net, c, maps.align)
+    net.cuda().eval()
+    threshold = info["threshold"]
     print("initialization", info, flush=True)
     valid = Dataset(c, "val_unseen", "cuda")
-    monitor = ValidationRollout(c, valid)
     training = Dataset(c, "train", "cuda")
-    if set(training.segments) & set(valid.segments):
-        raise ValueError("Training building in held-out navigation split")
-    mix = TrainingMix(training)
+    if (
+        set(training.segments) != maps.allowed
+        or set(valid.segments) != maps.valid
+        or set(training.segments) & set(valid.segments)
+    ):
+        raise ValueError(
+            "Training and held-out navigation buildings do not match the map split"
+        )
+    print("encoding maps", len(training.memories), len(valid.memories), flush=True)
+    maps.refresh(training)
+    maps.refresh(valid)
+    monitor = ValidationRollout(c, valid)
+    # The initial policy is a fixed training-only reference. Its map tensors
+    # remain separate from the new maps generated after each parameter update.
+    reference = deepcopy(net).eval().requires_grad_(False), training.memories.copy()
+    reference[0].history.gru.flatten_parameters()
+    print("validating before updates", flush=True)
+    control = monitor.run(net, threshold, 0)
+    initial = validation_rank(control)
+    print("control", initial, flush=True)
+    save(
+        root / "baseline.pt",
+        bundle(net, c, 0, {"threshold": threshold}, maps.snapshot(), control),
+    )
     size = settings["segments_per_batch"]
     batches = sum(math.ceil(len(v) / size) for v in training.segments.values())
-    counts = [
-        batches + mix.batch_count(i) for i in range(1, settings["max_epochs"] + 1)
-    ]
+    counts = [batches] * settings["max_epochs"]
     total = sum(counts)
     warmup = max(1, int(total * settings["warmup_fraction"]))
-    optimizer = torch.optim.AdamW(
-        net.parameters(), lr=settings["lr"], weight_decay=settings["weight_decay"]
-    )
+    optimizer = make_optimizer(net, maps, settings)
+    static_count = sum(p.numel() for p in maps.model.parameters() if p.requires_grad)
     sched = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda i: schedule(i, total, warmup)
     )
@@ -102,15 +159,22 @@ def train(c):
             "static_source": static_source(c),
             "settings": settings,
             "batches": counts,
-            "frozen": ["NeoBERT", "Nav2"],
+            "control": control,
+            "frozen": ["NeoBERT"],
+            "map_trainable": static_count,
+            "map_layers": [
+                name
+                for name, layer in maps.model.named_children()
+                if any(p.requires_grad for p in layer.parameters())
+            ],
             "reinforcement_learning": False,
-            "auxiliary_routes": dict(mix.totals),
-            "trainable": sum(p.numel() for p in net.parameters()),
+            "auxiliary_routes": {},
+            "trainable": static_count + net.parameter_counts()["total"],
             "selection": ["success", "spl", "ndtw"],
             "protocol": protocol(c),
         },
     )
-    print("schedule", counts, "auxiliary", dict(mix.totals), flush=True)
+    print("schedule", counts, "region parameters", static_count, flush=True)
     best = None
     best_epoch = 0
     with (root / "epochs.jsonl").open("x") as output:
@@ -119,22 +183,18 @@ def train(c):
             torch.cuda.reset_peak_memory_stats()
             extra, stats_online = {}, {}
             if epoch >= settings["correction_start"]:
+                print("collecting training corrections", epoch, flush=True)
                 extra, stats_online = collect(net.eval(), training, epoch, threshold)
                 print("recoveries", epoch, stats_online, flush=True)
             net.train()
             corrective = 0
             stats = []
             seen = {}
-            for step, (source, m, b) in enumerate(mix.batches(epoch, extra), 1):
-                weight = (
-                    1.0
-                    if source == "r2r"
-                    else settings["auxiliary"][source + "_weight"]
-                )
-                values = update(net, m, b, settings, optimizer, weight)
+            for step, (m, b) in enumerate(training.batches(True, extra), 1):
+                values = update(net, maps, reference, m, b, c, optimizer)
                 sched.step()
                 stats.append(values)
-                item = seen.setdefault(source, {"routes": 0, "states": 0})
+                item = seen.setdefault("r2r", {"routes": 0, "states": 0})
                 for _, r in b.records:
                     if r["label"].get("correction"):
                         corrective += 1
@@ -149,7 +209,7 @@ def train(c):
                         step,
                         "/",
                         expected,
-                        "stop move path outcome gradient",
+                        "stop move path arrival retention grad_policy grad_map",
                         torch.stack(stats[-100:]).mean(0).tolist(),
                         flush=True,
                     )
@@ -159,31 +219,42 @@ def train(c):
                     "states": coverage["stop"] + coverage["move"],
                 }
             }
-            for source, _, shard in mix.shards_for(epoch):
-                count = target.setdefault(source, {"routes": 0, "states": 0})
-                for k in count:
-                    count[k] += shard[k]
             values = torch.stack(stats)
             if (
                 seen != target
                 or corrective != stats_online.get("labels", 0)
                 or len(stats) != expected
                 or not values.isfinite().all()
-                or values[:, -1].max() <= 0
+                or (values[:, -2:].amax(0) <= 0).any()
             ):
                 raise ValueError(
                     f"Unexpected epoch coverage or gradients: {seen} {target}"
                 )
+            maps.refresh(training)
+            maps.refresh(valid)
             loop = monitor.run(net, info["threshold"], epoch)
             rank = validation_rank(loop)
             diagnostic = starts(net, valid, threshold)
             print("first decisions", epoch, diagnostic, flush=True)
-            checkpoint = bundle(net, c, epoch, {"threshold": info["threshold"]}, loop)
+            checkpoint = bundle(
+                net, c, epoch, {"threshold": threshold}, maps.snapshot(), loop
+            )
             if best is None or rank > best:
                 best = rank
                 best_epoch = epoch
                 save(root / "best_rollout.pt", checkpoint)
             save(root / "last.pt", checkpoint)
+            write(
+                root / "selection.json",
+                {
+                    "control": initial,
+                    "trained": best,
+                    "epoch": best_epoch,
+                    "recommended": "best_rollout.pt"
+                    if best > initial
+                    else "baseline.pt",
+                },
+            )
             row = {
                 "epoch": epoch,
                 "rollout": loop,

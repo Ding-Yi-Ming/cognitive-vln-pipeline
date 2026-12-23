@@ -3,10 +3,11 @@ from pathlib import Path
 
 from ..static_map.common import load, save
 from .config import VERSION, config, directory, parser, protocol, read
+from .maps import DeploymentMaps
 from .policy import Policy
 
 
-def bundle(net, c, epoch, metrics, closed_loop=None):
+def bundle(net, c, epoch, metrics, maps, closed_loop=None):
     resolved = deepcopy(c)
     resolved["policy"]["stop_threshold"] = metrics["threshold"]
     resolved["navigation"]["max_moves"] = read(directory(c) / "budget.json")[
@@ -20,6 +21,7 @@ def bundle(net, c, epoch, metrics, closed_loop=None):
         "metrics": metrics,
         "closed_loop": closed_loop,
         "policy": net.state_dict(),
+        "maps": maps,
     }
 
 
@@ -28,7 +30,16 @@ def restore(path, c, device):
     if state.get("format") != VERSION or state["protocol"] != protocol(c):
         raise ValueError("Incompatible graph, history or model protocol")
     net = Policy(c)
+    maps = state["maps"]
+    if (
+        maps["source"] != state["protocol"]["static_source"]["run_id"]
+        or maps["source"] != maps["alignment"]["source"]
+        or not maps["scenes"]
+        or not maps["encoder"]
+    ):
+        raise ValueError("Missing or inconsistent map checkpoint")
     net.load_state_dict(state["policy"])
+    net.deployment_maps = DeploymentMaps(maps["scenes"])
     return net.to(device).eval(), state["config"]
 
 
