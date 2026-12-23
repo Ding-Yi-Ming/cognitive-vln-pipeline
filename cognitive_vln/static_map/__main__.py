@@ -21,8 +21,11 @@ def main():
     p.add_argument("--config", default="configs/static_map_indexed.json")
     p.add_argument("--device", default="cuda")
     p.add_argument(
-        "--initialize", type=Path, help="V3 best_preservation.pt with its data contract"
+        "--initialize",
+        type=Path,
+        help="Nav2 best_preservation.pt with its data contract",
     )
+    p.add_argument("--scalevln", type=Path, help="Prepared ScaleVLN train geometry")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--resume", action="store_true")
     mode.add_argument("--export-only", action="store_true")
@@ -50,6 +53,7 @@ def main():
             a.train_only,
             a.export_only,
             a.initialize,
+            a.scalevln,
         )
 
 

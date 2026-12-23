@@ -127,7 +127,7 @@ def peak():
     )
 
 
-def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, epoch):
+def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, scale, epoch):
     start = time.perf_counter()
     enc.train()
     head.train()
@@ -138,6 +138,8 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, epoch):
     rows = []
     lr = []
     branch_total, branch_examples = 0.0, 0
+    groups = scale.batches(len(order), t["seed"] + epoch) if scale else None
+    aux_loss = aux_count = aux_branches = 0
     modules = dict(enc.named_children(), diagnostic_heads=head)
     grads = {k: [] for k in modules}
     for j, scene in enumerate(order):
@@ -168,6 +170,15 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, epoch):
         branch_total += float(extra.detach() * used)
         branch_examples += int(used)
         del extra, targets
+        if groups:
+            # Average the geometric auxiliary gradient per semantic building.
+            for name in groups[j]:
+                loss, number = scale.loss(name, enc, head, cfg, device)
+                (loss / len(groups[j])).backward()
+                aux_loss += float(loss.detach())
+                aux_count += 1
+                aux_branches += number
+                del loss
         for k in grads:
             values = [
                 p.grad.norm() for p in modules[k].parameters() if p.grad is not None
@@ -189,6 +200,9 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, epoch):
         del mem, total
     return dict(
         **summarize(rows),
+        scalevln=dict(
+            scenes=aux_count, branches=aux_branches, loss=aux_loss / max(aux_count, 1)
+        ),
         branch_examples=branch_examples,
         branch_loss=branch_total / branch_examples if branch_examples else None,
         seconds=time.perf_counter() - start,
@@ -214,30 +228,21 @@ FRESH = {
 
 
 def initialize_trunk(enc, head, checkpoint, contract):
-    """Transfer the selected V3 trunk only when the maps and text match."""
+    """Warm-start a full Nav2 encoder and its heads on the same base maps."""
     parent = read(checkpoint.parent / "data_contract.json")
     for field in ("train", "val", "schema", "split", "text"):
         if identity(parent[field]) != identity(contract[field]):
-            raise ValueError(f"V3 initialization mismatch: {field}")
+            raise ValueError(f"Nav2 initialization mismatch: {field}")
     state = load(checkpoint)
     if (
-        state["version"] != "StaticMap-512-v3"
+        state["version"] != VERSION
         or state["version"] != parent["version"]
         or state["run_id"] != parent["run_id"]
         or state["epoch"] != best(read(checkpoint.parent / "history.json"))
     ):
-        raise ValueError("expected selected V3 weights")
-    for key, module in (("encoder", enc), ("heads", head)):
-        current = module.state_dict()
-        existing = {
-            k: v
-            for k, v in state[key].items()
-            if not k.startswith(FRESH[key]) and k != "inventory.keys"
-        }
-        expected = {k for k in current if not k.startswith(FRESH[key])}
-        if set(existing) != expected:
-            raise ValueError(f"incomplete V3 trunk: {key}")
-        module.load_state_dict({**current, **existing})
+        raise ValueError("Expected selected Nav2 weights")
+    enc.load_state_dict(state["encoder"], strict=True)
+    head.load_state_dict(state["heads"], strict=True)
     return dict(run_id=state["run_id"], epoch=state["epoch"])
 
 
@@ -282,6 +287,7 @@ def run(
     train_only=False,
     export_only=False,
     initialize=None,
+    scalevln=None,
 ):
     validate(cfg)
     root = Path(root)
@@ -294,12 +300,18 @@ def run(
     train = Dataset(prepared, "train", "neobert")
     val = Dataset(prepared, "val_unseen", "neobert", vocabulary=train.vocabulary)
     schema = train.schema
+    scale = None
+    if scalevln is not None:
+        from .scalevln import ScaleTopology
+
+        scale = ScaleTopology(scalevln, train)
     src = code_identity()
     contract = dict(
         version=VERSION,
         initialization=file_info(initialize) if initialize else None,
         config=cfg,
         code=src,
+        scalevln=scale.contract if scale else None,
         train=train.versions,
         val=val.versions,
         schema=schema,
@@ -342,7 +354,7 @@ def run(
         if initialize:
             origin = initialize_trunk(enc, head, Path(initialize), contract)
             dump(root / "transfer.json", origin)
-            print("initialized V3", origin, flush=True)
+            print("initialized Nav2", origin, flush=True)
         else:
             enc.inventory.fit(train)
     opt = torch.optim.AdamW(
@@ -383,7 +395,7 @@ def run(
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
         training = train_epoch(
-            enc, head, opt, train, cache, cfg, weights, device, pools, epoch
+            enc, head, opt, train, cache, cfg, weights, device, pools, scale, epoch
         )
         report = evaluate(enc, head, val, valid, cfg, weights, device)
         history.append(
