@@ -1324,3 +1324,55 @@ def test_region_training_preserves_policy_and_learns_from_navigation(example):
         after.diagnostics, memory.travel, batch.records
     )
     assert plan > 0 and point == region == 0
+
+
+def test_direct_route_ablation_removes_parameters_and_matches_neutral_heads(example):
+    from scripts.ablate_map_policy import REMOVED, core_policy, inherit, update
+
+    cfg, mem, sample = example
+    full = Policy(cfg).eval()
+    net = core_policy(cfg).eval()
+    removed = inherit(net, full.state_dict())
+    assert all(v > 0 for v in removed.values())
+    assert not any(k.startswith(REMOVED) for k in net.state_dict())
+    assert (
+        net.parameter_counts()["total"] + sum(removed.values())
+        == full.parameter_counts()["total"]
+    )
+    # The full policy initializes all later residuals to zero. With the same
+    # retained weights both paths must therefore agree before training.
+    batch = collate([sample])
+    with torch.no_grad():
+        original, slim = full(mem, batch.inputs), net(mem, batch.inputs)
+        torch.testing.assert_close(original.move_logits, slim.move_logits)
+        torch.testing.assert_close(original.stop_logit, slim.stop_logit)
+        torch.testing.assert_close(
+            original.diagnostics["route_logits"], slim.diagnostics["route_logits"]
+        )
+    assert not {"prefix_scores", "proposal_logits", "description_logits"}.intersection(
+        slim.diagnostics
+    )
+    broken = full.state_dict()
+    del broken["joint.ground.strength"]
+    with pytest.raises(RuntimeError, match="Missing key"):
+        inherit(net, broken)
+    for j, sample_row in enumerate(sample.samples):
+        sample_row["label"].update(
+            route=[0, 0, 2, 2], traversed=[True, True, bool(j), bool(j)]
+        )
+    trainer = config("configs/map_point_policy_large_gru.yaml")["training"]
+    stats = update(
+        net.train(),
+        mem,
+        collate([sample]),
+        trainer,
+        torch.optim.AdamW(net.parameters()),
+        1,
+    )
+    assert stats.isfinite().all() and stats[-1] > 0
+    for group in net.groups().values():
+        assert any(
+            p.grad is not None and p.grad.norm() > 0
+            for mod in group
+            for p in mod.parameters()
+        )

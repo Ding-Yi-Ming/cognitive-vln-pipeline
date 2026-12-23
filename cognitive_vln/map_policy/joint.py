@@ -58,10 +58,10 @@ class SemanticGraph(nn.Module):
         ), words
 
 
-class RouteGrounding(nn.Module):
-    """Predict the complete ordered route from the start and the instruction."""
+class CenterEncoder(nn.Module):
+    """Ground the instruction at each map center and score ordered stages."""
 
-    def __init__(self, d, h, heads, p, text_dim):
+    def __init__(self, d, h, heads, p):
         super().__init__()
         self.scene = nn.Sequential(nn.LayerNorm(3 * d), nn.Linear(3 * d, h))
         self.position = mlp(7, h, h, p)
@@ -74,11 +74,8 @@ class RouteGrounding(nn.Module):
         )
         self.route = nn.Sequential(nn.LayerNorm(h), nn.Linear(h, h))
         self.strength = nn.Parameter(torch.tensor(0.15))
-        self.refine = MapRefinement(d, h, heads, p)
-        self.proposals = RouteProposals(d, h, heads, p)
-        self.region_route = RegionRoute(text_dim, h, heads, p)
 
-    def forward(self, m, x, task, descriptions):
+    def encode_centers(self, m, x, task):
         # Every segment has one instruction and a constant initial pose. Segment
         # order, unlike the number of previous events, carries no information.
         _, words, mask = task
@@ -95,23 +92,41 @@ class RouteGrounding(nn.Module):
         room = torch.cat([m.local[m.regions], m.topology], -1)
         env = self.scene(torch.cat([m.local[m.centers], m.center_regions @ room], -1))
         keys = env[None] + self.position(geometry)
-        stage = self.stage[None].expand(len(start), -1, -1)
         grounded = self.align(
             keys, text, text, key_padding_mask=padding, need_weights=False
         )[0]
         cells = self.cells(torch.cat([keys, grounded, keys * grounded], -1))
+        return first, start, cells, text, padding
+
+    def score_centers(self, cells, text, padding):
+        stage = self.stage[None].expand(len(cells), -1, -1)
+        queries = self.clause(
+            stage, text, text, key_padding_mask=padding, need_weights=False
+        )[0]
+        return (
+            self.route(queries + stage) @ cells.transpose(1, 2)
+        ).float() / math.sqrt(cells.size(-1))
+
+
+class RouteGrounding(CenterEncoder):
+    """Predict the complete ordered route from the start and the instruction."""
+
+    def __init__(self, d, h, heads, p, text_dim):
+        super().__init__(d, h, heads, p)
+        self.refine = MapRefinement(d, h, heads, p)
+        self.proposals = RouteProposals(d, h, heads, p)
+        self.region_route = RegionRoute(text_dim, h, heads, p)
+
+    def forward(self, m, x, task, descriptions):
+        episode = x["episode"]
+        first, start, cells, text, padding = self.encode_centers(m, x, task)
         unimodal = text
         cells, text = self.refine(m, cells, text, padding)
         delta, description_logits = self.region_route(
             m, start, x["initial_rotation"][first], x["words"][episode[first]], padding
         )
         cells = cells + delta
-        queries = self.clause(
-            stage, text, text, key_padding_mask=padding, need_weights=False
-        )[0]
-        scores = (
-            self.route(queries + stage) @ cells.transpose(1, 2)
-        ).float() / math.sqrt(keys.size(-1))
+        scores = self.score_centers(cells, text, padding)
         evidence, update, diagnostics = self.proposals(
             m,
             start,
@@ -194,14 +209,14 @@ class PrefixScorer(nn.Module):
         return self.delta(torch.cat([context, scores], -1)).squeeze(-1), scores.float()
 
 
-class JointNavigation(nn.Module):
-    def __init__(self, model):
+class LocalDecisions(nn.Module):
+    """Score individual actions using a grounded map and the current plan."""
+
+    def __init__(self, model, graph, ground):
         super().__init__()
         d, h, p = model["hidden_dim"], model["action_dim"], model["dropout"]
-        self.map = SemanticGraph(d, h, p)
-        self.ground = RouteGrounding(
-            d, h, model["attention_heads"], p, model["text_dim"]
-        )
+        self.map = graph
+        self.ground = ground
         self.state = nn.Sequential(nn.LayerNorm(2 * d), nn.Linear(2 * d, h))
         self.candidate = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, h))
         self.geometry = mlp(CANDIDATE_DIM + 2 * ROUTE_POINTS, h, h, p)
@@ -210,11 +225,8 @@ class JointNavigation(nn.Module):
         )
         self.move = mlp(5 * h, 2 * h, 1, p)
         self.finish = mlp(2 * h + 3 * ROUTE_POINTS, h, 1, p)
-        self.compare = RouteComparison(h, p)
-        self.arrival = PrefixScorer(h, p)
 
-    def forward(self, m, x, token, task, plan, cells):
-        current = x["anchors"][x["episode"], x["step"]]
+    def stop_features(self, m, token, plan, cells, current):
         state = self.state(torch.cat([token[:, 0], m.local[current]], -1))
         route = plan["route_logits"].float().softmax(-1)
         pending = (-plan["traversed_logits"]).sigmoid()
@@ -225,15 +237,11 @@ class JointNavigation(nn.Module):
         stop = self.finish(
             torch.cat([state, end, pending, expectation, near], -1)
         ).squeeze(-1)
-        length = x["events"][x["episode"], x["step"], 7]
-        delta, plan["prefix_scores"] = self.arrival(
-            state, cells, route, plan, distance, pending, expectation, near, length
-        )
-        stop = stop.float() + delta.float()
+        return stop, state, route, pending, distance, expectation, near
+
+    def movement(self, m, x, task, cells, current, state, route, pending):
         ids = x["candidates"].clamp_min(0)
-        if ids.size(1) == 0:
-            return x["geometry"].new_empty(ids.shape), stop.float()
-        with torch.autocast(token.device.type, enabled=False):
+        with torch.autocast(state.device.type, enabled=False):
             gain = expected_advance(m.travel, current, ids, route)
             # Interpolate along traversable routes, including at doors and stairs.
             dist = m.travel[ids].float()
@@ -252,5 +260,32 @@ class JointNavigation(nn.Module):
         h = state[:, None].expand_as(query)
         features = torch.cat([h, query, text, query * text, h * query], -1)
         move = self.move(features).squeeze(-1)
+        return move, features, gain
+
+
+class JointNavigation(LocalDecisions):
+    def __init__(self, model):
+        d, h, p = model["hidden_dim"], model["action_dim"], model["dropout"]
+        graph = SemanticGraph(d, h, p)
+        ground = RouteGrounding(d, h, model["attention_heads"], p, model["text_dim"])
+        super().__init__(model, graph, ground)
+        self.compare = RouteComparison(h, p)
+        self.arrival = PrefixScorer(h, p)
+
+    def forward(self, m, x, token, task, plan, cells):
+        current = x["anchors"][x["episode"], x["step"]]
+        stop, state, route, pending, distance, expectation, near = self.stop_features(
+            m, token, plan, cells, current
+        )
+        length = x["events"][x["episode"], x["step"], 7]
+        delta, plan["prefix_scores"] = self.arrival(
+            state, cells, route, plan, distance, pending, expectation, near, length
+        )
+        stop = stop.float() + delta.float()
+        if x["candidates"].size(1) == 0:
+            return x["geometry"].new_empty(x["candidates"].shape), stop.float()
+        move, features, gain = self.movement(
+            m, x, task, cells, current, state, route, pending
+        )
         comparison = self.compare(features, gain, pending, x["valid"])
         return move.float() + comparison.float(), stop.float()
