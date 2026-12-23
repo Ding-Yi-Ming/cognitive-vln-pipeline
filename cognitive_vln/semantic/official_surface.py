@@ -36,6 +36,91 @@ def local_path(pf, query, island, start, end, cell, limit):
         return path, length
 
 
+def add_surface_link(nodes, edges, u, v, curve):
+    points, length = curve
+    for a, b, path in ((u, v, points), (v, u, points[::-1])):
+        key = f"{a}>{b}"
+        nodes[a]["adjacent"].append(key)
+        # Raster clearance is unknown in the gap. Never claim extra
+        # free space or use this arc as an object approach.
+        edges[key] = dict(
+            path=path,
+            cells=[nodes[a]["cell"], nodes[b]["cell"]],
+            length_m=length,
+            clearance_m=0.0,
+            width_estimate_m=0.0,
+            status="geometry_verified",
+            surface_path="navmesh",
+            **{"from": a, "to": b},
+        )
+
+
+def bridge_components(pf, nodes, edges, island_by_floor, cell):
+    """Join only separated pieces of one island, within one action's range."""
+    by_island = defaultdict(list)
+    for name, row in nodes.items():
+        by_island[island_by_floor[row["floor"]]].append(name)
+    count, limit = 0, 3.0
+    for island, names in by_island.items():
+        owner = {}
+        parts = []
+        for name in names:
+            if name in owner:
+                continue
+            pending = [name]
+            part = []
+            while pending:
+                u = pending.pop()
+                if u not in owner:
+                    owner[u] = len(parts)
+                    part.append(u)
+                    pending.extend(edges[key]["to"] for key in nodes[u]["adjacent"])
+            parts.append(part)
+        if len(parts) < 2:
+            continue
+        from habitat_sim import ShortestPath
+
+        query = ShortestPath()
+        xyz = [nodes[u]["position"] for u in names]
+        tree = cKDTree(xyz)
+        best = {}
+        # Search from all but the largest component. Keep a minimum spanning
+        # forest by verified length, without densifying the connected graph.
+        largest = max(range(len(parts)), key=lambda i: len(parts[i]))
+        for i, part in enumerate(parts):
+            if i == largest:
+                continue
+            for u in part:
+                a = nodes[u]["position"]
+                for k in tree.query_ball_point(a, limit):
+                    v, b = names[k], xyz[k]
+                    j = owner[v]
+                    if i == j or (j != largest and j < i):
+                        continue
+                    curve = local_path(pf, query, island, a, b, cell, limit)
+                    if curve is None:
+                        continue
+                    reverse = local_path(pf, query, island, b, a, cell, limit)
+                    if reverse is None or abs(curve[1] - reverse[1]) > cell:
+                        continue
+                    candidate = (curve[1], u, v, curve)
+                    if (i, j) not in best or candidate[:3] < best[i, j][:3]:
+                        best[i, j] = candidate
+        for _, u, v, curve in sorted(best.values()):
+            i, j = owner[u], owner[v]
+            if i == j:
+                continue
+            add_surface_link(nodes, edges, u, v, curve)
+            count += 1
+            if len(parts[i]) > len(parts[j]):
+                i, j = j, i
+            for n in parts[i]:
+                owner[n] = j
+            parts[j].extend(parts[i])
+            parts[i].clear()
+    return count
+
+
 def link_gaps(pf, nodes, edges, island_by_floor, cell):
     """Repair local raster detours only where the native surface verifies a path."""
     from heapq import heappop, heappush
@@ -82,22 +167,7 @@ def link_gaps(pf, nodes, edges, island_by_floor, cell):
             reverse = local_path(pf, query, island, xyz[j], xyz[i], cell, limit)
             if reverse is None or abs(curve[1] - reverse[1]) > cell:
                 continue
-            points, length = curve
-            for a, b, path in ((u, v, points), (v, u, points[::-1])):
-                key = f"{a}>{b}"
-                nodes[a]["adjacent"].append(key)
-                # Raster clearance is unknown in the gap. Never claim extra
-                # free space or use this arc as an object approach.
-                edges[key] = dict(
-                    path=path,
-                    cells=[nodes[a]["cell"], nodes[b]["cell"]],
-                    length_m=length,
-                    clearance_m=0.0,
-                    width_estimate_m=0.0,
-                    status="geometry_verified",
-                    surface_path="navmesh",
-                    **{"from": a, "to": b},
-                )
+            add_surface_link(nodes, edges, u, v, curve)
             count += 1
     return count
 

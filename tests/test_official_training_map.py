@@ -7,6 +7,7 @@ from unittest.mock import patch
 import numpy as np
 
 from cognitive_vln.mapping.geometry import Floor
+from cognitive_vln.semantic.official_surface import bridge_components
 from cognitive_vln.semantic.official_training_map import (
     habitat_xyz, read_house, room_at, raster_navmesh, verified_cell_links,
     connected_parts, make_floors, object_targets, training_scenes, convert, main,
@@ -50,6 +51,26 @@ P abc 0 0 0 1 -1 1 0 0 0 0 0
 
 
 class OfficialTrainingMap(unittest.TestCase):
+    def test_surface_bridge_requires_a_short_reciprocal_path_inside_one_island(self):
+        from types import SimpleNamespace
+        nodes = {str(i): dict(position=[x, 0, 0], cell=[i, 0], adjacent=[], floor=f)
+                 for i, (x, f) in enumerate(((0., 0), (2.5, 0), (2.6, 1), (6., 0)))}
+        edges = {}
+
+        def path(pf, query, island, a, b, cell, limit):
+            if a[0] > b[0] and not pf:
+                return None
+            return [a, [1.2, 0, .2], b], 2.54
+
+        with patch.dict("sys.modules", habitat_sim=SimpleNamespace(ShortestPath=object)), \
+                patch("cognitive_vln.semantic.official_surface.local_path", path):
+            self.assertEqual(bridge_components(False, nodes, edges, [0,1], .1), 0)
+            self.assertEqual(bridge_components(True, nodes, edges, [0,1], .1), 1)
+            self.assertEqual(bridge_components(True, nodes, edges, [0,1], .1), 0)
+        self.assertEqual(set(edges), {"0>1", "1>0"})
+        self.assertEqual(edges["0>1"]["path"], edges["1>0"]["path"][::-1])
+        self.assertEqual(edges["0>1"]["clearance_m"], 0)
+
     def test_doorway_requires_an_actual_two_way_crossing(self):
         door = dict(center=np.array([0., 1., 0.]), axes=np.eye(3),
                     radii=np.array([.08, 1., .42]), region=1, category=7,

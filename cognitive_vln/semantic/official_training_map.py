@@ -21,7 +21,7 @@ from scipy.ndimage import distance_transform_edt
 from ..io import write_json
 from ..pipeline.cli import annotation
 from ..mapping.geometry import Floor, geometry, LAYER_HEIGHT_M
-from .official_surface import audit_islands, link_gaps
+from .official_surface import audit_islands, bridge_components, link_gaps
 from ..mapping.reference_audit import open_pathfinder
 from ..mapping.object_vocabulary import known_object_category, normalize_label, object_category, OFFICIAL_OBJECTS
 from ..mapping.landmark_tiers import is_core_review_category
@@ -655,6 +655,7 @@ def surface_graph(pf, cell):
         if not node["adjacent"]:
             counts[island_by_floor[node["floor"]]].setdefault("isolated", []).append(node["position"])
             del nodes[name]
+    gaps += bridge_components(pf, nodes, edges, island_by_floor, cell)
     return floors, nodes, edges, island_by_floor, counts, gaps
 
 
