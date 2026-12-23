@@ -87,6 +87,7 @@ class Policy(nn.Module):
     def __init__(self, c):
         super().__init__()
         m = c["model"]
+        self.deployment_maps = None
         self.maps = MapAdapters(m["hidden_dim"], m["dropout"])
         self.history = History(m, c["history"])
         self.reader = Reader(m)
@@ -130,6 +131,8 @@ class Policy(nn.Module):
 
     def forward(self, m, x, timer=None, previous=None):
         timer = timer or Timer(m.xyz.device, False)
+        if self.deployment_maps is not None:
+            m = self.deployment_maps(m)
         m, descriptions = self.joint.map(self.maps(m), self.reader.language.adapter)
         timer.mark("map_adapt")
         prefix, state = self.history(x, m, previous)

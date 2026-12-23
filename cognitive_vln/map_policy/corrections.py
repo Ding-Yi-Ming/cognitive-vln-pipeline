@@ -222,7 +222,7 @@ def run_batch(net, m, lanes, settings, budget, rng, stats, stop_threshold):
 
 
 def collect(net, data, epoch, stop_threshold):
-    """Use the latest policy. Never put a reference node in a policy input."""
+    """Use a training policy. Never put a reference node in a policy input."""
     if data.split != "train" or net.training:
         raise ValueError("Correction collection requires eval mode on train only")
     cfg = data.c

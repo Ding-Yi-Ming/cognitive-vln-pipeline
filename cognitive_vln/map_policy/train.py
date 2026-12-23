@@ -1,5 +1,6 @@
 """Joint training on demonstrations and policy-induced correction states."""
 
+import copy
 import json
 import math
 import random
@@ -11,16 +12,16 @@ import torch
 
 from ..static_map.common import file_info, load, save
 from .augmentation import augmented_view
-from .config import config, directory, parser, protocol, read, static_source, write
+from .config import config, directory, parser, read, static_source, write
 from .corrections import collect
 from .dataset import Dataset
 from .distillation import MovingTeacher, alignment_loss, decision_distillation
 from .evaluate import evaluate, headline
 from .export import bundle, restore
+from .joint_map import MapTraining, check_parent
 from .landmarks import landmark_loss
 from .losses import losses
 from .mixing import TrainingMix
-from .online import OnlineTraining
 from .policy import Policy
 from .proposals import proposal_loss
 from .series import EPISODES, validation_rank
@@ -56,11 +57,14 @@ def step(
     source_weight=1.0,
     teacher=None,
     epoch=1,
+    maps=None,
 ):
     optimizer.zero_grad(set_to_none=True)
     device = m.xyz.device
     batch.to(device)
     x = batch.inputs
+    if maps is not None and not maps.frozen:
+        m = maps.encode(m)
     clean = m
     if augment:
         if not net.training:
@@ -114,6 +118,14 @@ def step(
     total = torch.nn.utils.clip_grad_norm_(
         net.parameters(), c["clip_grad_norm"] * source_weight, error_if_nonfinite=True
     )
+    if maps is not None and not maps.frozen:
+        # Clip separately so the frozen arm uses exactly the same policy update rule.
+        map_norm = torch.nn.utils.clip_grad_norm_(
+            maps.model.parameters(),
+            c["clip_grad_norm"] * source_weight,
+            error_if_nonfinite=True,
+        )
+        maps.norms.append(float(map_norm))
     optimizer.step()
     return (
         torch.stack(
@@ -184,7 +196,7 @@ def schedule(i, total, warmup):
 
 
 def train_epoch(
-    net, mix, optimizer, scheduler, epoch, count, corrections, teacher=None
+    net, mix, optimizer, scheduler, epoch, count, corrections, teacher=None, maps=None
 ):
     data = mix.data
     settings = data.c["training"]
@@ -206,6 +218,7 @@ def train_epoch(
             augment=True,
             source_weight=weight,
             teacher=active,
+            maps=maps,
             epoch=epoch,
         )
         if teacher is not None:
@@ -276,7 +289,7 @@ def train_epoch(
     )
 
 
-def setup(net, data, epochs, mix=None):
+def setup(net, data, epochs, mix=None, maps=None):
     settings = data.c["training"]
     optimizer = torch.optim.AdamW(
         [
@@ -304,6 +317,13 @@ def setup(net, data, epochs, mix=None):
         lr=settings["lr"],
         weight_decay=settings["weight_decay"],
     )
+    if maps is not None and not maps.frozen:
+        optimizer.add_param_group(
+            dict(
+                params=[p for p in maps.model.parameters() if p.requires_grad],
+                lr=settings["map_lr"],
+            )
+        )
     count = sum(
         math.ceil(len(rows) / settings["segments_per_batch"])
         for rows in data.segments.values()
@@ -321,25 +341,22 @@ def setup(net, data, epochs, mix=None):
 def initialize(net, c):
     path = Path(c["training"]["initialize"])
     state = load(path)
-    if (
-        state["protocol"] != protocol(c)
-        or state["format"] != "MapPointPolicy-Joint-GRU-v23"
-    ):
-        raise ValueError("Expected the C7 policy and unchanged graph data")
-    parent = state["policy"]
-    fresh = {
-        "joint.ground.proposals.landmarks." + k: v
-        for k, v in net.joint.ground.proposals.landmarks.state_dict().items()
-    }
-    if set(parent).intersection(fresh):
-        raise ValueError("Parent already has a landmark reader")
-    net.load_state_dict({**parent, **fresh}, strict=True)
+    if state["format"] != "MapPointPolicy-Joint-GRU-v24":
+        raise ValueError("Expected C8")
+    root = Path(c["data"]["memory_root"]).parent
+    check_parent(
+        c,
+        state["protocol"],
+        load(Path(c["training"]["alignment"])),
+        read(root / "split_manifest.json"),
+    )
+    net.load_state_dict(state["policy"], strict=True)
     return dict(
         path=str(path),
         source=file_info(path),
         epoch=state["epoch"],
         tensors=len(state["policy"]),
-        added_tensors=len(fresh),
+        added_tensors=0,
         stop_threshold=state["config"]["policy"]["stop_threshold"],
     )
 
@@ -359,10 +376,15 @@ def train(c):
     valid = Dataset(c, "val_unseen", "cuda")
     monitor = ValidationRollout(c, valid)
     mix = TrainingMix(training)
-    online = OnlineTraining(net, training, initial["stop_threshold"])
+    maps = MapTraining(c, "cuda")
+    maps.refresh(training)
+    # Collect identical corrections from the common initial policy/map in both arms.
+    reference = copy.deepcopy(net).requires_grad_(False).eval()
+    fixed = copy.copy(training)
+    fixed.memories = training.memories.copy()
     teacher = MovingTeacher(net, training, initial["stop_threshold"])
     optimizer, scheduler, count, total, warmup = setup(
-        net, training, settings["max_epochs"], mix
+        net, training, settings["max_epochs"], mix, maps
     )
     epoch_counts = [
         count + mix.batch_count(i) for i in range(1, settings["max_epochs"] + 1)
@@ -375,9 +397,13 @@ def train(c):
         dict(
             config=c,
             optimizer="AdamW",
-            online_optimizer="AdamW",
+            reinforcement_learning=False,
+            map_trainable=sum(
+                p.numel() for p in maps.model.parameters() if p.requires_grad
+            ),
+            alignment=file_info(Path(settings["alignment"])),
             paired_instructions=len(teacher.alternatives),
-            online_reference=initial["path"],
+            correction_reference=initial["path"],
             stop_threshold=initial["stop_threshold"],
             schedule="linear_warmup_cosine",
             warmup=warmup,
@@ -396,7 +422,7 @@ def train(c):
                 Path(c["data"]["memory_root"]).parent / "encoder_only.pt"
             ),
             text=read(directory(c) / "words" / "metadata.json"),
-            frozen=["NeoBERT", "IndexedMapEncoder"],
+            frozen=["NeoBERT"] + (["IndexedMapEncoder"] if maps.frozen else []),
             trainable=[k for k, p in net.named_parameters() if p.requires_grad],
         ),
     )
@@ -419,10 +445,11 @@ def train(c):
             if since >= 0 and since % settings["correction_interval"] == 0:
                 net.eval()
                 corrections, collection = collect(
-                    net, training, epoch, initial["stop_threshold"]
+                    reference, fixed, epoch, initial["stop_threshold"]
                 )
                 collection["seconds"] = time.monotonic() - start
                 print("corrections", epoch, collection, flush=True)
+            maps.norms.clear()
             stats = train_epoch(
                 net,
                 mix,
@@ -432,6 +459,7 @@ def train(c):
                 epoch_counts[epoch - 1],
                 corrections,
                 teacher,
+                maps,
             )
             stats["collection"] = collection
             updates += epoch_counts[epoch - 1]
@@ -463,8 +491,26 @@ def train(c):
                 != cov["covered"] + sum(bool(r["label"]["positive"]) for r in added)
             ):
                 raise ValueError("Epoch samples differ from preparation")
-            stats["online"] = online.epoch(net, epoch)
-            print("online summary", epoch, stats["online"], flush=True)
+            if not maps.frozen and (
+                len(maps.norms) != epoch_counts[epoch - 1] or min(maps.norms) <= 0
+            ):
+                raise RuntimeError("Missing navigation gradients in map encoder")
+            stats["map_updates"] = len(maps.norms)
+            stats["map_grad_norm"] = float(np.mean(maps.norms)) if maps.norms else 0.0
+            if not maps.frozen or epoch == 1:
+                maps.refresh(valid)
+            print(
+                "map updates",
+                epoch,
+                stats["map_updates"],
+                stats["map_grad_norm"],
+                flush=True,
+            )
+            # Only the monitored maps are needed in the training loop. Refresh
+            # train buildings for the standalone val_seen / deployment cache.
+            if not maps.frozen:
+                maps.refresh(training)
+            snapshot = maps.snapshot()
             metrics = evaluate(net, valid, threshold=initial["stop_threshold"])
             if not metrics["stop"] or not metrics["move"]:
                 raise ValueError("Invalid selection split")
@@ -473,7 +519,10 @@ def train(c):
             rank = val["score"], -val["move_nll"] - val["stop_bce"]
             if best is None or rank > best:
                 best = rank
-                save(out / "best_supervised.pt", bundle(net, c, epoch, val))
+                save(
+                    out / "best_supervised.pt",
+                    bundle(net, c, epoch, val, maps=snapshot),
+                )
             # A patience boundary always gets a fresh closed-loop evaluation.
             due = (
                 epoch >= settings["min_epochs_before_early_stop"]
@@ -485,7 +534,10 @@ def train(c):
             if best_closed is None or rank_loop > best_closed:
                 best_closed = rank_loop
                 last_improvement = epoch
-                save(out / "best_rollout.pt", bundle(net, c, epoch, val, loop))
+                save(
+                    out / "best_rollout.pt",
+                    bundle(net, c, epoch, val, loop, maps=snapshot),
+                )
             elif due:
                 finish = True
             row = dict(
@@ -502,7 +554,7 @@ def train(c):
             log.write(json.dumps(row, allow_nan=False) + "\n")
             log.flush()
             print("epoch", epoch, "val", val, "rollout", loop, flush=True)
-            save(out / "last.pt", bundle(net, c, epoch, val, loop))
+            save(out / "last.pt", bundle(net, c, epoch, val, loop, maps=snapshot))
             if finish:
                 break
 

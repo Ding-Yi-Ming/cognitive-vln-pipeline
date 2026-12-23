@@ -1,6 +1,6 @@
-name: map_point_policy_joint_c8
+name: map_point_policy_joint_c9
 seed: 173
-run: runs/map_point_policy_joint_c8
+run: runs/map_point_policy_joint_c9
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
@@ -59,8 +59,10 @@ labels:
   sample_m: 0.25
   turn_deg: 45
 training:
-  freeze_map_backbone: true
-  initialize: runs/map_point_policy_joint_c7/best_rollout.pt
+  freeze_map_backbone: false
+  map_lr: 0.0000003
+  alignment: runs/static_map_spatial_c9/train_alignment.pt
+  initialize: runs/map_point_policy_joint_c8/best_rollout.pt
   auxiliary:
     rxr_root: data/rxr/RxR_VLNCE_v0/train
     max_per_text: 3
@@ -68,7 +70,7 @@ training:
     batch_size: 16
     envdrop_weight: 0.40
     rxr_weight: 0.80
-  landmark_lr: 0.00012
+  landmark_lr: 0.000006
   landmark_weight: 0.20
   alignment_weight: 0.10
   distillation_weight: 0.25
@@ -76,20 +78,6 @@ training:
   proposal_weight: 0.35
   proposal_sigma: 0.5
   backbone_lr: 0.0000008
-  online:
-    group_size: 8
-    batch_size: 4
-    instructions_per_scene: 12
-    updates: 2
-    max_decisions: 18
-    temperature: 1.5
-    clip: 0.2
-    kl: 0.03
-    lr: 0.000001
-    landmark_lr: 0.000012
-    stop_weight: 0.25
-    score_weight: 0.15
-    rank_weight: 0.02
   feature_dropout: 0.08
   move_smoothing: 0.02
   probe_probability: 0.08
@@ -109,7 +97,7 @@ training:
   weight_decay: 0.01
   max_epochs: 6
   warmup_fraction: 0.05
-  min_epochs_before_early_stop: 5
+  min_epochs_before_early_stop: 6
   early_stop_patience: 3
   clip_grad_norm: 1.0
   segment_steps: 16

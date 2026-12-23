@@ -206,6 +206,8 @@ def report(c):
     closed = max(epochs, key=lambda row: validation_rank(row["rollout"]))
     result = dict(
         condition="图上沿最短通行路径执行的多跳几何选点结果",
+        static_metrics_scope="Nav2 initialization before navigation training",
+        map_frozen=c["training"]["freeze_map_backbone"],
         coverage=read(directory(c) / "coverage.json"),
         budget=read(directory(c) / "budget.json"),
         epochs=len(epochs),

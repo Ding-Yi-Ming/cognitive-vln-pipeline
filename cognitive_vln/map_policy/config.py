@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "MapPointPolicy-Joint-GRU-v24"
+VERSION = "MapPointPolicy-Joint-GRU-v25"
 DATA_VERSION = "MapPointPolicy-Joint-GRU-v19"
 
 
@@ -61,7 +61,7 @@ def config(path):
             route_corridor_m=0.60,
             sample_m=0.25,
         ),
-        "training": dict(freeze_map_backbone=True, freeze_text_backbone=True),
+        "training": dict(freeze_text_backbone=True),
     }
     for group, fields in fixed.items():
         for key, value in fields.items():
@@ -83,7 +83,8 @@ def config(path):
     t = c["training"]
     if not (
         0 < t["repeat_stop_weight"] <= 1
-        and 0 < t["backbone_lr"] <= t["lr"]
+        and 0 < t["map_lr"] <= t["backbone_lr"] <= t["lr"]
+        and type(t["freeze_map_backbone"]) is bool
         and 0 < t["correction_weight"] <= 1
         and 0 < t["feature_dropout"] < 1
         and 0 < t["move_smoothing"] < 0.5
@@ -100,26 +101,6 @@ def config(path):
         >= 1
     ):
         raise ValueError("Invalid joint training schedule")
-    online = t["online"]
-    if not (
-        online["group_size"] >= 2
-        and 0 < online["clip"] < 1
-        and online["kl"] > 0
-        and 0 < online["lr"] <= online["landmark_lr"]
-        and all(online[k] > 0 for k in ("stop_weight", "score_weight", "rank_weight"))
-        and online["temperature"] >= 1
-        and all(
-            type(online[k]) is int and online[k] > 0
-            for k in (
-                "group_size",
-                "updates",
-                "instructions_per_scene",
-                "batch_size",
-                "max_decisions",
-            )
-        )
-    ):
-        raise ValueError("Invalid online training settings")
     aux = t["auxiliary"]
     if not (
         0 < t["lr"] <= t["landmark_lr"]
