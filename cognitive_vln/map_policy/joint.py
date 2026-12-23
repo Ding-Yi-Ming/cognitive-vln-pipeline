@@ -54,7 +54,7 @@ class SemanticGraph(nn.Module):
             m,
             local=m.local + self.scale * local,
             topology=m.topology + self.scale * self.topology(rooms),
-        )
+        ), words
 
 
 class RouteGrounding(nn.Module):
@@ -76,7 +76,7 @@ class RouteGrounding(nn.Module):
         self.refine = MapRefinement(d, h, heads, p)
         self.proposals = RouteProposals(d, h, heads, p)
 
-    def forward(self, m, x, task):
+    def forward(self, m, x, task, descriptions):
         # Every segment has one instruction and a constant initial pose. Segment
         # order, unlike the number of previous events, carries no information.
         _, words, mask = task
@@ -107,7 +107,14 @@ class RouteGrounding(nn.Module):
             self.route(queries + stage) @ cells.transpose(1, 2)
         ).float() / math.sqrt(keys.size(-1))
         evidence, update, diagnostics = self.proposals(
-            m, start, x["initial_rotation"][first], cells, text, padding, unimodal
+            m,
+            start,
+            x["initial_rotation"][first],
+            cells,
+            text,
+            padding,
+            unimodal,
+            descriptions,
         )
         diagnostics["proposal_first"] = first
         return (scores + evidence)[episode], (cells + update)[episode], diagnostics

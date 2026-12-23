@@ -40,6 +40,23 @@ class SceneMemory:
     link_features: Tensor
     link_counts: Tensor
     members: Tensor
+    nearby: Tensor
+
+
+def nearby_objects(xyz, kind, valid, count=8):
+    """View-independent context, never a source of navigable edges."""
+    objects = torch.where(valid & (kind == KINDS.index("object")))[0]
+    result = kind.new_full((len(kind), count), -1, dtype=torch.long)
+    if not len(objects):
+        return result
+    # Work in blocks so memory stays bounded even in large buildings.
+    for idx in torch.where(valid & (kind == KINDS.index("geometry")))[0].split(512):
+        delta = xyz[objects][None] - xyz[idx][:, None]
+        distance = delta.norm(dim=-1).masked_fill(delta[..., 1].abs() > 2, torch.inf)
+        n = min(count, len(objects))
+        dist, col = distance.topk(n, largest=False)
+        result[idx, :n] = objects[col].masked_fill(dist > 4, -1)
+    return result
 
 
 @lru_cache(maxsize=1)
@@ -240,5 +257,6 @@ class MemoryAdapter:
             d["region_topology"],
             center_membership(d, centers),
             *graph_evidence(d, self.scene, self.map_text),
+            nearby_objects(d["coordinates"], d["node_kind"], valid),
         )
         return SceneMemory(self.scene, d["node_ids"], *(x.to(device) for x in arrays))

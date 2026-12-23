@@ -10,6 +10,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .alignment import RouteTextAlignment
+from .landmarks import LandmarkReader
 from .reader import mlp
 from .targets import ROUTE_POINTS
 from .waypoints import distribution_kl
@@ -60,6 +61,7 @@ class RouteProposals(nn.Module):
             h, heads, 4 * h, dropout, "gelu", batch_first=True, norm_first=True
         )
         self.alignment = RouteTextAlignment(h, heads, dropout)
+        self.landmarks = LandmarkReader(d, h, heads)
         self.score = nn.Sequential(nn.LayerNorm(h), mlp(h, h, 3, dropout))
         # Both connections start at zero so the initial policy exactly matches C5.
         self.gain = nn.Parameter(torch.zeros(ROUTE_POINTS))
@@ -67,7 +69,7 @@ class RouteProposals(nn.Module):
         nn.init.zeros_(self.feedback.weight)
         nn.init.zeros_(self.feedback.bias)
 
-    def forward(self, m, start, rotation, cells, text, padding, unimodal):
+    def forward(self, m, start, rotation, cells, text, padding, unimodal, descriptions):
         paths = m.paths[start]
         lengths = m.travel[start].float()
         valid = lengths.isfinite()
@@ -77,6 +79,10 @@ class RouteProposals(nn.Module):
             )
         nodes = self.node(m.local)[paths] + self.pose(geometry) + self.order
         bias, context, aligned = self.alignment(nodes, unimodal, padding)
+        adjustment, detail, scores = self.landmarks(
+            m, paths, rotation, geometry, unimodal, padding, descriptions
+        )
+        nodes = nodes + detail
         words = self.words(
             nodes.flatten(1, 2),
             text,
@@ -95,7 +101,7 @@ class RouteProposals(nn.Module):
         raw = self.score(features).float()
         # Joint likelihood of imitation, reaching the goal and agreement in order.
         logits = raw[..., 0] + F.logsigmoid(raw[..., 1:]).sum(-1)
-        logits = (logits + bias).masked_fill(~valid, -torch.inf)
+        logits = (logits + bias + adjustment).masked_fill(~valid, -torch.inf)
         with torch.autocast(cells.device.type, enabled=False):
             evidence = stage_votes(logits, paths, m.travel)
         update = self.feedback(features).masked_fill(~valid[..., None], 0)
@@ -104,6 +110,7 @@ class RouteProposals(nn.Module):
             update,
             {
                 **aligned,
+                "landmark_scores": scores,
                 "proposal_logits": logits,
                 "proposal_scores": raw,
                 "proposal_paths": paths,

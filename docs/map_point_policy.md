@@ -2,7 +2,7 @@
 
 使用 [StaticMap-512 V3](static_map.md) 在 R6 选定的第 22 轮编码器和 90 栋地图。默认静态记忆目录为
 `runs/static_map_regions/seed_173/neobert/memories`。地图源、选中轮次和配置标识绑定到数据准备记录与策略权重。V3 底座与 NeoBERT 冻结，新增的语义图编码层随导航一起训练。
-C7 从 C6 第 5 轮初始化，用同一训练路线的不同指令学习路线匹配、选点和停止时机。输入只有完整地图、指令、位姿和已走过的路线。
+C8 从 C7 第 6 轮初始化，在路线评分时按指令读取各段附近的地标与区域信息。输入只有完整地图、指令、位姿和已走过的路线。
 模型不调用低层执行器，不使用 RGB、深度或碰撞事件。
 
 ## 输入与准备
@@ -14,18 +14,18 @@ C7 从 C6 第 5 轮初始化，用同一训练路线的不同指令学习路线�
 需提供同一版 `artifacts/mp3d_reconverted` 官方转换地图、静态编码器导出的
 `memories` 和 `split_manifest.json`、原始 [VLN-CE 指令及轨迹](https://jacobkrantz.github.io/vlnce/data)、
 场景 NavMesh 和本地 NeoBERT。只读取可信的本地缓存。
-C7 沿用 [VLN-CE 数据发行版](https://github.com/jacobkrantz/VLN-CE) 的两组训练文件。
+C8 沿用 [VLN-CE 数据发行版](https://github.com/jacobkrantz/VLN-CE) 的两组训练文件。
 EnvDrop 的 `envdrop.json.gz` 和 `envdrop_gt.json.gz` 放在 `gt_root/envdrop/`。
 [RxR 官方下载](https://drive.google.com/file/d/145xzLjxBaNTbVgBfQ8e9EsBAV8W-SM0t/view) 中
 `train_guide.json.gz` 和 `train_guide_gt.json.gz` 放在 `training.auxiliary.rxr_root`。
-模型初始化需要 `runs/map_point_policy_joint_c6/best_rollout.pt`，训练复用相同 V3 记忆和地图描述。
+模型初始化需要 `runs/map_point_policy_joint_c7/best_rollout.pt`，训练复用相同 V3 记忆和地图描述。
 
 ```bash
 python -m cognitive_vln.map_policy.prepare --pilot 15
 python -m cognitive_vln.map_policy.prepare
 python -m cognitive_vln.map_policy.inspect
 python -m cognitive_vln.map_policy.auxiliary
-D=runs/map_point_policy_joint_c7
+D=runs/map_point_policy_joint_c8
 PYTHONPATH="$PWD" .sim/bin/python -m cognitive_vln.map_policy.auxiliary_replay "$D/data/config.json"
 "${MAP_TEXT_PYTHON:-python}" -m cognitive_vln.map_policy.language --auxiliary
 python -m cognitive_vln.map_policy.train --stage fit
@@ -175,13 +175,22 @@ C3 的 7 轮完整验证中，有 260 条指令每轮都选对第一步，却从
 - 额外的动作蒸馏覆盖每个有监督的决策点，包括策略纠错。将停止和条件移动合成动作分布，以教师分给正确动作集合的概率加权 KL 损失，无合法正例的移动不贡献蒸馏损失。跨模态损失和动作蒸馏权重分别为 0.10 和 0.25。新层监督和在线学习率分别为 0.00012 和 0.000012，原 C6 路线评分层并入已有联合层。
 - 全量闭环和起点预测完成后，执行 `python scripts/audit_map_policy_phrasing.py "$D"`。同路线的其他指令和验证集标签只用于事后分组。
 
+### C8 按指令读取路线沿途的局部地图
+
+[C7 全量验证](../reports/navigation/v3-c7/闭环对比.csv)成功 1,174 条，比 C6 多 12 条。529 条始终没进入目标范围，另有 124 条进入后失败，12 条没有接入起点。[同路线换表述](../reports/navigation/v3-c7/同路线不同指令.csv)后成败不同的指令对从 512 对增至 550 对。在 506 对只有一条指令按名称、类别或别名提到目标附近物体的指令中，提到物体的一侧成功 296 次，另一侧成功 302 次。[词面覆盖统计](../reports/navigation/v3-c7/地标词覆盖.csv)用三维直线距离小于 3 米筛选物体。每对计一次，同一指令可能参与两对。它会遗漏同义表达，也无法判定指令中提到的物体是否指定了终点。
+
+- 参考 [FLAIR，CVPR 2025](https://openaccess.thecvf.com/content/CVPR2025/papers/Xiao_FLAIR_VLM_with_Fine-grained_Language-informed_Image_Representations_CVPR_2025_paper.pdf) 的[文字条件注意力池化](https://github.com/ExplainableML/flair/blob/0f9ce05886d1ee0aa2c628653104cce77a1fff14/src/flair/transformer.py)和[双重匹配损失](https://github.com/ExplainableML/flair/blob/0f9ce05886d1ee0aa2c628653104cce77a1fff14/src/flair/loss.py)。原方法用文字查询图像块，分别比较文字与条件池化结果、整张图像的表示。C8 用同一段指令查询所有候选路线对应位置的地图信息，两种匹配都在该位置的邻域内完成。
+- 四个可学习的查询分别从全部指令词中提取信息。路线每个采样点提供几何节点、所属区域的汇总向量、最多 8 个邻近物体。物体必须有有效坐标，直线距离至多 4 米，高度差至多 2 米。此邻域可能包含墙另一侧的物体，只用于读图。物体特征包括导航训练后的地图向量、共享语言适配器输出、出发坐标系中的相对位置和沿这一段行进方向的前后与侧向偏移。重复采样点的方向项置零。
+- 第一种匹配用文字作为查询，对邻域执行多头注意力，保留空注意力选项。第二种匹配使用不依赖文字的邻域平均表示。两者都在归一化后与同一查询比较。训练按示范的对应阶段取三维距离，小于 1.5 米的都为正例，至少 3 米的为负例，忽略中间距离和不可达路线。每个阶段分别平均正负样本的二元交叉熵，再对有样本的组取平均。损失权重 0.20。物体名称的事后匹配和验证集标签均不参与训练。
+- 匹配分数修正路线总分，局部表示写回四个路线节点。两条连接从零初始化。新模块监督与在线学习率分别为 0.00012 和 0.000012，C7 的对齐模块使用原有联合层的学习率。可训练策略从 29,532,983 增至 29,933,502 个参数。每轮记录 `landmark_loss`。闭环后可运行 `python scripts/audit_map_policy_landmarks.py "$D"` 复核地标词覆盖分组。
+
 ## 训练与部署选轮
 
-C7 沿用 C6 第 5 轮保存的 STOP 阈值 0.25。每轮固定阈值，在完整的 1,839 条 val_unseen 指令上闭环运行，包括未接入起点的失败任务。主权重 `best_rollout.pt` 依次按成功数、SPL 和 nDTW 选取。相同排序用于早停。至少完成 5 轮，连续 3 轮未改进时停止，最多 6 轮。
+C8 沿用 C7 第 6 轮保存的 STOP 阈值 0.25。每轮固定阈值，在完整的 1,839 条 val_unseen 指令上闭环运行，包括未接入起点的失败任务。主权重 `best_rollout.pt` 依次按成功数、SPL 和 nDTW 选取。相同排序用于早停。至少完成 5 轮，连续 3 轮未改进时停止，最多 6 轮。
 单步对照 `best_supervised.pt` 按移动 Top1 和 STOP F1 的调和平均选取，同分看两项验证损失之和。全量名单、预算和逐轮指标分别保存在 `data/val_unseen-episodes.json`、`data/budget.json` 和 `epochs.jsonl`。全量复测核对权重和路径。该划分参与了选轮，应报告为验证集结果。
 
 ```bash
-D=runs/map_point_policy_joint_c7
+D=runs/map_point_policy_joint_c8
 for name in best_supervised best_rollout; do
   for split in val_unseen val_seen; do
     python -m cognitive_vln.map_policy.evaluate --checkpoint "$D/$name.pt" --split "$split"

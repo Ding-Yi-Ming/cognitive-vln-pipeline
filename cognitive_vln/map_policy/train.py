@@ -17,6 +17,7 @@ from .dataset import Dataset
 from .distillation import MovingTeacher, alignment_loss, decision_distillation
 from .evaluate import evaluate, headline
 from .export import bundle, restore
+from .landmarks import landmark_loss
 from .losses import losses
 from .mixing import TrainingMix
 from .online import OnlineTraining
@@ -92,6 +93,8 @@ def step(
         y.diagnostics, m, batch.records, net.success_radius, c["proposal_sigma"]
     )
     loss = loss + c["proposal_weight"] * routes
+    local = landmark_loss(y.diagnostics, m, landmarks)
+    loss = loss + c["landmark_weight"] * local
     matched = alignment_loss(
         y.diagnostics,
         None if alternate is None else alternate.diagnostics,
@@ -123,6 +126,7 @@ def step(
                 routes.detach(),
                 matched.detach(),
                 policy_kl.detach(),
+                local.detach(),
                 *norms,
                 y.map_token.grad.float().norm(),
                 total,
@@ -151,12 +155,12 @@ def fit(c):
         net.train()
         stats = step(net, m, batch, optimizer, c["training"])
         if not i:
-            if min(stats[8:-2]) <= 0 or m.local.requires_grad:
+            if min(stats[9:-2]) <= 0 or m.local.requires_grad:
                 raise RuntimeError("Broken policy gradients")
             rows[0]["gradients"] = dict(
                 zip(
                     (*net.groups(), "token", "total"),
-                    stats[8:-2],
+                    stats[9:-2],
                     strict=True,
                 )
             )
@@ -235,8 +239,8 @@ def train_epoch(
                 i,
                 "/",
                 count,
-                "recent stop/move/waypoint/traversal/start_goal/proposals/alignment/policy_kl",
-                np.mean(values[-100:], axis=0)[:8],
+                "recent stop/move/waypoint/traversal/start_goal/proposals/alignment/policy_kl/landmarks",
+                np.mean(values[-100:], axis=0)[:9],
                 flush=True,
             )
     if len(values) != count:
@@ -258,13 +262,14 @@ def train_epoch(
         start_goal_kl=float(np.average(a[:, 4], weights=starts)),
         proposal_loss=float(a[:, 5].mean()),
         alignment_loss=float(a[:, 6].mean()),
+        landmark_loss=float(a[:, 8].mean()),
         paired_states=sum(n for _, n in paired),
         paired_policy_kl=sum(v * n for v, n in paired)
         / max(1, sum(n for _, n in paired)),
         gradients=dict(
             zip(
                 (*net.groups(), "token", "total"),
-                a[:, 8:-3].mean(0).tolist(),
+                a[:, 9:-3].mean(0).tolist(),
                 strict=True,
             )
         ),
@@ -279,13 +284,13 @@ def setup(net, data, epochs, mix=None):
                 "params": [
                     p
                     for name, p in net.joint.named_parameters()
-                    if not name.startswith("ground.proposals.alignment.")
+                    if not name.startswith("ground.proposals.landmarks.")
                 ],
                 "lr": settings["lr"],
             },
             {
-                "params": net.joint.ground.proposals.alignment.parameters(),
-                "lr": settings["alignment_lr"],
+                "params": net.joint.ground.proposals.landmarks.parameters(),
+                "lr": settings["landmark_lr"],
             },
             {
                 "params": [
@@ -318,16 +323,16 @@ def initialize(net, c):
     state = load(path)
     if (
         state["protocol"] != protocol(c)
-        or state["format"] != "MapPointPolicy-Joint-GRU-v22"
+        or state["format"] != "MapPointPolicy-Joint-GRU-v23"
     ):
-        raise ValueError("Expected the C6 policy and unchanged graph data")
+        raise ValueError("Expected the C7 policy and unchanged graph data")
     parent = state["policy"]
     fresh = {
-        "joint.ground.proposals.alignment." + k: v
-        for k, v in net.joint.ground.proposals.alignment.state_dict().items()
+        "joint.ground.proposals.landmarks." + k: v
+        for k, v in net.joint.ground.proposals.landmarks.state_dict().items()
     }
     if set(parent).intersection(fresh):
-        raise ValueError("Parent already has an alignment module")
+        raise ValueError("Parent already has a landmark reader")
     net.load_state_dict({**parent, **fresh}, strict=True)
     return dict(
         path=str(path),

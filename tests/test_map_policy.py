@@ -236,6 +236,7 @@ def example(tmp_path):
         torch.tensor(
             [[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
         ),
+        torch.tensor([[1, -1], [-1, -1], [1, -1], [-1, -1], [-1, -1], [-1, -1]]),
     )
     g = graph()
     state = RouteState(g, 0, [0, 0, 0, 1])
@@ -599,7 +600,8 @@ def test_joint_optimizer_trains_graph_and_route(example):
     net = Policy(cfg).train()
     trainer = config("configs/map_point_policy_large_gru.yaml")["training"]
     stats = step(net, m, collate([s]), torch.optim.AdamW(net.parameters()), trainer)
-    assert len(stats) == 8 + len(net.groups()) + 4
+    assert len(stats) == 9 + len(net.groups()) + 4
+    assert stats[8] > 0
     assert all(math.isfinite(x) for x in stats) and min(stats[:7]) > 0 and stats[7] == 0
     assert stats[-2:] == [1, 1]
     assert net.plan.location[-1].weight.grad.norm() > 0
@@ -1153,3 +1155,109 @@ def test_alignment_cross_view_labels_never_enter_inference(example):
     alternate = net(memory, inputs)
     torch.testing.assert_close(student.move_logits, alternate.move_logits)
     torch.testing.assert_close(student.stop_logit, alternate.stop_logit)
+
+
+def test_object_index_only_uses_valid_nearby_objects():
+    from cognitive_vln.map_policy.memory_adapter import nearby_objects
+
+    xyz = torch.tensor(
+        [
+            [0, 0, 0],
+            [3, 0, 0],
+            [0, 0, -1],
+            [0, 2.1, 0],
+            [0, 0, 4.1],
+            [0, 0, 0],
+            [0, 0, 0],
+        ],
+        dtype=torch.float32,
+    )
+    kind = torch.tensor([0, 1, 1, 1, 1, 2, 1])
+    valid = torch.tensor([True] * 6 + [False])
+    nearby = nearby_objects(xyz, kind, valid, count=3)
+    assert nearby[0].tolist() == [2, 1, -1]
+    assert (nearby[1:] == -1).all()
+    assert (nearby_objects(xyz, kind * 0, valid) == -1).all()
+
+
+def test_landmark_reader_masks_missing_items_and_reads_instruction(example):
+    from dataclasses import replace
+    from cognitive_vln.map_policy.landmarks import LandmarkReader
+    from cognitive_vln.map_policy.proposals import path_geometry
+
+    _, m, _ = example
+    reader = LandmarkReader(32, 16, 4).eval()
+    words = torch.randn(1, 4, 16)
+    mask = torch.tensor([[False, False, False, True]])
+    rotation = torch.eye(3)[None]
+    paths = m.paths[:1]
+    geometry = path_geometry(m.xyz[paths], m.xyz[:1], rotation, m.travel[:1])
+    descriptions = torch.randn(6, 32)
+
+    def run(mem, text, desc):
+        return reader(mem, paths, rotation, geometry, text, mask, desc)
+
+    bias, detail, scores = run(m, words, descriptions)
+    assert not bias.any() and not detail.any()
+    assert scores.shape == (1, 3, 4, 2)
+    padded = words.clone()
+    padded[:, -1] += 100
+    torch.testing.assert_close(run(m, padded, descriptions)[2], scores)
+    changed = run(m, torch.randn_like(words), descriptions)[2]
+    assert not torch.allclose(changed, scores)
+    edited = descriptions.clone()
+    edited[1] = torch.randn(32)
+    other = run(m, words, edited)[2]
+    assert not torch.allclose(other[:, :2], scores[:, :2])
+    torch.testing.assert_close(other[:, 2], scores[:, 2])
+    empty = replace(m, nearby=torch.full_like(m.nearby, -1), members=m.members * 0)
+    assert run(empty, words, descriptions)[2].isfinite().all()
+    torch.testing.assert_close(
+        run(empty, words, edited)[2], run(empty, words, descriptions)[2]
+    )
+    with torch.no_grad():
+        reader.gain.fill_(1)
+        reader.update.weight.normal_(std=0.1)
+    a, b, _ = run(m, words, descriptions)
+    assert a.norm() > 0 and b.norm() > 0
+
+
+def test_landmark_object_axes_follow_initial_pose_and_segment():
+    from cognitive_vln.map_policy.landmarks import landmark_geometry
+    from cognitive_vln.map_policy.proposals import path_geometry
+
+    xyz = torch.tensor(
+        [[0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, -1.0], [-1.0, 0.0, -1.0]]
+    )
+    paths = torch.tensor([[[1, 1]]])
+    objects = torch.tensor([[[[2, 3], [2, 3]]]])
+    body = torch.eye(3)[None]
+    geom = path_geometry(xyz[paths], xyz[:1], body, torch.ones(1, 1))
+    x = landmark_geometry(xyz, paths, objects, body, geom)
+    assert x[0, 0, 0, 0, 5] > 0 > x[0, 0, 0, 1, 5]
+    assert not x[:, :, 1, :, -2:].any()
+    turn = torch.tensor([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
+    y = landmark_geometry(xyz @ turn.T, paths, objects, turn[None], geom)
+    torch.testing.assert_close(x, y)
+
+
+def test_landmark_supervision_ignores_unreachable_and_ambiguous_stages(example):
+    from dataclasses import replace
+    from cognitive_vln.map_policy.landmarks import landmark_loss
+
+    _, m, _ = example
+    xyz = m.xyz * 0
+    xyz[:, 0] = torch.tensor([0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
+    scores = torch.zeros(1, 5, 4, 2, requires_grad=True)
+    diagnostics = {
+        "proposal_paths": torch.arange(5)[None, :, None].expand(1, -1, 4),
+        "proposal_logits": torch.tensor([[0.0, 0.0, 0.0, 0.0, -torch.inf]]),
+        "landmark_scores": scores,
+    }
+    loss = landmark_loss(
+        diagnostics, replace(m, xyz=xyz), torch.zeros(1, 4, dtype=torch.long)
+    )
+    assert loss.item() == pytest.approx(math.log(2))
+    loss.backward()
+    assert (scores.grad[:, :2] < 0).all() and (scores.grad[:, 3] > 0).all()
+    assert not scores.grad[:, [2, 4]].any()

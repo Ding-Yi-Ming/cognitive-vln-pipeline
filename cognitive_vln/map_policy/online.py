@@ -298,12 +298,12 @@ class OnlineTraining:
                     "params": [
                         p
                         for name, p in net.named_parameters()
-                        if not name.startswith("joint.ground.proposals.alignment.")
+                        if not name.startswith("joint.ground.proposals.landmarks.")
                     ]
                 },
                 {
-                    "params": net.joint.ground.proposals.alignment.parameters(),
-                    "lr": self.settings["alignment_lr"],
+                    "params": net.joint.ground.proposals.landmarks.parameters(),
+                    "lr": self.settings["landmark_lr"],
                 },
             ],
             lr=self.settings["lr"],

@@ -130,7 +130,7 @@ class Policy(nn.Module):
 
     def forward(self, m, x, timer=None, previous=None):
         timer = timer or Timer(m.xyz.device, False)
-        m = self.joint.map(self.maps(m), self.reader.language.adapter)
+        m, descriptions = self.joint.map(self.maps(m), self.reader.language.adapter)
         timer.mark("map_adapt")
         prefix, state = self.history(x, m, previous)
         h = prefix[x["episode"], x["step"]]
@@ -139,7 +139,7 @@ class Policy(nn.Module):
         timer.mark("language_query")
         z, diagnostics = self.reader(m, task, x["position"], x["rotation"])
         timer.mark("map_read")
-        prior, cells, proposals = self.joint.ground(m, x, task)
+        prior, cells, proposals = self.joint.ground(m, x, task, descriptions)
         diagnostics.update(proposals)
         z, bias, plan = self.plan(m, x, z, task, self.joint.ground.strength * prior)
         plan["prior_logits"] = prior.masked_fill(
