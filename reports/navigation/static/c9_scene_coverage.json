@@ -1,0 +1,61 @@
+{
+  "status": "Offline room-graph audit only. No navigation training or evaluation data changed.",
+  "protocol": "Two or three hops to a known goal, at least one wrong exit. Every shortest first hop is positive.",
+  "MP3D_train": {
+    "houses": 61,
+    "cyclic": 56,
+    "rooms": 2539,
+    "questions": 20569,
+    "multiple_answers": 1853,
+    "median": 36,
+    "smallest": 2,
+    "largest": 120
+  },
+  "ProcTHOR_train": {
+    "source": "https://media.githubusercontent.com/media/allenai/procthor-10k/439193522244720b86d8c81cde2e51e3a4d150cf/train.jsonl.gz",
+    "method": "scripts/prepare_room_layouts.py",
+    "eligible_median_rooms": 5.0,
+    "eligible_max_rooms": 10,
+    "counts": {
+      "houses": 10000,
+      "rooms": 37897,
+      "no_choice": 4894,
+      "eligible_houses": 5106,
+      "eligible_rooms": 28985,
+      "questions": 41149,
+      "multiple_answers": 29,
+      "cyclic_houses": 31
+    },
+    "sizes": {
+      "1": 1958,
+      "2": 1940,
+      "3": 953,
+      "4": 2351,
+      "5": 925,
+      "6": 438,
+      "7": 405,
+      "8": 296,
+      "10": 734
+    },
+    "room_types": {
+      "Kitchen": 7554,
+      "LivingRoom": 9013,
+      "Bedroom": 12157,
+      "Bathroom": 9173
+    },
+    "eligible_shapes": 50,
+    "eligible_typed_shapes": 376,
+    "most_common_shape_counts": [
+      2351,
+      462,
+      420,
+      312,
+      216,
+      208,
+      144,
+      140,
+      126,
+      116
+    ]
+  }
+}
