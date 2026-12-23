@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from ..static_map.common import load, save
+from ..static_map.common import file_info, load, save
 from .config import config, directory, parser, protocol, read, static_source, write
 from .corrections import collect
 from .dataset import Dataset
@@ -114,15 +114,52 @@ def update(net, maps, reference, m, batch, c, optimizer):
     )
 
 
-def train(c):
-    root = Path(c["run"])
-    settings = c["training"]
+def initial_policy(c):
     maps = MapTraining(c, "cuda")
     net = Policy(c)
     info = initialize(net, c, maps.align)
     net.cuda().eval()
-    threshold = info["threshold"]
     print("initialization", info, flush=True)
+    return maps, net, info
+
+
+def run_identity(c, info):
+    return dict(
+        initialization=info,
+        protocol=protocol(c),
+        prepared=file_info(directory(c) / "ready.json"),
+        encoder=file_info(Path(c["data"]["memory_root"]).parent / "encoder_only.pt"),
+        alignment=file_info(Path(c["training"]["alignment"])),
+    )
+
+
+def control(c):
+    """Run alongside training, using separate weights and validation memories."""
+    out = Path(c["run"]) / "control"
+    if (out / "identity.json").exists():
+        raise FileExistsError("Initial policy has already been evaluated")
+    maps, net, info = initial_policy(c)
+    identity = run_identity(c, info)
+    valid = Dataset(c, "val_unseen", "cuda")
+    if set(valid.segments) != maps.valid:
+        raise ValueError("Control validation buildings disagree")
+    maps.refresh(valid)
+    result = ValidationRollout(c, valid).run(net, info["threshold"], 0, out)
+    print("control", validation_rank(result), flush=True)
+    if run_identity(c, info) != identity:
+        raise ValueError("Initial inputs changed during validation")
+    write(out / "identity.json", identity)
+    return result, info
+
+
+def train(c):
+    root = Path(c["run"])
+    settings = c["training"]
+    if (root / "epochs.jsonl").exists():
+        raise FileExistsError("Training already started in this directory")
+    maps, net, info = initial_policy(c)
+    identity = run_identity(c, info)
+    threshold = info["threshold"]
     valid = Dataset(c, "val_unseen", "cuda")
     training = Dataset(c, "train", "cuda")
     if (
@@ -141,13 +178,11 @@ def train(c):
     # remain separate from the new maps generated after each parameter update.
     reference = deepcopy(net).eval().requires_grad_(False), training.memories.copy()
     reference[0].history.gru.flatten_parameters()
-    print("validating before updates", flush=True)
-    control = monitor.run(net, threshold, 0)
-    initial = validation_rank(control)
-    print("control", initial, flush=True)
+    # Save the full initial map table before updates. The independent control
+    # job needs only the unseen buildings and never writes this checkpoint.
     save(
         root / "baseline.pt",
-        bundle(net, c, 0, {"threshold": threshold}, maps.snapshot(), control),
+        bundle(net, c, 0, {"threshold": threshold}, maps.snapshot()),
     )
     size = settings["segments_per_batch"]
     batches = sum(math.ceil(len(v) / size) for v in training.segments.values())
@@ -168,7 +203,7 @@ def train(c):
             "static_source": static_source(c),
             "settings": settings,
             "batches": counts,
-            "control": control,
+            "identity": identity,
             "frozen": ["NeoBERT"],
             "map_trainable": static_count,
             "map_layers": [
@@ -250,17 +285,6 @@ def train(c):
                 best_epoch = epoch
                 save(root / "best_rollout.pt", checkpoint)
             save(root / "last.pt", checkpoint)
-            write(
-                root / "selection.json",
-                {
-                    "control": initial,
-                    "trained": best,
-                    "epoch": best_epoch,
-                    "recommended": "best_rollout.pt"
-                    if best > initial
-                    else "baseline.pt",
-                },
-            )
             row = {
                 "epoch": epoch,
                 "rollout": loop,
@@ -294,6 +318,38 @@ def train(c):
                 break
 
 
+def compare_control(c, best_epoch, trained):
+    """Join completed jobs only for model selection, never for gradient updates."""
+    root = Path(c["run"])
+    meta = read(root / "training.json")
+    identity = read(root / "control/identity.json")
+    initial = read(root / "control/rollout.json")
+    if (
+        identity != meta["identity"]
+        or identity != run_identity(c, meta["initialization"])
+        or initial["epoch"] != 0
+        or initial["threshold"] != meta["initialization"]["threshold"]
+        or initial["max_moves"] != read(directory(c) / "budget.json")["max_moves"]
+    ):
+        raise ValueError("Initial rollout and training do not share the same inputs")
+    rank = validation_rank(initial)
+    checkpoint = load(root / "baseline.pt")
+    if checkpoint["epoch"] != 0 or checkpoint["protocol"] != identity["protocol"]:
+        raise ValueError("Mismatched initial checkpoint")
+    checkpoint["closed_loop"] = initial
+    save(root / "baseline.pt", checkpoint)
+    write(root / "training.json", dict(meta, control=initial))
+    write(
+        root / "selection.json",
+        dict(
+            control=rank,
+            trained=trained,
+            epoch=best_epoch,
+            recommended="best_rollout.pt" if trained > rank else "baseline.pt",
+        ),
+    )
+
+
 def replay(c):
     root = Path(c["run"])
     path = root / "best_rollout.pt"
@@ -309,13 +365,19 @@ def replay(c):
     )
     if validation_rank(result) != validation_rank(state["closed_loop"]):
         raise ValueError("Best checkpoint failed to reproduce the full rollout")
+    compare_control(c, state["epoch"], validation_rank(result))
     print("replay", result["epoch"], validation_rank(result), flush=True)
 
 
 if __name__ == "__main__":
     p = parser()
-    p.add_argument("--stage", choices=["train", "replay"], required=True)
+    p.add_argument(
+        "--stage",
+        choices=["control", "train", "replay"],
+        required=True,
+        help="Launch control and train in parallel, then replay after both complete.",
+    )
     args = p.parse_args()
     cfg = config(args.config)
     seed_all(cfg["seed"])
-    {"train": train, "replay": replay}[args.stage](cfg)
+    {"control": control, "train": train, "replay": replay}[args.stage](cfg)
