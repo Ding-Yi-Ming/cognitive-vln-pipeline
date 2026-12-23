@@ -129,7 +129,19 @@ def peak():
 
 
 def train_epoch(
-    enc, head, opt, ds, cache, cfg, weights, device, pools, scale, cycle_start, epoch
+    enc,
+    head,
+    opt,
+    ds,
+    cache,
+    cfg,
+    weights,
+    device,
+    pools,
+    scale,
+    semantic,
+    cycle_start,
+    epoch,
 ):
     start = time.perf_counter()
     enc.train()
@@ -142,6 +154,11 @@ def train_epoch(
     lr = []
     branch_total, branch_examples = 0.0, 0
     groups = scale.batches(len(order), t["seed"] + epoch) if scale else None
+    semantic_groups = (
+        semantic.batches(len(order), t["seed"] + epoch) if semantic else None
+    )
+    semantic_rows = []
+    semantic_objective = 0.0
     aux_loss = aux_count = aux_branches = 0
     base_objective = extra_objective = 0.0
     modules = dict(enc.named_children(), diagnostic_heads=head)
@@ -192,6 +209,19 @@ def train_epoch(
                 aux_count += 1
                 aux_branches += number
                 del loss
+        if semantic_groups and semantic_groups[j]:
+            # Preserve the dropout stream for the matched geometry-only control.
+            devices = [device] if device.type == "cuda" else []
+            with torch.random.fork_rng(devices=devices):
+                batch = semantic_groups[j]
+                for offset, name in enumerate(batch):
+                    loss, metric = semantic.loss(
+                        name, enc, head, cfg, device, seed + offset * len(order)
+                    )
+                    (loss / len(batch)).backward()
+                    semantic_rows.append(metric)
+                    semantic_objective += float(metric[0]) / len(batch)
+                    del loss
         for k in grads:
             values = [
                 p.grad.norm() for p in modules[k].parameters() if p.grad is not None
@@ -211,11 +241,38 @@ def train_epoch(
             )
         rows.append(dict(total=float(total.detach()), losses=terms, support=counts))
         del mem, total
+    diagnostics = {}
+    if semantic:
+        if len(semantic_rows) != len(semantic.scenes):
+            raise ValueError("Incomplete semantic training epoch")
+        loss, exist, number, proposal, hit, votes, objects, spatial, queries = (
+            torch.stack(semantic_rows).sum(0).tolist()
+        )
+        n = len(semantic_rows)
+        if (
+            objects != semantic.contract["objects"]
+            or votes != semantic.contract["proposals"]
+        ):
+            raise ValueError("Inconsistent semantic support")
+        diagnostics["hm3dsem"] = dict(
+            scenes=n,
+            objects=int(objects),
+            proposals=int(votes),
+            proposal_hits=int(hit),
+            spatial_queries=int(queries),
+            loss=loss / n,
+            presence_loss=exist / n,
+            count_loss=number / n,
+            proposal_loss=proposal / n,
+            spatial_loss=spatial / n,
+        )
     return dict(
         **summarize(rows),
+        **diagnostics,
         mean_objective_per_step={
             "mp3d": base_objective / len(order),
             "scalevln": extra_objective / len(order),
+            "hm3dsem": semantic_objective / len(order),
         },
         scalevln=dict(
             scenes=aux_count, branches=aux_branches, loss=aux_loss / max(aux_count, 1)
@@ -312,6 +369,8 @@ def extension_contract(folder, contract):
     ):
         if identity(source[key]) != identity(contract[key]):
             raise ValueError(f"Extension mismatch: {key}")
+    if identity(source.get("hm3dsem")) != identity(contract.get("hm3dsem")):
+        raise ValueError("Extension mismatch: hm3dsem")
     previous = source["config"]["training"]
     current = contract["config"]["training"]
     if current["epochs"] <= previous["epochs"]:
@@ -351,6 +410,7 @@ def run(
     initialize=None,
     scalevln=None,
     extend_from=None,
+    hm3dsem=None,
 ):
     validate(cfg)
     root = Path(root)
@@ -368,6 +428,18 @@ def run(
         from .scalevln import ScaleTopology
 
         scale = ScaleTopology(scalevln, train)
+    semantic = None
+    if hm3dsem is not None:
+        if scale is None:
+            raise ValueError("HM3DSem requires verified ScaleVLN scenes")
+        from .hm3dsem import SemanticRegions
+
+        semantic = SemanticRegions(hm3dsem, scale, train)
+        print(
+            "semantic training support",
+            {k: v for k, v in semantic.contract.items() if k != "scenes"},
+            flush=True,
+        )
     src = code_identity()
     contract = dict(
         version=VERSION,
@@ -375,6 +447,7 @@ def run(
         config=cfg,
         code=src,
         scalevln=scale.contract if scale else None,
+        hm3dsem=semantic.contract if semantic else None,
         train=train.versions,
         val=val.versions,
         schema=schema,
@@ -501,6 +574,7 @@ def run(
             device,
             pools,
             scale,
+            semantic,
             cycle_start,
             epoch,
         )

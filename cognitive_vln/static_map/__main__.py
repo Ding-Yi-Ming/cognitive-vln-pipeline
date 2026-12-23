@@ -27,6 +27,11 @@ def main():
     )
     p.add_argument("--scalevln", type=Path, help="Prepared ScaleVLN train geometry")
     p.add_argument(
+        "--hm3dsem",
+        type=Path,
+        help="Verified semantic memberships and boxes for ScaleVLN train scenes",
+    )
+    p.add_argument(
         "--extend-from",
         type=Path,
         help="Finished run directory. Preserve optimizer and start a new cosine cycle up to the configured total epochs.",
@@ -60,6 +65,7 @@ def main():
             a.initialize,
             a.scalevln,
             a.extend_from,
+            a.hm3dsem,
         )
 
 
