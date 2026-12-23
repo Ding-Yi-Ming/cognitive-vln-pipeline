@@ -1,0 +1,47 @@
+{
+  "revision": "e1f538ff5566d589323821c4c5d42beb0923ebb3",
+  "split": "val_unseen",
+  "episodes": 1839,
+  "seed": 173,
+  "trainable": 14098697,
+  "frozen": [
+    "NeoBERT",
+    "Nav2"
+  ],
+  "navigation_init": null,
+  "correction_start": 2,
+  "auxiliary_training_routes": {
+    "envdrop": 69429,
+    "rxr": 16012
+  },
+  "epochs": 11,
+  "updates": 26125,
+  "best_epoch": 6,
+  "updates_to_best": 16775,
+  "successes": 954,
+  "replayed_episodes": 1839,
+  "replayed_decisions": 11732,
+  "d1_scratch_revision": "c22357e3a1f357d3162e1b9920ebcada0d6770f2",
+  "matched_d1_scratch_demonstration_counts_and_batches_first_six": true,
+  "matched_correction_samples": false,
+  "first_move_diagnostic_scope": "仅含有合法首步示范的 1773 条指令。路线几何诊断覆盖可对齐的 1812 条。验证成功率分母固定为 1839。",
+  "paired_scope": "分组依照图上参考路线长度或建筑。首次不同决策只定位分歧，不能判定错误原因。候选落点是否可进入目标范围仅在轨迹完成后统计。 首次分歧中的新增与丢失以表中前者为参照。",
+  "success_rate": 0.5187601957585645,
+  "first_move_intervention": "第6轮固定动作条件分布，只在起点离线替换候选路线的权重。真实终点使用参考末点与候选终点的图距离，真实路线还加入三段中间位置误差。仅供诊断，未参与训练、闭环推理或选模。",
+  "best_epoch_corrections": {
+    "rollouts": 1527,
+    "learner_steps": 8529,
+    "labels": 7793,
+    "expert_steps": 4442,
+    "novel_labels": 1758,
+    "detours": 400,
+    "rejoined": 2589,
+    "missed_stop": 252,
+    "overshoot_steps": 193,
+    "terminal": 1092,
+    "early_stop": 651,
+    "continued_after_stop": 651,
+    "no_teacher": 11,
+    "segments": 1392
+  }
+}
