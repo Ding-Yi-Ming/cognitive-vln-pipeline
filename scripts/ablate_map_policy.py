@@ -1,7 +1,8 @@
-"""D1 experiment. Remove the late branches, measure before tuning, then retrain.
+"""D1 study with either inherited or randomly initialized navigation weights.
 
-Use the same C8 initialization, frozen Nav2 features, demonstration roster and
-full closed-loop evaluator as the original run. No new inference rules.
+Both runs share the frozen Nav2 features, instructions, demonstrations, policy
+architecture, and full closed-loop evaluation. The scratch run uses its own
+learning schedule and does not read a parent navigation checkpoint.
 """
 
 import argparse
@@ -76,8 +77,20 @@ def inherit(net, source):
     }
 
 
-def initialize(c):
+def initialize(c, device="cuda"):
     seed_all(c["seed"])
+    if c["training"]["initialize"] is None:
+        net = core_policy(c)
+        info = {
+            "source": None,
+            "seed": c["seed"],
+            "threshold": 0.25,
+            "inherited_tensors": 0,
+            "parameters": net.parameter_counts(),
+        }
+        print("Random policy initialization", info, flush=True)
+        return net.to(device), info
+
     source = load(Path(c["training"]["initialize"]))
     if source["format"] != "MapPointPolicy-Joint-GRU-v24" or source["epoch"] != 6:
         raise ValueError("Expected C8 epoch 6")
@@ -101,7 +114,7 @@ def initialize(c):
     if info["parameters"]["total"] + sum(removed.values()) != info["source_parameters"]:
         raise ValueError("Incomplete C8 parameter accounting")
     print("initialization", info, flush=True)
-    return net.cuda(), info
+    return net.to(device), info
 
 
 def update(net, m, batch, settings, optimizer, weight):
@@ -163,12 +176,13 @@ def control(c):
 
 def train(c):
     root = Path(c["run"])
-    pre = read(root / "control.json")
-    validation_rank(pre["rollout"])
-    net, info = initialize(c)
-    if pre["initialization"] != info:
-        raise ValueError("The pre-training control used a different policy")
     settings = c["training"]
+    net, info = initialize(c)
+    if settings["initialize"] is not None:
+        pre = read(root / "control.json")
+        validation_rank(pre["rollout"])
+        if pre["initialization"] != info:
+            raise ValueError("The pre-training control used a different policy")
     maps, monitor = validation_data(c)
     training = Dataset(c, "train", "cuda")
     maps.refresh(training)
@@ -213,6 +227,7 @@ def train(c):
     )
     print("schedule", counts, "auxiliary", dict(mix.totals), flush=True)
     best = None
+    best_epoch = 0
     with (root / "epochs.jsonl").open("x") as output:
         for epoch, expected in enumerate(counts, 1):
             net.train()
@@ -271,6 +286,7 @@ def train(c):
             checkpoint["format"] = FORMAT
             if best is None or rank > best:
                 best = rank
+                best_epoch = epoch
                 save(root / "best_rollout.pt", checkpoint)
             save(root / "last.pt", checkpoint)
             row = {
@@ -291,6 +307,16 @@ def train(c):
                 round(row["seconds"], 1),
                 flush=True,
             )
+            if (
+                epoch >= settings["min_epochs"]
+                and epoch - best_epoch >= settings["patience"]
+            ):
+                print(
+                    "Early stop after full validation. Best epoch",
+                    best_epoch,
+                    flush=True,
+                )
+                break
 
 
 def replay(c):
@@ -299,6 +325,7 @@ def replay(c):
     if (
         state["format"] != FORMAT
         or state["protocol"] != protocol(c)
+        or state["config"]["training"] != c["training"]
         or not state["maps"]["frozen"]
     ):
         raise ValueError("Unexpected D1 checkpoint")
@@ -317,12 +344,11 @@ def replay(c):
     print("replay", result["epoch"], validation_rank(result), flush=True)
 
 
-def study_config(path, out):
+def study_config(path, out, *, scratch=False):
     c = config(path)
     if Path(c["run"]).resolve() == out.resolve():
         raise ValueError("Use a separate experiment directory")
     c["name"], c["run"] = "map_point_policy_core_d1", str(out)
-    # Six epochs, including the two final epochs on human demonstrations alone.
     # Keep the paired first-move and route objectives from the joint core.
     t = c["training"]
     keys = [
@@ -349,7 +375,22 @@ def study_config(path, out):
         "start_goal_weight",
     ]
     c["training"] = {k: t[k] for k in keys}
-    c["training"].update(max_epochs=6, move_smoothing=0.0, lr=3e-5, backbone_lr=3e-6)
+    c["training"]["move_smoothing"] = 0.0
+    if scratch:
+        # All policy layers start fresh, so none need a fine-tuning rate.
+        c["name"] += "_scratch"
+        c["training"].update(
+            initialize=None,
+            max_epochs=20,
+            min_epochs=8,
+            patience=5,
+            lr=1e-4,
+            backbone_lr=1e-4,
+        )
+    else:
+        c["training"].update(
+            max_epochs=6, min_epochs=6, patience=6, lr=3e-5, backbone_lr=3e-6
+        )
     return c
 
 
@@ -357,7 +398,12 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument(
+        "--scratch",
+        action="store_true",
+        help="Randomly initialize all D1 navigation parameters",
+    )
     p.add_argument("--stage", required=True, choices=["control", "train", "replay"])
     args = p.parse_args()
-    cfg = study_config(args.config, args.out)
+    cfg = study_config(args.config, args.out, scratch=args.scratch)
     {"control": control, "train": train, "replay": replay}[args.stage](cfg)

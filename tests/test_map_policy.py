@@ -1376,3 +1376,50 @@ def test_direct_route_ablation_removes_parameters_and_matches_neutral_heads(exam
             for mod in group
             for p in mod.parameters()
         )
+
+
+def test_d1_scratch_initialization_reads_no_navigation_weights(
+    example, tmp_path, monkeypatch
+):
+    from scripts import ablate_map_policy as d1
+
+    cfg, _, _ = example
+    path = "configs/map_point_policy_large_gru.yaml"
+    fresh = d1.study_config(path, tmp_path, scratch=True)
+    inherited = d1.study_config(path, tmp_path)
+    assert fresh["training"]["initialize"] is None
+    assert inherited["training"]["initialize"].endswith("best_rollout.pt")
+    assert fresh["training"]["lr"] == fresh["training"]["backbone_lr"]
+    for key in (
+        "data",
+        "model",
+        "seed",
+        "labels",
+        "navigation",
+        "candidates",
+        "history",
+    ):
+        assert inherited[key] == fresh[key]
+    assert fresh["training"]["auxiliary"] == inherited["training"]["auxiliary"]
+
+    def forbid(*args, **kwargs):
+        pytest.fail("Unwanted checkpoint read in scratch initialization")
+
+    monkeypatch.setattr(d1, "load", forbid)
+    monkeypatch.setattr(d1, "inherit", forbid)
+    monkeypatch.setattr(torch.nn.Module, "load_state_dict", forbid)
+    cfg["training"] = fresh["training"]
+    first, info = d1.initialize(cfg, "cpu")
+    same, _ = d1.initialize(cfg, "cpu")
+    other, _ = d1.initialize({**cfg, "seed": cfg["seed"] + 1}, "cpu")
+    assert info["threshold"] == 0.25 and info["inherited_tensors"] == 0
+    assert all(p.requires_grad for p in first.parameters())
+    assert not any(k.startswith(d1.REMOVED) for k in first.state_dict())
+    for k, v in first.state_dict().items():
+        assert torch.equal(v, same.state_dict()[k])
+    for name, group in first.groups().items():
+        initial = [p for m in group for p in m.parameters()]
+        alternate = [p for m in other.groups()[name] for p in m.parameters()]
+        assert any(
+            not torch.equal(a, b) for a, b in zip(initial, alternate, strict=True)
+        ), name
