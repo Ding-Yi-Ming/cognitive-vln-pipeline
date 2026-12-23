@@ -128,7 +128,7 @@ def prepare(c, out):
     d = directory(c)
     maps = Path(c["data"]["memory_root"]).parent
     split = read(maps / "split_manifest.json")
-    align = load(Path(c["training"]["alignment"]))
+    align = load(maps.parents[1] / "train_alignment.pt")
     if (
         read(d / "ready.json") != protocol(c)
         or align["source"] != protocol(c)["static_source"]["run_id"]

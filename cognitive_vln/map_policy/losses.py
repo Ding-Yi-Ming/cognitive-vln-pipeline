@@ -1,6 +1,8 @@
 import torch
 from torch import nn
 
+from .proposals import route_log_probs
+
 
 def selection_loss(logits, valid, positives, supervised, weights=None, smoothing=0.0):
     if (positives & ~valid).any():
@@ -23,13 +25,8 @@ def selection_loss(logits, valid, positives, supervised, weights=None, smoothing
     return (loss * weights[rows]).sum() / weights[rows].sum()
 
 
-def losses(output, batch, settings=None):
-    targets = batch.targets
-    valid = targets["reliable"]
-    stop = targets["stop"]
-    pos = targets["positive"]
-    if (stop & pos.any(-1)).any():
-        raise ValueError("STOP and movement targets conflict")
+def sample_weights(batch, settings):
+    stop = batch.targets["stop"]
     weights = torch.ones_like(stop, dtype=torch.float32)
     if settings is not None:
         weights = weights.new_tensor(
@@ -42,30 +39,29 @@ def losses(output, batch, settings=None):
                 for _, row in batch.records
             ]
         )
+    return weights
+
+
+def losses(output, batch, settings=None):
+    targets = batch.targets
+    valid = targets["reliable"]
+    stop = targets["stop"]
+    pos = targets["positive"]
+    if (stop & pos.any(-1)).any():
+        raise ValueError("STOP and movement targets conflict")
+    weights = sample_weights(batch, settings)
     binary = None
     if valid.any():
         per_row = nn.functional.binary_cross_entropy_with_logits(
             output.stop_logit[valid].float(), stop[valid].float(), reduction="none"
         )
-        stop_weights = weights
-        if settings is not None:
-            missed = weights.new_tensor(
-                [
-                    settings["correction_stop_weight"]
-                    if row["label"].get("missed_stop")
-                    else 1.0
-                    for _, row in batch.records
-                ]
-            )
-            stop_weights = weights * missed
-        binary = (per_row * stop_weights[valid]).sum() / stop_weights[valid].sum()
+        binary = (per_row * weights[valid]).sum() / weights[valid].sum()
     move = selection_loss(
         output.move_logits,
         batch.inputs["valid"],
         pos,
         valid & ~stop,
         weights,
-        smoothing=settings["move_smoothing"] if settings is not None else 0.0,
     )
     if move is not None and settings is not None:
         move = move + settings["first_move_weight"] * paired_first_moves(
@@ -98,3 +94,40 @@ def paired_first_moves(logits, batch):
     better = logits[left].masked_fill(~positive[left], -torch.inf).logsumexp(-1)
     worse = logits[left].masked_fill(~elsewhere.any(-1), -torch.inf).logsumexp(-1)
     return nn.functional.softplus(worse - better).mean()
+
+
+def path_supervision(m, plan, batch, settings):
+    """Score one joint path. Sparse auxiliary traces only certify the endpoint."""
+    pred = plan["path_logp"]
+    labels = [row["label"] for _, row in batch.records]
+    goal = m.centers.new_tensor([y["route"][-1] for y in labels])
+    distance = m.travel[goal].float().repeat(1, 2)
+    error = distance
+    if "suffix" in labels[0]:
+        suffix = m.centers.new_tensor([y["suffix"] for y in labels])
+        delta = m.xyz[plan["paths"]] - m.xyz[suffix][:, None]
+        error = error + delta.norm(dim=-1)[:, :, :-1].mean(-1)
+    # A displaced trajectory may no longer reach any center near the goal.
+    # Do not supervise an impossible route, still supervise its legal actions.
+    valid = pred.isfinite() & distance.isfinite()
+    mask = valid.any(-1)
+    heat = (-error / 0.75).masked_fill(~valid, -1e9)
+    target = route_log_probs(heat, plan["lengths"]).exp()
+    safe = pred.masked_fill(~valid, 0)
+    weights = sample_weights(batch, settings) * mask
+    kl = (target * (target.clamp_min(1e-12).log() - safe)).sum(-1)
+    return (kl * weights).sum() / weights.sum().clamp_min(1)
+
+
+def outcome_loss(plan, batch, settings):
+    y = batch.targets["outcome"]
+    keep = y >= 0
+    losses = nn.functional.binary_cross_entropy_with_logits(
+        plan["outcome"], y.clamp_min(0), reduction="none"
+    )
+    # Balance positions, independent of how densely each room is sampled.
+    current = losses[:, 0]
+    future = (losses[:, 1:] * keep[:, 1:]).sum(-1) / keep[:, 1:].sum(-1).clamp_min(1)
+    weights = sample_weights(batch, settings) * keep[:, 0]
+    value = (current + future) / (1.0 + keep[:, 1:].any(-1).float())
+    return (value * weights).sum() / weights.sum().clamp_min(1)

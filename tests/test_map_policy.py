@@ -1,4 +1,3 @@
-import inspect
 import json
 import math
 from types import SimpleNamespace
@@ -18,7 +17,7 @@ from cognitive_vln.map_policy.export import bundle, restore
 from cognitive_vln.map_policy.geometry_graph import Edge, GeometryGraph
 from cognitive_vln.map_policy.losses import losses, selection_loss
 from cognitive_vln.map_policy.memory_adapter import SceneMemory
-from cognitive_vln.map_policy.policy import PointHead, Policy, action
+from cognitive_vln.map_policy.policy import Policy, action
 from cognitive_vln.map_policy.rollout import Start, initialize, navigate, transition
 from cognitive_vln.map_policy.route_alignment import (
     Aligner,
@@ -41,7 +40,7 @@ def graph():
         xyz,
         ["a", "b", "c", "d"],
         range(4),
-        dict(radius_m=3.0, min_move_m=0.30),
+        {"radius_m": 3.0, "min_move_m": 0.30},
     )
     g.add(0, 1, Edge([xyz[0], [0.1, 0, -0.1], xyz[1]], 0.25))
     g.add(0, 2, Edge([xyz[0], xyz[2]], 2.5))
@@ -84,7 +83,7 @@ def line_graph():
         xyz,
         list("abcdefgh"),
         range(8),
-        dict(radius_m=3.0, min_move_m=0.30),
+        {"radius_m": 3.0, "min_move_m": 0.30},
     )
     for u in range(7):
         g.add(u, u + 1, Edge([xyz[u].tolist(), xyz[u + 1].tolist()], 0.5))
@@ -98,10 +97,14 @@ class Surface:
 
 def test_alignment_keeps_returns_and_respects_surface():
     g = graph()
-    params = dict(anchor_attachment_m=0.85, anchor_alignment_m=0.06, corridor_m=0.5)
+    params = {
+        "anchor_attachment_m": 0.85,
+        "anchor_alignment_m": 0.06,
+        "corridor_m": 0.5,
+    }
     align = Aligner(g, Surface(), params)
     path = g.xyz[[0, 1, 0]].tolist()
-    assert align.route(dict(locations=path, anchors=path, start=path[0]), 0) == (
+    assert align.route({"locations": path, "anchors": path, "start": path[0]}, 0) == (
         [0, 1, 0],
         [0, 1, 2],
     )
@@ -169,38 +172,34 @@ def test_multi_hop_budget_counts_edges_and_keeps_partial_geometry():
 @pytest.fixture
 def example(tmp_path):
     torch.manual_seed(173)
-    cfg = dict(
-        model=dict(
-            hidden_dim=32,
-            action_dim=16,
-            language_ffn_dim=128,
-            interaction_rounds=3,
-            ffn_dim=128,
-            output_ffn_dim=64,
-            attention_heads=4,
-            text_dim=8,
-            dropout=0.0,
-            chunk=2,
-        ),
-        seed=173,
-        data={"memory_root": str(tmp_path / "memories")},
-        candidates={},
-        labels={},
-        navigation={"success_m": 3.0},
-        policy={},
-        history=dict(event_embed_dim=256, num_layers=2, bidirectional=False),
-        run=str(tmp_path),
-    )
+    cfg = {
+        "model": {
+            "hidden_dim": 32,
+            "action_dim": 16,
+            "language_ffn_dim": 128,
+            "attention_heads": 4,
+            "text_dim": 8,
+            "dropout": 0.0,
+        },
+        "seed": 173,
+        "data": {"memory_root": str(tmp_path / "memories")},
+        "candidates": {},
+        "labels": {},
+        "navigation": {"success_m": 3.0},
+        "policy": {},
+        "history": {"event_embed_dim": 256, "num_layers": 2, "bidirectional": False},
+        "run": str(tmp_path),
+    }
     (tmp_path / "export_manifest.json").write_text(
         json.dumps(
-            dict(
-                memory_format=MEMORY,
-                memory_dim=32,
-                epoch=1,
-                checkpoint_hash="check",
-                run_id="run",
-                config_hash="cfg",
-            )
+            {
+                "memory_format": MEMORY,
+                "memory_dim": 32,
+                "epoch": 1,
+                "checkpoint_hash": "check",
+                "run_id": "run",
+                "config_hash": "cfg",
+            }
         )
     )
     (tmp_path / "data").mkdir()
@@ -241,22 +240,16 @@ def example(tmp_path):
     g = graph()
     state = RouteState(g, 0, [0, 0, 0, 1])
     x = state.snapshot(0)
-    x["label"] = dict(positive=[1], stop=False)
+    x["label"] = {"positive": [1], "stop": False}
     events = [state.event, state.advance(2)]
     y = state.snapshot(1)
-    y["label"] = dict(positive=[], stop=True)
+    y["label"] = {"positive": [], "stop": True}
     return cfg, m, Segment("a", "id", torch.randn(3, 8), events, [x, y])
 
 
 def test_independent_stop_padding_order_and_export(example, tmp_path):
     cfg, m, s = example
     batch = collate([s])
-    assert list(inspect.signature(PointHead.forward).parameters) == [
-        "self",
-        "z",
-        "geometry",
-        "valid",
-    ]
     net = Policy(cfg).eval()
     y = net(m, batch.inputs)
     assert y.map_token.shape == (2, 1, 32) and y.stop_logit.shape == (2,)
@@ -270,29 +263,14 @@ def test_independent_stop_padding_order_and_export(example, tmp_path):
     )
     other = net(m, x)
     torch.testing.assert_close(other.move_logits, y.move_logits.flip(1))
-    z = net.head(
-        y.map_token, torch.randn(2, 13, 12), torch.ones(2, 13, dtype=torch.bool)
-    )
-    more = net.head(
-        y.map_token, torch.randn(2, 1, 12), torch.ones(2, 1, dtype=torch.bool)
-    )
-    torch.testing.assert_close(z[1], more[1])
     torch.testing.assert_close(y.stop_logit, other.stop_logit)
     bce, move = losses(y, batch)
     (bce + move).backward()
-    for mod in (
-        net.reader.fuse,
-        net.maps,
-        *net.reader.rounds,
-        net.head.score,
-        net.head.stop,
-        net.history,
-        net.reader.language,
-    ):
+    for mod in net.children():
         assert any(p.grad is not None and p.grad.norm() > 0 for p in mod.parameters())
     assert not m.local.requires_grad
     path = tmp_path / "policy.pt"
-    torch.save(bundle(net, cfg, 2, dict(threshold=0.45)), path)
+    torch.save(bundle(net, cfg, 2, {"threshold": 0.45}), path)
     net2, saved = restore(path, cfg, "cpu")
     assert (
         saved["policy"]["stop_threshold"] == 0.45
@@ -300,7 +278,6 @@ def test_independent_stop_padding_order_and_export(example, tmp_path):
     )
     with pytest.raises(ValueError):
         restore(path, dict(cfg, model=dict(cfg["model"], hidden_dim=256)), "cpu")
-    net2.reader.chunk = 200
     torch.testing.assert_close(
         y.move_logits, net2(m, batch.inputs).move_logits, atol=1.0e-5, rtol=1.0e-5
     )
@@ -381,12 +358,12 @@ def test_multi_positive_bce_and_continue_mask():
     valid = torch.tensor([[True, True, False], [True] * 3])
     pos = torch.tensor([[True, True, False], [False] * 3])
     batch = SimpleNamespace(
-        inputs=dict(valid=valid),
-        targets=dict(
-            stop=torch.tensor([False, True]),
-            positive=pos,
-            reliable=torch.tensor([True, True]),
-        ),
+        inputs={"valid": valid},
+        targets={
+            "stop": torch.tensor([False, True]),
+            "positive": pos,
+            "reliable": torch.tensor([True, True]),
+        },
     )
     output = SimpleNamespace(move_logits=logits, stop_logit=torch.zeros(2))
     stop, move = losses(output, batch)
@@ -407,7 +384,7 @@ def test_limits_and_no_waypoint_are_not_stop():
         transition(g, s, r, *choice, limit)
         assert r["status"] == status
         assert not score(
-            Surface(), dict(goal=g.xyz[node], locations=[g.xyz[node]]), r, 3.0
+            Surface(), {"goal": g.xyz[node], "locations": [g.xyz[node]]}, r, 3.0
         )["success"]
     assert action([], np.array([]), 0.5, 0.5) == ("STOP", None)
 
@@ -440,176 +417,6 @@ def test_closed_loop_uses_own_route_and_only_issued_edges(example):
     assert [d["edge_index"] for d in result["decisions"]] == [0, 2]
 
 
-def test_large_rounds_are_distinct_and_consume_one_event_prefix(example):
-    from dataclasses import replace
-
-    _, m, s = example
-    c = config("configs/map_point_policy_large_gru.yaml")
-    net = Policy(c).eval()
-    assert net.history.gru.num_layers == 2 and not net.history.gru.bidirectional
-    assert len({id(r.language.in_proj_weight) for r in net.reader.rounds}) == 3
-    m = replace(
-        m,
-        approach=torch.tensor([False, False, False, True, False, False]),
-        local=torch.randn(6, 512),
-        descriptions=torch.randn(6, 768),
-        topology=torch.randn(2, 512),
-    )
-    s.words = torch.randn(3, 768)
-    batch = collate([s])
-    calls = []
-    net.history.gru.register_forward_hook(lambda *args: calls.append("gru"))
-
-    def observe(_, args, result):
-        calls.append((args[0].detach(), result.detach()))
-
-    for r in net.reader.rounds:
-        r.register_forward_hook(observe)
-    out = net(m, batch.inputs)
-    assert out.map_token.shape == (2, 1, 512) and out.history_state.shape == (2, 1, 512)
-    assert len(calls) == 4 and calls[0] == "gru"
-    for i in range(1, 4):
-        before, after = calls[i]
-        assert not torch.equal(before, after)
-        if i > 1:
-            torch.testing.assert_close(before, calls[i - 1][1])
-    assert out.diagnostics["read_nodes"] == len(m.ids)
-    assert "region_weights" not in out.diagnostics
-    assert not {"current", "visits", "passages"} & batch.inputs.keys()
-    assert net.parameter_counts()["total"] == sum(p.numel() for p in net.parameters())
-    sum(losses(out, batch)).backward()
-    for name, modules in net.groups().items():
-        for module in modules:
-            assert all(
-                p.grad is not None and p.grad.isfinite().all()
-                for p in module.parameters()
-            ), name
-            assert any(p.grad.norm() > 0 for p in module.parameters()), name
-
-
-def test_full_map_attention_matches_dense_softmax_and_reaches_every_node(example):
-    from cognitive_vln.map_policy.reader import FullMapRead
-    import math
-
-    torch.manual_seed(67)
-    read = FullMapRead(32, 4).eval()
-    nodes = torch.randn(11, 32, requires_grad=True)
-    q = torch.randn(3, 32)
-    geo = torch.randn(3, 11, 6)
-    slices = [slice(0, 2), slice(2, 7), slice(7, 11)]
-    out = read(q, nodes, [(i, geo[:, i]) for i in slices])
-    x = read.node_norm(nodes)
-    keys = read.keys(x).view(11, 4, 8)
-    values = read.values(x).view(11, 4, 8)
-    pos = read.spatial(geo)
-    query = read.questions(read.norm(q)).view(3, 4, 24)
-
-    def join(t):
-        return torch.cat(
-            [
-                t.permute(1, 0, 2)[None].expand(3, -1, -1, -1),
-                pos[:, None].expand(-1, 4, -1, -1),
-            ],
-            -1,
-        )
-
-    weights = ((query[:, :, None] * join(keys)).sum(-1) / math.sqrt(24)).softmax(-1)
-    reference = read.mix((weights[..., None] * join(values)).sum(2).flatten(1))
-    torch.testing.assert_close(out, reference)
-    left = torch.autograd.grad(out.sum(), nodes, retain_graph=True)[0]
-    right = torch.autograd.grad(reference.sum(), nodes)[0]
-    torch.testing.assert_close(left, right)
-    assert (left.norm(dim=1) > 0).all()
-
-
-def test_joint_policy_preserves_full_map_queries_and_independent_stop(example):
-    cfg, m, s = example
-    x = collate([s]).inputs
-    net = Policy(cfg).eval()
-    assert set(net.groups()).isdisjoint({"grounding", "paths", "progress"})
-    assert set(net._modules) == {"maps", "history", "reader", "head", "plan", "joint"}
-    assert {"segment_row", "goal", "route", "label", "paths"}.isdisjoint(x)
-    assert m.paths.shape == (len(m.ids), len(m.centers), 4)
-    assert torch.equal(m.paths[..., -1], m.centers.expand(len(m.ids), -1))
-    table = m.local.clone().requires_grad_()
-    from dataclasses import replace
-
-    topology = m.topology.clone().requires_grad_()
-    y = net(replace(m, local=table, topology=topology), x)
-    assert y.diagnostics["read_nodes"] == len(m.ids)
-    assert y.diagnostics["read_topology"] == len(m.regions)
-    for grad in torch.autograd.grad(
-        y.stop_logit[0] + y.move_logits[0, 0], (table, topology)
-    ):
-        assert grad.isfinite().all() and (grad.norm(dim=1) > 0).all()
-    empty = dict(
-        x,
-        geometry=x["geometry"][:, :0],
-        candidates=x["candidates"][:, :0],
-        valid=x["valid"][:, :0],
-    )
-    result = net(m, empty)
-    assert result.move_logits.shape == (2, 0)
-    torch.testing.assert_close(result.stop_logit, y.stop_logit)
-
-
-def test_region_records_share_a_query_without_changing_action_rows(example):
-    from dataclasses import replace
-
-    cfg, m, s = example
-    net = Policy(cfg).eval()
-    x = collate([s]).inputs
-    y = net(m, x)
-    # Each topology record follows its region's position across chunk boundaries.
-    rev = replace(
-        m,
-        regions=m.regions.flip(0),
-        topology=m.topology.flip(0),
-        center_regions=m.center_regions.flip(1),
-        members=m.members.flip(1),
-    )
-    swapped = net(rev, x)
-    torch.testing.assert_close(y.map_token, swapped.map_token)
-    torch.testing.assert_close(y.move_logits, swapped.move_logits)
-    changed = net(replace(m, topology=torch.zeros_like(m.topology)), x)
-    assert not torch.allclose(changed.map_token, y.map_token)
-    assert not torch.allclose(changed.stop_logit, y.stop_logit)
-    no_rooms = replace(
-        m,
-        regions=m.regions[:0],
-        topology=m.topology[:0],
-        center_regions=m.center_regions[:, :0],
-        members=m.members[:, :0],
-        kind=m.kind.clamp_max(1),
-    )
-    plain = net(no_rooms, x)
-    assert plain.diagnostics["read_topology"] == 0
-    for out in (plain, changed, y):
-        assert torch.equal(out.move_logits.isfinite(), x["valid"])
-        assert torch.isfinite(out.stop_logit).all()
-
-
-def test_joint_optimizer_trains_graph_and_route(example):
-    from cognitive_vln.map_policy.train import step
-
-    cfg, m, s = example
-    for i, sample in enumerate(s.samples):
-        sample["label"].update(
-            route=[0, 0, 2, 2], traversed=[True, True, bool(i), bool(i)]
-        )
-    net = Policy(cfg).train()
-    trainer = config("configs/map_point_policy_large_gru.yaml")["training"]
-    stats = step(net, m, collate([s]), torch.optim.AdamW(net.parameters()), trainer)
-    assert len(stats) == 9 + len(net.groups()) + 4
-    assert stats[8] > 0
-    assert all(math.isfinite(x) for x in stats) and min(stats[:7]) > 0 and stats[7] == 0
-    assert stats[-2:] == [1, 1]
-    assert net.plan.location[-1].weight.grad.norm() > 0
-    assert net.plan.traversal[-1].weight.grad.norm() > 0
-    assert net.plan.region[-1].weight.grad.norm() > 0
-    assert net.plan.region_gate.weight.grad.norm() > 0
-
-
 def test_shuffled_candidate_ids_follow_geometry_and_positives(example, monkeypatch):
     _, _, s = example
     monkeypatch.setattr(np.random, "permutation", lambda n: np.arange(n)[::-1])
@@ -638,38 +445,15 @@ def test_waypoint_centers_are_permutation_equivariant_and_mask_unreachable(examp
         x,
     )
     torch.testing.assert_close(
-        pred.diagnostics["route_logits"][:, :, perm], other.diagnostics["route_logits"]
+        pred.diagnostics["path_logp"].view(2, 2, 3)[:, :, perm],
+        other.diagnostics["path_logp"].view(2, 2, 3),
     )
     torch.testing.assert_close(pred.stop_logit, other.stop_logit)
     torch.testing.assert_close(pred.move_logits, other.move_logits)
-    isolated = net(m, dict(x, start=torch.tensor([2, 2])))
-    assert isolated.diagnostics["route_logits"][:, :, [0, 2]].isneginf().all()
-    assert isolated.diagnostics["region_logits"][:, :, 0].isneginf().all()
-    assert isolated.diagnostics["region_logits"][:, :, 1].isfinite().all()
+    isolated = net(m, dict(x, anchors=torch.full_like(x["anchors"], 2)))
+    assert isolated.diagnostics["path_logp"][:, [0, 2, 3, 4, 5]].isneginf().all()
     assert isolated.stop_logit.isfinite().all()
     assert isolated.move_logits[x["valid"]].isfinite().all()
-
-
-def test_regions_shift_between_centers_but_keep_within_region_odds(example):
-    from dataclasses import replace
-
-    c, m, s = example
-    net = Policy(c).eval()
-    x = collate([s]).inputs
-    out = net(m, x).diagnostics
-    delta = (
-        out["route_logits"]
-        - out["point_logits"]
-        - net.joint.ground.strength * out["prior_logits"]
-    )
-    torch.testing.assert_close(delta[..., 0], delta[..., 2])
-    assert not torch.allclose(delta[..., 0], delta[..., 1])
-    blank = net(replace(m, center_regions=m.center_regions * 0), x).diagnostics
-    torch.testing.assert_close(
-        blank["route_logits"],
-        blank["point_logits"] + net.joint.ground.strength * blank["prior_logits"],
-    )
-    assert blank["region_logits"].isneginf().all()
 
 
 def test_physical_graph_needs_no_semantic_directory(tmp_path):
@@ -713,6 +497,7 @@ def test_physical_graph_needs_no_semantic_directory(tmp_path):
 
 def test_paired_first_moves_use_node_ids_not_candidate_order(example):
     from copy import deepcopy
+
     from cognitive_vln.map_policy.dataset import pair_starts
     from cognitive_vln.map_policy.losses import paired_first_moves
 
@@ -742,12 +527,14 @@ def test_paired_first_moves_use_node_ids_not_candidate_order(example):
 def test_training_recovers_from_early_stop_and_respects_directed_edges(example):
     import random
     from collections import Counter
+
     from scipy.sparse.csgraph import dijkstra
-    from cognitive_vln.map_policy.corrections import Rollin, reversed_arcs, collect
+
+    from cognitive_vln.map_policy.corrections import Rollin, collect, reversed_arcs
 
     _, _, seg = example
     for i, s in enumerate(seg.samples):
-        s["label"].update(route=[0, 0, 2, 2], traversed=[bool(i)] * 4)
+        s["label"].update(route=[0, 0, 2, 2], suffix=[2] * 4, hits=frozenset([2]))
     g = graph()
     dist = dijkstra(reversed_arcs(g), indices=[0, 2], directed=True)
     assert dist[1, 0] == 2.5 and np.isinf(dist[0, 2])
@@ -767,39 +554,6 @@ def test_training_recovers_from_early_stop_and_respects_directed_edges(example):
         )
 
 
-def test_joint_prior_is_causal_and_reaches_semantic_encoder(example):
-    from dataclasses import replace
-
-    c, m, s = example
-    net = Policy(c).eval()
-    x = collate([s]).inputs
-    y = net(m, x)
-    torch.testing.assert_close(
-        y.diagnostics["prior_logits"][0], y.diagnostics["prior_logits"][1]
-    )
-    assert not torch.allclose(
-        y.diagnostics["prior_logits"],
-        net(replace(m, descriptions=m.descriptions.flip(0)), x).diagnostics[
-            "prior_logits"
-        ],
-    )
-    only_start = collate(
-        [Segment(s.scene, s.eid, s.words, s.events[:1], s.samples[:1])]
-    )
-    single = net(m, only_start.inputs)
-    torch.testing.assert_close(
-        y.diagnostics["prior_logits"][:1], single.diagnostics["prior_logits"]
-    )
-    y.diagnostics["prior_logits"][0, :, 0].sum().backward()
-    for block in (
-        net.joint.map.edge,
-        net.joint.map.room,
-        net.joint.ground.clause,
-        net.joint.ground.align,
-    ):
-        assert any(p.grad is not None and p.grad.norm() > 0 for p in block.parameters())
-
-
 def test_repeated_stop_is_downweighted_only_in_training(example):
     _, _, s = example
     b = collate([s])
@@ -816,17 +570,22 @@ def test_repeated_stop_is_downweighted_only_in_training(example):
 
 def test_world_frame_changes_preserve_relative_decision_inputs(example):
     from cognitive_vln.map_policy.augmentation import augmented_view
-    from cognitive_vln.map_policy.reader import relative
+    from cognitive_vln.map_policy.proposals import path_geometry
 
     _, memory, segment = example
     x = collate([segment]).inputs
-    before = relative(memory.xyz, x["position"], x["rotation"], memory.valid)[0]
+    before = path_geometry(
+        memory.xyz[memory.paths[:2]], x["position"], x["rotation"], memory.travel[:2]
+    )
     events = x["events"].clone()
     base = memory.local.clone()
     for turns in range(4):
         m, y = augmented_view(memory, x, turns, 0.0)
         torch.testing.assert_close(
-            before, relative(m.xyz, y["position"], y["rotation"], m.valid)[0]
+            before,
+            path_geometry(
+                m.xyz[m.paths[:2]], y["position"], y["rotation"], m.travel[:2]
+            ),
         )
         torch.testing.assert_close(
             y["initial_rotation"], y["rotation"][:1].expand_as(y["initial_rotation"])
@@ -866,7 +625,9 @@ def test_multi_positive_smoothing_has_no_padding_mass_or_single_set_penalty():
 
 def test_detour_must_be_new_and_have_directed_return_path(example):
     import random
+
     from scipy.sparse.csgraph import dijkstra
+
     from cognitive_vln.map_policy.corrections import Rollin, reversed_arcs
 
     _, _, s = example
@@ -888,84 +649,24 @@ def test_detour_must_be_new_and_have_directed_return_path(example):
     assert lane({0, 2, 3}).detour(row, random.Random(1)) is None
 
 
-def test_refinement_warm_start_then_reads_regions_and_ordered_distances(example):
-    cfg, memory, sample = example
-    net = Policy(cfg).eval()
-    refine = net.joint.ground.refine
-    cells = torch.randn(1, 3, 16)
-    words = torch.randn(1, 4, 16)
-    padding = torch.tensor([[False, False, False, True]])
-    spatial = refine.relations(memory)
-    assert torch.isneginf(spatial[:, 1, 0]).all()
-    assert torch.isfinite(spatial[:, 0, 1]).all()
-    first, text = refine(memory, cells, words, padding)
-    assert torch.equal(first, cells) and torch.equal(text, words)
-    with torch.no_grad():
-        refine.residual.fill_(0.5)
-    altered = words.clone()
-    altered[:, 3] += 200
-    y, txt = refine(memory, cells, words, padding)
-    other, txt_other = refine(memory, cells, altered, padding)
-    torch.testing.assert_close(y, other)
-    torch.testing.assert_close(txt[:, :3], txt_other[:, :3])
-    assert not torch.allclose(y, cells)
-    (y.square().mean() + txt[:, :3].square().mean()).backward()
-    for layer in [
-        refine.members,
-        refine.edges,
-        refine.read_map,
-        refine.read_instruction,
-        refine.room_text,
-    ]:
-        assert any(p.grad is not None and p.grad.norm() > 0 for p in layer.parameters())
-
-
-def test_refinement_preserves_causal_prefix_and_candidate_order(example):
-    from copy import deepcopy
-
-    cfg, m, s = example
-    net = Policy(cfg).eval()
-    with torch.no_grad():
-        net.joint.ground.refine.residual.fill_(0.5)
-    full = net(m, collate([s]).inputs)
-    prefix = deepcopy(s)
-    prefix.samples = prefix.samples[:1]
-    prefix.events = prefix.events[:1]
-    prefix.samples[0]["rows"].reverse()
-    prefix.samples[0]["geometry"] = prefix.samples[0]["geometry"][::-1].copy()
-    prefix.samples[0]["label"]["positive"] = [0]
-    short = net(m, collate([prefix]).inputs)
-    torch.testing.assert_close(
-        full.move_logits[0], short.move_logits[0].flip(0), atol=2e-5, rtol=1e-4
-    )
-    torch.testing.assert_close(
-        full.stop_logit[0], short.stop_logit[0], atol=2e-5, rtol=1e-4
-    )
-    torch.testing.assert_close(
-        full.diagnostics["route_logits"][0],
-        short.diagnostics["route_logits"][0],
-        atol=2e-5,
-        rtol=1e-4,
-    )
-
-
 def test_auxiliary_filter_protects_held_out_routes_and_bounds_text():
-    from cognitive_vln.map_policy.auxiliary import select, route_key
+    from cognitive_vln.map_policy.auxiliary import route_key, select
 
     def episode(i, scene, lang="en-US"):
         a = [i, 0, 0]
         b = [i, 0, 4]
-        return dict(
-            episode_id=i,
-            scene_id=scene + ".glb",
-            start_position=a,
-            start_rotation=[0, 0, 0, 1],
-            goals=[dict(position=b)],
-            reference_path=[a, b],
-            instruction=dict(
-                language=lang, instruction_text="Turn left, then walk to the bathroom."
-            ),
-        )
+        return {
+            "episode_id": i,
+            "scene_id": scene + ".glb",
+            "start_position": a,
+            "start_rotation": [0, 0, 0, 1],
+            "goals": [{"position": b}],
+            "reference_path": [a, b],
+            "instruction": {
+                "language": lang,
+                "instruction_text": "Turn left, then walk to the bathroom.",
+            },
+        }
 
     eps = [episode(i, "a") for i in range(5)] + [
         episode(5, "b"),
@@ -993,6 +694,7 @@ def test_auxiliary_filter_protects_held_out_routes_and_bounds_text():
 
 def test_auxiliary_decisions_are_absolute_and_include_terminal_boundary():
     import random
+
     from cognitive_vln.map_policy.auxiliary_replay import decision_steps
 
     rng = random.Random(0)
@@ -1004,9 +706,10 @@ def test_auxiliary_decisions_are_absolute_and_include_terminal_boundary():
 
 def test_auxiliary_sampler_keeps_human_batches_and_cools_down(example):
     from copy import deepcopy
+
     from cognitive_vln.map_policy.mixing import TrainingMix
 
-    cfg, mem, s = example
+    _cfg, mem, s = example
     with pytest.raises(ValueError, match="training-only"):
         TrainingMix(SimpleNamespace(split="val_unseen"))
     s.samples[0]["label"]["route"] = [0, 2, 2, 2]
@@ -1035,128 +738,6 @@ def test_auxiliary_sampler_keeps_human_batches_and_cools_down(example):
     assert [src for src, _, _ in mix.batches(2, {})] == ["r2r"]
 
 
-def test_closed_loop_replay_matches_sampled_actions_and_restores_gru(example):
-    from cognitive_vln.map_policy.online import sample, replay
-
-    cfg, memory, segment = example
-    net = Policy(cfg).eval()
-    net.history.gru.dropout = 0.25
-    g = graph()
-    g.ids = memory.ids
-    starts = [Start(str(i), 0, [0, 0, 0, 1], segment.words) for i in range(8)]
-    trajectories, paths = sample(net, memory, g, starts, 0.90, 1.0, 117, 4)
-    assert all(p["status"] for p in paths)
-    assert any(len(s.moves) > 1 for s in trajectories)
-    b = collate([s.trace for s in trajectories])
-    actions = torch.tensor([a for s in trajectories for a in s.moves])
-    prior = torch.tensor([p for s in trajectories for p in s.logp])
-    current, output = replay(net, memory, b, actions, 0.90, 1.0)
-    assert output.diagnostics["prefix_scores"].shape == (len(actions), 2)
-    for path, trace in zip(paths, trajectories, strict=True):
-        assert len(path["decisions"]) == len(trace.moves)
-        assert path["decisions"][0] == [path["path"][0], 0.0]
-        for (pos, length), row in zip(
-            path["decisions"], trace.trace.samples, strict=True
-        ):
-            assert pos == list(row["position"])
-            assert length <= path["length_m"] + 1e-5
-    torch.testing.assert_close(current, prior, rtol=1e-4, atol=1e-5)
-    (-current.mean()).backward()
-    assert not net.history.gru.training and net.history.gru.dropout == 0.25
-    assert net.history.gru.weight_ih_l0.grad.norm() > 0
-
-
-def test_route_scorer_uses_map_paths_and_preserves_reachable_mask(example):
-    from dataclasses import replace
-    from cognitive_vln.map_policy.proposals import proposal_loss
-
-    cfg, memory, segment = example
-    net = Policy(cfg).eval()
-    scorer = net.joint.ground.proposals
-    with torch.no_grad():
-        scorer.gain.fill_(0.3)
-        torch.nn.init.normal_(scorer.feedback.weight, std=0.01)
-    batch = collate([segment])
-    x = batch.inputs
-    out = net(memory, x)
-    assert out.diagnostics["proposal_logits"].shape == (1, 3)
-    perm = torch.tensor([2, 0, 1])
-    other = net(
-        replace(
-            memory,
-            centers=memory.centers[perm],
-            travel=memory.travel[:, perm],
-            center_regions=memory.center_regions[perm],
-            paths=memory.paths[:, perm],
-        ),
-        x,
-    )
-    torch.testing.assert_close(
-        out.diagnostics["proposal_logits"][:, perm],
-        other.diagnostics["proposal_logits"],
-    )
-    torch.testing.assert_close(out.stop_logit, other.stop_logit)
-    torch.testing.assert_close(out.move_logits, other.move_logits)
-    changed = memory.paths.clone()
-    changed[0, 1, 1] = 0
-    rerouted = net(replace(memory, paths=changed), x)
-    assert not torch.allclose(
-        out.diagnostics["proposal_logits"], rerouted.diagnostics["proposal_logits"]
-    )
-    single = net(memory, dict(x, start=torch.tensor([2, 2])))
-    assert single.diagnostics["proposal_logits"].isfinite().tolist() == [
-        [False, True, False]
-    ]
-    for _, row in batch.records:
-        row["label"]["route"] = [0, 0, 2, 2]
-    loss, _, _ = proposal_loss(out.diagnostics, memory, batch.records, 3, 0.5)
-    assert torch.isfinite(loss) and loss > 0
-    loss.backward()
-    for layer in (
-        scorer.node[1],
-        scorer.words.out_proj,
-        scorer.compare.linear1,
-        scorer.score[-1][-1],
-    ):
-        assert torch.isfinite(layer.weight.grad).all() and layer.weight.grad.norm() > 0
-
-
-def test_alignment_cross_view_labels_never_enter_inference(example):
-    from cognitive_vln.map_policy.distillation import alignment_loss
-    from cognitive_vln.map_policy.proposals import proposal_loss
-
-    cfg, memory, segment = example
-    net = Policy(cfg).eval()
-    batch = collate([segment])
-    inputs = batch.inputs
-    for _, row in batch.records:
-        row["label"]["route"] = [0, 0, 2, 2]
-    student = net(memory, inputs)
-    teacher = net(memory, dict(inputs, words=torch.randn_like(inputs["words"])))
-    assert not torch.allclose(
-        student.diagnostics["word_view"], teacher.diagnostics["word_view"]
-    )
-    torch.testing.assert_close(
-        student.diagnostics["path_view"], teacher.diagnostics["path_view"]
-    )
-    _, heat, landmarks = proposal_loss(
-        student.diagnostics, memory, batch.records, 3, 0.5
-    )
-    loss = alignment_loss(
-        student.diagnostics, teacher.diagnostics, inputs, heat, landmarks
-    )
-    assert loss.isfinite() and loss > 0
-    loss.backward()
-    align = net.joint.ground.proposals.alignment
-    assert align.read_path.in_proj_weight.grad.norm() > 0
-    assert align.read_words.in_proj_weight.grad.norm() > 0
-    for _, row in batch.records:
-        row["label"]["route"] = [3, 3, 3, 3]
-    alternate = net(memory, inputs)
-    torch.testing.assert_close(student.move_logits, alternate.move_logits)
-    torch.testing.assert_close(student.stop_logit, alternate.stop_logit)
-
-
 def test_object_index_only_uses_valid_nearby_objects():
     from cognitive_vln.map_policy.memory_adapter import nearby_objects
 
@@ -1180,183 +761,54 @@ def test_object_index_only_uses_valid_nearby_objects():
     assert (nearby_objects(xyz, kind * 0, valid) == -1).all()
 
 
-def test_landmark_reader_masks_missing_items_and_reads_instruction(example):
-    from dataclasses import replace
-    from cognitive_vln.map_policy.landmarks import LandmarkReader
-    from cognitive_vln.map_policy.proposals import path_geometry
+def test_suffix_starts_at_current_visit_and_outcomes_never_enter_policy(example):
+    from cognitive_vln.map_policy.dataset import supervise_trace
+    from cognitive_vln.map_policy.losses import outcome_loss, path_supervision
 
-    _, m, _ = example
-    reader = LandmarkReader(32, 16, 4).eval()
-    words = torch.randn(1, 4, 16)
-    mask = torch.tensor([[False, False, False, True]])
-    rotation = torch.eye(3)[None]
-    paths = m.paths[:1]
-    geometry = path_geometry(m.xyz[paths], m.xyz[:1], rotation, m.travel[:1])
-    descriptions = torch.randn(6, 32)
-
-    def run(mem, text, desc):
-        return reader(mem, paths, rotation, geometry, text, mask, desc)
-
-    bias, detail, scores = run(m, words, descriptions)
-    assert not bias.any() and not detail.any()
-    assert scores.shape == (1, 3, 4, 2)
-    padded = words.clone()
-    padded[:, -1] += 100
-    torch.testing.assert_close(run(m, padded, descriptions)[2], scores)
-    changed = run(m, torch.randn_like(words), descriptions)[2]
-    assert not torch.allclose(changed, scores)
-    edited = descriptions.clone()
-    edited[1] = torch.randn(32)
-    other = run(m, words, edited)[2]
-    assert not torch.allclose(other[:, :2], scores[:, :2])
-    torch.testing.assert_close(other[:, 2], scores[:, 2])
-    empty = replace(m, nearby=torch.full_like(m.nearby, -1), members=m.members * 0)
-    assert run(empty, words, descriptions)[2].isfinite().all()
-    torch.testing.assert_close(
-        run(empty, words, edited)[2], run(empty, words, descriptions)[2]
-    )
-    with torch.no_grad():
-        reader.gain.fill_(1)
-        reader.update.weight.normal_(std=0.1)
-    a, b, _ = run(m, words, descriptions)
-    assert a.norm() > 0 and b.norm() > 0
-
-
-def test_landmark_object_axes_follow_initial_pose_and_segment():
-    from cognitive_vln.map_policy.landmarks import landmark_geometry
-    from cognitive_vln.map_policy.proposals import path_geometry
-
-    xyz = torch.tensor(
-        [[0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, -1.0], [-1.0, 0.0, -1.0]]
-    )
-    paths = torch.tensor([[[1, 1]]])
-    objects = torch.tensor([[[[2, 3], [2, 3]]]])
-    body = torch.eye(3)[None]
-    geom = path_geometry(xyz[paths], xyz[:1], body, torch.ones(1, 1))
-    x = landmark_geometry(xyz, paths, objects, body, geom)
-    assert x[0, 0, 0, 0, 5] > 0 > x[0, 0, 0, 1, 5]
-    assert not x[:, :, 1, :, -2:].any()
-    turn = torch.tensor([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
-    y = landmark_geometry(xyz @ turn.T, paths, objects, turn[None], geom)
-    torch.testing.assert_close(x, y)
-
-
-def test_landmark_supervision_ignores_unreachable_and_ambiguous_stages(example):
-    from dataclasses import replace
-    from cognitive_vln.map_policy.landmarks import landmark_loss
-
-    _, m, _ = example
-    xyz = m.xyz * 0
-    xyz[:, 0] = torch.tensor([0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
-    scores = torch.zeros(1, 5, 4, 2, requires_grad=True)
-    diagnostics = {
-        "proposal_paths": torch.arange(5)[None, :, None].expand(1, -1, 4),
-        "proposal_logits": torch.tensor([[0.0, 0.0, 0.0, 0.0, -torch.inf]]),
-        "landmark_scores": scores,
-    }
-    loss = landmark_loss(
-        diagnostics, replace(m, xyz=xyz), torch.zeros(1, 4, dtype=torch.long)
-    )
-    assert loss.item() == pytest.approx(math.log(2))
-    loss.backward()
-    assert (scores.grad[:, :2] < 0).all() and (scores.grad[:, 3] > 0).all()
-    assert not scores.grad[:, [2, 4]].any()
-
-
-def test_direct_route_ablation_removes_parameters_and_matches_neutral_heads(example):
-    from scripts.ablate_map_policy import REMOVED, core_policy, inherit, update
-
-    cfg, mem, sample = example
-    full = Policy(cfg).eval()
-    net = core_policy(cfg).eval()
-    removed = inherit(net, full.state_dict())
-    assert all(v > 0 for v in removed.values())
-    assert not any(k.startswith(REMOVED) for k in net.state_dict())
+    cfg, m, s = example
+    for row in s.samples:
+        row["label"]["route"] = [0, 0, 2, 2]
+    trace = {"samples": s.samples, "events": s.events, "first_stop": 1}
+    supervise_trace(trace, frozenset([2]))
+    assert s.samples[-1]["label"]["suffix"] == [2] * 4
+    batch = collate([s], shuffle=True)
     assert (
-        net.parameter_counts()["total"] + sum(removed.values())
-        == full.parameter_counts()["total"]
+        not {"suffix", "hits", "outcome", "route", "stop", "positive"}
+        & batch.inputs.keys()
     )
-    # The full policy initializes all later residuals to zero. With the same
-    # retained weights both paths must therefore agree before training.
-    batch = collate([sample])
-    with torch.no_grad():
-        original, slim = full(mem, batch.inputs), net(mem, batch.inputs)
-        torch.testing.assert_close(original.move_logits, slim.move_logits)
-        torch.testing.assert_close(original.stop_logit, slim.stop_logit)
-        torch.testing.assert_close(
-            original.diagnostics["route_logits"], slim.diagnostics["route_logits"]
-        )
-    assert not {"prefix_scores", "proposal_logits"}.intersection(slim.diagnostics)
-    broken = full.state_dict()
-    del broken["joint.ground.strength"]
-    with pytest.raises(RuntimeError, match="Missing key"):
-        inherit(net, broken)
-    for j, sample_row in enumerate(sample.samples):
-        sample_row["label"].update(
-            route=[0, 0, 2, 2], traversed=[True, True, bool(j), bool(j)]
-        )
-    trainer = config("configs/map_point_policy_large_gru.yaml")["training"]
-    stats = update(
-        net.train(),
-        mem,
-        collate([sample]),
-        trainer,
-        torch.optim.AdamW(net.parameters()),
-        1,
+    y = batch.targets["outcome"]
+    assert y[:, 0].tolist() == [0.0, 1.0]
+    assert torch.equal(y[0, 1:] == 1, batch.inputs["candidates"][0] == 2)
+    assert (y[1, 1:] == -1).all()
+    net = Policy(cfg).eval()
+    output = net(m, batch.inputs)
+    settings = config("configs/map_point_policy_large_gru.yaml")["training"]
+    stop, move = losses(output, batch, settings)
+    grad = torch.autograd.grad(move, net.routes.score[-1].weight, retain_graph=True)[0]
+    assert grad.norm() > 0
+    path = path_supervision(m, output.diagnostics, batch, settings)
+    outcome = outcome_loss(output.diagnostics, batch, settings)
+    (stop + move + path + outcome).backward()
+    assert all(p.grad is not None and p.grad.isfinite().all() for p in net.parameters())
+    assert net.parameter_counts()["total"] == sum(p.numel() for p in net.parameters())
+    assert m.local.grad is None
+    s.samples[0]["label"].update(hits={0}, suffix=[0] * 4)
+    second = net(m, collate([s]).inputs)
+    torch.testing.assert_close(output.stop_logit, second.stop_logit)
+    torch.testing.assert_close(
+        output.diagnostics["path_logp"], second.diagnostics["path_logp"]
     )
-    assert stats.isfinite().all() and stats[-1] > 0
-    for group in net.groups().values():
-        assert any(
-            p.grad is not None and p.grad.norm() > 0
-            for mod in group
-            for p in mod.parameters()
-        )
 
 
-def test_d1_scratch_initialization_reads_no_navigation_weights(
-    example, tmp_path, monkeypatch
-):
-    from scripts import ablate_map_policy as d1
+def test_no_actions_and_no_region_members(example):
+    from dataclasses import replace
 
-    cfg, _, _ = example
-    path = "configs/map_point_policy_large_gru.yaml"
-    fresh = d1.study_config(path, tmp_path, scratch=True)
-    inherited = d1.study_config(path, tmp_path)
-    assert fresh["training"]["freeze_map_backbone"] is True
-    assert inherited["training"]["freeze_map_backbone"] is True
-    assert fresh["training"]["initialize"] is None
-    assert inherited["training"]["initialize"].endswith("best_rollout.pt")
-    assert fresh["training"]["lr"] == fresh["training"]["backbone_lr"]
-    for key in (
-        "data",
-        "model",
-        "seed",
-        "labels",
-        "navigation",
-        "candidates",
-        "history",
-    ):
-        assert inherited[key] == fresh[key]
-    assert fresh["training"]["auxiliary"] == inherited["training"]["auxiliary"]
-
-    def forbid(*args, **kwargs):
-        pytest.fail("Unwanted checkpoint read in scratch initialization")
-
-    monkeypatch.setattr(d1, "load", forbid)
-    monkeypatch.setattr(d1, "inherit", forbid)
-    monkeypatch.setattr(torch.nn.Module, "load_state_dict", forbid)
-    cfg["training"] = fresh["training"]
-    first, info = d1.initialize(cfg, "cpu")
-    same, _ = d1.initialize(cfg, "cpu")
-    other, _ = d1.initialize({**cfg, "seed": cfg["seed"] + 1}, "cpu")
-    assert info["threshold"] == 0.25 and info["inherited_tensors"] == 0
-    assert all(p.requires_grad for p in first.parameters())
-    assert not any(k.startswith(d1.REMOVED) for k in first.state_dict())
-    for k, v in first.state_dict().items():
-        assert torch.equal(v, same.state_dict()[k])
-    for name, group in first.groups().items():
-        initial = [p for m in group for p in m.parameters()]
-        alternate = [p for m in other.groups()[name] for p in m.parameters()]
-        assert any(
-            not torch.equal(a, b) for a, b in zip(initial, alternate, strict=True)
-        ), name
+    cfg, m, s = example
+    s.samples = s.samples[1:]
+    batch = collate([s])
+    out = Policy(cfg).eval()(
+        replace(m, members=torch.zeros_like(m.members)), batch.inputs
+    )
+    assert out.move_logits.shape == (1, 0)
+    assert out.stop_logit.isfinite().all()
+    assert out.diagnostics["outcome"].shape == (1, 1)

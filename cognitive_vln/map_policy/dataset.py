@@ -14,6 +14,7 @@ from ..static_map.common import load
 from .candidates import CANDIDATE_DIM, EVENT_DIM
 from .config import SPLITS, directory, protocol, read
 from .memory_adapter import MemoryAdapter
+from .targets import ROUTE_POINTS
 
 
 @dataclass
@@ -72,6 +73,28 @@ def pair_starts(segments):
     return [seg for block in blocks for seg in block]
 
 
+def supervise_trace(trace, hits):
+    """Ordered samples of the suffix in the expert graph, including return visits."""
+    events = trace["events"]
+    offset = np.cumsum([float(e[0][6]) for e in events])
+    nodes = np.asarray([e[1] for e in events])
+    fractions = np.arange(1, ROUTE_POINTS + 1) / ROUTE_POINTS
+    marks = offset[:, None] + (offset[-1] - offset[:, None]) * fractions
+    later = np.searchsorted(offset, marks).clip(0, len(events) - 1)
+    before = (later - 1).clip(0)
+    ids = np.where(marks - offset[before] <= offset[later] - marks, before, later)
+    for row in trace["samples"]:
+        t = row["t"]
+        label = row["label"]
+        if label["stop"] and row["node"] not in hits:
+            raise ValueError("STOP target outside training success region")
+        label.update(
+            repeat_stop=t > trace["first_stop"],
+            suffix=nodes[ids[t]].tolist(),
+            hits=hits,
+        )
+
+
 class Dataset:
     def __init__(self, c, split, device, small=False):
         out = directory(c)
@@ -92,6 +115,10 @@ class Dataset:
                 rows = pickle.load(f)
             if len(rows) != len(words):
                 raise ValueError("Stale words")
+            if split == "train":
+                outcomes = read(out / "outcomes" / (scene + ".json"))
+                if outcomes.keys() != words.keys():
+                    raise ValueError("Stale training outcome table")
             segments = []
             seen = set()
             for eid, text, trace in rows:
@@ -101,14 +128,13 @@ class Dataset:
                     raise ValueError(f"Instruction mismatch {scene}/{eid}")
                 if trace["invalid"]:
                     continue
-                self.aligned += 1
                 xs = trace["samples"]
-                if split == "train":
-                    for row in xs:
-                        row["label"]["repeat_stop"] = row["t"] > trace["first_stop"]
+                if split == "train" and "suffix" not in xs[0]["label"]:
+                    supervise_trace(trace, frozenset(outcomes[eid]))
                 if small and (id(trace) in seen or len(seen) >= 4):
                     continue
                 seen.add(id(trace))
+                self.aligned += 1
                 width = len(xs) if small else size
                 for i in range(0, len(xs), width):
                     chunk = xs[i : i + width]
@@ -181,6 +207,7 @@ def collate(segments, shuffle=False):
     positive = np.zeros((n, k), bool)
     stop = np.zeros(n, bool)
     reliable = np.zeros(n, bool)
+    outcomes = np.full((n, k + 1), -1, dtype="f")
     for i, x in enumerate(xs):
         m = len(x["rows"])
         perm = np.random.permutation(m) if shuffle else np.arange(m)
@@ -191,39 +218,44 @@ def collate(segments, shuffle=False):
             y = x["label"]
             reliable[i] = True
             stop[i] = y["stop"]
+            if "hits" in y:
+                hits = y["hits"]
+                outcomes[i, 0] = x["node"] in hits
+                outcomes[i, 1 : m + 1] = [j in hits for j in candidates[i, :m]]
             mask = np.zeros(m, bool)
             mask[y["positive"]] = True
             positive[i, :m] = mask[perm]
-    inputs = dict(
-        words=words,
-        mask=torch.arange(words.size(1))[None, :]
+    inputs = {
+        "words": words,
+        "mask": torch.arange(words.size(1))[None, :]
         < torch.tensor([len(s.words) for s in segments])[:, None],
-        episode=torch.tensor([i for i, s in enumerate(segments) for _ in s.samples]),
-        step=torch.tensor([x["t"] for x in xs]),
-        start=torch.tensor([x["start"] for x in xs], dtype=torch.long),
-        initial_rotation=torch.from_numpy(
+        "episode": torch.tensor([i for i, s in enumerate(segments) for _ in s.samples]),
+        "step": torch.tensor([x["t"] for x in xs]),
+        "start": torch.tensor([x["start"] for x in xs], dtype=torch.long),
+        "initial_rotation": torch.from_numpy(
             Rotation.from_quat([x["initial_rotation"] for x in xs])
             .as_matrix()
             .astype("f")
         ),
-        events=torch.from_numpy(events),
-        lengths=torch.tensor([len(s.events) for s in segments]),
-        anchors=torch.from_numpy(anchors),
-        position=torch.tensor([x["position"] for x in xs], dtype=torch.float32),
-        rotation=torch.from_numpy(
+        "events": torch.from_numpy(events),
+        "lengths": torch.tensor([len(s.events) for s in segments]),
+        "anchors": torch.from_numpy(anchors),
+        "position": torch.tensor([x["position"] for x in xs], dtype=torch.float32),
+        "rotation": torch.from_numpy(
             Rotation.from_quat([x["rotation"] for x in xs]).as_matrix().astype("f")
         ),
-        geometry=torch.from_numpy(geometry),
-        candidates=torch.from_numpy(candidates),
-        valid=torch.from_numpy(valid),
-    )
+        "geometry": torch.from_numpy(geometry),
+        "candidates": torch.from_numpy(candidates),
+        "valid": torch.from_numpy(valid),
+    }
     return Batch(
         scene,
         inputs,
-        dict(
-            positive=torch.from_numpy(positive),
-            stop=torch.from_numpy(stop),
-            reliable=torch.from_numpy(reliable),
-        ),
+        {
+            "outcome": torch.from_numpy(outcomes),
+            "positive": torch.from_numpy(positive),
+            "stop": torch.from_numpy(stop),
+            "reliable": torch.from_numpy(reliable),
+        },
         records,
     )

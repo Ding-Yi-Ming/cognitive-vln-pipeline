@@ -6,9 +6,9 @@ from torch import nn
 
 from .candidates import CANDIDATE_DIM
 from .history import History
-from .joint import JointNavigation
-from .reader import MapAdapters, Reader, mlp
-from .waypoints import WaypointPlan
+from .language import Language
+from .proposals import Routes
+from .reader import SemanticGraph, mlp
 
 
 @dataclass
@@ -52,111 +52,127 @@ class Timer:
                 self.reset_peak()
 
 
-class PointHead(nn.Module):
-    def __init__(self, d):
-        super().__init__()
-        self.candidate = mlp(CANDIDATE_DIM, 256, d, 0.0)
-        self.score = nn.Sequential(
-            nn.Linear(4 * d, 512),
-            nn.GELU(),
-            nn.Linear(512, 256),
-            nn.GELU(),
-            nn.Linear(256, 1),
-        )
-        self.stop = nn.Sequential(
-            nn.Linear(d, 256),
-            nn.GELU(),
-            nn.Linear(256, 128),
-            nn.GELU(),
-            nn.Linear(128, 1),
-        )
+def marginal_actions(path_logp, scores, valid):
+    """p(a | move) = sum_r p(r) p(a | r). Keep even padded gradients finite."""
+    if not scores.size(-1):
+        return scores.new_empty(valid.shape, dtype=torch.float32)
+    conditional = scores.float().masked_fill(~valid[:, None], -1e9).log_softmax(-1)
+    marginal = (path_logp[:, :, None] + conditional).logsumexp(1)
+    return marginal.masked_fill(~valid, -torch.inf)
 
-    def forward(self, z, geometry, valid):
-        with torch.autocast(z.device.type, enabled=False):
-            z = z.float()
-            e = self.candidate(geometry.float())
-            scores = self.score(
-                torch.cat([z.expand_as(e), e, z * e, (z - e).abs()], -1)
-            ).squeeze(-1)
-            return scores.masked_fill(~valid, -torch.inf), self.stop(z[:, 0]).squeeze(
-                -1
-            )
+
+class Decisions(nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        d, h, p = model["hidden_dim"], model["action_dim"], model["dropout"]
+        self.candidate = nn.Sequential(mlp(d + CANDIDATE_DIM, d, h, p), nn.LayerNorm(h))
+        self.query = nn.Linear(h, h)
+        self.match = nn.Sequential(nn.Linear(6, 16), nn.GELU(), nn.Linear(16, 1))
+        self.present = nn.Linear(d, h)
+        self.outcome = mlp(3 * h, h, 1, p)
+        self.stop = mlp(d + 2 * h + 2, d, 1, p)
+
+    def forward(self, m, x, current, context, route, plan):
+        ids = x["candidates"].clamp_min(0)
+        actions = self.candidate(torch.cat([m.local[ids], x["geometry"]], -1))
+        # Compare each action against the next via point and the final destination
+        # on the same directed graph as the executor. Losing access is explicit.
+        via = plan["via"]
+        after = m.travel[ids].float().transpose(1, 2)
+        here = m.travel[current].float()
+        origin = here.gather(1, via)
+        next_cost = after.gather(1, via[..., None].expand(-1, -1, ids.size(1)))
+        gain = (origin.nan_to_num(posinf=0)[..., None] - next_cost).clamp(-3, 3)
+        finish = (
+            (here.nan_to_num(posinf=0)[..., None] - after).clamp(-3, 3).repeat(1, 2, 1)
+        )
+        length = x["geometry"][:, None, :, 7].expand_as(gain)
+        start = m.xyz[plan["paths"][:, :, 0]] - x["position"][:, None]
+        heading = nn.functional.normalize(start @ x["rotation"], dim=-1)
+        cosine = heading @ x["geometry"][:, :, 4:7].transpose(1, 2)
+        pair = torch.stack(
+            [gain, finish, length, length - gain, cosine, next_cost.isfinite()], -1
+        )
+        scores = (self.query(route) @ actions.transpose(1, 2)) / route.size(-1) ** 0.5
+        scores = scores.float() + self.match(pair).squeeze(-1).float()
+        move = marginal_actions(plan["path_logp"], scores, x["valid"])
+        belief = (plan["path_logp"].exp()[:, None] @ route).squeeze(1)
+        # Predict whether stopping at each location would succeed. This and the
+        # phase-aware decision to stop are different supervised quantities.
+        places = torch.cat([self.present(m.local[current])[:, None], actions], 1)
+        ref = belief[:, None].expand_as(places)
+        outcome = (
+            self.outcome(torch.cat([places, ref, places * ref], -1)).squeeze(-1).float()
+        )
+        plan["outcome"] = outcome
+        expected = move.exp()[:, None] @ torch.cat(
+            [actions, outcome[:, 1:, None].sigmoid()], -1
+        )
+        features = torch.cat(
+            [context, belief, outcome[:, :1].sigmoid(), expected.squeeze(1)], -1
+        )
+        return move, self.stop(features).squeeze(-1).float()
 
 
 class Policy(nn.Module):
     def __init__(self, c):
         super().__init__()
-        m = c["model"]
-        self.deployment_maps = None
-        self.maps = MapAdapters(m["hidden_dim"], m["dropout"])
-        self.history = History(m, c["history"])
-        self.reader = Reader(m)
-        self.head = PointHead(m["hidden_dim"])
-        self.plan = WaypointPlan(m)
-        self.joint = JointNavigation(m)
-        self.success_radius = c["navigation"]["success_m"]
+        model = c["model"]
+        d, h, p = model["hidden_dim"], model["action_dim"], model["dropout"]
+        self.language = Language(model)
+        self.maps = SemanticGraph(d, h, p)
+        self.history = History(model, c["history"])
+        self.context = nn.Sequential(mlp(4 * d + 6, 2 * d, d, p), nn.LayerNorm(d))
+        self.routes = Routes(model)
+        self.decisions = Decisions(model)
 
     def groups(self):
-        """Disjoint groups used for both gradient and parameter accounting."""
-        r = self.reader
-        return {
-            "language": (r.language,),
-            "map_adapters": (self.maps,),
-            "history_input": (self.history.events, self.history.fusion),
-            "gru": (self.history.gru,),
-            "pose_query": (r.pose, r.query),
-            "map_features": (
-                r.kind_embedding,
-                r.approach,
-            ),
-            **{f"round_{i}": (layer,) for i, layer in enumerate(r.rounds, 1)},
-            "fusion": (r.fuse, r.norm),
-            "move_head": (self.head.candidate, self.head.score),
-            "waypoints": (self.plan,),
-            "joint": (self.joint,),
-            "stop_head": (self.head.stop,),
-        }
+        return {k: (v,) for k, v in self.named_children()}
 
     def parameter_counts(self):
-        counts = {
-            name: sum(p.numel() for module in group for p in module.parameters())
-            for name, group in self.groups().items()
+        modules = {
+            name: sum(p.numel() for p in module.parameters() if p.requires_grad)
+            for name, module in self.named_children()
         }
-        total = sum(p.numel() for p in self.parameters() if p.requires_grad)
-        if sum(counts.values()) != total:
-            raise RuntimeError(
-                "Online parameter groups must cover the whole trainable policy"
-            )
-        return dict(total=total, modules=counts)
+        return {"total": sum(modules.values()), "modules": modules}
 
     def forward(self, m, x, timer=None, previous=None):
         timer = timer or Timer(m.xyz.device, False)
-        if self.deployment_maps is not None:
-            m = self.deployment_maps(m)
-        m, descriptions = self.joint.map(self.maps(m), self.reader.language.adapter)
+        words, summary = self.language(x["words"], x["mask"])
+        m = self.maps(m, self.language.adapter)
         timer.mark("map_adapt")
-        prefix, state = self.history(x, m, previous)
-        h = prefix[x["episode"], x["step"]]
-        timer.mark("history")
-        task = self.reader.ask(h, x["rotation"], x["words"], x["mask"], x["episode"])
-        timer.mark("language_query")
-        z, diagnostics = self.reader(m, task, x["position"], x["rotation"])
-        timer.mark("map_read")
-        prior, cells, proposals = self.joint.ground(m, x, task, descriptions)
-        diagnostics.update(proposals)
-        z, bias, plan = self.plan(m, x, z, task, self.joint.ground.strength * prior)
-        plan["prior_logits"] = prior.masked_fill(
-            ~plan["route_logits"].isfinite(), -torch.inf
+        prefix, state = self.history(x, m, words, x["mask"], previous)
+        idx = x["episode"], x["step"]
+        current = x["anchors"][idx]
+        offset = x["position"] - m.xyz[x["start"]]
+        delta = (offset[:, None] @ x["initial_rotation"]).squeeze(1)
+        pose = torch.cat(
+            [
+                delta / (1 + delta.norm(dim=1, keepdim=True)),
+                (x["initial_rotation"].transpose(1, 2) @ x["rotation"])[:, :, 2],
+            ],
+            1,
         )
-        timer.mark("waypoints")
-        scores, stop = self.head(z, x["geometry"], x["valid"])
-        residual, finish = self.joint(m, x, z, task, plan, cells)
-        diagnostics.update(plan)
-        scores = scores + residual
-        stop = stop + finish
+        context = self.context(
+            torch.cat(
+                [
+                    prefix[idx],
+                    m.local[current],
+                    m.local[x["start"]],
+                    summary[x["episode"]],
+                    pose,
+                ],
+                1,
+            )
+        )
+        timer.mark("history")
+        route, plan = self.routes(
+            m, x, current, context, words[x["episode"]], x["mask"][x["episode"]]
+        )
+        timer.mark("routes")
+        move, stop = self.decisions(m, x, current, context, route, plan)
         timer.mark("score")
-        scores = scores + bias
-        return PolicyOutput(z, scores, stop, state, diagnostics)
+        return PolicyOutput(context[:, None], move, stop, state, plan)
 
 
 def action(rows, move_logits, stop_probability, threshold):

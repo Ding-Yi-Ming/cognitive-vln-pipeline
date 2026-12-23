@@ -59,6 +59,15 @@ def main():
         },
     )
     if not args.pilot:
+        subprocess.run(
+            [
+                c["data"]["simulator"],
+                "-m",
+                "cognitive_vln.map_policy.finish",
+                str(out / "config.json"),
+            ],
+            check=True,
+        )
         if not args.reuse_words:
             subprocess.run(
                 [

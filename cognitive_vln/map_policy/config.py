@@ -3,8 +3,8 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "MapPointPolicy-Joint-GRU-v25"
-DATA_VERSION = "MapPointPolicy-Joint-GRU-v19"
+VERSION = "DirectedRoutePolicy-v1"
+DATA_VERSION = "DirectedRouteTraining-v1"
 
 
 def parser():
@@ -18,105 +18,83 @@ def config(path):
 
     c = yaml.safe_load(Path(path).read_text())
     fixed = {
-        "model": dict(
-            hidden_dim=512,
-            language_layers=1,
-            language_ffn_dim=2048,
-            interaction_rounds=3,
-            ffn_dim=2048,
-            output_ffn_dim=1024,
-            attention_heads=8,
-            text_dim=768,
-            dropout=0.1,
-            action_dim=128,
-            route_centers=192,
-        ),
-        "navigation": dict(
-            transition="ideal_graph_shortest_path",
-            use_rgb=False,
-            use_low_level_executor=False,
-            success_m=3.0,
-        ),
-        "candidates": dict(
-            mode="bounded_directed_paths",
-            top_k=None,
-            radius_m=3.0,
-            min_move_m=0.30,
-            allow_revisit=True,
-        ),
-        "history": dict(
-            mode="high_level_route",
-            execution_events=False,
-            type="gru",
-            event_embed_dim=256,
-            num_layers=2,
-            bidirectional=False,
-        ),
-        "policy": dict(separate_stop_head=True, shared_candidate_scorer=True),
-        "labels": dict(
-            move="equivalent_lookahead_waypoints",
-            stop="terminal_phase_and_goal_condition",
-            lookahead_m=1.5,
-            equivalent_distance_m=0.55,
-            route_corridor_m=0.60,
-            sample_m=0.25,
-        ),
-        "training": dict(freeze_text_backbone=True),
+        "model": {
+            "hidden_dim": 512,
+            "language_ffn_dim": 2048,
+            "attention_heads": 8,
+            "text_dim": 768,
+            "dropout": 0.1,
+            "action_dim": 128,
+            "route_centers": 192,
+        },
+        "navigation": {
+            "transition": "ideal_graph_shortest_path",
+            "use_rgb": False,
+            "use_low_level_executor": False,
+            "success_m": 3.0,
+        },
+        "candidates": {
+            "mode": "bounded_directed_paths",
+            "top_k": None,
+            "radius_m": 3.0,
+            "min_move_m": 0.30,
+            "allow_revisit": True,
+        },
+        "history": {
+            "mode": "high_level_route",
+            "execution_events": False,
+            "type": "gru",
+            "event_embed_dim": 256,
+            "num_layers": 2,
+            "bidirectional": False,
+        },
+        "policy": {"separate_stop_head": True, "shared_candidate_scorer": True},
+        "labels": {
+            "move": "equivalent_lookahead_waypoints",
+            "stop": "terminal_phase_and_goal_condition",
+            "lookahead_m": 1.5,
+            "equivalent_distance_m": 0.55,
+            "route_corridor_m": 0.60,
+            "sample_m": 0.25,
+        },
+        "training": {"freeze_text_backbone": True},
     }
     for group, fields in fixed.items():
         for key, value in fields.items():
             if c[group][key] != value:
                 raise ValueError(f"Unsupported protocol: {group}.{key}")
-    m = c["model"]
-    if m["hidden_dim"] % m["attention_heads"] or m["chunk"] < 1:
-        raise ValueError("Invalid attention sizes")
-    if c["navigation"]["recovery_factor"] <= 1:
-        raise ValueError("Invalid rollout settings")
+    t = c["training"]
     if (
-        min(
-            c["training"][k]
-            for k in ("waypoint_weight", "traversal_weight", "start_goal_weight")
+        not t["freeze_map_backbone"]
+        or t["precision"] != "bf16"
+        or c["navigation"]["recovery_factor"] <= 1
+        or not 0 < c["policy"]["stop_threshold"] < 1
+        or not 0 < t["repeat_stop_weight"] <= 1
+        or not 0 < t["correction_weight"] <= 1
+        or not 0 <= t["probe_probability"] <= 1
+        or not 1 <= t["correction_start"] <= t["max_epochs"]
+        or min(
+            t[k]
+            for k in (
+                "correction_steps",
+                "correction_rollouts_per_scene",
+                "lr",
+                "path_weight",
+                "outcome_weight",
+                "patience",
+                "segments_per_batch",
+                "segment_steps",
+            )
         )
         <= 0
     ):
-        raise ValueError("Invalid waypoint supervision weights")
-    t = c["training"]
-    if not (
-        0 < t["repeat_stop_weight"] <= 1
-        and 0 < t["map_lr"] <= t["backbone_lr"] <= t["lr"]
-        and type(t["freeze_map_backbone"]) is bool
-        and 0 < t["correction_weight"] <= 1
-        and 0 < t["feature_dropout"] < 1
-        and 0 < t["move_smoothing"] < 0.5
-        and 0 < t["probe_probability"] < 1
-        and t["correction_stop_weight"] >= 1
-        and t["route_prior_weight"] > 0
-        and t["first_move_weight"] > 0
-        and 1 <= t["correction_start"] <= t["max_epochs"]
-        and min(
-            t["correction_interval"],
-            t["correction_steps"],
-            t["correction_rollouts_per_scene"],
-        )
-        >= 1
-    ):
-        raise ValueError("Invalid joint training schedule")
+        raise ValueError("Invalid directed route training protocol")
     aux = t["auxiliary"]
     if not (
-        0 < t["lr"] <= t["landmark_lr"]
-        and t["proposal_weight"] > 0
-        and t["proposal_sigma"] > 0
-        and t["landmark_weight"] > 0
-        and t["alignment_weight"] > 0
-        and t["distillation_weight"] > 0
-        and 0 < t["teacher_momentum"] < 1
-        and aux["max_per_text"] >= 1
+        aux["max_per_text"] >= 1
         and aux["batch_size"] > 0
         and 0 < aux["envdrop_weight"] <= aux["rxr_weight"] <= 1
-        and 0
-        < len(aux["epoch_parts"])
-        < t["min_epochs_before_early_stop"]
-        <= t["max_epochs"]
+        and 0 < len(aux["epoch_parts"]) < t["min_epochs"] <= t["max_epochs"]
         and all(isinstance(v, int) and v > 0 for v in aux["epoch_parts"])
     ):
         raise ValueError("Invalid auxiliary schedule")

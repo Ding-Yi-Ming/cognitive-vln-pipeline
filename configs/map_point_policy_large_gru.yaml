@@ -1,6 +1,6 @@
-name: map_point_policy_joint_c9
+name: map_point_policy_d2
 seed: 173
-run: runs/map_point_policy_joint_c9
+run: runs/map_point_policy_d2
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
@@ -13,14 +13,9 @@ data:
   workers: 4
 model:
   hidden_dim: 512
-  language_layers: 1
   language_ffn_dim: 2048
-  interaction_rounds: 3
-  ffn_dim: 2048
-  output_ffn_dim: 1024
   attention_heads: 8
   dropout: 0.1
-  chunk: 1024
   text_dim: 768
   action_dim: 128
   route_centers: 192
@@ -34,7 +29,7 @@ candidates:
   mode: bounded_directed_paths
   top_k: null
   radius_m: 3.0
-  min_move_m: 0.30
+  min_move_m: 0.3
   allow_revisit: true
   shuffle_train_order: true
 history:
@@ -47,62 +42,48 @@ history:
 policy:
   separate_stop_head: true
   shared_candidate_scorer: true
+  stop_threshold: 0.25
 labels:
   move: equivalent_lookahead_waypoints
   stop: terminal_phase_and_goal_condition
   anchor_attachment_m: 0.85
-  anchor_alignment_m: 0.60
+  anchor_alignment_m: 0.6
   corridor_m: 1.0
-  lookahead_m: 1.50
+  lookahead_m: 1.5
   equivalent_distance_m: 0.55
-  route_corridor_m: 0.60
+  route_corridor_m: 0.6
   sample_m: 0.25
   turn_deg: 45
 training:
-  freeze_map_backbone: false
-  map_lr: 0.0000003
-  alignment: runs/static_map_spatial_c9/train_alignment.pt
-  initialize: runs/map_point_policy_joint_c8/best_rollout.pt
   auxiliary:
     rxr_root: data/rxr/RxR_VLNCE_v0/train
     max_per_text: 3
-    epoch_parts: [4, 3, 2, 1]
+    epoch_parts:
+    - 4
+    - 3
+    - 2
+    - 1
     batch_size: 16
-    envdrop_weight: 0.40
-    rxr_weight: 0.80
-  landmark_lr: 0.000006
-  landmark_weight: 0.20
-  alignment_weight: 0.10
-  distillation_weight: 0.25
-  teacher_momentum: 0.999
-  proposal_weight: 0.35
-  proposal_sigma: 0.5
-  backbone_lr: 0.0000008
-  feature_dropout: 0.08
-  move_smoothing: 0.02
-  probe_probability: 0.08
-  correction_stop_weight: 1.1
+    envdrop_weight: 0.4
+    rxr_weight: 0.8
+  freeze_text_backbone: true
   repeat_stop_weight: 0.18
   correction_start: 2
-  correction_interval: 2
   correction_rollouts_per_scene: 32
   correction_steps: 14
   correction_weight: 0.65
-  route_prior_weight: 0.15
+  probe_probability: 0.08
   first_move_weight: 0.12
-  freeze_text_backbone: true
-  stop_loss_weight: 1.0
-  move_loss_weight: 1.0
-  lr: 0.000003
   weight_decay: 0.01
-  max_epochs: 6
   warmup_fraction: 0.05
-  min_epochs_before_early_stop: 6
-  early_stop_patience: 3
   clip_grad_norm: 1.0
   segment_steps: 16
   segments_per_batch: 8
   precision: bf16
-  waypoint_weight: 0.2
-  traversal_weight: 0.2
-  start_goal_weight: 0.2
+  freeze_map_backbone: true
+  lr: 0.0001
+  max_epochs: 20
+  min_epochs: 8
+  patience: 5
+  path_weight: 0.5
+  outcome_weight: 0.25

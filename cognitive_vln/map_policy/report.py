@@ -1,4 +1,4 @@
-"""Verify the two independent selection rules and archive the high-level run."""
+"""Verify closed-loop selection, paths and replay before any requested export."""
 
 import gzip
 import json
@@ -10,7 +10,6 @@ from pathlib import Path
 from ..static_map.common import load
 from ..static_map.selection import best
 from .config import SPLITS, config, directory, parser, read, static_source, write
-from .evaluate import headline
 from .export import restore
 from .geometry_graph import GeometryGraph
 from .series import validation_rank
@@ -35,25 +34,25 @@ def archive_references(c):
                     sequence = []
                     for x, (event, node) in zip(trace["samples"], trace["events"]):
                         sequence.append(
-                            dict(
-                                node=node,
-                                position=x["position"],
-                                rotation=x["rotation"],
-                                event=event.tolist(),
-                                candidates=x["candidate_ids"],
-                                targets=x["label"],
-                            )
+                            {
+                                "node": node,
+                                "position": x["position"],
+                                "rotation": x["rotation"],
+                                "event": event.tolist(),
+                                "candidates": x["candidate_ids"],
+                                "targets": x["label"],
+                            }
                         )
                     f.write(
                         json.dumps(
-                            dict(
-                                split=split,
-                                scene=scene,
-                                episodes=episodes,
-                                invalid=trace["invalid"],
-                                anchor_indices=trace["indices"],
-                                states=sequence,
-                            ),
+                            {
+                                "split": split,
+                                "scene": scene,
+                                "episodes": episodes,
+                                "invalid": trace["invalid"],
+                                "anchor_indices": trace["indices"],
+                                "states": sequence,
+                            },
                             separators=(",", ":"),
                             allow_nan=False,
                         )
@@ -165,18 +164,19 @@ def static_summary(c, training):
             for k in ("epoch", "run_id", "checkpoint_hash")
         ):
             raise ValueError("Stale static evaluation")
-        metrics[split] = dict(
-            clean_loss=evaluation["clean_loss"], metrics=evaluation["metrics"]
-        )
+        metrics[split] = {
+            "clean_loss": evaluation["clean_loss"],
+            "metrics": evaluation["metrics"],
+        }
     sizes = read(root / "parameters.json")
     policy = training["parameters"]
     total = sum(sizes[k] for k in ("encoder", "heads", "frozen_text")) + policy["total"]
-    return dict(
-        source=source,
-        buildings={s: len(v) for s, v in splits.items()},
-        parameters=dict(**sizes, online=policy, total_including_decoders=total),
-        metrics=metrics,
-        encoding={
+    return {
+        "source": source,
+        "buildings": {s: len(v) for s, v in splits.items()},
+        "parameters": dict(**sizes, online=policy, total_including_decoders=total),
+        "metrics": metrics,
+        "encoding": {
             k: manifest[k]
             for k in (
                 "encoding_total_s",
@@ -185,10 +185,10 @@ def static_summary(c, training):
                 "total_bytes",
             )
         },
-        training_peak_gpu_bytes=max(
+        "training_peak_gpu_bytes": max(
             row["training"]["gpu_peak_bytes"] or 0 for row in history
         ),
-    )
+    }
 
 
 def report(c):
@@ -196,36 +196,26 @@ def report(c):
     epochs = [
         json.loads(line) for line in (out / "epochs.jsonl").read_text().splitlines()
     ]
-    single = max(
-        epochs,
-        key=lambda row: (
-            row["val_unseen"]["score"],
-            -row["val_unseen"]["stop_bce"] - row["val_unseen"]["move_nll"],
-        ),
-    )
     closed = max(epochs, key=lambda row: validation_rank(row["rollout"]))
-    result = dict(
-        condition="图上沿最短通行路径执行的多跳几何选点结果",
-        static_metrics_scope="Nav2 initialization before navigation training",
-        map_frozen=c["training"]["freeze_map_backbone"],
-        coverage=read(directory(c) / "coverage.json"),
-        budget=read(directory(c) / "budget.json"),
-        epochs=len(epochs),
-        static_map=static_summary(c, read(out / "training.json")),
-        policy_training_peak_gpu_bytes=max(row["peak_bytes"] for row in epochs),
-        checkpoints={},
-    )
-    for name, expected in (("best_supervised", single), ("best_rollout", closed)):
+    result = {
+        "condition": "图上沿最短通行路径执行的多跳几何选点结果",
+        "static_metrics_scope": "Nav2 initialization before navigation training",
+        "map_frozen": c["training"]["freeze_map_backbone"],
+        "coverage": read(directory(c) / "coverage.json"),
+        "budget": read(directory(c) / "budget.json"),
+        "epochs": len(epochs),
+        "static_map": static_summary(c, read(out / "training.json")),
+        "policy_training_peak_gpu_bytes": max(row["peak_bytes"] for row in epochs),
+        "checkpoints": {},
+    }
+    for name, expected in (("best_rollout", closed),):
         file = out / (name + ".pt")
         model, resolved = restore(file, c, "cpu")
         if model.parameter_counts() != result["static_map"]["parameters"]["online"]:
             raise ValueError("Incorrect parameter report")
         epoch = load(file)["epoch"]
         threshold = resolved["policy"]["stop_threshold"]
-        if (
-            epoch != expected["epoch"]
-            or threshold != expected["val_unseen"]["threshold"]
-        ):
+        if epoch != expected["epoch"] or threshold != expected["rollout"]["threshold"]:
             raise ValueError("Wrong checkpoint")
         folder = out / "rollouts" / "val_unseen" / name
         rollout = read(folder / "rollout.json")
@@ -239,19 +229,11 @@ def report(c):
             != rollout["counts"]["success"]
         ):
             raise ValueError("Rollout success mismatch")
-        teacher = {}
-        for split in ("val_unseen", "val_seen"):
-            t = read(out / f"{name}-{split}-teacher.json")
-            if (
-                t["threshold"] != threshold
-                or t["move"] != result["coverage"][split]["move"]
-                or t["covered"] != result["coverage"][split]["covered"]
-            ):
-                raise ValueError("Teacher coverage or STOP threshold mismatch")
-            teacher[split] = dict(headline(t), groups=t["group"])
-        result["checkpoints"][name] = dict(
-            epoch=epoch, threshold=threshold, teacher=teacher, rollout=rollout
-        )
+        result["checkpoints"][name] = {
+            "epoch": epoch,
+            "threshold": threshold,
+            "rollout": rollout,
+        }
     write(out / "report.json", result)
     return result
 
@@ -264,12 +246,10 @@ def package(c, archive, path):
         for name in (
             "report.json",
             "training.json",
-            "fit.json",
             "epochs.jsonl",
             "data/coverage.json",
             "data/budget.json",
             "data/words/metadata.json",
-            "best_supervised.pt",
             "best_rollout.pt",
             "reference-routes.jsonl.gz",
         ):
@@ -326,8 +306,8 @@ if __name__ == "__main__":
     args = p.parse_args()
     c = config(args.config)
     result = report(c)
-    archive_references(c)
     if args.zip:
+        archive_references(c)
         package(c, args.zip, args.config)
     for name, r in result["checkpoints"].items():
         print(name, r["epoch"], r["threshold"], r["rollout"]["success"])

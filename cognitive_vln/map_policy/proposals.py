@@ -1,19 +1,11 @@
-"""Rank graph routes before choosing a move. Adapted from GTRS-Dense (2025).
-
-Our proposals are directed graph paths anchored at the episode start. The
-four ordered samples query language and the complete map. Only the loss
-reads demonstrations, after the policy has produced a distribution.
-"""
+"""Directed route hypotheses built before issuing the next action."""
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .alignment import RouteTextAlignment
-from .landmarks import LandmarkReader
 from .reader import mlp
 from .targets import ROUTE_POINTS
-from .waypoints import distribution_kl
 
 
 def path_geometry(xyz, origin, rotation, lengths):
@@ -35,116 +27,92 @@ def path_geometry(xyz, origin, rotation, lengths):
     )
 
 
-def stage_votes(logits, paths, travel):
-    """Marginalize route hypotheses without committing to the most likely one."""
-    prob = logits.softmax(-1)
-    # The last sample is already a center. For earlier stages, map the sampled
-    # vertex to nearby centers using the same directed kernel as route labels.
-    dist = travel[paths[:, :, :-1]].float()
-    kernel = (-0.5 * dist.square()).softmax(-1)
-    early = torch.einsum("bk,bkpc->bpc", prob, kernel)
-    return torch.cat([early, prob[:, None]], dim=1).clamp_min(1e-6).log()
+def hypotheses(m, current):
+    """One reverse-tree path and at most one distinct two-leg walk per endpoint.
 
-
-class RouteProposals(nn.Module):
-    def __init__(self, d, h, heads, dropout):
-        super().__init__()
-        self.node = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, h))
-        self.pose = mlp(9, h, h, dropout)
-        self.order = nn.Parameter(torch.randn(ROUTE_POINTS, h) * 0.02)
-        self.words = nn.MultiheadAttention(h, heads, batch_first=True)
-        self.encode = nn.Sequential(
-            nn.LayerNorm(ROUTE_POINTS * 2 * h),
-            mlp(ROUTE_POINTS * 2 * h, 2 * h, h, dropout),
-        )
-        self.compare = nn.TransformerDecoderLayer(
-            h, heads, 4 * h, dropout, "gelu", batch_first=True, norm_first=True
-        )
-        self.alignment = RouteTextAlignment(h, heads, dropout)
-        self.landmarks = LandmarkReader(d, h, heads)
-        self.score = nn.Sequential(nn.LayerNorm(h), mlp(h, h, 3, dropout))
-        # Both connections start at zero so the initial policy exactly matches C5.
-        self.gain = nn.Parameter(torch.zeros(ROUTE_POINTS))
-        self.feedback = nn.Linear(h, h)
-        nn.init.zeros_(self.feedback.weight)
-        nn.init.zeros_(self.feedback.bias)
-
-    def forward(self, m, start, rotation, cells, text, padding, unimodal, descriptions):
-        paths = m.paths[start]
-        lengths = m.travel[start].float()
-        valid = lengths.isfinite()
-        with torch.autocast(cells.device.type, enabled=False):
-            geometry = path_geometry(
-                m.xyz[paths].float(), m.xyz[start].float(), rotation.float(), lengths
-            )
-        nodes = self.node(m.local)[paths] + self.pose(geometry) + self.order
-        bias, context, aligned = self.alignment(nodes, unimodal, padding)
-        adjustment, detail, scores = self.landmarks(
-            m, paths, rotation, geometry, unimodal, padding, descriptions
-        )
-        nodes = nodes + detail
-        words = self.words(
-            nodes.flatten(1, 2),
-            text,
-            text,
-            key_padding_mask=padding,
-            need_weights=False,
-        )[0].reshape_as(nodes)
-        features = self.encode(torch.cat([nodes, words], -1).flatten(2))
-        features = self.compare(
-            features + cells,
-            cells,
-            tgt_key_padding_mask=~valid,
-            memory_key_padding_mask=~valid,
-        )
-        features = features + context
-        raw = self.score(features).float()
-        # Joint likelihood of imitation, reaching the goal and agreement in order.
-        logits = raw[..., 0] + F.logsigmoid(raw[..., 1:]).sum(-1)
-        logits = (logits + bias + adjustment).masked_fill(~valid, -torch.inf)
-        with torch.autocast(cells.device.type, enabled=False):
-            evidence = stage_votes(logits, paths, m.travel)
-        update = self.feedback(features).masked_fill(~valid[..., None], 0)
-        return (
-            evidence * self.gain[None, :, None],
-            update,
-            {
-                **aligned,
-                "landmark_scores": scores,
-                "proposal_logits": logits,
-                "proposal_scores": raw,
-                "proposal_paths": paths,
-            },
-        )
-
-
-def proposal_loss(diagnostics, m, records, radius, sigma):
-    """One ordered path target per segment, including correction histories."""
-    paths = diagnostics["proposal_paths"]
-    scores = diagnostics["proposal_scores"]
-    logits = diagnostics["proposal_logits"]
-    first = diagnostics["proposal_first"].tolist()
-    target = torch.tensor(
-        [records[i][1]["label"]["route"] for i in first], device=paths.device
+    Choose the via center using geometry only. Favor a lateral deviation near
+    the middle under a detour budget. Both legs must exist in the forward graph.
+    """
+    direct = m.travel[current].float()
+    shortest = m.paths[current].long()
+    first = direct[:, :, None]
+    second = m.travel[m.centers].float()[None]
+    length = first + second
+    excess = length - direct[:, None, :]
+    middle = m.xyz[shortest[:, :, 1]]
+    lateral = (m.xyz[m.centers][None, :, None] - middle[:, None]).norm(dim=-1)
+    feasible = (
+        length.isfinite()
+        & (first >= 1.0)
+        & (second >= 1.0)
+        & (excess > 0.35)
+        & (excess < 1.0 + 0.4 * direct[:, None, :])
+        & (torch.minimum(first, second) >= 0.3 * length)
+        & (lateral > 0.75)
     )
-    error = (m.xyz[paths] - m.xyz[target][:, None]).float().norm(dim=-1).mean(-1)
-    hit = (m.travel[target[:, -1]].float() < radius).float()
-    match = (-error / 2).exp()
-    valid = logits.isfinite()
-    # Sample a second vocabulary for the imitation objective. Keep a reachable
-    # option even on directed dead ends. The policy always sees the full set.
-    reduced = valid & (torch.rand_like(logits) < 0.5)
-    reduced = torch.where(reduced.any(-1, keepdim=True), reduced, valid)
+    rank = lateral - (first - second).abs() * 0.5 - excess * 0.25
+    value, via = rank.masked_fill(~feasible, -torch.inf).max(1)
+    destination = torch.arange(len(m.centers), device=current.device)
+    left = shortest.gather(1, via[..., None].expand(-1, -1, ROUTE_POINTS))
+    right = m.paths[m.centers[via], destination].long()
+    alternate = torch.stack(
+        (left[:, :, 1], left[:, :, 3], right[:, :, 1], right[:, :, 3]), -1
+    )
+    valid = value.isfinite() & (alternate != shortest).any(-1)
+    valid &= (left != m.centers[None, :, None]).all(-1) & (
+        right != current[:, None, None]
+    ).all(-1)
+    other = length.gather(1, via[:, None, :]).squeeze(1).masked_fill(~valid, torch.inf)
+    return (
+        torch.cat((shortest, alternate), 1),
+        torch.cat((direct, other), 1),
+        torch.cat((destination.expand_as(via), via), 1),
+    )
 
-    def imitation(mask):
-        distribution = (-error / sigma).masked_fill(~mask, -torch.inf).softmax(-1)
-        return distribution_kl(
-            logits.masked_fill(~mask, -torch.inf), distribution
-        ).mean()
 
-    quality = F.binary_cross_entropy_with_logits(
-        scores[..., 1:], torch.stack([hit, match], -1), reduction="none"
-    ).mean(-1)
-    quality = ((quality * valid).sum(-1) / valid.sum(-1).clamp_min(1)).mean()
-    loss = 0.5 * (imitation(valid) + imitation(reduced)) + quality
-    return loss, (-error / sigma).masked_fill(~valid, -torch.inf).softmax(-1), target
+def route_log_probs(score, lengths):
+    # Two equally good paths to one endpoint should not double its prior mass.
+    active = lengths.isfinite()
+    count = active.view(len(active), 2, -1).sum(1).clamp_min(1)
+    score = score.float() - count.log().repeat(1, 2)
+    return F.log_softmax(score.masked_fill(~active, -torch.inf), dim=-1)
+
+
+class Routes(nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        d, h, p = model["hidden_dim"], model["action_dim"], model["dropout"]
+        self.node = nn.Linear(d, h)
+        self.geometry = mlp(9, h, h, p)
+        self.order = nn.Parameter(torch.randn(ROUTE_POINTS, h) * 0.02)
+        self.context = nn.Linear(d, h)
+        self.norm = nn.LayerNorm(h)
+        self.align = nn.MultiheadAttention(
+            h, model["attention_heads"], kdim=d, vdim=d, batch_first=True
+        )
+        self.match = mlp(3 * h, 2 * h, h, p)
+        self.encode = nn.Sequential(
+            nn.LayerNorm(ROUTE_POINTS * h),
+            mlp(ROUTE_POINTS * h, 4 * h, h, p),
+            nn.LayerNorm(h),
+        )
+        self.score = mlp(h, h, 1, p)
+
+    def forward(self, m, x, current, context, words, mask):
+        paths, lengths, via = hypotheses(m, current)
+        geometry = path_geometry(m.xyz[paths], x["position"], x["rotation"], lengths)
+        points = self.node(m.local)[paths] + self.geometry(geometry)
+        query = self.norm(points + self.order + self.context(context)[:, None, None])
+        flat = query.flatten(1, 2)
+        aligned, _ = self.align(
+            flat, words, words, key_padding_mask=~mask, need_weights=False
+        )
+        match = flat + self.match(torch.cat((flat, aligned, flat * aligned), -1))
+        route = self.encode(match.view(*lengths.shape, -1))
+        logp = route_log_probs(self.score(route).squeeze(-1), lengths)
+        return route, {
+            "path_logp": logp,
+            "paths": paths,
+            "lengths": lengths,
+            "via": via,
+        }

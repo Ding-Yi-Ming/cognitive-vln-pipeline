@@ -35,6 +35,7 @@ class Rollin:
     costs: np.ndarray
     visited_by_expert: frozenset = frozenset()
     probed: bool = False
+    overshot: bool = False
     cursor: int = 0
     correcting: bool = False
     history: list = field(default_factory=list)
@@ -73,7 +74,7 @@ class Rollin:
             and (label["positive"] or label["stop"])
         ):
             return label["stop"], label["positive"]
-        if label["stop"] and self.costs[-1, self.state.node] < 1.5:
+        if label["stop"] and self.state.node in label["hits"]:
             return True, []
         # Once displaced, guide towards the next local route landmark. A long
         # detour should first return to the route, not cut straight to the goal.
@@ -126,14 +127,15 @@ class Rollin:
             or stop != stopped
             or (not stop and choice not in positive)
         ):
-            row["label"] = dict(
-                stop=stop,
-                positive=positive,
-                correction=True,
-                missed_stop=bool(stop and not stopped),
-                route=target["route"],
-                traversed=target["traversed"],
-            )
+            row["label"] = {
+                "stop": stop,
+                "positive": positive,
+                "correction": True,
+                "missed_stop": bool(stop and not stopped),
+                "route": target["route"],
+                "suffix": target["suffix"],
+                "hits": target["hits"],
+            }
             self.samples.append(row)
             stats["labels"] += 1
             if self.visited_by_expert and self.state.node not in self.visited_by_expert:
@@ -141,8 +143,12 @@ class Rollin:
             if stop and not stopped:
                 stats["missed_stop"] += 1
         if stop:
-            stats["terminal"] += 1
-            return False
+            if stopped or self.overshot or not row["rows"]:
+                stats["terminal"] += 1
+                return False
+            # Follow one real missed STOP and label the resulting state too.
+            self.overshot = True
+            stats["overshoot_steps"] += 1
         alternate = None
         if (
             not self.probed
@@ -153,7 +159,9 @@ class Rollin:
             and rng.random() < probe_probability
         ):
             alternate = self.detour(row, rng)
-        if alternate is not None:
+        if stop:
+            self.correcting = True
+        elif alternate is not None:
             choice = alternate
             self.probed = True
             self.correcting = True

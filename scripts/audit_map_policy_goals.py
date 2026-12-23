@@ -5,7 +5,7 @@ import csv
 import gzip
 import json
 from collections import defaultdict
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -77,8 +77,9 @@ def predict(c, root, checkpoint):
                     continue
                 batch = collate(seq).to("cuda")
                 out = model(mem, batch.inputs)
-                scores = out.diagnostics["route_logits"][:, -1].float().cpu().numpy()
-                route_scores = out.diagnostics["proposal_logits"].float().cpu().numpy()
+                paths = out.diagnostics["path_logp"].view(len(seq), 2, -1)
+                scores = paths.logsumexp(1).cpu().numpy()
+                route_scores = paths.amax(1).cpu().numpy()
                 for segment, z, routes in zip(seq, scores, route_scores, strict=True):
                     if np.isnan(routes).any() or not np.array_equal(
                         np.isfinite(z), np.isfinite(routes)
@@ -131,8 +132,8 @@ def summarize(c, root, checkpoint):
         if set(rows) != {e["id"] for e in eps}:
             raise ValueError("Incomplete prediction file")
 
-        @lru_cache(maxsize=None)
-        def close(j, goal):
+        @cache
+        def close(j, goal, surface=surface, points=points):
             return surface.distance(points[j], goal) < radius
 
         for e in eps:
