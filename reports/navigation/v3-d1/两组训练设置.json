@@ -1,0 +1,40 @@
+{
+  "split": "val_unseen",
+  "episodes": 1839,
+  "seed": 173,
+  "trainable": 26797932,
+  "frozen": [
+    "NeoBERT",
+    "Nav2"
+  ],
+  "first_six_identical_sample_counts": true,
+  "identical_map_embeddings_scenes": 72,
+  "inherited": {
+    "revision": "7a88a59b8bb1087436d21af2ba099c55d8f536af",
+    "navigation_init": "runs/map_point_policy_joint_c8/best_rollout.pt",
+    "lr": 3e-05,
+    "backbone_lr": 3e-06,
+    "max_epochs": 6,
+    "completed_epochs": 6,
+    "updates": 16775,
+    "best_epoch": 2,
+    "updates_to_best": 7587,
+    "successes": 1067
+  },
+  "scratch": {
+    "revision": "c22357e3a1f357d3162e1b9920ebcada0d6770f2",
+    "navigation_init": null,
+    "lr": 0.0001,
+    "backbone_lr": 0.0001,
+    "max_epochs": 20,
+    "completed_epochs": 10,
+    "updates": 24255,
+    "best_epoch": 5,
+    "updates_to_best": 14905,
+    "successes": 1022
+  },
+  "scratch_replay_matched": {
+    "episodes": 1839,
+    "decisions": 12952
+  }
+}
