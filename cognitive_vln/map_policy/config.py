@@ -82,6 +82,7 @@ def config(path):
         t["freeze_map_backbone"] is not False
         or not 0 < t["map_lr"] <= t["backbone_lr"] <= t["lr"]
         or not 0 < t["retention_weight"]
+        or not 0 < t["history_pair_weight"] <= 1
         or not 1 <= t["min_epochs"] <= t["max_epochs"]
         or t["precision"] != "bf16"
         or c["navigation"]["recovery_factor"] <= 1

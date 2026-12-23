@@ -1,6 +1,6 @@
-name: map_point_policy_d6
+name: map_point_policy_d7
 seed: 173
-run: runs/map_point_policy_d6
+run: runs/map_point_policy_d7
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
@@ -98,3 +98,4 @@ training:
   map_lr: 3.0e-07
   backbone_lr: 7.0e-07
   retention_weight: 1.0
+  history_pair_weight: 0.08

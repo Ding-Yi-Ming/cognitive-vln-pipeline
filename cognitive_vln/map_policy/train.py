@@ -25,6 +25,7 @@ from .losses import (
     retention_loss,
 )
 from .maps import MapTraining
+from .paired_histories import PairSampler, comparison_losses
 from .policy import Policy
 from .rollout import ValidationRollout
 from .series import validation_rank
@@ -64,7 +65,7 @@ def make_optimizer(net, maps, settings):
     )
 
 
-def update(net, maps, reference, m, batch, c, optimizer):
+def update(net, maps, reference, m, batch, c, optimizer, pair=None):
     settings = c["training"]
     batch.to(m.xyz.device)
     optimizer.zero_grad(set_to_none=True)
@@ -74,6 +75,9 @@ def update(net, maps, reference, m, batch, c, optimizer):
     m = maps.encode(m)
     with torch.autocast(m.xyz.device.type, dtype=torch.bfloat16, enabled=m.xyz.is_cuda):
         y = net(m, batch.inputs)
+        if pair is not None:
+            pair.batch.to(m.xyz.device)
+            crossed = net(m, pair.batch.inputs)
     threshold = c["policy"]["stop_threshold"]
     keep = retention_loss(y, fixed, batch, settings, threshold)
     stop, move = losses(y, batch, settings, threshold)
@@ -84,6 +88,9 @@ def update(net, maps, reference, m, batch, c, optimizer):
     path = path_supervision(m, y.diagnostics, batch, settings)
     progress = progress_loss(y.diagnostics, batch, settings)
     outcome = outcome_loss(y.diagnostics, batch, settings, threshold)
+    pair_stop = pair_goal = pair_move = stop.new_zeros(())
+    if pair is not None:
+        pair_stop, pair_goal, pair_move = comparison_losses(crossed, pair, threshold)
     loss = (
         stop
         + move
@@ -91,6 +98,8 @@ def update(net, maps, reference, m, batch, c, optimizer):
         + settings["progress_weight"] * progress
         + settings["outcome_weight"] * outcome
         + settings["retention_weight"] * keep
+        + settings["history_pair_weight"]
+        * (pair_stop + settings["path_weight"] * pair_goal + pair_move)
     )
     loss.backward()
     clip = settings["clip_grad_norm"]
@@ -109,6 +118,9 @@ def update(net, maps, reference, m, batch, c, optimizer):
             progress.detach(),
             outcome.detach(),
             keep.detach(),
+            pair_stop.detach(),
+            pair_goal.detach(),
+            pair_move.detach(),
             norm,
             map_norm,
         ]
@@ -226,8 +238,13 @@ def train(c):
         root / "baseline.pt",
         bundle(net, c, 0, {"threshold": threshold}, maps.snapshot()),
     )
-    size = settings["segments_per_batch"]
-    batches = sum(math.ceil(len(v) / size) for v in training.segments.values())
+    sampler = PairSampler(training)
+    pool_size = sum(map(len, sampler.pool.values()))
+    expected_pairs = sampler.expected
+    if not expected_pairs:
+        raise ValueError("No usable same-pose history pairs in training data")
+    print("history pairs", pool_size, "per epoch", expected_pairs, flush=True)
+    batches = sum(sampler.batches.values())
     counts = [batches] * settings["max_epochs"]
     total = sum(counts)
     warmup = max(1, int(total * settings["warmup_fraction"]))
@@ -245,6 +262,8 @@ def train(c):
             "static_source": static_source(c),
             "settings": settings,
             "batches": counts,
+            "history_pair_pool": pool_size,
+            "history_pairs_per_epoch": expected_pairs,
             "identity": identity,
             "frozen": ["NeoBERT"],
             "map_trainable": static_count,
@@ -282,16 +301,34 @@ def train(c):
             sample = random.Random(c["seed"] + epoch).randint(1, expected)
             probes = (net.places.score.weight, maps.model.content_output[1].weight)
             need_correction = bool(extra)
+            sampler.start_epoch(epoch)
+            paired = branches = 0
+            pair_ids = []
             for step, (m, b) in enumerate(training.batches(True, extra), 1):
-                inspect = step in (1, sample, expected) or (
-                    need_correction
-                    and any(x["label"].get("correction") for _, x in b.records)
+                pair = sampler.take(m.scene)
+                check_pair = pair is not None and (
+                    paired == 0 or (pair.branch and branches == 0)
+                )
+                if pair is not None:
+                    detail = pair.audit(training.held)
+                    pair_ids.append(detail["instructions"])
+                    paired += 1
+                    branches += int(pair.branch)
+                inspect = (
+                    step in (1, sample, expected)
+                    or (
+                        need_correction
+                        and any(x["label"].get("correction") for _, x in b.records)
+                    )
+                    or check_pair
                 )
                 if inspect:
                     audit = check_batch(b, training.held)
+                    if pair is not None:
+                        audit["pair"] = detail
                     need_correction = need_correction and not audit["corrections"]
                     before = [p.detach().clone() for p in probes]
-                values = update(net, maps, reference, m, b, c, optimizer)
+                values = update(net, maps, reference, m, b, c, optimizer, pair)
                 if inspect:
                     if any(
                         p.grad is not None
@@ -327,7 +364,7 @@ def train(c):
                         step,
                         "/",
                         expected,
-                        "stop move path progress arrival retention grad_policy grad_map",
+                        "stop move path progress arrival retention pair_stop pair_goal pair_move grad_policy grad_map",
                         torch.stack(stats[-100:]).mean(0).tolist(),
                         flush=True,
                     )
@@ -335,6 +372,8 @@ def train(c):
             values = torch.stack(stats)
             if (
                 seen != target
+                or paired != expected_pairs
+                or not branches
                 or corrective != stats_online.get("labels", 0)
                 or len(stats) != expected
                 or not values.isfinite().all()
@@ -361,6 +400,14 @@ def train(c):
                 "epoch": epoch,
                 "rollout": loop,
                 "samples": seen,
+                "history_pairs": {
+                    "instructions": pair_ids,
+                    "branches": branches,
+                    "mean_stop_goal_move": (
+                        values[:, 6:9].sum(0)
+                        / values.new_tensor([paired, paired, branches])
+                    ).tolist(),
+                },
                 "first_decisions": diagnostic,
                 "corrections": stats_online,
                 "supervision_checks": checked,
