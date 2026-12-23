@@ -1,0 +1,22 @@
+{
+  "source": "https://github.com/matterport/habitat-matterport-3dresearch/tree/9b74d5aa58e371c9bc16b2ccb64748cddf9bf1c6",
+  "tables": [
+    "metadata.csv",
+    "statistics/HM3DSem-v0.2.zip/Per_Scene_Region_Neighborhoods.csv",
+    "statistics/HM3DSem-v0.2.zip/Per_Scene_Region_Weighted_Votes.csv"
+  ],
+  "join": "Full train scene name from graphs/manifest.json, then region identifier within HM3DSem. HM3DSem region IDs are not navmesh patch IDs.",
+  "sorted_scene_names_sha256": "b2064b2e3547329f2c97d8e30c5d9d14a238256e6120c703a40e297e0605c922",
+  "train_scenes": 660,
+  "scenes_with_building_room_count": 660,
+  "scenes_with_region_objects": 120,
+  "scenes_without_match": 540,
+  "regions": 1748,
+  "instance_entries_including_structural_elements": 80451,
+  "room_type_weighted_proposals": {
+    "single": 1281,
+    "tied": 84,
+    "unknown": 383
+  },
+  "semantic_scenes_used_from_scalevln_in_this_experiment": 0
+}

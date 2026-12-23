@@ -1,5 +1,6 @@
 """One clean forward per building. Test material is opened only after selection."""
 
+import json
 import random, resource, time
 from pathlib import Path
 import torch
@@ -127,7 +128,9 @@ def peak():
     )
 
 
-def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, scale, epoch):
+def train_epoch(
+    enc, head, opt, ds, cache, cfg, weights, device, pools, scale, cycle_start, epoch
+):
     start = time.perf_counter()
     enc.train()
     head.train()
@@ -140,11 +143,16 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, scale, e
     branch_total, branch_examples = 0.0, 0
     groups = scale.batches(len(order), t["seed"] + epoch) if scale else None
     aux_loss = aux_count = aux_branches = 0
+    base_objective = extra_objective = 0.0
     modules = dict(enc.named_children(), diagnostic_heads=head)
     grads = {k: [] for k in modules}
     for j, scene in enumerate(order):
         lr.append(
-            learning_rate((epoch - 1) * len(order) + j + 1, t["epochs"] * len(order), t)
+            learning_rate(
+                (epoch - cycle_start - 1) * len(order) + j + 1,
+                (t["epochs"] - cycle_start) * len(order),
+                t,
+            )
         )
         for group in opt.param_groups:
             group["lr"] = lr[-1] * group["multiplier"]
@@ -166,7 +174,10 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, scale, e
             enc, head, ds.graphs[scene], idx, sampled, cfg, weights, device
         )
         extra, used = branch_loss(mem.region_topology, targets["region_pairs"])
-        (total + t["branch_weight"] * extra).backward()
+        base_loss = total + t["branch_weight"] * extra
+        base_loss.backward()
+        base_objective += float(base_loss.detach())
+        del base_loss
         branch_total += float(extra.detach() * used)
         branch_examples += int(used)
         del extra, targets
@@ -175,7 +186,9 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, scale, e
             for name in groups[j]:
                 loss, number = scale.loss(name, enc, head, cfg, device)
                 (loss / len(groups[j])).backward()
-                aux_loss += float(loss.detach())
+                value = float(loss.detach())
+                aux_loss += value
+                extra_objective += value / len(groups[j])
                 aux_count += 1
                 aux_branches += number
                 del loss
@@ -200,6 +213,10 @@ def train_epoch(enc, head, opt, ds, cache, cfg, weights, device, pools, scale, e
         del mem, total
     return dict(
         **summarize(rows),
+        mean_objective_per_step={
+            "mp3d": base_objective / len(order),
+            "scalevln": extra_objective / len(order),
+        },
         scalevln=dict(
             scenes=aux_count, branches=aux_branches, loss=aux_loss / max(aux_count, 1)
         ),
@@ -278,6 +295,51 @@ def parameter_groups(enc, head, t, transfer):
     ]
 
 
+def extension_contract(folder, contract):
+    """Start another cosine cycle after a complete run without changing data or objectives."""
+    source = read(folder / "data_contract.json")
+    for key in (
+        "version",
+        "initialization",
+        "scalevln",
+        "train",
+        "val",
+        "schema",
+        "text",
+        "device",
+        "torch",
+        "split",
+    ):
+        if identity(source[key]) != identity(contract[key]):
+            raise ValueError(f"Extension mismatch: {key}")
+    previous = source["config"]["training"]
+    current = contract["config"]["training"]
+    if current["epochs"] <= previous["epochs"]:
+        raise ValueError("Extension requires more epochs")
+    rates = ("learning_rate", "transfer_lr", "pair_lr", "spatial_lr")
+    ratio = current["learning_rate"] / previous["learning_rate"]
+    if not all(math.isclose(current[key] / previous[key], ratio) for key in rates):
+        raise ValueError("Keep relative optimizer group rates when extending")
+    settings = {**previous, **{key: current[key] for key in (*rates, "epochs")}}
+    if identity(dict(source["config"], training=settings)) != identity(
+        contract["config"]
+    ):
+        raise ValueError("Extension changes more than the schedule")
+    history = read(folder / "history.json")
+    if (
+        len(history) != previous["epochs"]
+        or history[-1]["run_id"] != source["run_id"]
+        or any(row["epoch"] != i for i, row in enumerate(history, 1))
+    ):
+        raise ValueError("Incomplete parent history")
+    return dict(
+        run_id=source["run_id"],
+        epochs=len(history),
+        checkpoint=file_info(folder / "last.pt"),
+        peak_ratio=ratio,
+    ), history
+
+
 def run(
     prepared,
     root,
@@ -288,6 +350,7 @@ def run(
     export_only=False,
     initialize=None,
     scalevln=None,
+    extend_from=None,
 ):
     validate(cfg)
     root = Path(root)
@@ -320,6 +383,13 @@ def run(
         torch=str(torch.__version__),
         split=read(train.root / "audit.json")["splits"],
     )
+    prefix = []
+    if extend_from is not None:
+        source = Path(extend_from)
+        if source.resolve() == root.resolve():
+            raise ValueError("An extension needs a separate output directory")
+        contract["extension"], prefix = extension_contract(source, contract)
+    cycle_start = len(prefix)
     run_id = identity(contract)
     root.mkdir(parents=True, exist_ok=True)
     history = []
@@ -327,9 +397,13 @@ def run(
         if train_only or resume:
             raise ValueError("Export requires a finished static run")
         history = read(root / "history.json")
-        if len(history) != t["epochs"] or any(
-            row["run_id"] != run_id or row["epoch"] != i
-            for i, row in enumerate(history, 1)
+        if (
+            len(history) != t["epochs"]
+            or history[:cycle_start] != prefix
+            or any(
+                row["run_id"] != run_id or row["epoch"] != i
+                for i, row in enumerate(history[cycle_start:], cycle_start + 1)
+            )
         ):
             raise ValueError("Incomplete or incompatible static training history")
     elif resume:
@@ -338,6 +412,28 @@ def run(
             raise ValueError("resume contract mismatch")
     elif any(root.iterdir()):
         raise ValueError("new run requires empty directory")
+    elif prefix:
+        state = load(source / "last.pt")
+        origin = contract["extension"]["run_id"]
+        if (
+            state["version"] != VERSION
+            or state["run_id"] != origin
+            or state["epoch"] != cycle_start
+            or state["best"]["run_id"] != origin
+            or state["best"]["epoch"] != best(prefix)
+            or json.loads(json.dumps(state["history"])) != prefix
+        ):
+            raise ValueError("Extension checkpoint and history disagree")
+        state["best"] = dict(state["best"], run_id=run_id)
+        print(
+            "continuing",
+            origin,
+            "from epoch",
+            cycle_start,
+            "through",
+            t["epochs"],
+            flush=True,
+        )
     (root / "prepared").mkdir(exist_ok=True)
     dump(root / "resolved_config.json", cfg)
     dump(root / "split_manifest.json", contract["split"])
@@ -350,7 +446,7 @@ def run(
     dump(root / "index_validation.json", checks)
     args = schema, train.meta["dimension"], cfg["architecture"]
     enc, head = IndexedMapEncoder(*args).to(device), DiagnosticHeads(*args).to(device)
-    if not resume and not export_only:
+    if not resume and not export_only and not prefix:
         if initialize:
             origin = initialize_trunk(enc, head, Path(initialize), contract)
             dump(root / "transfer.json", origin)
@@ -377,7 +473,7 @@ def run(
         ),
     )
     weights = train.class_weights().to(device)
-    if resume:
+    if resume or (prefix and not export_only):
         history = state["history"]
         if len(history) != state["epoch"] or not history:
             raise ValueError("resume epoch")
@@ -395,7 +491,18 @@ def run(
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
         training = train_epoch(
-            enc, head, opt, train, cache, cfg, weights, device, pools, scale, epoch
+            enc,
+            head,
+            opt,
+            train,
+            cache,
+            cfg,
+            weights,
+            device,
+            pools,
+            scale,
+            cycle_start,
+            epoch,
         )
         report = evaluate(enc, head, val, valid, cfg, weights, device)
         history.append(

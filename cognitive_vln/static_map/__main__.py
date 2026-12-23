@@ -26,6 +26,11 @@ def main():
         help="Nav2 best_preservation.pt with its data contract",
     )
     p.add_argument("--scalevln", type=Path, help="Prepared ScaleVLN train geometry")
+    p.add_argument(
+        "--extend-from",
+        type=Path,
+        help="Finished run directory. Preserve optimizer and start a new cosine cycle up to the configured total epochs.",
+    )
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--resume", action="store_true")
     mode.add_argument("--export-only", action="store_true")
@@ -54,6 +59,7 @@ def main():
             a.export_only,
             a.initialize,
             a.scalevln,
+            a.extend_from,
         )
 
 

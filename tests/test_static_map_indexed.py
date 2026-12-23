@@ -998,3 +998,35 @@ def test_branch_loss_counts_shortest_ties_and_skips_uninformative_choices():
     assert loss == 0 and n == 0
     loss.backward()
     assert torch.isfinite(z.grad).all()
+
+
+def test_extend_preserves_optimizer_and_parent_selection(tmp_path, monkeypatch):
+    prepared(tmp_path, monkeypatch)
+    cfg = copy.deepcopy(DEFAULT)
+    tiny_graph_layers(cfg, monkeypatch)
+    cfg["training"]["epochs"] = 2
+    parent = tmp_path / "original"
+    out = tmp_path / "extension"
+    run(tmp_path, parent, cfg, "cpu", train_only=True)
+    old = load(parent / "last.pt")
+    with pytest.raises(ValueError, match="more epochs"):
+        run(tmp_path, out, cfg, "cpu", train_only=True, extend_from=parent)
+    extra = copy.deepcopy(cfg)
+    extra["training"]["epochs"] = 4
+    for key in ("learning_rate", "transfer_lr", "pair_lr", "spatial_lr"):
+        extra["training"][key] *= 0.25
+    invalid = copy.deepcopy(extra)
+    invalid["training"]["seed"] += 1
+    with pytest.raises(ValueError, match="schedule"):
+        run(tmp_path, out, invalid, "cpu", train_only=True, extend_from=parent)
+    run(tmp_path, out, extra, "cpu", train_only=True, extend_from=parent)
+    current = load(out / "last.pt")
+    assert current["epoch"] == 4 and current["history"][:2] == old["history"]
+    assert current["history"][2]["training"]["lr"][0] > 0
+    assert current["history"][-1]["training"]["lr"][-1] == 0
+    assert best(current["history"]) == load(out / "best_preservation.pt")["epoch"]
+    assert read(out / "data_contract.json")["extension"]["run_id"] == old["run_id"]
+    assert load(parent / "last.pt")["epoch"] == 2
+    for key, value in old["optimizer"]["state"].items():
+        assert current["optimizer"]["state"][key]["step"] == 2 * value["step"]
+    run(tmp_path, out, extra, "cpu", export_only=True, extend_from=parent)
