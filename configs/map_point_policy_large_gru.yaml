@@ -1,6 +1,6 @@
-name: map_point_policy_joint_c9
+name: map_point_policy_joint_c10
 seed: 173
-run: runs/map_point_policy_joint_c9
+run: runs/map_point_policy_joint_c10
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
@@ -59,7 +59,8 @@ labels:
   sample_m: 0.25
   turn_deg: 45
 training:
-  freeze_map_backbone: false
+  freeze_map_backbone: true
+  region_lr: 0.00015
   map_lr: 0.0000003
   alignment: runs/static_map_spatial_c9/train_alignment.pt
   initialize: runs/map_point_policy_joint_c8/best_rollout.pt
@@ -95,7 +96,7 @@ training:
   move_loss_weight: 1.0
   lr: 0.000003
   weight_decay: 0.01
-  max_epochs: 6
+  max_epochs: 8
   warmup_fraction: 0.05
   min_epochs_before_early_stop: 6
   early_stop_patience: 3

@@ -10,6 +10,7 @@ from .candidates import CANDIDATE_DIM
 from .proposals import RouteProposals
 from .reader import mlp
 from .refinement import MapRefinement
+from .region_route import RegionRoute
 from .targets import ROUTE_POINTS
 from .waypoints import expected_advance, spatial
 
@@ -60,7 +61,7 @@ class SemanticGraph(nn.Module):
 class RouteGrounding(nn.Module):
     """Predict the complete ordered route from the start and the instruction."""
 
-    def __init__(self, d, h, heads, p):
+    def __init__(self, d, h, heads, p, text_dim):
         super().__init__()
         self.scene = nn.Sequential(nn.LayerNorm(3 * d), nn.Linear(3 * d, h))
         self.position = mlp(7, h, h, p)
@@ -75,6 +76,7 @@ class RouteGrounding(nn.Module):
         self.strength = nn.Parameter(torch.tensor(0.15))
         self.refine = MapRefinement(d, h, heads, p)
         self.proposals = RouteProposals(d, h, heads, p)
+        self.region_route = RegionRoute(text_dim, h, heads, p)
 
     def forward(self, m, x, task, descriptions):
         # Every segment has one instruction and a constant initial pose. Segment
@@ -100,6 +102,10 @@ class RouteGrounding(nn.Module):
         cells = self.cells(torch.cat([keys, grounded, keys * grounded], -1))
         unimodal = text
         cells, text = self.refine(m, cells, text, padding)
+        delta, description_logits = self.region_route(
+            m, start, x["initial_rotation"][first], x["words"][episode[first]], padding
+        )
+        cells = cells + delta
         queries = self.clause(
             stage, text, text, key_padding_mask=padding, need_weights=False
         )[0]
@@ -116,6 +122,7 @@ class RouteGrounding(nn.Module):
             unimodal,
             descriptions,
         )
+        diagnostics["description_logits"] = description_logits
         diagnostics["proposal_first"] = first
         return (scores + evidence)[episode], (cells + update)[episode], diagnostics
 
@@ -192,7 +199,9 @@ class JointNavigation(nn.Module):
         super().__init__()
         d, h, p = model["hidden_dim"], model["action_dim"], model["dropout"]
         self.map = SemanticGraph(d, h, p)
-        self.ground = RouteGrounding(d, h, model["attention_heads"], p)
+        self.ground = RouteGrounding(
+            d, h, model["attention_heads"], p, model["text_dim"]
+        )
         self.state = nn.Sequential(nn.LayerNorm(2 * d), nn.Linear(2 * d, h))
         self.candidate = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, h))
         self.geometry = mlp(CANDIDATE_DIM + 2 * ROUTE_POINTS, h, h, p)

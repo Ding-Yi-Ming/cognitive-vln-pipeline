@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "MapPointPolicy-Joint-GRU-v25"
+VERSION = "MapPointPolicy-Joint-GRU-v26"
 DATA_VERSION = "MapPointPolicy-Joint-GRU-v19"
 
 
@@ -84,7 +84,8 @@ def config(path):
     if not (
         0 < t["repeat_stop_weight"] <= 1
         and 0 < t["map_lr"] <= t["backbone_lr"] <= t["lr"]
-        and type(t["freeze_map_backbone"]) is bool
+        and t["freeze_map_backbone"] is True
+        and 0 < t["region_lr"] < 1
         and 0 < t["correction_weight"] <= 1
         and 0 < t["feature_dropout"] < 1
         and 0 < t["move_smoothing"] < 0.5

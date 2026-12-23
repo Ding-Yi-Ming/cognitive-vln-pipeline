@@ -1,6 +1,5 @@
-"""Joint training on demonstrations and policy-induced correction states."""
+"""Learn regional route features through a fixed, pretrained navigation policy."""
 
-import copy
 import json
 import math
 import random
@@ -13,9 +12,8 @@ import torch
 from ..static_map.common import file_info, load, save
 from .augmentation import augmented_view
 from .config import config, directory, parser, read, static_source, write
-from .corrections import collect
 from .dataset import Dataset
-from .distillation import MovingTeacher, alignment_loss, decision_distillation
+from .distillation import alignment_loss, decision_distillation
 from .evaluate import evaluate, headline
 from .export import bundle, restore
 from .joint_map import MapTraining, check_parent
@@ -24,6 +22,7 @@ from .losses import losses
 from .mixing import TrainingMix
 from .policy import Policy
 from .proposals import proposal_loss
+from .region_route import region_objective
 from .series import EPISODES, validation_rank
 from .waypoints import path_losses
 
@@ -195,55 +194,82 @@ def schedule(i, total, warmup):
     return 0.5 * (1 + math.cos(math.pi * (i - warmup) / max(1, total - warmup)))
 
 
-def train_epoch(
-    net, mix, optimizer, scheduler, epoch, count, corrections, teacher=None, maps=None
-):
-    data = mix.data
-    settings = data.c["training"]
-    net.train()
-    values = []
-    starts = []
-    extra = 0
-    aux = {}
-    paired = []
-    for i, (source, m, b) in enumerate(mix.batches(epoch, corrections), 1):
-        weight = 1.0 if source == "r2r" else settings["auxiliary"][source + "_weight"]
-        active = teacher if source == "r2r" else None
-        stats = step(
-            net,
-            m,
-            b,
-            optimizer,
-            settings,
-            augment=True,
-            source_weight=weight,
-            teacher=active,
-            maps=maps,
-            epoch=epoch,
+def tune_regions(net):
+    """Freeze the inherited policy, including its dropout and the STOP head."""
+    net.requires_grad_(False).eval()
+    return net.joint.ground.region_route.requires_grad_(True).train()
+
+
+def deployment_eval(net):
+    # Match the parameter flags in export.restore. Even in inference_mode these
+    # flags can change GPU rounding. Neither validation pass records gradients.
+    # train_epoch re-freezes the backbone before its first training forward.
+    return net.requires_grad_(True).eval()
+
+
+def region_step(net, m, batch, optimizer, settings, weight):
+    optimizer.zero_grad(set_to_none=True)
+    batch.to(m.xyz.device)
+    with torch.autocast(
+        m.xyz.device.type,
+        dtype=torch.bfloat16,
+        enabled=settings["precision"] == "bf16" and m.xyz.is_cuda,
+    ):
+        y = net(m, batch.inputs)
+    # STOP remains a diagnostic. The reference termination frequencies do not
+    # determine when the learned controller should halt on its own trajectories.
+    stop, move = losses(y, batch, settings)
+    plan, point, room = region_objective(y.diagnostics, m.travel, batch.records)
+    if move is None:
+        move = plan.new_zeros(())
+    loss = move + plan + (point + room) / 2
+    (weight * loss).backward()
+    norm = torch.nn.utils.clip_grad_norm_(
+        net.joint.ground.region_route.parameters(),
+        settings["clip_grad_norm"] * weight,
+        error_if_nonfinite=True,
+    )
+    optimizer.step()
+    return (
+        torch.stack(
+            [
+                stop.detach(),
+                move.detach(),
+                plan.detach(),
+                point.detach(),
+                room.detach(),
+                norm,
+                batch.targets["positive"].any(-1).sum(),
+                batch.targets["stop"].sum(),
+            ]
         )
-        if teacher is not None:
-            teacher.update(net)
-        if active is not None:
-            paired.append((stats[7], len(b.records)))
+        .cpu()
+        .tolist()
+    )
+
+
+def train_epoch(net, mix, optimizer, scheduler, epoch, count):
+    settings = mix.data.c["training"]
+    tune_regions(net)
+    values = []
+    aux = {}
+    for i, (source, m, b) in enumerate(mix.batches(epoch, {}), 1):
+        weight = 1.0 if source == "r2r" else settings["auxiliary"][source + "_weight"]
+        stats = region_step(net, m, b, optimizer, settings, weight)
+        starts = sum(row["t"] == 0 for _, row in b.records)
         if source != "r2r":
             rec = aux.setdefault(source, dict(routes=0, states=0, batches=0))
-            rec["routes"] += int(stats[-1])
+            rec["routes"] += starts
             rec["states"] += len(b.records)
             rec["batches"] += 1
-            if stats[-1] != len(b.inputs["lengths"]) or stats[-2] + stats[-1] != len(
-                b.records
+            if (
+                starts != len(b.inputs["lengths"])
+                or starts != stats[-1]
+                or stats[-2] + starts != len(b.records)
             ):
                 raise ValueError("Unsupervised auxiliary decision")
-
         scheduler.step()
-        values.append(stats + [len(b.records)])
-        starts.append(
-            sum(
-                row["t"] == 0 and not row["label"].get("correction")
-                for _, row in b.records
-            )
-        )
-        extra += sum(bool(row["label"].get("correction")) for _, row in b.records)
+        values.append(stats + [starts, len(b.records)])
         if i == 1 or i % 200 == 0:
             print(
                 "epoch",
@@ -252,85 +278,42 @@ def train_epoch(
                 i,
                 "/",
                 count,
-                "recent stop/move/waypoint/traversal/start_goal/proposals/alignment/policy_kl/landmarks",
-                np.mean(values[-100:], axis=0)[:9],
+                "stop diagnostic/move/fused KL/point KL/region KL/grad",
+                np.mean(values[-100:], axis=0)[:6],
                 flush=True,
             )
-    if len(values) != count:
-        raise ValueError("Incorrect batch count")
     a = np.asarray(values)
-    n, covered, positives = a[:, -1], a[:, -3], a[:, -2]
+    if len(values) != count or not np.isfinite(a).all() or a[:, 5].max() <= 0:
+        raise ValueError("Invalid region training epoch")
+    covered, positives, starts, n = a[:, -4:].T
     return dict(
         samples=int(n.sum()),
         auxiliary=aux,
-        corrective_samples=extra,
         stop_positive=int(positives.sum()),
         stop_negative=int((n - positives).sum()),
         move_supervised=int(covered.sum()),
-        stop_loss=float(np.average(a[:, 0], weights=n)),
+        stop_bce_diagnostic=float(np.average(a[:, 0], weights=n)),
         move_loss=float(np.average(a[:, 1], weights=covered)),
         waypoint_kl=float(np.average(a[:, 2], weights=n)),
-        traversal_bce=float(np.average(a[:, 3], weights=n)),
-        start_goals=sum(starts),
-        start_goal_kl=float(np.average(a[:, 4], weights=starts)),
-        proposal_loss=float(a[:, 5].mean()),
-        alignment_loss=float(a[:, 6].mean()),
-        landmark_loss=float(a[:, 8].mean()),
-        paired_states=sum(n for _, n in paired),
-        paired_policy_kl=sum(v * n for v, n in paired)
-        / max(1, sum(n for _, n in paired)),
-        gradients=dict(
-            zip(
-                (*net.groups(), "token", "total"),
-                a[:, 9:-3].mean(0).tolist(),
-                strict=True,
-            )
-        ),
+        start_goals=int(starts.sum()),
+        description_point_kl=float(np.average(a[:, 3], weights=starts)),
+        description_region_kl=float(np.average(a[:, 4], weights=starts)),
+        region_grad_norm=float(a[:, 5].mean()),
     )
 
 
-def setup(net, data, epochs, mix=None, maps=None):
+def setup(net, data, epochs, mix):
     settings = data.c["training"]
     optimizer = torch.optim.AdamW(
-        [
-            {
-                "params": [
-                    p
-                    for name, p in net.joint.named_parameters()
-                    if not name.startswith("ground.proposals.landmarks.")
-                ],
-                "lr": settings["lr"],
-            },
-            {
-                "params": net.joint.ground.proposals.landmarks.parameters(),
-                "lr": settings["landmark_lr"],
-            },
-            {
-                "params": [
-                    p
-                    for name, p in net.named_parameters()
-                    if not name.startswith("joint.")
-                ],
-                "lr": settings["backbone_lr"],
-            },
-        ],
-        lr=settings["lr"],
+        tune_regions(net).parameters(),
+        lr=settings["region_lr"],
         weight_decay=settings["weight_decay"],
     )
-    if maps is not None and not maps.frozen:
-        optimizer.add_param_group(
-            dict(
-                params=[p for p in maps.model.parameters() if p.requires_grad],
-                lr=settings["map_lr"],
-            )
-        )
     count = sum(
         math.ceil(len(rows) / settings["segments_per_batch"])
         for rows in data.segments.values()
     )
-    total = count * epochs + (
-        sum(mix.batch_count(i) for i in range(1, epochs + 1)) if mix else 0
-    )
+    total = count * epochs + (sum(mix.batch_count(i) for i in range(1, epochs + 1)))
     warmup = max(1, int(total * settings["warmup_fraction"]))
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda i: schedule(i, total, warmup)
@@ -350,13 +333,19 @@ def initialize(net, c):
         load(Path(c["training"]["alignment"])),
         read(root / "split_manifest.json"),
     )
-    net.load_state_dict(state["policy"], strict=True)
+    added = {
+        "joint.ground.region_route." + k: v
+        for k, v in net.joint.ground.region_route.state_dict().items()
+    }
+    if added.keys() & state["policy"].keys():
+        raise ValueError("Unexpected regional reader in C8")
+    net.load_state_dict({**state["policy"], **added}, strict=True)
     return dict(
         path=str(path),
         source=file_info(path),
         epoch=state["epoch"],
         tensors=len(state["policy"]),
-        added_tensors=0,
+        added_tensors=len(added),
         stop_threshold=state["config"]["policy"]["stop_threshold"],
     )
 
@@ -371,6 +360,7 @@ def train(c):
         raise ValueError("Check supervision")
     net = Policy(c)
     initial = initialize(net, c)
+    counts = net.parameter_counts()
     net = net.cuda()
     training = Dataset(c, "train", "cuda")
     valid = Dataset(c, "val_unseen", "cuda")
@@ -378,13 +368,12 @@ def train(c):
     mix = TrainingMix(training)
     maps = MapTraining(c, "cuda")
     maps.refresh(training)
-    # Collect identical corrections from the common initial policy/map in both arms.
-    reference = copy.deepcopy(net).requires_grad_(False).eval()
-    fixed = copy.copy(training)
-    fixed.memories = training.memories.copy()
-    teacher = MovingTeacher(net, training, initial["stop_threshold"])
+    if not maps.frozen:
+        raise ValueError("Regional training requires frozen Nav2")
+    maps.refresh(valid)
+    snapshot = maps.snapshot()
     optimizer, scheduler, count, total, warmup = setup(
-        net, training, settings["max_epochs"], mix, maps
+        net, training, settings["max_epochs"], mix
     )
     epoch_counts = [
         count + mix.batch_count(i) for i in range(1, settings["max_epochs"] + 1)
@@ -402,8 +391,11 @@ def train(c):
                 p.numel() for p in maps.model.parameters() if p.requires_grad
             ),
             alignment=file_info(Path(settings["alignment"])),
-            paired_instructions=len(teacher.alternatives),
-            correction_reference=initial["path"],
+            teacher=False,
+            loss="move + fused_plan_kl + (description_point_kl + description_region_kl) / 2",
+            region_parameters=sum(
+                p.numel() for p in net.parameters() if p.requires_grad
+            ),
             stop_threshold=initial["stop_threshold"],
             schedule="linear_warmup_cosine",
             warmup=warmup,
@@ -415,22 +407,21 @@ def train(c):
             selection_split="val_unseen",
             selection_episodes=EPISODES,
             early_stop="epochs_since_validation_rollout_improvement",
-            parameters=net.parameter_counts(),
+            parameters=counts,
             device=torch.cuda.get_device_name(),
             static_source=static_source(c),
             static_encoder=file_info(
                 Path(c["data"]["memory_root"]).parent / "encoder_only.pt"
             ),
             text=read(directory(c) / "words" / "metadata.json"),
-            frozen=["NeoBERT"] + (["IndexedMapEncoder"] if maps.frozen else []),
+            frozen=["NeoBERT", "IndexedMapEncoder", "C8"],
             trainable=[k for k, p in net.named_parameters() if p.requires_grad],
         ),
     )
-    corrections = {}
     best = best_closed = None
     last_improvement = updates = 0
     print(
-        "Starting joint graph and navigation training. batches/epoch",
+        "Training regional route reader on frozen C8 and Nav2. Human batches/epoch",
         count,
         "warmup",
         warmup,
@@ -440,28 +431,9 @@ def train(c):
         for epoch in range(1, settings["max_epochs"] + 1):
             start = time.monotonic()
             torch.cuda.reset_peak_memory_stats()
-            collection = {}
-            since = epoch - settings["correction_start"]
-            if since >= 0 and since % settings["correction_interval"] == 0:
-                net.eval()
-                corrections, collection = collect(
-                    reference, fixed, epoch, initial["stop_threshold"]
-                )
-                collection["seconds"] = time.monotonic() - start
-                print("corrections", epoch, collection, flush=True)
-            maps.norms.clear()
             stats = train_epoch(
-                net,
-                mix,
-                optimizer,
-                scheduler,
-                epoch,
-                epoch_counts[epoch - 1],
-                corrections,
-                teacher,
-                maps,
+                net, mix, optimizer, scheduler, epoch, epoch_counts[epoch - 1]
             )
-            stats["collection"] = collection
             updates += epoch_counts[epoch - 1]
             expected = {}
             for source, _, tot in mix.shards_for(epoch):
@@ -475,42 +447,14 @@ def train(c):
                 raise ValueError("Auxiliary sample mismatch")
             routes = sum(v["routes"] for v in expected.values())
             states = sum(v["states"] for v in expected.values())
-            added = [
-                r
-                for segments in corrections.values()
-                for seg in segments
-                for r in seg.samples
-            ]
             if (
-                stats["samples"] - states != cov["move"] + cov["stop"] + len(added)
-                or stats["corrective_samples"] != len(added)
+                stats["samples"] - states != cov["move"] + cov["stop"]
                 or stats["start_goals"] - routes != cov["aligned"]
-                or stats["stop_positive"] - routes
-                != cov["stop"] + sum(r["label"]["stop"] for r in added)
-                or stats["move_supervised"] - states + routes
-                != cov["covered"] + sum(bool(r["label"]["positive"]) for r in added)
+                or stats["stop_positive"] - routes != cov["stop"]
+                or stats["move_supervised"] - states + routes != cov["covered"]
             ):
                 raise ValueError("Epoch samples differ from preparation")
-            if not maps.frozen and (
-                len(maps.norms) != epoch_counts[epoch - 1] or min(maps.norms) <= 0
-            ):
-                raise RuntimeError("Missing navigation gradients in map encoder")
-            stats["map_updates"] = len(maps.norms)
-            stats["map_grad_norm"] = float(np.mean(maps.norms)) if maps.norms else 0.0
-            if not maps.frozen or epoch == 1:
-                maps.refresh(valid)
-            print(
-                "map updates",
-                epoch,
-                stats["map_updates"],
-                stats["map_grad_norm"],
-                flush=True,
-            )
-            # Only the monitored maps are needed in the training loop. Refresh
-            # train buildings for the standalone val_seen / deployment cache.
-            if not maps.frozen:
-                maps.refresh(training)
-            snapshot = maps.snapshot()
+            deployment_eval(net)
             metrics = evaluate(net, valid, threshold=initial["stop_threshold"])
             if not metrics["stop"] or not metrics["move"]:
                 raise ValueError("Invalid selection split")
