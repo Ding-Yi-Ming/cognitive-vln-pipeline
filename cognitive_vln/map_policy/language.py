@@ -6,10 +6,10 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from ..static_map.common import file_info, save
+from ..static_map.common import file_info, load, save
 from ..static_map.text import CHECKPOINTS
 from .ce_data import corpus
-from .config import config, directory, parser, write
+from .config import config, directory, parser, read, write
 
 
 class Language(nn.Module):
@@ -43,7 +43,6 @@ def _instruction_groups(c, auxiliary):
         yield from corpus(c).items()
         return
     from .auxiliary import SOURCES
-    from .config import read
 
     root = directory(c) / "auxiliary"
     meta = read(root / "sources.json")
@@ -59,8 +58,21 @@ def _instruction_groups(c, auxiliary):
         yield source, groups
 
 
+def verify_features(expected, cached, name):
+    if expected.keys() != cached.keys():
+        raise ValueError(f"Instruction IDs disagree in {name}")
+    for key, (text, vectors) in expected.items():
+        old_text, old_vectors = cached[key]
+        if (
+            text != old_text
+            or vectors.dtype != old_vectors.dtype
+            or not torch.equal(vectors, old_vectors)
+        ):
+            raise ValueError(f"Instruction feature mismatch in {name}/{key}")
+
+
 @torch.inference_mode()
-def cache(c, auxiliary=False):
+def cache(c, auxiliary=False, verify=False):
     from transformers import AutoModel, AutoTokenizer
 
     folder = Path(c["data"]["text_root"])
@@ -86,8 +98,12 @@ def cache(c, auxiliary=False):
         raise ValueError(info)
     model.requires_grad_(False).cuda().eval()
     out = directory(c) / ("auxiliary/words" if auxiliary else "words")
-    out.mkdir(parents=True, exist_ok=True)
+    if not verify:
+        if out.is_symlink():
+            raise ValueError("Refusing to overwrite a shared word cache")
+        out.mkdir(parents=True, exist_ok=True)
     total = 0
+    files = set()
     for split, scenes in _instruction_groups(c, auxiliary):
         for scene, eps in scenes.items():
             rows = {}
@@ -106,6 +122,20 @@ def cache(c, auxiliary=False):
                 mask = (
                     inputs.attention_mask.bool() & ~inputs.special_tokens_mask.bool()
                 ).cpu()
+                if not auxiliary:
+                    ids = inputs.input_ids.cpu()
+                    plain = tok(
+                        [e["text"] for e in batch],
+                        add_special_tokens=False,
+                        truncation=False,
+                    )["input_ids"]
+                    if any(
+                        row[keep].tolist() != tokens or tok.unk_token_id in tokens
+                        for row, keep, tokens in zip(ids, mask, plain, strict=True)
+                    ):
+                        raise ValueError(
+                            f"Missing or unknown tokens in {split}/{scene}"
+                        )
                 hidden = (
                     model(
                         input_ids=inputs.input_ids, attention_mask=inputs.attention_mask
@@ -121,24 +151,34 @@ def cache(c, auxiliary=False):
                     raise ValueError("Invalid word features")
                 for e, x, keep in zip(batch, hidden, mask):
                     rows[e["id"]] = (e["text"], x[keep])
-            save(out / f"{split}-{scene}.pt", rows)
+            file = out / f"{split}-{scene}.pt"
+            files.add(file)
+            if verify:
+                verify_features(rows, load(file), file.stem)
+            else:
+                save(file, rows)
             total += len(rows)
             if auxiliary:
                 print("encoded", split, scene, total, flush=True)
         print("Word features", split, total, flush=True)
-    write(
-        out / "metadata.json",
-        dict(
-            count=total,
-            repo=repo,
-            revision=revision,
-            weights=file_info(folder / "model.safetensors"),
-        ),
+    meta = dict(
+        count=total,
+        repo=repo,
+        revision=revision,
+        weights=file_info(folder / "model.safetensors"),
     )
+    if set(out.glob("*.pt")) != files:
+        raise ValueError("Unexpected word cache files")
+    if verify:
+        if read(out / "metadata.json") != meta:
+            raise ValueError("Word cache metadata mismatch")
+    else:
+        write(out / "metadata.json", meta)
 
 
 if __name__ == "__main__":
     p = parser()
     p.add_argument("--auxiliary", action="store_true")
+    p.add_argument("--verify", action="store_true")
     args = p.parse_args()
-    cache(config(args.config), args.auxiliary)
+    cache(config(args.config), args.auxiliary, args.verify)

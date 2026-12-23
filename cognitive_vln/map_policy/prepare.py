@@ -6,7 +6,6 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-from ..static_map.common import file_info, load, read
 from .ce_data import corpus
 from .config import config, directory, parser, protocol, write
 from .memory_adapter import MemoryAdapter
@@ -85,29 +84,17 @@ def main():
             ],
             check=True,
         )
-        if not args.reuse_words:
-            subprocess.run(
-                [
-                    os.getenv("MAP_TEXT_PYTHON", sys.executable),
-                    "-m",
-                    "cognitive_vln.map_policy.language",
-                    "--config",
-                    args.config,
-                ],
-                check=True,
-            )
-        words = out / "words"
-        if read(words / "metadata.json")["weights"] != file_info(
-            Path(c["data"]["text_root"]) / "model.safetensors"
-        ):
-            raise ValueError("Changed NeoBERT weights")
-        for scene, groups in jobs.items():
-            for split, eps in groups.items():
-                cache = load(words / f"{split}-{scene}.pt")
-                if {e["id"]: e["text"] for e in eps} != {
-                    i: v[0] for i, v in cache.items()
-                }:
-                    raise ValueError("Stale instruction cache")
+        subprocess.run(
+            [
+                os.getenv("MAP_TEXT_PYTHON", sys.executable),
+                "-m",
+                "cognitive_vln.map_policy.language",
+                "--config",
+                args.config,
+                *(["--verify"] if args.reuse_words else []),
+            ],
+            check=True,
+        )
     from .inspect import inspect
 
     report = inspect(c, jobs)

@@ -178,6 +178,8 @@ def train(c):
             ],
             "reinforcement_learning": False,
             "auxiliary_routes": {},
+            "held_training_instructions": sorted(training.held),
+            "supervised": coverage["supervised"],
             "trainable": static_count + net.parameter_counts()["total"],
             "selection": ["success", "spl", "ndtw"],
             "protocol": protocol(c),
@@ -222,12 +224,7 @@ def train(c):
                         torch.stack(stats[-100:]).mean(0).tolist(),
                         flush=True,
                     )
-            target = {
-                "r2r": {
-                    "routes": coverage["aligned"],
-                    "states": coverage["stop"] + coverage["move"],
-                }
-            }
+            target = {"r2r": coverage["supervised"]}
             values = torch.stack(stats)
             if (
                 seen != target

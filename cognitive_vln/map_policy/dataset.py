@@ -108,6 +108,10 @@ class Dataset:
         self.episodes = self.aligned = 0
         if split not in SPLITS:
             raise ValueError(f"Unknown instruction split: {split}")
+        self.held = (
+            read(out / "train-instruction-review.json") if split == "train" else {}
+        )
+        skipped = set()
         size = c["training"]["segment_steps"]
         for file in sorted(out.glob(split + "-*.pkl")):
             scene = file.stem.split("-")[-1]
@@ -128,6 +132,12 @@ class Dataset:
                 if text != original:
                     raise ValueError(f"Instruction mismatch {scene}/{eid}")
                 if trace["invalid"]:
+                    continue
+                if eid in self.held:
+                    if scene != self.held[eid]["scene"] or eid in skipped:
+                        raise ValueError(f"Stale instruction review for {scene}/{eid}")
+                    skipped.add(eid)
+                    self.aligned += 1
                     continue
                 xs = trace["samples"]
                 if split == "train" and "terminal" not in xs[0]["label"]:
@@ -154,6 +164,8 @@ class Dataset:
                     break
         if not self.segments:
             raise ValueError("Empty dataset")
+        if not small and skipped != self.held.keys():
+            raise ValueError("Instruction review contains unknown training episodes")
 
     def batches(self, training=False, corrections=None):
         if (training or corrections) and self.split != "train":

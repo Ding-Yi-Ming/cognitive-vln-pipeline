@@ -17,6 +17,7 @@ from .config import (
     write,
 )
 from .geometry_graph import GeometryGraph
+from .instruction_quality import review_training
 
 
 def percentiles(x):
@@ -37,6 +38,12 @@ def inspect(c, jobs):
         scenes = [s for s, g in jobs.items() if split in g]
         if not scenes:
             continue
+        held = (
+            review_training({s: jobs[s][split] for s in scenes})
+            if split == "train"
+            else {}
+        )
+        held_states = 0
         episodes = {}
         invalid = Counter()
         repairs = Counter()
@@ -74,6 +81,8 @@ def inspect(c, jobs):
                 if trace["invalid"]:
                     invalid[trace["invalid"]] += 1
                     continue
+                if eid in held:
+                    held_states += len(trace["samples"])
                 first = trace["first_stop"]
                 if trace["repaired"]:
                     repairs[trace["repaired"]] += 1
@@ -182,6 +191,10 @@ def inspect(c, jobs):
         )
         write(out / f"{split}-episodes.json", episodes)
         if split == "train":
+            report[split]["supervised"] = dict(
+                routes=len(steps) - len(held), states=stop + move - held_states
+            )
+            write(out / "train-instruction-review.json", held)
             write(
                 out / "budget.json",
                 dict(
