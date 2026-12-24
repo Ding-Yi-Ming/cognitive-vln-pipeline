@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from cognitive_vln.map_policy.config import write
+from cognitive_vln.map_policy.config import config, expanded_config, write
+from cognitive_vln.map_policy.policy import StepDecision
 from cognitive_vln.map_policy.teacher import RouteLanguage
 from cognitive_vln.map_policy.teacher_data import ReviewedRoutes
 
@@ -95,3 +96,99 @@ def test_reviewed_routes_are_train_only_and_each_appears_once(tmp_path):
     write(root / "verified.json", record)
     with pytest.raises(ValueError, match="Repeated"):
         ReviewedRoutes(data)
+
+
+def test_step_decision_compares_only_live_locations_and_words():
+    model = tiny()
+    decision = StepDecision(
+        {"hidden_dim": 8, "text_dim": 16}, {"heads": 2, "hidden": 24}, 12
+    ).train()
+    state = torch.randn(2, 8)
+    text = torch.randn(2, 4, 8, requires_grad=True)
+    mask = torch.tensor([[True, True, False, False], [True] * 4])
+    locations = torch.randn(2, 4, 12, requires_grad=True)
+    valid = torch.tensor([[True, False, True], [False] * 3])
+    args = (state, text, mask, locations, valid, model.phase)
+    original = decision(*args)
+    assert not original.any()
+    original.sum().backward()
+    assert decision.output.weight.grad.norm() > 0
+    torch.nn.init.normal_(decision.output.weight, std=0.1)
+    scores = decision(*args)
+    assert scores.isfinite().all()
+    scores[0, 1, 0].backward()
+    assert locations.grad[0, 3].norm() > 0 and text.grad[0, 0].norm() > 0
+    assert not locations.grad[0, 2].any() and not text.grad[~mask].any()
+    assert all(layer.qkv.weight.grad.norm() > 0 for layer in decision.layers)
+    small = decision(
+        state[:1],
+        text[:1, :2],
+        mask[:1, :2],
+        locations[:1, [0, 3, 1]],
+        valid[:1, [2, 0]],
+        model.phase,
+    )
+    torch.testing.assert_close(small, scores[:1, [0, 3, 1]])
+
+
+def test_curriculum_isolates_scale_and_matches_t1_order(tmp_path):
+    import random
+
+    first = config("configs/map_point_policy_large_gru.yaml")
+    second = expanded_config(first)
+    assert first["training"]["scale_parts"] == 0
+    assert first["training"]["rxr_start"] == 2
+    assert second["training"]["scale_parts"] == 6
+    assert second["training"]["rxr_start"] == 1
+    assert second["training"]["initialize"] != first["training"]["initialize"]
+    write(tmp_path / "phase2.json", second)
+    assert config(tmp_path / "phase2.json") == second
+    data = SimpleNamespace(batches=lambda *_: [(None, None)] * 6)
+    rxr = SimpleNamespace(
+        data=data,
+        meta={"seed": 173},
+        source="rxr",
+        batch_count=lambda e: 3,
+        batches=lambda e: [(None, None)] * 3,
+    )
+    mixed = list(ReviewedRoutes.mix(rxr, 2, 6, {}))
+    assert [i for i, (s, *_) in enumerate(mixed) if s == "rxr"] == sorted(
+        random.Random(171).sample(range(9), 3)
+    )
+
+
+@pytest.mark.parametrize("success", [1150, 1140])
+def test_handoff_requires_full_replay_and_protects_the_start(tmp_path, success):
+    from scripts.stage_t1_training import selected_parent
+
+    def result(n, epoch):
+        return {
+            "split": "val_unseen",
+            "episodes": 1839,
+            "epoch": epoch,
+            "counts": {"success": n},
+            "success": n / 1839,
+            "spl": 0.55,
+            "ndtw": 0.7,
+        }
+
+    control = tmp_path / "control/rollout.json"
+    replay = tmp_path / "rollouts/val_unseen/best_rollout/rollout.json"
+    for path in (control, replay):
+        path.parent.mkdir(parents=True)
+    write(control, result(1148, 0))
+    write(replay, result(success, 3))
+    chosen = "best_rollout.pt" if success > 1148 else "baseline.pt"
+    write(
+        tmp_path / "selection.json",
+        {
+            "control": [1148, 0.55, 0.7],
+            "trained": [success, 0.55, 0.7],
+            "epoch": 3,
+            "recommended": chosen,
+        },
+    )
+    assert selected_parent(tmp_path) == tmp_path / chosen
+    write(replay, result(success + 1, 3))
+    with pytest.raises(ValueError, match="replay"):
+        selected_parent(tmp_path)

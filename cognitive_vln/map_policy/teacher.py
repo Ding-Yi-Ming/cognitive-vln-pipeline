@@ -87,6 +87,14 @@ class EncoderLayer(nn.Module):
         return x + self.ffn(self.ffn_norm(x))
 
 
+def apply_layer(layer, x, allowed, phase):
+    if layer.training and torch.is_grad_enabled():
+        return checkpoint(
+            layer, x, allowed, phase, use_reentrant=False, preserve_rng_state=False
+        )
+    return layer(x, allowed, phase)
+
+
 class RouteLanguage(nn.Module):
     """Read the command and compare reachable paths once per episode."""
 
@@ -182,17 +190,7 @@ class RouteLanguage(nn.Module):
                 )
                 allowed[:, :, :size, size:] = False
                 phase = torch.cat((phase, self.phase[:1].expand(routes.size(1), -1)), 0)
-            if self.training and torch.is_grad_enabled():
-                x = checkpoint(
-                    layer,
-                    x,
-                    allowed,
-                    phase,
-                    use_reentrant=False,
-                    preserve_rng_state=False,
-                )
-            else:
-                x = layer(x, allowed, phase)
+            x = apply_layer(layer, x, allowed, phase)
         x = self.layer_norm(x)
         delta = self.route_output(x[:, size:]).masked_fill(~reachable[..., None], 0)
         return x[:, 1 : size - 1].masked_fill(~mask[..., None], 0), delta

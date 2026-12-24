@@ -137,14 +137,24 @@ class ReviewedRoutes:
             for i in range(0, len(rows), self.size):
                 yield memory, collate(rows[i : i + self.size], shuffle=True)
 
-    def mix(self, epoch, base_batches, corrections, scale):
+    def mix(self, epoch, base_batches, corrections, scale=None):
         streams = {"r2r": iter(self.data.batches(True, corrections))}
-        order = ["r2r"] * base_batches
-        for source in (self, scale):
-            streams[source.source] = iter(source.batches(epoch))
-            order.extend([source.source] * source.batch_count(epoch))
+        streams[self.source] = iter(self.batches(epoch))
+        extra = self.batch_count(epoch)
         schedule = random.Random(self.meta["seed"] - epoch)
-        schedule.shuffle(order)
+        if scale is None:
+            # Match the original T1 batch order, including random RxR slots.
+            order = ["r2r"] * (base_batches + extra)
+            for index in schedule.sample(range(len(order)), extra):
+                order[index] = self.source
+        else:
+            streams[scale.source] = iter(scale.batches(epoch))
+            order = (
+                ["r2r"] * base_batches
+                + [self.source] * extra
+                + [scale.source] * scale.batch_count(epoch)
+            )
+            schedule.shuffle(order)
         for source in order:
             yield source, *next(streams[source])
         if any(next(stream, None) is not None for stream in streams.values()):

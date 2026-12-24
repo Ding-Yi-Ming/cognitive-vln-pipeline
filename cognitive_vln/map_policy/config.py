@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "UnifiedRouteTeacher-v1"
+VERSION = "UnifiedRouteTeacher-v2"
 DATA_VERSION = "UnifiedRouteTraining-v3"
 # Freeze the calibration from the original training set. Re-exporting the
 # geometry must not buy extra actions or reduce the evaluation budget.
@@ -91,7 +91,7 @@ def config(path):
         t["freeze_map_backbone"] is not False
         or not 0 < t["command_lr"] <= t["route_input_lr"]
         or not (1 <= t["rxr_start"] <= t["min_epochs"])
-        or not (1 <= t["scale_parts"] < t["min_epochs"] and t["scale_batch_size"] > 0)
+        or not (0 <= t["scale_parts"] < t["min_epochs"] and t["scale_batch_size"] > 0)
         or t["rxr_parts"] < 1
         or t["rxr_batch_size"] < 1
         or t["rxr_start"] + t["rxr_parts"] > t["min_epochs"]
@@ -132,6 +132,24 @@ def config(path):
         and all(isinstance(v, int) and v > 0 for v in aux["epoch_parts"])
     ):
         raise ValueError("Invalid auxiliary schedule")
+    return c
+
+
+def expanded_config(base):
+    """Continue the selected enlarged policy on the audited mixed curriculum."""
+    from copy import deepcopy
+
+    if base["training"]["scale_parts"] or base["name"] != "map_point_policy_t1_large":
+        raise ValueError("Expected the R2R/RxR stage")
+    c = deepcopy(base)
+    c["name"] += "_scale"
+    c["run"] = str(Path(c["run"]).with_name(c["name"]))
+    c["training"].update(
+        initialize=str(Path(c["run"]) / "initial.pt"),
+        rxr_start=1,
+        scale_parts=6,
+        min_epochs=7,
+    )
     return c
 
 

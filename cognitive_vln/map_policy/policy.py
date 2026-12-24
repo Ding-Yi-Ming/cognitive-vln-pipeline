@@ -10,7 +10,7 @@ from .memory_adapter import SceneMemory
 from .proposals import RouteMemory
 from .reader import MapAdapters, Reader, SemanticGraph, mlp
 from .targets import ROUTE_POINTS
-from .teacher import RouteLanguage
+from .teacher import EncoderLayer, RouteLanguage, apply_layer
 from .waypoints import RouteUpdate, expected_advance
 
 
@@ -98,6 +98,42 @@ class Timer:
                 self.reset_peak()
 
 
+class StepDecision(nn.Module):
+    """Compare all live destinations and the current location at every step."""
+
+    def __init__(self, model, teacher, features):
+        super().__init__()
+        width = model["text_dim"]
+        self.context = nn.Linear(model["hidden_dim"], width)
+        self.locations = nn.Sequential(
+            nn.LayerNorm(features), nn.Linear(features, width)
+        )
+        self.layers = nn.ModuleList(
+            EncoderLayer(width, teacher["heads"], teacher["hidden"]) for _ in range(8)
+        )
+        self.norm = nn.RMSNorm(width, eps=1e-5)
+        self.output = nn.Linear(width, features, bias=False)
+        # The first rollout must reproduce the original T1 actions exactly.
+        nn.init.zeros_(self.output.weight)
+
+    def forward(self, state, words, mask, places, valid, phase):
+        # The state already incorporates pose, history and the updated route.
+        context = self.context(torch.cat((state[:, None], words), 1))
+        x = torch.cat((context, self.locations(places)), 1)
+        # Both the state and the current location remain visible at dead ends.
+        allowed = torch.cat((nn.functional.pad(mask, (1, 1), value=True), valid), 1)[
+            :, None, None
+        ]
+        # Words have positions. All places share one phase so neither padding
+        # nor the arbitrary ordering of graph neighbors can encode a choice.
+        rotary = torch.cat(
+            (phase[: context.size(1)], phase[:1].expand(places.size(1), -1))
+        )
+        for layer in self.layers:
+            x = apply_layer(layer, x, allowed, rotary)
+        return self.output(self.norm(x[:, context.size(1) :]))
+
+
 class Places(nn.Module):
     """One representation and the same two predictions at every location.
 
@@ -105,7 +141,7 @@ class Places(nn.Module):
     STOP sigmoid is independent of the number of available movement actions.
     """
 
-    def __init__(self, model):
+    def __init__(self, model, teacher):
         super().__init__()
         d, h, p = model["hidden_dim"], model["action_dim"], model["dropout"]
         self.position = mlp(CANDIDATE_DIM, 256, d, 0.0)
@@ -131,8 +167,9 @@ class Places(nn.Module):
             512 + 8 * h + 256 + 2 * h + 3 * ROUTE_POINTS, 256 + 3 * h + 128 + h
         )
         self.score = nn.Linear(self.mix.out_features + h + 1, 2)
+        self.decision = StepDecision(model, teacher, self.score.in_features)
 
-    def forward(self, m, x, token, task, plan, cells):
+    def forward(self, m, x, token, task, plan, cells, phase):
         current = x["anchors"][x["episode"], x["step"]]
         ids = torch.cat([current[:, None], x["candidates"].clamp_min(0)], 1)
         valid = nn.functional.pad(x["valid"], (1, 0), value=False)
@@ -220,7 +257,10 @@ class Places(nn.Module):
             )
             hidden = nn.functional.gelu(self.mix(places))
             shared = progress.float()[:, None].expand(-1, ids.size(1), -1)
-            values = self.score(torch.cat([hidden, shared, advance], -1))
+            inputs = torch.cat([hidden, shared, advance], -1)
+        delta = self.decision(z, words, mask, inputs, x["valid"], phase)
+        with torch.autocast(z.device.type, enabled=False):
+            values = self.score(inputs + delta.float())
         moves = values[:, 1:, 0].masked_fill(~x["valid"], -torch.inf)
         return moves, values[:, :, 1]
 
@@ -236,7 +276,7 @@ class Policy(nn.Module):
         self.routes = RouteMemory(d, h, m["attention_heads"], p)
         self.history = History(m, c["history"])
         self.plan = RouteUpdate(m)
-        self.places = Places(m)
+        self.places = Places(m, c["teacher"])
         self.teacher = RouteLanguage(m, c["teacher"])
         self.deployment_maps = None
 
@@ -245,7 +285,16 @@ class Policy(nn.Module):
             name: sum(p.numel() for p in module.parameters() if p.requires_grad)
             for name, module in self.named_children()
         }
-        return {"total": sum(modules.values()), "modules": modules}
+        # Map preparation, the command pass and the initial plan are cached.
+        per_step = sum(modules[k] for k in ("reader", "history", "plan", "places"))
+        per_step -= sum(
+            p.numel() for p in self.reader.language.parameters() if p.requires_grad
+        )
+        return {
+            "total": sum(modules.values()),
+            "modules": modules,
+            "per_step": per_step,
+        }
 
     def prepare(self, m, x, timer):
         if self.deployment_maps is not None:
@@ -322,7 +371,7 @@ class Policy(nn.Module):
         }
         timer.mark("map_read")
         move, arrival = self.places(
-            m, x, token, task, diagnostics, context.cells[episode]
+            m, x, token, task, diagnostics, context.cells[episode], self.teacher.phase
         )
         context.restore_columns(diagnostics, original, x["start"])
         diagnostics["outcome"] = arrival

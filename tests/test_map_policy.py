@@ -292,6 +292,32 @@ def test_joint_map_optimizer_and_layer_audit(example):
         map_updates(model, before)
 
 
+def test_t1_transfer_clones_decision_without_changing_actions(example):
+    from cognitive_vln.map_policy.initialization import transfer_policy
+
+    cfg, m, segment = example
+    cfg["teacher"]["layers"] = 10
+    base, net = Policy(cfg).eval(), Policy(cfg).eval()
+    weights = {
+        k: v
+        for k, v in base.state_dict().items()
+        if not k.startswith("places.decision.")
+    }
+    transfer_policy(net, weights)
+    batch = collate([segment])
+    a, b = base(m, batch.inputs), net(m, batch.inputs)
+    assert torch.equal(a.move_logits, b.move_logits)
+    assert torch.equal(a.stop_logit, b.stop_logit)
+    for original, copied in zip(
+        net.teacher.transformer_encoder[2:], net.places.decision.layers, strict=True
+    ):
+        assert torch.equal(original.qkv.weight, copied.qkv.weight)
+        assert original.qkv.weight.data_ptr() != copied.qkv.weight.data_ptr()
+    weights.pop("places.score.weight")
+    with pytest.raises(RuntimeError, match="Missing key"):
+        transfer_policy(net, weights)
+
+
 def test_independent_stop_padding_order_and_export(example, tmp_path):
     cfg, m, s = example
     batch = collate([s])

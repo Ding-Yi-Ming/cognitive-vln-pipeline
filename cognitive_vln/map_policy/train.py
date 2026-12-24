@@ -54,13 +54,19 @@ def schedule(i, total, warmup):
 
 
 def make_optimizer(net, maps, settings):
-    # The merged decoder and route-conditioned history have new connections.
-    # Inherited features and the static graph encoder move more slowly.
+    # The new projections start from scratch. The copied attention blocks
+    # learn at the same rate as the original decision scorer.
     trunk, joint, language, route_input = [], [], [], []
     for name, param in net.named_parameters():
         if name.startswith("teacher."):
             key = name.removeprefix("teacher.")
             (route_input if net.teacher.new_projection(key) else language).append(param)
+            continue
+        if name.startswith("places.decision."):
+            target = (
+                joint if name.startswith("places.decision.layers.") else route_input
+            )
+            target.append(param)
             continue
         group = (
             joint
@@ -233,6 +239,27 @@ def check_batch(batch, held):
     }
 
 
+def decision_probes(net):
+    decision = net.places.decision
+    return {
+        "context": decision.context.weight,
+        "locations": decision.locations[1].weight,
+        "output": decision.output.weight,
+        **{f"layer_{i}": layer.qkv.weight for i, layer in enumerate(decision.layers)},
+    }
+
+
+@torch.no_grad()
+def probe_updates(probes, previous):
+    return {
+        k: {
+            "max_grad": p.grad.abs().max().item() if p.grad is not None else 0.0,
+            "max_delta": (p - previous[k]).abs().max().item(),
+        }
+        for k, p in probes.items()
+    }
+
+
 def run_identity(c, info):
     return {
         "policy_version": VERSION,
@@ -245,6 +272,7 @@ def run_identity(c, info):
         "demonstrations": {
             key: file_info(directory(c) / key / "verified.json")
             for key in ("rxr", "scale")
+            if key != "scale" or c["training"]["scale_parts"]
         },
         "encoder": file_info(Path(c["data"]["memory_root"]).parent / "encoder_only.pt"),
         "alignment": file_info(Path(c["training"]["alignment"])),
@@ -264,7 +292,7 @@ def control(c):
     maps.refresh(valid)
     result = ValidationRollout(c, valid).run(net, info["threshold"], 0, out)
     if list(validation_rank(result)) != info["initial_rank"]:
-        raise ValueError("Expanded training did not reproduce its T1 parent")
+        raise ValueError("Control did not reproduce its T1 parent")
     print("control", validation_rank(result), flush=True)
     if run_identity(c, info) != identity:
         raise ValueError("Initial inputs changed during validation")
@@ -312,8 +340,8 @@ def train(c):
     print("history pairs", pool_size, "per epoch", expected_pairs, flush=True)
     batches = sum(sampler.batches.values())
     extra_data = ReviewedRoutes(training)
-    scale = ReviewedRoutes(training, maps)
-    sources = [extra_data, scale]
+    scale = ReviewedRoutes(training, maps) if settings["scale_parts"] else None
+    sources = [extra_data] if scale is None else [extra_data, scale]
     counts = [
         batches + sum(data.batch_count(epoch) for data in sources)
         for epoch in range(1, settings["max_epochs"] + 1)
@@ -383,6 +411,7 @@ def train(c):
             checked = []
             sample = random.Random(c["seed"] + epoch).randint(1, expected)
             policy_probe = net.places.score.weight
+            decision = decision_probes(net)
             command_probes = {
                 "text": net.teacher.transformer_encoder[0].qkv.weight,
                 "joint": net.teacher.transformer_encoder[-1].qkv.weight,
@@ -423,6 +452,9 @@ def train(c):
                     before_command = {
                         k: p.detach().clone() for k, p in command_probes.items()
                     }
+                    before_decision = {
+                        k: p.detach().clone() for k, p in decision.items()
+                    }
                     previous_map = {
                         name: p.detach().clone()
                         for name, p in maps.model.named_parameters()
@@ -435,18 +467,8 @@ def train(c):
                     audit.update(
                         batch=step,
                         source=source,
-                        command_updates={
-                            k: {
-                                "max_grad": p.grad.abs().max().item()
-                                if p.grad is not None
-                                else 0.0,
-                                "max_delta": (p.detach() - before_command[k])
-                                .abs()
-                                .max()
-                                .item(),
-                            }
-                            for k, p in command_probes.items()
-                        },
+                        command_updates=probe_updates(command_probes, before_command),
+                        decision_updates=probe_updates(decision, before_decision),
                         map_updates=layers,
                         max_delta_policy_map=[
                             (policy_probe.detach() - before).abs().max().item(),
@@ -454,6 +476,7 @@ def train(c):
                         ],
                         losses_and_gradients=values.tolist(),
                     )
+                    del before_decision, before_command
                     checked.append(audit)
                     print("supervision check", epoch, audit, flush=True)
                 sched.step()

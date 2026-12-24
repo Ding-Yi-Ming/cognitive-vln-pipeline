@@ -38,8 +38,10 @@ class MapTraining:
         from .teacher_data import check_scale_scenes
 
         self.current_scale = None
-        self.scale = set(read(self.scale_root / "verified.json")["scenes"])
-        check_scale_scenes(self.scale, split)
+        self.scale = set()
+        if c["training"]["scale_parts"]:
+            self.scale = set(read(self.scale_root / "verified.json")["scenes"])
+            check_scale_scenes(self.scale, split)
         self.align = load(Path(c["training"]["alignment"]), self.device)
         reader = open_encoder(
             self.root / "encoder_only.pt", self.device, trainable=True
