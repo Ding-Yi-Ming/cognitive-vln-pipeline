@@ -133,3 +133,53 @@ def test_invalid_history_mask_rejected():
         marginal_objective(
             z, z, z, torch.tensor([[True, False, True], [True, True, True]]), z, 0.0
         )
+
+
+def test_rollout_cache_scope_and_dynamic_decisions():
+    from unittest.mock import Mock
+
+    from scripts.c8_actions import SamplingPolicy
+
+    net = Mock(training=False)
+    net.joint.map.return_value = ("scene", "text")
+    net.joint.ground.strength = 1
+    net.joint.ground.return_value = (torch.ones(1, 2), torch.ones(1, 1), {})
+    net.history.return_value = (torch.ones(1, 1, 2), None)
+    net.reader.return_value = (torch.zeros(1), {})
+    net.plan.return_value = (
+        torch.ones(1),
+        torch.zeros(1, 2),
+        {"route_logits": torch.ones(1, 2)},
+    )
+    net.joint.return_value = (torch.zeros(1, 2), torch.zeros(1))
+    net.head.side_effect = lambda z, geometry, valid: (geometry, -torch.ones(1))
+    x = {
+        "position": torch.zeros(1, 3),
+        "rotation": torch.eye(3)[None],
+        "episode": torch.tensor([0]),
+        "step": torch.tensor([0]),
+        "words": torch.ones(1, 1, 2),
+        "mask": torch.tensor([[True]]),
+        "valid": torch.tensor([[True, True]]),
+        "geometry": torch.tensor([[2.0, 0.0]]),
+    }
+    with pytest.raises(ValueError, match="rollout"):
+        SamplingPolicy(net, None)
+    with torch.no_grad():
+        policy = SamplingPolicy(net, None)
+        first = policy.score([0], x, 1)
+        x["position"] = torch.ones(1, 3)
+        x["geometry"] = torch.tensor([[0.0, 2.0]])
+        second = policy.score([0], x, 1)
+        assert first.argmax(1).item() == 1 and second.argmax(1).item() == 2
+        assert net.joint.map.call_count == net.joint.ground.call_count == 1
+        assert (
+            net.history.call_count == net.reader.call_count == net.plan.call_count == 2
+        )
+        policy.score([1], x, 1)
+        assert net.joint.ground.call_count == 2
+        SamplingPolicy(net, None).score([0], x, 1)
+        assert net.joint.map.call_count == 2 and net.joint.ground.call_count == 3
+        net.training = True
+        with pytest.raises(ValueError, match="gradient"):
+            policy.score([0], x, 1)

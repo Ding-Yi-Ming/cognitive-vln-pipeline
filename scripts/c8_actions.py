@@ -7,6 +7,7 @@ scores to STOP or fitting a validation cutoff.
 
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 from torch import nn
@@ -86,6 +87,48 @@ def marginal_objective(stop, selected_logp, reward, present, kl, beta):
 def choose(scores):
     """The same deterministic action for correction roll-ins and deployment."""
     return scores.argmax(dim=1)
+
+
+class SamplingPolicy:
+    """Reuse only inputs that are invariant within one no-grad rollout.
+
+    Each active lane contributes exactly one row. When any lane finishes,
+    recompute grounding on the smaller batch to preserve the model's original
+    padding and floating point behaviour. Never retain tensors across updates.
+    """
+
+    def __init__(self, net, memory):
+        if net.training or torch.is_grad_enabled():
+            raise ValueError("Only frozen rollout steps can reuse scene features")
+        self.net = net
+        self.memory, self.descriptions = net.joint.map(
+            net.maps(memory), net.reader.language.adapter
+        )
+        self.lanes = None
+
+    def score(self, live, x, temperature):
+        net, m = self.net, self.memory
+        if net.training or torch.is_grad_enabled():
+            raise ValueError("Cannot reuse rollout features during gradient replay")
+        history, _ = net.history(x, m)
+        h = history[x["episode"], x["step"]]
+        task = net.reader.ask(h, x["rotation"], x["words"], x["mask"], x["episode"])
+        z, _ = net.reader(m, task, x["position"], x["rotation"])
+        lanes = tuple(live)
+        if lanes != self.lanes:
+            # RouteGrounding only reads the start pose, words, mask and map.
+            self.prior, self.cells, _ = net.joint.ground(m, x, task, self.descriptions)
+            self.lanes = lanes
+        z, bias, plan = net.plan(m, x, z, task, net.joint.ground.strength * self.prior)
+        plan["prior_logits"] = self.prior.masked_fill(
+            ~plan["route_logits"].isfinite(), -torch.inf
+        )
+        scores, stop = net.head(z, x["geometry"], x["valid"])
+        residual, finish = net.joint(m, x, z, task, plan, self.cells)
+        out = SimpleNamespace(
+            move_logits=scores + residual + bias, stop_logit=stop + finish
+        )
+        return action_scores(out, x["valid"], temperature)
 
 
 class Nav2(nn.Module):

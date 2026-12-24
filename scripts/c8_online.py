@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
-from c8_actions import C8, action_scores, marginal_objective
+from c8_actions import C8, SamplingPolicy, action_scores, marginal_objective
 from c8_training_paths import AUX, EPOCHS
 from torch.utils.checkpoint import checkpoint
 
@@ -167,6 +167,7 @@ def collect(net, memory, graph, starts, temperature):
             trials.append(
                 Trial(Segment(memory.scene, start.eid, start.words, [state.event], []))
             )
+    policy = SamplingPolicy(net, memory)
     live = list(range(len(trials)))
     remaining = [1.0] * len(trials)
     for t in range(HORIZON):
@@ -179,7 +180,7 @@ def collect(net, memory, graph, starts, temperature):
             tr.samples.append(row)
             segments.append(Segment(tr.scene, tr.eid, tr.words, tr.events, [row]))
         x = collate(segments).to(memory.xyz.device).inputs
-        scores = action_scores(net(memory, x), x["valid"], temperature)
+        scores = policy.score(live, x, temperature)
         moves = scores[:, 1:]
         # Slot 0 is a placeholder only for a dead end. Here STOP has mass 1.
         fallback = (~x["valid"].any(1, keepdim=True)).float()

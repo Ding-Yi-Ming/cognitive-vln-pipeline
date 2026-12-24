@@ -13,6 +13,7 @@ import pickle
 import random
 import sys
 from collections import Counter, defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 from cognitive_vln.map_policy.auxiliary import route_key
@@ -275,28 +276,31 @@ def serve(out):
             "train"
         ]
     )
-    previous = None
+
+    @lru_cache(maxsize=4)
+    def building(scene, asset):
+        # J3 alternates buildings. Retain only immutable node data and a
+        # single-threaded path finder. Never share rewards across requests.
+        graph = GeometryGraph.load(c, scene)
+        return graph.xyz, frozenset(graph.links), Surface(c, asset)
+
     for line in sys.stdin:
         scene, requests = json.loads(line)
         if scene not in allowed:
             raise ValueError("Not a training scene")
-        if scene != previous:
-            graph = GeometryGraph.load(c, scene)
-            surface = Surface(c, goals[scene][requests[0][0]][0])
-            cache = {}
-            previous = scene
+        xyz, nodes, surface = building(scene, goals[scene][requests[0][0]][0])
+        cache = {}
         response = []
         for eid, positions in requests:
             goal = goals[scene][eid][1]
             row = []
             for node in positions:
-                if node not in graph.links:
+                if node not in nodes:
                     raise ValueError("Invalid decision node")
                 key = (eid, node)
                 if key not in cache:
                     cache[key] = int(
-                        surface.distance(graph.xyz[node], goal)
-                        < c["navigation"]["success_m"]
+                        surface.distance(xyz[node], goal) < c["navigation"]["success_m"]
                     )
                 row.append(cache[key])
             response.append(row)
