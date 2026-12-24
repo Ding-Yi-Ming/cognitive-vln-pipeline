@@ -32,7 +32,7 @@ class Language(nn.Module):
         self.norm = nn.LayerNorm(d)
 
     def forward(self, words, mask):
-        # Frozen contextual NeoBERT tokens already carry word order.
+        # The contextual command tokens already carry word order.
         u = self.encoder(self.adapter(words.float()), src_key_padding_mask=~mask)
         u = self.norm(u).masked_fill(~mask[..., None], 0)
         return u, u.sum(1) / mask.sum(1, keepdim=True).clamp_min(1)

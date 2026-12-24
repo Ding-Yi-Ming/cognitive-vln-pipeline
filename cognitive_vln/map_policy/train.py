@@ -38,6 +38,7 @@ from .paired_histories import PairSampler, comparison_losses
 from .policy import Policy
 from .rollout import ValidationRollout
 from .series import validation_rank
+from .teacher_data import ReviewedRoutes
 
 
 def seed_all(seed):
@@ -55,8 +56,12 @@ def schedule(i, total, warmup):
 def make_optimizer(net, maps, settings):
     # The merged decoder and route-conditioned history have new connections.
     # Inherited features and the static graph encoder move more slowly.
-    trunk, joint = [], []
+    trunk, joint, language, route_input = [], [], [], []
     for name, param in net.named_parameters():
+        if name.startswith("teacher."):
+            key = name.removeprefix("teacher.")
+            (route_input if net.teacher.new_projection(key) else language).append(param)
+            continue
         group = (
             joint
             if name.startswith(("places.mix.", "places.score.", "history.fusion."))
@@ -68,9 +73,12 @@ def make_optimizer(net, maps, settings):
         [
             {"params": trunk, "lr": settings["backbone_lr"]},
             {"params": joint, "lr": settings["lr"]},
+            {"params": language, "lr": settings["command_lr"]},
+            {"params": route_input, "lr": settings["route_input_lr"]},
             {"params": encoder, "lr": settings["map_lr"]},
         ],
         weight_decay=settings["weight_decay"],
+        fused=trunk[0].is_cuda,
     )
 
 
@@ -135,8 +143,15 @@ def update(net, maps, reference, m, batch, c, optimizer, pair=None):
     )
     loss.backward()
     clip = settings["clip_grad_norm"]
+    # The pretrained stack has much larger gradients than the transferred
+    # navigation policy. Neither should set the clipping scale for the other.
+    command_norm = torch.nn.utils.clip_grad_norm_(
+        net.teacher.parameters(), clip, error_if_nonfinite=True
+    )
     norm = torch.nn.utils.clip_grad_norm_(
-        net.parameters(), clip, error_if_nonfinite=True
+        (p for k, p in net.named_parameters() if not k.startswith("teacher.")),
+        clip,
+        error_if_nonfinite=True,
     )
     map_norm = torch.nn.utils.clip_grad_norm_(
         maps.model.parameters(), clip, error_if_nonfinite=True
@@ -153,6 +168,7 @@ def update(net, maps, reference, m, batch, c, optimizer, pair=None):
             pair_stop.detach(),
             pair_goal.detach(),
             pair_move.detach(),
+            command_norm,
             norm,
             map_norm,
         ]
@@ -212,6 +228,9 @@ def check_batch(batch, held):
 def run_identity(c, info):
     return dict(
         policy_version=VERSION,
+        teacher=c["teacher"],
+        language=file_info(Path(c["data"]["text_root"]) / "model.safetensors"),
+        tokenizer=file_info(Path(c["data"]["text_root"]) / "tokenizer.json"),
         initialization=info,
         protocol=protocol(c),
         prepared=file_info(directory(c) / "ready.json"),
@@ -278,7 +297,11 @@ def train(c):
         raise ValueError("No usable same-pose history pairs in training data")
     print("history pairs", pool_size, "per epoch", expected_pairs, flush=True)
     batches = sum(sampler.batches.values())
-    counts = [batches] * settings["max_epochs"]
+    extra_data = ReviewedRoutes(training)
+    counts = [
+        batches + extra_data.batch_count(epoch)
+        for epoch in range(1, settings["max_epochs"] + 1)
+    ]
     total = sum(counts)
     warmup = max(1, int(total * settings["warmup_fraction"]))
     optimizer = make_optimizer(net, maps, settings)
@@ -298,7 +321,8 @@ def train(c):
             "history_pair_pool": pool_size,
             "history_pairs_per_epoch": expected_pairs,
             "identity": identity,
-            "frozen": ["NeoBERT"],
+            "frozen": ["precomputed_map_description_features"],
+            "teacher": c["teacher"],
             "map_trainable": static_count,
             "map_parameters": sum(p.numel() for p in maps.model.parameters()),
             "map_fixed_parameters": [
@@ -311,7 +335,11 @@ def train(c):
                 if any(p.requires_grad for p in layer.parameters())
             ],
             "reinforcement_learning": False,
-            "auxiliary_routes": {},
+            "auxiliary_routes": {
+                "rxr": {
+                    key: extra_data.meta[key] for key in ("routes", "states", "parts")
+                }
+            },
             "held_training_instructions": sorted(training.held),
             "supervised": coverage["supervised"],
             "trainable": static_count + net.parameter_counts()["total"],
@@ -338,12 +366,20 @@ def train(c):
             checked = []
             sample = random.Random(c["seed"] + epoch).randint(1, expected)
             policy_probe = net.places.score.weight
+            command_probes = {
+                "text": net.teacher.transformer_encoder[0].qkv.weight,
+                "joint": net.teacher.transformer_encoder[-1].qkv.weight,
+                "route_input": net.teacher.route_input[0].weight,
+                "route_output": net.teacher.route_output.weight,
+            }
             need_correction = bool(extra)
             sampler.start_epoch(epoch)
             paired = branches = 0
             pair_ids = []
-            for step, (m, b) in enumerate(training.batches(True, extra), 1):
-                pair = sampler.take(m.scene)
+            for step, (source, m, b) in enumerate(
+                extra_data.mix(epoch, batches, extra), 1
+            ):
+                pair = sampler.take(m.scene) if source == "r2r" else None
                 check_pair = pair is not None and (
                     paired == 0 or (pair.branch and branches == 0)
                 )
@@ -354,6 +390,7 @@ def train(c):
                     branches += int(pair.branch)
                 inspect = (
                     step in (1, sample, expected)
+                    or source not in seen
                     or (
                         need_correction
                         and any(x["label"].get("correction") for _, x in b.records)
@@ -366,6 +403,9 @@ def train(c):
                         audit["pair"] = detail
                     need_correction = need_correction and not audit["corrections"]
                     before = policy_probe.detach().clone()
+                    before_command = {
+                        k: p.detach().clone() for k, p in command_probes.items()
+                    }
                     previous_map = {
                         name: p.detach().clone()
                         for name, p in maps.model.named_parameters()
@@ -377,6 +417,19 @@ def train(c):
                     del previous_map
                     audit.update(
                         batch=step,
+                        source=source,
+                        command_updates={
+                            k: {
+                                "max_grad": p.grad.abs().max().item()
+                                if p.grad is not None
+                                else 0.0,
+                                "max_delta": (p.detach() - before_command[k])
+                                .abs()
+                                .max()
+                                .item(),
+                            }
+                            for k, p in command_probes.items()
+                        },
                         map_updates=layers,
                         max_delta_policy_map=[
                             (policy_probe.detach() - before).abs().max().item(),
@@ -388,7 +441,7 @@ def train(c):
                     print("supervision check", epoch, audit, flush=True)
                 sched.step()
                 stats.append(values)
-                item = seen.setdefault("r2r", {"routes": 0, "states": 0})
+                item = seen.setdefault(source, {"routes": 0, "states": 0})
                 for _, r in b.records:
                     if r["label"].get("correction"):
                         corrective += 1
@@ -403,11 +456,13 @@ def train(c):
                         step,
                         "/",
                         expected,
-                        "stop move path progress arrival retention pair_stop pair_goal pair_move grad_policy grad_map",
+                        "stop move path progress arrival retention pair_stop pair_goal pair_move grad_command grad_policy grad_map",
                         torch.stack(stats[-100:]).mean(0).tolist(),
                         flush=True,
                     )
             target = {"r2r": coverage["supervised"]}
+            if extra_data.batch_count(epoch):
+                target["rxr"] = extra_data.counts(epoch)
             values = torch.stack(stats)
             if (
                 seen != target
@@ -416,7 +471,7 @@ def train(c):
                 or corrective != stats_online.get("labels", 0)
                 or len(stats) != expected
                 or not values.isfinite().all()
-                or (values[:, -2:].amax(0) <= 0).any()
+                or (values[:, -3:].amax(0) <= 0).any()
             ):
                 raise ValueError(
                     f"Unexpected epoch coverage or gradients: {seen} {target}"

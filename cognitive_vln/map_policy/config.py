@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "UnifiedRoutePolicy-v2"
+VERSION = "UnifiedRouteTeacher-v1"
 DATA_VERSION = "UnifiedRouteTraining-v3"
 # Freeze the calibration from the original training set. Re-exporting the
 # geometry must not buy extra actions or reduce the evaluation budget.
@@ -71,7 +71,14 @@ def config(path):
             "route_corridor_m": 0.60,
             "sample_m": 0.25,
         },
-        "training": {"freeze_text_backbone": True},
+        "teacher": {
+            "vocab": 30522,
+            "layers": 28,
+            "join": 14,
+            "hidden": 2048,
+            "heads": 12,
+        },
+        "training": {"freeze_text_backbone": False},
     }
     for group, fields in fixed.items():
         for key, value in fields.items():
@@ -80,6 +87,11 @@ def config(path):
     t = c["training"]
     if (
         t["freeze_map_backbone"] is not False
+        or not 0 < t["command_lr"] <= t["route_input_lr"]
+        or not (1 < t["rxr_start"] <= t["min_epochs"])
+        or t["rxr_parts"] < 1
+        or t["rxr_batch_size"] < 1
+        or t["rxr_start"] + t["rxr_parts"] > t["min_epochs"]
         or not 0 < t["map_lr"] <= t["backbone_lr"] <= t["lr"]
         or not 0 < t["retention_weight"]
         or not 0 < t["history_pair_weight"] <= 1

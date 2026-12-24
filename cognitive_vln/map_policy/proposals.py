@@ -136,11 +136,8 @@ class RouteMemory(nn.Module):
         self.refine = MapRefinement(d, h, heads, p)
         self.proposals = PathEncoder(d, h, heads, p)
 
-    def forward(self, m, x, words, mask, descriptions):
+    def forward(self, m, x, words, mask, descriptions, first, evidence):
         # A segment shares the same start and language regardless of progress.
-        episode = x["episode"]
-        sizes = episode.unique_consecutive(return_counts=True)[1]
-        first = sizes.cumsum(0) - sizes
         start = x["start"][first]
         text = self.encode(words)
         padding = ~mask
@@ -155,7 +152,7 @@ class RouteMemory(nn.Module):
         grounded = self.align(
             keys, text, text, key_padding_mask=padding, need_weights=False
         )[0]
-        cells = self.cells(torch.cat([keys, grounded, keys * grounded], -1))
+        cells = self.cells(torch.cat([keys, grounded, keys * grounded], -1)) + evidence
         unimodal = text
         cells, text = self.refine(m, cells, text, padding, here.isfinite())
         queries = self.clause(

@@ -47,7 +47,7 @@ def initialize(net, c, alignment):
         "places.preference": "plan.preference",
     }
     for k, v in target.items():
-        if k.startswith(("places.mix.", "places.score.")):
+        if k.startswith(("places.mix.", "places.score.", "teacher.")):
             continue
         name = k
         for new, pre in rename.items():
@@ -100,7 +100,9 @@ def initialize(net, c, alignment):
     if source:
         raise ValueError(f"Unaccounted parameters: {sorted(source)}")
     net.load_state_dict(target, strict=True)
+    language = net.teacher.initialize(c["data"]["text_root"])
     return {
+        "command_encoder": language,
         "source": str(path),
         "weights": file_info(path),
         "epoch": checkpoint["epoch"],

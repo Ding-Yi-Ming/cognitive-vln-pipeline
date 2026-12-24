@@ -16,6 +16,7 @@ from .config import SPLITS, directory, protocol, read
 from .geometry_graph import GeometryGraph
 from .memory_adapter import MemoryAdapter
 from .route_supervision import annotate_traces
+from .teacher import command_ids
 
 
 @dataclass
@@ -134,6 +135,9 @@ class Dataset:
                 original, features = words[eid]
                 if text != original:
                     raise ValueError(f"Instruction mismatch {scene}/{eid}")
+                tokens = command_ids(c, text)
+                if len(tokens) != len(features):
+                    raise ValueError(f"Command tokenizer mismatch {scene}/{eid}")
                 if trace["invalid"]:
                     continue
                 if eid in self.held:
@@ -154,7 +158,7 @@ class Dataset:
                 for i in range(0, len(xs), width):
                     chunk = xs[i : i + width]
                     events = trace["events"][: chunk[-1]["t"] + 1]
-                    segments.append(Segment(scene, eid, features, events, chunk))
+                    segments.append(Segment(scene, eid, tokens, events, chunk))
             if segments:
                 if traces:
                     annotate_traces(GeometryGraph.load(c, scene), traces)

@@ -107,6 +107,7 @@ def test_review_applies_only_to_training_segments(tmp_path, monkeypatch, split):
     write(out / "train-instruction-review.json", {"0": {"scene": "room"}})
     write(out / "outcomes/room.json", {"0": [], "1": []})
     monkeypatch.setattr(dataset, "protocol", lambda c: {})
+    monkeypatch.setattr(dataset, "command_ids", lambda c, text: torch.tensor([1]))
     monkeypatch.setattr(
         dataset, "load", lambda p: {k: (k, torch.ones(1, 2)) for k in ("0", "1")}
     )

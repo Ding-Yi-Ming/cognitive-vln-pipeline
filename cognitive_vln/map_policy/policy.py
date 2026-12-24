@@ -10,6 +10,7 @@ from .memory_adapter import SceneMemory
 from .proposals import RouteMemory
 from .reader import MapAdapters, Reader, SemanticGraph, mlp
 from .targets import ROUTE_POINTS
+from .teacher import RouteLanguage
 from .waypoints import RouteUpdate, expected_advance
 
 
@@ -236,6 +237,7 @@ class Policy(nn.Module):
         self.history = History(m, c["history"])
         self.plan = RouteUpdate(m)
         self.places = Places(m)
+        self.teacher = RouteLanguage(m, c["teacher"])
         self.deployment_maps = None
 
     def parameter_counts(self):
@@ -261,9 +263,17 @@ class Policy(nn.Module):
                 paths=m.paths.index_select(1, columns),
             )
             start = start[:, columns]
-        words, summary = self.reader.language(x["words"], x["mask"])
+        sizes = x["episode"].unique_consecutive(return_counts=True)[1]
+        first = sizes.cumsum(0) - sizes
+        routes, valid = self.teacher.route_tokens(
+            m, x["start"][first], x["initial_rotation"][first]
+        )
+        command, evidence = self.teacher(x["words"], x["mask"], routes, valid)
+        words, summary = self.reader.language(command.bfloat16(), x["mask"])
         timer.mark("map_adapt")
-        anchored, cells, diagnostics = self.routes(m, x, words, x["mask"], descriptions)
+        anchored, cells, diagnostics = self.routes(
+            m, x, words, x["mask"], descriptions, first, evidence
+        )
         # History and arrival use the original confidence. Only the route
         # update needs to scale it relative to the live observation.
         prior = anchored.masked_fill(

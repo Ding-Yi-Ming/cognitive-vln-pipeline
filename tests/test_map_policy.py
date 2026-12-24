@@ -173,6 +173,7 @@ def test_multi_hop_budget_counts_edges_and_keeps_partial_geometry():
 def example(tmp_path):
     torch.manual_seed(173)
     cfg = {
+        "teacher": {"vocab": 128, "layers": 2, "join": 1, "hidden": 16, "heads": 2},
         "model": {
             "hidden_dim": 32,
             "action_dim": 16,
@@ -248,7 +249,7 @@ def example(tmp_path):
     events = [state.event, state.advance(2)]
     y = state.snapshot(1)
     y["label"] = {"positive": [], "stop": True}
-    return cfg, m, Segment("a", "id", torch.randn(3, 8), events, [x, y])
+    return cfg, m, Segment("a", "id", torch.tensor([11, 14, 20]), events, [x, y])
 
 
 def test_joint_map_optimizer_and_layer_audit(example):
@@ -263,7 +264,14 @@ def test_joint_map_optimizer_and_layer_audit(example):
     optimizer = make_optimizer(
         net,
         SimpleNamespace(model=model),
-        {"lr": 1e-3, "backbone_lr": 1e-4, "map_lr": 1e-5, "weight_decay": 0.0},
+        {
+            "lr": 1e-3,
+            "backbone_lr": 1e-4,
+            "map_lr": 1e-5,
+            "weight_decay": 0.0,
+            "command_lr": 2e-6,
+            "route_input_lr": 5e-5,
+        },
     )
     group = optimizer.param_groups[-1]
     assert group["lr"] == 1e-5
@@ -368,7 +376,7 @@ def test_departure_cache_follows_live_lanes_and_updates_route(example):
     # remaining arrival returns to zero even though it is not a START event.
     first = collate(
         [
-            Segment("a", "long", s.words.repeat(2, 1), s.events[:1], s.samples[:1]),
+            Segment("a", "long", s.words.repeat(2), s.events[:1], s.samples[:1]),
             Segment("a", s.eid, s.words, s.events[:1], s.samples[:1]),
         ]
     )

@@ -23,6 +23,7 @@ from .inspect import percentiles
 from .memory_adapter import MemoryAdapter
 from .policy import Timer, action
 from .series import EPISODES
+from .teacher import command_ids
 
 
 @dataclass
@@ -266,11 +267,16 @@ class ValidationRollout:
             for e in eps:
                 eid = e["id"]
                 text, features = words[eid]
-                if text != e["text"] or scene != entries[eid]["scene"]:
+                tokens = command_ids(c, text)
+                if (
+                    text != e["text"]
+                    or scene != entries[eid]["scene"]
+                    or len(tokens) != len(features)
+                ):
                     raise ValueError("Episode mismatch")
                 # Only the landmark-independent surface attachment is loaded.
                 self.scenes[scene].append(
-                    Start(eid, entries[eid]["start"], e["rotation"], features)
+                    Start(eid, entries[eid]["start"], e["rotation"], tokens)
                 )
 
     def run(self, net, threshold, epoch, out=None):

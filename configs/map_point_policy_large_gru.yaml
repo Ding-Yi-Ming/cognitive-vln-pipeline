@@ -1,6 +1,6 @@
-name: map_point_policy_d8_joint
+name: map_point_policy_t1
 seed: 173
-run: runs/map_point_policy_d8_joint
+run: runs/map_point_policy_t1
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
@@ -11,6 +11,12 @@ data:
   text_root: models/NeoBERT
   simulator: .sim/bin/python
   workers: 4
+teacher:
+  vocab: 30522
+  layers: 28
+  join: 14
+  hidden: 2048
+  heads: 12
 model:
   hidden_dim: 512
   language_layers: 1
@@ -71,7 +77,12 @@ training:
     batch_size: 16
     envdrop_weight: 0.4
     rxr_weight: 0.8
-  freeze_text_backbone: true
+  freeze_text_backbone: false
+  command_lr: 2.0e-06
+  route_input_lr: 0.00005
+  rxr_start: 2
+  rxr_parts: 3
+  rxr_batch_size: 3
   repeat_stop_weight: 0.18
   correction_start: 1
   correction_rollouts_per_scene: 32

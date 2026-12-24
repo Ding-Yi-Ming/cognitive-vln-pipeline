@@ -28,7 +28,8 @@ def test_closed_loop_keeps_every_instruction_even_with_no_start(monkeypatch, tmp
         "read",
         lambda p: {"max_moves": 117} if p.name == "budget.json" else entries,
     )
-    monkeypatch.setattr(rollout, "load", lambda p: {k: (k, None) for k in entries})
+    monkeypatch.setattr(rollout, "load", lambda p: {k: (k, [0]) for k in entries})
+    monkeypatch.setattr(rollout, "command_ids", lambda c, text: [1])
     monitor = rollout.ValidationRollout(c, data)
     assert len(monitor.scenes["room"]) == 1839
     assert monitor.scenes["room"][0].node is None
