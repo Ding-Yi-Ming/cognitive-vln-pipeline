@@ -1,4 +1,4 @@
-"""Trainable English and directed-route encoder for T1.
+"""Frozen NeoBERT command weights with trainable directed-route projections.
 
 The text computation follows chandar-lab/NeoBERT (2025, MIT). The local
 implementation uses native PyTorch SwiGLU and SDPA with its published weights.
@@ -88,7 +88,7 @@ class EncoderLayer(nn.Module):
 
 
 def apply_layer(layer, x, allowed, phase):
-    if layer.training and torch.is_grad_enabled():
+    if layer.training and torch.is_grad_enabled() and x.requires_grad:
         return checkpoint(
             layer, x, allowed, phase, use_reentrant=False, preserve_rng_state=False
         )
@@ -123,8 +123,10 @@ class RouteLanguage(nn.Module):
         )
         nn.init.constant_(self.route_input[1].weight, 0.1)
         self.route_output = nn.Linear(width, model["action_dim"], bias=False)
-        # Preserve the transferred route scores at initialization.
-        nn.init.zeros_(self.route_output.weight)
+        # Gradients through the joint layers must still reach the map and
+        # route projections. Freeze weights without detaching their inputs.
+        for name, param in self.named_parameters():
+            param.requires_grad_(self.new_projection(name))
 
     def initialize(self, folder):
         from safetensors import safe_open

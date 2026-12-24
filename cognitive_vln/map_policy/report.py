@@ -170,7 +170,11 @@ def static_summary(c, training):
         }
     sizes = read(root / "parameters.json")
     policy = training["parameters"]
-    total = sum(sizes[k] for k in ("encoder", "heads", "frozen_text")) + policy["total"]
+    total = (
+        sum(sizes[k] for k in ("encoder", "heads", "frozen_text"))
+        + policy["total"]
+        + policy["frozen_neobert"]
+    )
     return {
         "source": source,
         "buildings": {s: len(v) for s, v in splits.items()},

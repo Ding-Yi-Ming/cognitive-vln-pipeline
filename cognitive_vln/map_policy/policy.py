@@ -113,8 +113,6 @@ class StepDecision(nn.Module):
         )
         self.norm = nn.RMSNorm(width, eps=1e-5)
         self.output = nn.Linear(width, features, bias=False)
-        # The first rollout must reproduce the original T1 actions exactly.
-        nn.init.zeros_(self.output.weight)
 
     def forward(self, state, words, mask, places, valid, phase):
         # The state already incorporates pose, history and the updated route.
@@ -294,6 +292,9 @@ class Policy(nn.Module):
             "total": sum(modules.values()),
             "modules": modules,
             "per_step": per_step,
+            "frozen_neobert": sum(
+                p.numel() for p in self.teacher.parameters() if not p.requires_grad
+            ),
         }
 
     def prepare(self, m, x, timer):

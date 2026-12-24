@@ -24,9 +24,7 @@ def test_commands_do_not_depend_on_route_order_padding_or_unreachable_nodes():
     tokens = torch.tensor([[18, 29, 0], [35, 39, 49]])
     routes = torch.randn(2, 4, 16)
     valid = torch.tensor([[True, False, True, False], [True, True, True, True]])
-    words, neutral = model(tokens, tokens.ne(0), routes, valid)
-    assert not neutral.any()
-    torch.nn.init.normal_(model.route_output.weight)
+    words, _ = model(tokens, tokens.ne(0), routes * 2, valid)
     full, scores = model(tokens, tokens.ne(0), routes, valid)
     assert torch.equal(words, full)
     assert not scores[~valid].any()
@@ -44,9 +42,8 @@ def test_commands_do_not_depend_on_route_order_padding_or_unreachable_nodes():
     torch.testing.assert_close(isolated, scores[:1, [0, 2]])
 
 
-def test_route_loss_backpropagates_to_both_paths_and_language():
+def test_route_loss_backpropagates_through_frozen_neobert_to_paths():
     model = tiny().train()
-    torch.nn.init.normal_(model.route_output.weight)
     tokens = torch.tensor([[12, 37]])
     valid = torch.tensor([[True, False, True]])
     routes = torch.randn(1, 3, 16, requires_grad=True)
@@ -54,12 +51,12 @@ def test_route_loss_backpropagates_to_both_paths_and_language():
     scores[0, 0].sum().backward()
     assert not routes.grad[~valid].any()
     assert routes.grad[0, 2].norm() > 0
-    for p in (
-        model.encoder.weight,
-        model.transformer_encoder[0].qkv.weight,
-        model.transformer_encoder[-1].qkv.weight,
-    ):
-        assert torch.isfinite(p.grad).all() and p.grad.norm() > 0
+    assert model.route_output.weight.grad.norm() > 0
+    for key, p in model.named_parameters():
+        if key.startswith(("point_norm.", "route_input.", "route_output.")):
+            assert p.requires_grad
+        else:
+            assert not p.requires_grad and p.grad is None
 
 
 def test_reviewed_routes_are_train_only_and_each_appears_once(tmp_path):
@@ -109,14 +106,10 @@ def test_step_decision_compares_only_live_locations_and_words():
     locations = torch.randn(2, 4, 12, requires_grad=True)
     valid = torch.tensor([[True, False, True], [False] * 3])
     args = (state, text, mask, locations, valid, model.phase)
-    original = decision(*args)
-    assert not original.any()
-    original.sum().backward()
-    assert decision.output.weight.grad.norm() > 0
-    torch.nn.init.normal_(decision.output.weight, std=0.1)
     scores = decision(*args)
     assert scores.isfinite().all()
     scores[0, 1, 0].backward()
+    assert decision.output.weight.grad.norm() > 0
     assert locations.grad[0, 3].norm() > 0 and text.grad[0, 0].norm() > 0
     assert not locations.grad[0, 2].any() and not text.grad[~mask].any()
     assert all(layer.qkv.weight.grad.norm() > 0 for layer in decision.layers)
@@ -134,8 +127,16 @@ def test_step_decision_compares_only_live_locations_and_words():
 def test_curriculum_isolates_scale_and_matches_t1_order(tmp_path):
     import random
 
+    from cognitive_vln.map_policy.corrections import recovery_count
+    from cognitive_vln.map_policy.train import training_reference
+
     first = config("configs/map_point_policy_large_gru.yaml")
     second = expanded_config(first)
+    t = first["training"]
+    assert t["initialize"] is None and training_reference(None, None, t) is None
+    assert all(c["training"]["freeze_text_backbone"] for c in (first, second))
+    assert [recovery_count(30, t, i) for i in range(1, 6)] == [0, 10, 20, 30, 30]
+    assert recovery_count(30, second["training"], 1) == 30
     assert first["training"]["scale_parts"] == 0
     assert first["training"]["rxr_start"] == 2
     assert second["training"]["scale_parts"] == 6
@@ -143,6 +144,14 @@ def test_curriculum_isolates_scale_and_matches_t1_order(tmp_path):
     assert second["training"]["initialize"] != first["training"]["initialize"]
     write(tmp_path / "phase2.json", second)
     assert config(tmp_path / "phase2.json") == second
+    for invalid in (
+        {"retention_weight": 1.0},
+        {"initialize": "t1.pt"},
+        {"freeze_text_backbone": False},
+    ):
+        write(tmp_path / "invalid.json", dict(first, training={**t, **invalid}))
+        with pytest.raises(ValueError):
+            config(tmp_path / "invalid.json")
     data = SimpleNamespace(batches=lambda *_: [(None, None)] * 6)
     rxr = SimpleNamespace(
         data=data,

@@ -39,7 +39,7 @@ def prepare(base, stage):
     if stage == "core":
         cfg = base
         source = first.parent / "map_point_policy_t1"
-        weights = source / "baseline.pt"
+        weights = None
     else:
         cfg = expanded_config(base)
         source = first.parent / "map_point_policy_t1_expanded"
@@ -50,8 +50,15 @@ def prepare(base, stage):
         raise FileExistsError("Cannot restage an active or completed run")
     if read(source / "data/ready.json") != protocol(cfg):
         raise ValueError("Prepared data protocol differs from the T1 comparison")
-    initial = Path(cfg["training"]["initialize"])
-    if initial != root / "initial.pt" or not weights.is_file():
+    initial = root / "initial.pt"
+    if weights is None:
+        if (
+            cfg["training"]["initialize"] is not None
+            or initial.exists()
+            or initial.is_symlink()
+        ):
+            raise ValueError("Scratch training cannot use a navigation checkpoint")
+    elif Path(cfg["training"]["initialize"]) != initial or not weights.is_file():
         raise ValueError("Missing or misplaced T1 initialization")
     data.mkdir(parents=True, exist_ok=True)
     for item in (source / "data").iterdir():
@@ -68,12 +75,11 @@ def prepare(base, stage):
         write(path, resolved)
     if config(path) != resolved:
         raise ValueError("Conflicting run configuration")
-    # Keep the exact file even when a running parent atomically republishes
-    # baseline.pt with the completed control metrics attached.
-    if not initial.exists():
-        initial.hardlink_to(weights)
-    elif not initial.samefile(weights):
-        raise FileExistsError(initial)
+    if weights is not None:
+        if not initial.exists():
+            initial.hardlink_to(weights)
+        elif not initial.samefile(weights):
+            raise FileExistsError(initial)
     return path
 
 

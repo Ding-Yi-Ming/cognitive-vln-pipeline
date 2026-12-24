@@ -1,6 +1,6 @@
-name: map_point_policy_t1_large
+name: map_point_policy_t1_large_scratch
 seed: 173
-run: runs/map_point_policy_t1_large
+run: runs/map_point_policy_t1_large_scratch
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
@@ -77,16 +77,15 @@ training:
     batch_size: 16
     envdrop_weight: 0.4
     rxr_weight: 0.8
-  freeze_text_backbone: false
-  command_lr: 2.0e-06
-  route_input_lr: 0.00005
+  freeze_text_backbone: true
   rxr_start: 2
   scale_parts: 0
   scale_batch_size: 8
   rxr_parts: 3
   rxr_batch_size: 3
   repeat_stop_weight: 0.18
-  correction_start: 1
+  correction_start: 2
+  correction_ramp_epochs: 3
   correction_rollouts_per_scene: 32
   correction_steps: 14
   correction_weight: 0.65
@@ -99,16 +98,14 @@ training:
   segments_per_batch: 8
   precision: bf16
   freeze_map_backbone: false
-  lr: 5.0e-06
-  max_epochs: 10
-  min_epochs: 5
-  patience: 4
+  lr: 0.0001
+  max_epochs: 20
+  min_epochs: 8
+  patience: 5
   path_weight: 0.25
   progress_weight: 0.10
   outcome_weight: 0.12
-  initialize: runs/map_point_policy_t1_large/initial.pt
-  alignment: runs/static_map_spatial_c9/train_alignment.pt
+  initialize: null
   map_lr: 3.0e-07
-  backbone_lr: 7.0e-07
-  retention_weight: 1.0
+  retention_weight: 0.0
   history_pair_weight: 0.08

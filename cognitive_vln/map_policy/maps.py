@@ -9,19 +9,14 @@ from ..static_map.common import load, read
 from .config import directory, static_source
 
 
-def align_memory(memory, features, mapping):
-    """Three fixed, train-building-only projections into the C8 feature space."""
-
-    def project(x, key):
-        weight, bias = mapping[key]
-        return x.float() @ weight + bias
-
-    local = project(features.node_embeddings, "local")
-    content = project(features.region_content, "region_content")
+def native_memory(memory, features):
+    """Use the native Nav2 feature space for a newly trained navigation policy."""
+    local = features.node_embeddings.float()
+    content = features.region_content.float()
     return replace(
         memory,
         local=local.index_copy(0, memory.regions, content),
-        topology=project(features.region_topology, "region_topology"),
+        topology=features.region_topology.float(),
     )
 
 
@@ -42,21 +37,16 @@ class MapTraining:
         if c["training"]["scale_parts"]:
             self.scale = set(read(self.scale_root / "verified.json")["scenes"])
             check_scale_scenes(self.scale, split)
-        self.align = load(Path(c["training"]["alignment"]), self.device)
         reader = open_encoder(
             self.root / "encoder_only.pt", self.device, trainable=True
         )
-        if (
-            any(
-                reader.meta[k] != v
-                for k, v in static_source(c).items()
-                if k != "memory_dim"
-            )
-            or self.align["source"] != reader.meta["run_id"]
-            or sorted(self.align["scenes"]) != sorted(self.allowed)
-            or self.allowed & (self.valid | set(split["test"]))
-        ):
-            raise ValueError("Map encoder, split or alignment mismatch")
+        if any(
+            reader.meta[k] != v
+            for k, v in static_source(c).items()
+            if k != "memory_dim"
+        ) or self.allowed & (self.valid | set(split["test"])):
+            raise ValueError("Map encoder or split mismatch")
+        self.source = reader.meta["run_id"]
         # Keep dropout off for the same static representation as in rollout.
         # Each training batch still re-encodes the map with gradients enabled.
         self.model = reader.model
@@ -115,7 +105,7 @@ class MapTraining:
             inputs = self.inputs[scene]
         with reproducible_encoding(), precision(self.device, self.precision):
             result = self.model(*inputs)
-        return align_memory(m, result, self.align["mapping"])
+        return native_memory(m, result)
 
     @torch.no_grad()
     def refresh(self, data):
@@ -137,9 +127,8 @@ class MapTraining:
 
     def snapshot(self):
         return {
-            "source": self.align["source"],
+            "source": self.source,
             "encoder": self.model.state_dict(),
-            "alignment": self.align,
             "scenes": self.cache,
         }
 

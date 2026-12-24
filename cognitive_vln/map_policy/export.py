@@ -33,7 +33,6 @@ def restore(path, c, device):
     maps = state["maps"]
     if (
         maps["source"] != state["protocol"]["static_source"]["run_id"]
-        or maps["source"] != maps["alignment"]["source"]
         or not maps["scenes"]
         or not maps["encoder"]
     ):

@@ -259,6 +259,13 @@ def run_batch(net, m, lanes, settings, budget, rng, stats, stop_threshold):
         live = following
 
 
+def recovery_count(limit, settings, epoch):
+    """Increase the fraction of training routes rolled out after imitation."""
+    progress = max(0, epoch - settings["correction_start"] + 1)
+    ramp = settings["correction_ramp_epochs"]
+    return math.ceil(limit * min(progress, ramp) / ramp)
+
+
 def collect(net, data, epoch, stop_threshold):
     """Use a training policy. Never put a reference node in a policy input."""
     if data.split != "train" or net.training:
@@ -289,6 +296,7 @@ def collect(net, data, epoch, stop_threshold):
             settings["correction_rollouts_per_scene"],
             math.ceil(len(segments) / settings["segments_per_batch"]),
         )
+        count = recovery_count(count, settings, epoch)
         selected = [
             rng.choice(options) for options in rng.sample(list(choices.values()), count)
         ]

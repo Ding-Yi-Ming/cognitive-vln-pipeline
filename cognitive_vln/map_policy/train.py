@@ -54,38 +54,36 @@ def schedule(i, total, warmup):
 
 
 def make_optimizer(net, maps, settings):
-    # The new projections start from scratch. The copied attention blocks
-    # learn at the same rate as the original decision scorer.
-    trunk, joint, language, route_input = [], [], [], []
+    # The route projections and the per-step blocks are initialized locally.
+    # The 28 pretrained layers, vocabulary and final norm never enter AdamW.
+    navigation = []
     for name, param in net.named_parameters():
         if name.startswith("teacher."):
-            key = name.removeprefix("teacher.")
-            (route_input if net.teacher.new_projection(key) else language).append(param)
-            continue
-        if name.startswith("places.decision."):
-            target = (
-                joint if name.startswith("places.decision.layers.") else route_input
-            )
-            target.append(param)
-            continue
-        group = (
-            joint
-            if name.startswith(("places.mix.", "places.score.", "history.fusion."))
-            else trunk
-        )
-        group.append(param)
+            projection = net.teacher.new_projection(name.removeprefix("teacher."))
+            if param.requires_grad != projection:
+                raise ValueError(f"Unexpected NeoBERT freeze status: {name}")
+        if param.requires_grad:
+            navigation.append(param)
     encoder = [p for p in maps.model.parameters() if p.requires_grad]
     return torch.optim.AdamW(
         [
-            {"params": trunk, "lr": settings["backbone_lr"]},
-            {"params": joint, "lr": settings["lr"]},
-            {"params": language, "lr": settings["command_lr"]},
-            {"params": route_input, "lr": settings["route_input_lr"]},
+            {"params": navigation, "lr": settings["lr"]},
             {"params": encoder, "lr": settings["map_lr"]},
         ],
         weight_decay=settings["weight_decay"],
-        fused=trunk[0].is_cuda,
+        fused=navigation[0].is_cuda,
     )
+
+
+def training_reference(net, training, settings):
+    # Random actions are never retention targets, even when correct by chance.
+    if not settings["scale_parts"]:
+        if settings["retention_weight"] != 0:
+            raise ValueError("Cannot retain a random policy")
+        return None
+    previous = deepcopy(net).eval().requires_grad_(False)
+    previous.history.gru.flatten_parameters()
+    return previous, training.memories.copy()
 
 
 @torch.no_grad()
@@ -115,11 +113,11 @@ def update(net, maps, reference, m, batch, c, optimizer, pair=None):
     settings = c["training"]
     batch.to(m.xyz.device)
     optimizer.zero_grad(set_to_none=True)
-    old, original = reference
     # Extra buildings have no cached parent representation. Do not use the
     # changing student map as a reference target.
     fixed = None
-    if m.scene not in maps.scale:
+    if reference is not None and m.scene not in maps.scale:
+        old, original = reference
         with torch.no_grad():
             fixed = old(original[m.scene], batch.inputs)
     m = maps.encode(m)
@@ -157,10 +155,11 @@ def update(net, maps, reference, m, batch, c, optimizer, pair=None):
     )
     loss.backward()
     clip = settings["clip_grad_norm"]
-    # The pretrained stack has much larger gradients than the transferred
-    # navigation policy. Neither should set the clipping scale for the other.
+    # Track trainable path projections separately from the rest of navigation.
     command_norm = torch.nn.utils.clip_grad_norm_(
-        net.teacher.parameters(), clip, error_if_nonfinite=True
+        (p for p in net.teacher.parameters() if p.requires_grad),
+        clip,
+        error_if_nonfinite=True,
     )
     norm = torch.nn.utils.clip_grad_norm_(
         (p for k, p in net.named_parameters() if not k.startswith("teacher.")),
@@ -275,7 +274,6 @@ def run_identity(c, info):
             if key != "scale" or c["training"]["scale_parts"]
         },
         "encoder": file_info(Path(c["data"]["memory_root"]).parent / "encoder_only.pt"),
-        "alignment": file_info(Path(c["training"]["alignment"])),
     }
 
 
@@ -291,7 +289,10 @@ def control(c):
         raise ValueError("Control validation buildings disagree")
     maps.refresh(valid)
     result = ValidationRollout(c, valid).run(net, info["threshold"], 0, out)
-    if list(validation_rank(result)) != info["initial_rank"]:
+    if (
+        info["initial_rank"] is not None
+        and list(validation_rank(result)) != info["initial_rank"]
+    ):
         raise ValueError("Control did not reproduce its T1 parent")
     print("control", validation_rank(result), flush=True)
     if run_identity(c, info) != identity:
@@ -322,10 +323,7 @@ def train(c):
     maps.refresh(training)
     maps.refresh(valid)
     monitor = ValidationRollout(c, valid)
-    # The initial policy is a fixed training-only reference. Its map tensors
-    # remain separate from the new maps generated after each parameter update.
-    reference = deepcopy(net).eval().requires_grad_(False), training.memories.copy()
-    reference[0].history.gru.flatten_parameters()
+    reference = training_reference(net, training, settings)
     # Save the full initial map table before updates. The independent control
     # job needs only the unseen buildings and never writes this checkpoint.
     save(
@@ -365,14 +363,15 @@ def train(c):
             "history_pair_pool": pool_size,
             "history_pairs_per_epoch": expected_pairs,
             "identity": identity,
-            "frozen": ["precomputed_map_description_features"],
+            "frozen": ["NeoBERT", "precomputed_map_description_features"],
+            "retention_reference": info["source"] if reference is not None else None,
             "teacher": c["teacher"],
             "map_trainable": static_count,
             "map_parameters": sum(p.numel() for p in maps.model.parameters()),
             "map_fixed_parameters": [
                 name for name, p in maps.model.named_parameters() if not p.requires_grad
             ],
-            "fixed_map_alignment": True,
+            "map_features": "native_nav2",
             "map_layers": [
                 name
                 for name, layer in maps.model.named_children()
@@ -477,6 +476,9 @@ def train(c):
                         losses_and_gradients=values.tolist(),
                     )
                     del before_decision, before_command
+                    for key in ("text", "joint"):
+                        if any(audit["command_updates"][key].values()):
+                            raise ValueError("Frozen NeoBERT changed during training")
                     checked.append(audit)
                     print("supervision check", epoch, audit, flush=True)
                 sched.step()
@@ -496,7 +498,7 @@ def train(c):
                         step,
                         "/",
                         expected,
-                        "stop move path progress arrival retention pair_stop pair_goal pair_move grad_command grad_policy grad_map",
+                        "stop move path progress arrival retention pair_stop pair_goal pair_move grad_route_projections grad_policy grad_map",
                         torch.stack(stats[-100:]).mean(0).tolist(),
                         flush=True,
                     )
@@ -513,6 +515,7 @@ def train(c):
                 or len(stats) != expected
                 or not values.isfinite().all()
                 or (values[:, -3:].amax(0) <= 0).any()
+                or (reference is None and values[:, 5].count_nonzero() > 0)
             ):
                 raise ValueError(
                     f"Unexpected epoch coverage or gradients: {seen} {target}"

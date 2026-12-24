@@ -266,13 +266,14 @@ def test_joint_map_optimizer_and_layer_audit(example):
         SimpleNamespace(model=model),
         {
             "lr": 1e-3,
-            "backbone_lr": 1e-4,
             "map_lr": 1e-5,
             "weight_decay": 0.0,
-            "command_lr": 2e-6,
-            "route_input_lr": 5e-5,
         },
     )
+    nav = set(optimizer.param_groups[0]["params"])
+    assert nav == {p for p in net.parameters() if p.requires_grad}
+    assert net.teacher.route_input[0].weight in nav
+    assert nav.isdisjoint(net.teacher.transformer_encoder.parameters())
     group = optimizer.param_groups[-1]
     assert group["lr"] == 1e-5
     assert set(group["params"]) == {p for p in model.parameters() if p.requires_grad}
@@ -292,30 +293,106 @@ def test_joint_map_optimizer_and_layer_audit(example):
         map_updates(model, before)
 
 
-def test_t1_transfer_clones_decision_without_changing_actions(example):
-    from cognitive_vln.map_policy.initialization import transfer_policy
+def test_scratch_loads_only_the_language_backbone_into_policy(example, monkeypatch):
+    from cognitive_vln.map_policy import initialization
 
-    cfg, m, segment = example
+    cfg, _, _ = example
     cfg["teacher"]["layers"] = 10
-    base, net = Policy(cfg).eval(), Policy(cfg).eval()
-    weights = {
-        k: v
-        for k, v in base.state_dict().items()
-        if not k.startswith("places.decision.")
+    cfg["training"] = config("configs/map_point_policy_large_gru.yaml")["training"]
+    cfg["data"]["text_root"] = "mock"
+    cfg["policy"]["stop_threshold"] = 0.25
+    net = Policy(cfg)
+
+    def load_language(folder):
+        assert folder == "mock"
+        net.teacher.encoder.weight.fill_(3)
+        return {"repo": "mock"}
+
+    monkeypatch.setattr(net.teacher, "initialize", load_language)
+    monkeypatch.setattr(
+        initialization, "load", lambda *_: pytest.fail("navigation checkpoint loaded")
+    )
+    before = {
+        k: v.detach().clone() for k, v in net.named_parameters() if v.requires_grad
     }
-    transfer_policy(net, weights)
-    batch = collate([segment])
-    a, b = base(m, batch.inputs), net(m, batch.inputs)
-    assert torch.equal(a.move_logits, b.move_logits)
-    assert torch.equal(a.stop_logit, b.stop_logit)
-    for original, copied in zip(
+    info = initialization.initialize(net, cfg, SimpleNamespace(source="nav2"))
+    assert info["inherited_tensors"] == 0 and info["initial_rank"] is None
+    assert net.teacher.encoder.weight.eq(3).all()
+    assert all(torch.equal(net.get_parameter(k), v) for k, v in before.items())
+    for original, new in zip(
         net.teacher.transformer_encoder[2:], net.places.decision.layers, strict=True
     ):
-        assert torch.equal(original.qkv.weight, copied.qkv.weight)
-        assert original.qkv.weight.data_ptr() != copied.qkv.weight.data_ptr()
-    weights.pop("places.score.weight")
-    with pytest.raises(RuntimeError, match="Missing key"):
-        transfer_policy(net, weights)
+        assert not torch.equal(original.qkv.weight, new.qkv.weight)
+        assert not original.qkv.weight.requires_grad and new.qkv.weight.requires_grad
+
+
+def test_expansion_rejects_changed_neobert_weights(example, monkeypatch):
+    from copy import deepcopy
+
+    from cognitive_vln.map_policy import initialization
+    from cognitive_vln.map_policy.config import CORE_RUN, VERSION
+
+    cfg, _, _ = example
+    cfg["training"] = config("configs/map_point_policy_large_gru.yaml")["training"]
+    cfg["data"]["text_root"] = "mock"
+    cfg["policy"]["stop_threshold"] = 0.25
+    cfg["name"] = CORE_RUN
+    maps = SimpleNamespace(
+        model=torch.nn.Linear(3, 3), source="nav2", allowed={"a"}, valid={"b"}
+    )
+    net = Policy(cfg)
+    state = {
+        "config": deepcopy(cfg),
+        "format": VERSION,
+        "protocol": {},
+        "maps": {
+            "scenes": {"a": [], "b": []},
+            "source": "nav2",
+            "encoder": maps.model.state_dict(),
+        },
+        "epoch": 3,
+        "policy": deepcopy(net.state_dict()),
+        "closed_loop": {
+            "split": "val_unseen",
+            "episodes": 1839,
+            "counts": {"success": 1000},
+            "success": 1000 / 1839,
+            "spl": 0.4,
+            "ndtw": 0.5,
+        },
+    }
+    monkeypatch.setattr(net.teacher, "initialize", lambda _: {})
+    monkeypatch.setattr(initialization, "protocol", lambda _: {})
+    monkeypatch.setattr(initialization, "file_info", lambda _: {})
+    monkeypatch.setattr(initialization, "load", lambda _: state)
+    cfg["training"].update(
+        initialize="selected.pt", scale_parts=6, retention_weight=1.0
+    )
+    state["policy"]["places.score.weight"].fill_(3)
+    info = initialization.initialize(net, cfg, maps)
+    assert info["epoch"] == 3 and net.places.score.weight.eq(3).all()
+    state["policy"]["teacher.encoder.weight"][0, 0] += 1
+    with pytest.raises(ValueError, match="changed frozen NeoBERT"):
+        initialization.initialize(net, cfg, maps)
+
+
+def test_native_nav2_features_replace_cached_map_values(example):
+    from cognitive_vln.map_policy.maps import native_memory
+
+    _, memory, _ = example
+    z = SimpleNamespace(
+        node_embeddings=torch.randn_like(memory.local, requires_grad=True),
+        region_content=torch.randn_like(
+            memory.local[memory.regions], requires_grad=True
+        ),
+        region_topology=torch.randn_like(memory.topology, requires_grad=True),
+    )
+    mapped = native_memory(memory, z)
+    assert torch.equal(mapped.local[memory.regions], z.region_content)
+    assert torch.equal(mapped.topology, z.region_topology)
+    (mapped.local.sum() + mapped.topology.sum()).backward()
+    assert not z.node_embeddings.grad[memory.regions].any()
+    assert z.region_content.grad.eq(1).all() and z.region_topology.grad.eq(1).all()
 
 
 def test_independent_stop_padding_order_and_export(example, tmp_path):
@@ -343,7 +420,6 @@ def test_independent_stop_padding_order_and_export(example, tmp_path):
     path = tmp_path / "policy.pt"
     maps = {
         "source": "run",
-        "alignment": {"source": "run"},
         "encoder": {"weight": torch.ones(1)},
         "scenes": {"a": (m.ids, m.regions, m.local, m.topology)},
     }
@@ -1005,8 +1081,10 @@ def test_terminal_outcomes_never_enter_policy(example):
     path = path_supervision(m, output.diagnostics, batch, settings)
     outcome = outcome_loss(output.diagnostics, batch, settings)
     (stop + move + path + outcome).backward()
-    assert all(p.grad is not None and p.grad.isfinite().all() for p in net.parameters())
-    assert net.parameter_counts()["total"] == sum(p.numel() for p in net.parameters())
+    trainable = [p for p in net.parameters() if p.requires_grad]
+    assert all(p.grad is not None and p.grad.isfinite().all() for p in trainable)
+    assert all(p.grad is None for p in net.parameters() if not p.requires_grad)
+    assert net.parameter_counts()["total"] == sum(p.numel() for p in trainable)
     assert m.local.grad is None
     s.samples[0]["label"].update(hits={0}, terminal=frozenset([0]))
     second = net(m, collate([s]).inputs)

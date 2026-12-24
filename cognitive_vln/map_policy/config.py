@@ -3,7 +3,8 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "UnifiedRouteTeacher-v2"
+VERSION = "UnifiedRouteTeacher-v3"
+CORE_RUN = "map_point_policy_t1_large_scratch"
 DATA_VERSION = "UnifiedRouteTraining-v3"
 # Freeze the calibration from the original training set. Re-exporting the
 # geometry must not buy extra actions or reduce the evaluation budget.
@@ -80,7 +81,7 @@ def config(path):
             "hidden": 2048,
             "heads": 12,
         },
-        "training": {"freeze_text_backbone": False},
+        "training": {"freeze_text_backbone": True},
     }
     for group, fields in fixed.items():
         for key, value in fields.items():
@@ -89,14 +90,16 @@ def config(path):
     t = c["training"]
     if (
         t["freeze_map_backbone"] is not False
-        or not 0 < t["command_lr"] <= t["route_input_lr"]
+        or t["freeze_text_backbone"] is not True
+        or (t["initialize"] is not None) != bool(t["scale_parts"])
+        or (not t["scale_parts"] and t["retention_weight"] != 0)
+        or (t["scale_parts"] and not 0 < t["retention_weight"])
         or not (1 <= t["rxr_start"] <= t["min_epochs"])
         or not (0 <= t["scale_parts"] < t["min_epochs"] and t["scale_batch_size"] > 0)
         or t["rxr_parts"] < 1
         or t["rxr_batch_size"] < 1
         or t["rxr_start"] + t["rxr_parts"] > t["min_epochs"]
-        or not 0 < t["map_lr"] <= t["backbone_lr"] <= t["lr"]
-        or not 0 < t["retention_weight"]
+        or not 0 < t["map_lr"] <= t["lr"]
         or not 0 < t["history_pair_weight"] <= 1
         or not 1 <= t["min_epochs"] <= t["max_epochs"]
         or t["precision"] != "bf16"
@@ -106,6 +109,9 @@ def config(path):
         or not 0 < t["correction_weight"] <= 1
         or not 0 <= t["probe_probability"] <= 1
         or not 1 <= t["correction_start"] <= t["max_epochs"]
+        or not 1
+        <= t["correction_ramp_epochs"]
+        <= t["max_epochs"] - t["correction_start"] + 1
         or min(
             t[k]
             for k in (
@@ -139,7 +145,7 @@ def expanded_config(base):
     """Continue the selected enlarged policy on the audited mixed curriculum."""
     from copy import deepcopy
 
-    if base["training"]["scale_parts"] or base["name"] != "map_point_policy_t1_large":
+    if base["training"]["scale_parts"] or base["name"] != CORE_RUN:
         raise ValueError("Expected the R2R/RxR stage")
     c = deepcopy(base)
     c["name"] += "_scale"
@@ -148,7 +154,13 @@ def expanded_config(base):
         initialize=str(Path(c["run"]) / "initial.pt"),
         rxr_start=1,
         scale_parts=6,
+        lr=1.0e-5,
+        retention_weight=1.0,
+        correction_start=1,
+        correction_ramp_epochs=1,
         min_epochs=7,
+        max_epochs=10,
+        patience=4,
     )
     return c
 
