@@ -1,4 +1,4 @@
-"""C8-J3: extend the original R2R training budget with RxR-English.
+"""C8-J4: localize the intended route on expert and sampled histories.
 
 Only the complete R2R val_unseen split selects the checkpoint. RxR has its
 own closed-loop validation and is never pooled into that ranking.
@@ -19,6 +19,7 @@ from c8_dual_batches import additive_online_epochs, dual_step, load_scene, paire
 from c8_generalization import compare, results, stage
 from c8_joint_rollout import Evaluation
 from c8_online import BATCH, BETA, HORIZON, SAMPLES, reward_server
+from c8_route_supervision import ROUTE_WEIGHT
 from c8_rxr_validation import validate
 from c8_training_paths import EPOCHS
 from train_c8_joint import (
@@ -42,7 +43,8 @@ from cognitive_vln.static_map.common import file_info, save
 
 J2 = Path("runs/map_point_policy_c8_j2")
 DATA = Path("runs/v3_research/c8-equal-data")
-FORMAT = "C8-J3-additive-dual"
+J3 = Path("runs/map_point_policy_c8_j3")
+FORMAT = "C8-J4-fused-route"
 ONLINE = 2
 DEMOS = 8
 
@@ -177,7 +179,13 @@ def setup(out):
         meta[k] != original[k] for k in ("repo", "revision", "weights")
     ):
         raise ValueError("Wrong initialization or text cache")
-    c["name"] = "C8-J3"
+    if (
+        read(J3 / "runner.exit") != 0
+        or plans != read(J3 / "sampling.json")
+        or initial != read(J3 / "setup.json")["initial"]
+    ):
+        raise ValueError("Changed training exposure or initialization relative to J3")
+    c["name"] = "C8-J4"
     prev = c["training"]
     c["training"] = {
         k: prev[k]
@@ -200,7 +208,11 @@ def setup(out):
         demos_per_source=DEMOS,
         steps_per_epoch=steps,
         steps=EPOCHS * steps,
-        objective="mean_prefix_nll_plus_J2_expected_success",
+        objective="action_nll_and_online_return_with_fused_route_supervision",
+        route_weight=ROUTE_WEIGHT,
+        center_sigma_m=1.0,
+        demo_positions="ordered_arc_quarters",
+        sampled_positions="goal_only_normalized_by_prefix_reach",
         temperature_start=1.3,
         temperature_end=1.0,
     )
@@ -298,7 +310,7 @@ def fit_epoch(out, c, net, reference, maps, data, optimizer, scheduler, epoch, p
             )
             if check or i % 10 == 0:
                 print(
-                    "J3",
+                    "J4",
                     epoch,
                     "batch",
                     i,
@@ -310,6 +322,12 @@ def fit_epoch(out, c, net, reference, maps, data, optimizer, scheduler, epoch, p
                     len(seen["dense"]),
                     "expected online R2R/RxR",
                     *[round(totals[k + "_expected"] / i, 4) for k in ("r2r", "rxr")],
+                    "demo route / online goal KL",
+                    *[
+                        round(totals[src + kind] / i, 4)
+                        for src in ("r2r", "rxr")
+                        for kind in ("_demo_route", "_online_goal")
+                    ],
                     "seconds",
                     round(time.monotonic() - started, 2),
                 )
@@ -320,7 +338,15 @@ def fit_epoch(out, c, net, reference, maps, data, optimizer, scheduler, epoch, p
             or totals[src + "_paths"] != steps * ONLINE * SAMPLES
         ):
             raise ValueError("Training exposure differs from budget")
-        for key in ("loss", "expected", "visited", "kl", "residual"):
+        for key in (
+            "loss",
+            "demo_route",
+            "online_goal",
+            "expected",
+            "visited",
+            "kl",
+            "residual",
+        ):
             totals[src + "_" + key] /= steps
     if scheduler.last_epoch != epoch * steps:
         raise ValueError("Scheduler and updates disagree")
@@ -394,8 +420,9 @@ def run(out):
             for name in ("epoch-00", "r2r/replay", "mixed/replay")
         }
         checks["C8+Nav2"] = compare(baseline, actual)
+        checks["J3"] = compare(results(J3 / "replay"), actual)
         write(out / "comparison.json", checks)
-        print("verified J3", checks)
+        print("verified J4", checks)
 
 
 if __name__ == "__main__":

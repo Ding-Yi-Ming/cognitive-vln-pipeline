@@ -173,6 +173,9 @@ def backward_demonstrations(
     net, maps, memories, segments, per_source, *, weight=1.0, check=False
 ):
     """Accumulate one balanced gradient before clipping or taking an optimizer step."""
+    import torch
+    from c8_route_supervision import ROUTE_WEIGHT, demo_localization
+
     from cognitive_vln.map_policy.dataset import collate
 
     names = Counter("rxr" if s.eid.startswith("rxr/") else "r2r" for s in segments)
@@ -214,11 +217,23 @@ def backward_demonstrations(
         m = maps(base)
         if not m.local.requires_grad or not m.topology.requires_grad:
             raise ValueError("Missing map gradients")
-        costs = dense_nll(net(m, b.inputs), b)
-        (weight * costs.sum() / (2 * per_source)).backward()
-        for seg, nll in zip(items, costs.detach().tolist(), strict=True):
+        output = net(m, b.inputs)
+        costs = dense_nll(output, b)
+        route, missing = demo_localization(
+            output.diagnostics["route_logits"],
+            m.travel,
+            items,
+            b.inputs["episode"],
+            net.success_radius,
+        )
+        combined = costs + ROUTE_WEIGHT * route
+        (weight * combined.sum() / (2 * per_source)).backward()
+        metrics = torch.stack((costs.detach(), route.detach(), missing), dim=1)
+        for seg, (nll, loc, gaps) in zip(items, metrics.tolist(), strict=True):
             source = "rxr" if seg.eid.startswith("rxr/") else "r2r"
             totals[source + "_loss"] += nll / per_source
+            totals[source + "_demo_route"] += loc / per_source
+            totals[source + "_missing_stages"] += int(gaps)
             totals[source + "_steps"] += len(seg.samples)
             totals[source + "_count"] += 1
     return dict(totals)
@@ -281,6 +296,7 @@ def dual_step(
     import torch
     from c8_generalization import nav2
     from c8_online import SAMPLES, check_trace, collect, replay_group
+    from c8_route_supervision import ROUTE_WEIGHT, online_localization
 
     from cognitive_vln.map_policy.rollout import Start
 
@@ -298,6 +314,7 @@ def dual_step(
     result = backward_demonstrations(
         net, maps, memories, demos, len(demos) // 2, check=check
     )
+    demonstrations = {seg.eid: seg for seg in online}
     by_scene = defaultdict(list)
     for seg in online:
         if seg.scene not in maps.allowed or seg.words.requires_grad:
@@ -322,7 +339,7 @@ def dual_step(
             if check:
                 for trial in trials[sub]:
                     check_trace(trial, graph, start)
-            loss, stats = replay_group(
+            loss, stats, goals, weights = replay_group(
                 net,
                 reference,
                 maps,
@@ -333,9 +350,22 @@ def dual_step(
                 temperature,
                 check,
             )
-            (loss / (2 * per_source)).backward()
+            # Use the aligned endpoint only after the actual online traces have
+            # been collected and replayed. No expert actions on detours.
+            goal_loss, missing = online_localization(
+                goals,
+                weights,
+                m.travel,
+                demonstrations[start.eid],
+                trials[sub],
+                net.success_radius,
+            )
+            ((loss + ROUTE_WEIGHT * goal_loss) / (2 * per_source)).backward()
             src = "rxr" if start.eid.startswith("rxr/") else "r2r"
             costs[src + "_online"] += 1
+            costs[src + "_online_goal"] += goal_loss.detach().item() / per_source
+            costs[src + "_missing_goals"] += int(missing.item())
+            costs[src + "_no_visit"] += int(not any(any(path) for path in targets[sub]))
             costs[src + "_paths"] += len(trials[sub])
             costs[src + "_decisions"] += sum(len(t.slots) for t in trials[sub])
             for k, v in zip(

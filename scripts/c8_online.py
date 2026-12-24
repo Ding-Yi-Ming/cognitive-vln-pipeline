@@ -17,6 +17,7 @@ from pathlib import Path
 
 import torch
 from c8_actions import C8, SamplingPolicy, action_scores, marginal_objective
+from c8_route_supervision import prefix_weights
 from c8_training_paths import AUX, EPOCHS
 from torch.utils.checkpoint import checkpoint
 
@@ -267,7 +268,10 @@ def replay_group(net, reference, maps, base, original, part, labels, temp, check
         try:
             gru.train()
             gru.dropout = 0.0
-            return action_scores(net(m, x), x["valid"], temp)
+            output = net(m, x)
+            return action_scores(output, x["valid"], temp), output.diagnostics[
+                "route_logits"
+            ][:, -1]
         finally:
             gru.dropout = dropout
             gru.eval()
@@ -278,7 +282,9 @@ def replay_group(net, reference, maps, base, original, part, labels, temp, check
             raise ValueError("Unexpected gradient through frozen text")
         with torch.no_grad():
             prior = action_scores(reference(original, x), x["valid"], temp)
-        scores = checkpoint(forward, x, use_reentrant=False) if chunked else forward(x)
+        scores, goal = (
+            checkpoint(forward, x, use_reentrant=False) if chunked else forward(x)
+        )
         slots = torch.tensor(actions, device=scores.device)
         logq = scores.gather(1, slots[:, None]).flatten().masked_fill(slots == 0, 0.0)
         stop = scores.softmax(1)[:, 0]
@@ -288,10 +294,10 @@ def replay_group(net, reference, maps, base, original, part, labels, temp, check
         kl = (ref.exp() * (ref.masked_fill(~safe, 0) - cur.masked_fill(~safe, 0))).sum(
             1
         )
-        return logq, stop, kl
+        return logq, stop, kl, goal
 
     if sum(len(a.slots) for a in part) <= REPLAY_ROWS:
-        logq, stop, kl = replay(
+        logq, stop, kl, goal = replay(
             [a.trace for a in part], [i for tr in part for i in tr.slots], False
         )
     else:
@@ -306,7 +312,9 @@ def replay_group(net, reference, maps, base, original, part, labels, temp, check
                     tr.scene, tr.eid, tr.words, tr.events[: rows[-1]["t"] + 1], rows
                 )
                 pieces.append(replay([seg], trial.slots[lo : lo + len(rows)], True))
-        logq, stop, kl = (torch.cat(column) for column in zip(*pieces, strict=True))
+        logq, stop, kl, goal = (
+            torch.cat(column) for column in zip(*pieces, strict=True)
+        )
     if check:
         for key, actual in [("stop", stop), ("logp", logq)]:
             cached = actual.new_tensor([v for t in part for v in getattr(t, key)])
@@ -342,7 +350,7 @@ def replay_group(net, reference, maps, base, original, part, labels, temp, check
     metrics = torch.stack(
         (value.mean(), tail.mean(), anchor.mean(), padded(target).amax(1).mean())
     )
-    return loss, metrics
+    return loss, metrics, goal, prefix_weights(padded(stop), present)
 
 
 def update(
@@ -371,7 +379,7 @@ def update(
         if check:
             for trial in trials[block]:
                 check_trace(trial, graph, item)
-        loss, stats = replay_group(
+        loss, stats, _, _ = replay_group(
             net,
             reference,
             maps,
