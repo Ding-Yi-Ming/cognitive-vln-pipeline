@@ -80,6 +80,10 @@ def graph_evidence(d, scene, folder):
         or [index["texts"][i] for i in ids.tolist()] != d["records"]["texts"]
     ):
         raise ValueError(f"Misaligned map descriptions in {scene}")
+    return assemble_evidence(d, table[ids])
+
+
+def assemble_evidence(d, descriptions):
     # Context only. Neither the decision graph nor semantic links are legal actions.
     ref = d["edge_references"]
     source, approach = d["object_approach_index"]
@@ -106,7 +110,7 @@ def graph_evidence(d, scene, folder):
     members[d["region_member_rows"], region] = 1
     order = links[1].argsort(stable=True)
     return (
-        table[ids],
+        descriptions,
         d["decision_flags"].float(),
         links[:, order],
         torch.cat([attrs, is_object[:, None]], 1)[order],

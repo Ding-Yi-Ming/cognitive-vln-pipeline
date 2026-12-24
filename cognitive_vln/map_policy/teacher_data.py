@@ -1,4 +1,4 @@
-"""One pass through verified RxR episodes between R2R-only training epochs."""
+"""Mixed training with disjoint, preverified shards of navigation demonstrations."""
 
 import math
 import pickle
@@ -11,26 +11,29 @@ from .route_supervision import annotate_traces
 from .teacher import command_ids
 
 
-def rxr_segments(c, scene, records, ids):
+def demonstration_segments(c, scene, records, ids, source="rxr"):
     """Use the same full-prefix, outcome and alternative-action rules as R2R."""
+    if source not in ("rxr", "scale"):
+        raise ValueError("Unknown navigation data")
+    prefix = f"scale/{scene}/" if source == "scale" else "rxr/"
     traces = []
     size = c["training"]["segment_steps"]
     tokens = []
     for key, text, trace, hits in records:
         if (
-            not key.startswith("rxr/")
+            not key.startswith(prefix)
             or trace["invalid"]
             or not hits
             or trace["samples"][0]["t"] != 0
             or not trace["samples"][-1]["label"]["stop"]
         ):
-            raise ValueError("Unusable RxR example")
+            raise ValueError(f"Unusable {source} example")
         for row in trace["samples"]:
             if (
                 trace["events"][row["t"]][1] != row["node"]
                 or [ids[j] for j in row["rows"]] != row["candidate_ids"]
             ):
-                raise ValueError("Wrong scene or candidate order in RxR replay")
+                raise ValueError(f"Wrong scene or candidate order in {source} replay")
         supervise_trace(trace, hits)
         traces.append(trace["samples"])
         tokens.append(command_ids(c, text))
@@ -47,20 +50,28 @@ def rxr_segments(c, scene, records, ids):
 
 
 class ReviewedRoutes:
-    def __init__(self, data):
+    def __init__(self, data, maps=None):
         if data.split != "train":
-            raise ValueError("RxR is training-only")
+            raise ValueError("Auxiliary routes are training-only")
+        self.maps = maps
+        self.source = "scale" if maps is not None else "rxr"
         self.data = data
-        self.root = directory(data.c) / "rxr"
+        self.root = directory(data.c) / self.source
         self.meta = read(self.root / "verified.json")
         self.settings = data.c["training"]
-        self.size = self.settings["rxr_batch_size"]
+        self.size = self.settings[self.source + "_batch_size"]
+        self.start = 1 if maps is not None else self.settings["rxr_start"]
+        allowed = maps.scale if maps is not None else data.memories.keys()
         if (
             self.meta["seed"] != data.c["seed"]
-            or self.meta["parts"] != self.settings["rxr_parts"]
+            or self.meta["parts"] != self.settings[self.source + "_parts"]
             or self.meta["segment_steps"] != self.settings["segment_steps"]
             or not self.meta["routes"]
-            or not set(self.meta["scenes"]) <= data.memories.keys()
+            or not set(self.meta["scenes"]) <= allowed
+            or any(
+                len(parts) != self.meta["parts"]
+                for parts in self.meta["scenes"].values()
+            )
         ):
             raise ValueError("Invalid teacher training manifest")
         keys = [
@@ -70,10 +81,10 @@ class ReviewedRoutes:
             for key in part["ids"]
         ]
         if len(keys) != len(set(keys)) or len(keys) != self.meta["routes"]:
-            raise ValueError("Repeated or missing RxR demonstrations")
+            raise ValueError("Repeated or missing demonstrations")
 
     def groups(self, epoch):
-        index = epoch - self.settings["rxr_start"]
+        index = epoch - self.start
         if not 0 <= index < self.meta["parts"]:
             return {}
         return {
@@ -101,32 +112,58 @@ class ReviewedRoutes:
         rng.shuffle(scenes)
         for scene in scenes:
             g = groups[scene]
-            with (self.root / f"{scene}.pkl").open("rb") as f:
-                all_rows = pickle.load(f)
-            lookup = {row[0]: row for row in all_rows}
-            memory = self.data.memories[scene]
-            rows = rxr_segments(
-                self.data.c, scene, [lookup[k] for k in g["ids"]], memory.ids
+            if self.maps is not None:
+                memory = self.maps.load_scale(scene)
+                with (self.root / scene / f"part-{epoch - self.start}.pkl").open(
+                    "rb"
+                ) as f:
+                    records = pickle.load(f)
+                if [r[0] for r in records] != g["ids"]:
+                    raise ValueError("Wrong ScaleVLN shard")
+            else:
+                memory = self.data.memories[scene]
+                with (self.root / f"{scene}.pkl").open("rb") as f:
+                    lookup = {row[0]: row for row in pickle.load(f)}
+                records = [lookup[k] for k in g["ids"]]
+            rows = demonstration_segments(
+                self.data.c, scene, records, memory.ids, self.source
             )
             if (
                 len(rows) != g["segments"]
                 or sum(len(s.samples) for s in rows) != g["states"]
             ):
-                raise ValueError("Changed RxR supervision")
+                raise ValueError("Changed navigation supervision")
             rng.shuffle(rows)
             for i in range(0, len(rows), self.size):
                 yield memory, collate(rows[i : i + self.size], shuffle=True)
 
-    def mix(self, epoch, base_batches, corrections):
-        extra = self.batch_count(epoch)
+    def mix(self, epoch, base_batches, corrections, scale):
+        streams = {"r2r": iter(self.data.batches(True, corrections))}
+        order = ["r2r"] * base_batches
+        for source in (self, scale):
+            streams[source.source] = iter(source.batches(epoch))
+            order.extend([source.source] * source.batch_count(epoch))
         schedule = random.Random(self.meta["seed"] - epoch)
-        slots = set(schedule.sample(range(base_batches + extra), extra))
-        native = iter(self.data.batches(True, corrections))
-        supplement = iter(self.batches(epoch))
-        for i in range(base_batches + extra):
-            if i in slots:
-                yield "rxr", *next(supplement)
-            else:
-                yield "r2r", *next(native)
-        if next(native, None) is not None or next(supplement, None) is not None:
+        schedule.shuffle(order)
+        for source in order:
+            yield source, *next(streams[source])
+        if any(next(stream, None) is not None for stream in streams.values()):
             raise ValueError("Unconsumed training batches")
+
+
+def check_scale_scenes(scenes, split):
+    import re
+
+    excluded = {s for group in split.values() for s in group}
+    if (
+        not scenes
+        or any(
+            not re.fullmatch(r"[0-9]{5}-[a-zA-Z0-9]+", s)
+            or s in excluded
+            or s[6:] in excluded
+            or int(s[:5]) >= 800
+            for s in scenes
+        )
+        or len({s[6:] for s in scenes}) != len(scenes)
+    ):
+        raise ValueError("Expected unique, disjoint HM3DSem training buildings")

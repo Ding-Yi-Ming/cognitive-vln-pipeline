@@ -8,12 +8,12 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from prepare_teacher_routes import check_trace
 
 from cognitive_vln.map_policy.ce_data import corpus
 from cognitive_vln.map_policy.config import action_budget, directory, read, write
 from cognitive_vln.map_policy.geometry_graph import GeometryGraph, Surface
 from cognitive_vln.map_policy.instruction_quality import review_training
+from cognitive_vln.map_policy.replay import check_trace
 from cognitive_vln.map_policy.route_alignment import ordered_match
 from cognitive_vln.map_policy.targets import ReferenceRoute, route_targets
 

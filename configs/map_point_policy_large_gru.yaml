@@ -1,6 +1,6 @@
-name: map_point_policy_t1
+name: map_point_policy_t1_expanded
 seed: 173
-run: runs/map_point_policy_t1
+run: runs/map_point_policy_t1_expanded
 data:
   episode_root: data/r2r/R2R_VLNCE_v1-3
   gt_root: data/r2r/R2R_VLNCE_v1-3_preprocessed
@@ -80,7 +80,9 @@ training:
   freeze_text_backbone: false
   command_lr: 2.0e-06
   route_input_lr: 0.00005
-  rxr_start: 2
+  rxr_start: 1
+  scale_parts: 6
+  scale_batch_size: 8
   rxr_parts: 3
   rxr_batch_size: 3
   repeat_stop_weight: 0.18
@@ -99,12 +101,12 @@ training:
   freeze_map_backbone: false
   lr: 5.0e-06
   max_epochs: 10
-  min_epochs: 5
+  min_epochs: 7
   patience: 4
   path_weight: 0.25
   progress_weight: 0.10
   outcome_weight: 0.12
-  initialize: runs/map_point_policy_joint_c8/best_rollout.pt
+  initialize: runs/map_point_policy_t1_expanded/initial.pt
   alignment: runs/static_map_spatial_c9/train_alignment.pt
   map_lr: 3.0e-07
   backbone_lr: 7.0e-07

@@ -25,7 +25,9 @@ def parser():
 def config(path):
     import yaml
 
-    c = yaml.safe_load(Path(path).read_text())
+    # PyYAML parses JSON exponents such as 2e-06 as strings.
+    path = Path(path)
+    c = read(path) if path.suffix == ".json" else yaml.safe_load(path.read_text())
     fixed = {
         "model": {
             "hidden_dim": 512,
@@ -88,7 +90,8 @@ def config(path):
     if (
         t["freeze_map_backbone"] is not False
         or not 0 < t["command_lr"] <= t["route_input_lr"]
-        or not (1 < t["rxr_start"] <= t["min_epochs"])
+        or not (1 <= t["rxr_start"] <= t["min_epochs"])
+        or not (1 <= t["scale_parts"] < t["min_epochs"] and t["scale_batch_size"] > 0)
         or t["rxr_parts"] < 1
         or t["rxr_batch_size"] < 1
         or t["rxr_start"] + t["rxr_parts"] > t["min_epochs"]

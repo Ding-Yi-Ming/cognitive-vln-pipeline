@@ -19,8 +19,48 @@ from .targets import (
 )
 
 
+def check_trace(graph, trace, hits, budget):
+    nodes = trace["nodes"]
+    if (
+        len(nodes) - 1 > budget
+        or [j for _, j in trace["events"]] != nodes
+        or not trace["samples"]
+        or trace["samples"][0]["t"] != 0
+        or not trace["samples"][-1]["label"]["stop"]
+        or nodes[-1] not in hits
+    ):
+        raise ValueError("Invalid teacher history or endpoint")
+    for x in trace["samples"]:
+        t = x["t"]
+        label = x["label"]
+        if (
+            x["node"] != nodes[t]
+            or label["stop"] != (t >= trace["first_stop"])
+            or bool(label["positive"]) == label["stop"]
+            or (label["stop"] and nodes[t] not in hits)
+        ):
+            raise ValueError("Invalid teacher instruction target")
+        paths = graph.waypoints(nodes[t])
+        if list(paths) != x["rows"] or x["candidate_ids"] != [
+            graph.ids[n] for n in paths
+        ]:
+            raise ValueError("Teacher candidate mismatch")
+        for i in label["positive"]:
+            n = x["rows"][i]
+            end = label["destinations"][n]
+            if end <= t or paths[n].hops != tuple(nodes[t + 1 : end + 1]):
+                raise ValueError("Teacher move does not execute on demonstration")
+
+
 def trace_route(graph, aligner, e, c, *, training):
-    trace = dict(start=None, invalid="", nodes=[], indices=[], events=[], samples=[])
+    trace = {
+        "start": None,
+        "invalid": "",
+        "nodes": [],
+        "indices": [],
+        "events": [],
+        "samples": [],
+    }
     try:
         start = aligner.attach(e["start"])
         trace["start"] = start

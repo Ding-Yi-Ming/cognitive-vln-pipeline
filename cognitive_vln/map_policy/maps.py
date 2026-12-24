@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 
 from ..static_map.common import load, read
-from .config import static_source
+from .config import directory, static_source
 
 
 def align_memory(memory, features, mapping):
@@ -34,6 +34,12 @@ class MapTraining:
         split = read(self.root / "split_manifest.json")
         self.allowed = set(split["train"])
         self.valid = set(split["val_unseen"])
+        self.scale_root = directory(c) / "scale"
+        from .teacher_data import check_scale_scenes
+
+        self.current_scale = None
+        self.scale = set(read(self.scale_root / "verified.json")["scenes"])
+        check_scale_scenes(self.scale, split)
         self.align = load(Path(c["training"]["alignment"]), self.device)
         reader = open_encoder(
             self.root / "encoder_only.pt", self.device, trainable=True
@@ -56,6 +62,25 @@ class MapTraining:
         self.inputs = {}
         self.cache = {}
 
+    def load_scale(self, scene):
+        """Keep a single extra building resident. Never insert it into deployment maps."""
+        from ..static_map.views import clean_view
+        from .memory_adapter import SceneMemory
+
+        if scene not in self.scale:
+            raise ValueError("Not an audited training building")
+        item = load(self.scale_root / scene / "map.pt", self.device)
+        m = SceneMemory(**item["memory"])
+        if (
+            item["scene"] != scene
+            or m.scene != scene
+            or item["ids"] != m.ids
+            or not torch.equal(item["index"]["region_rows"], m.regions)
+        ):
+            raise ValueError("External navigation map mismatch")
+        self.current_scale = (m, (clean_view(item["inputs"]), item["index"]))
+        return m
+
     def encode(self, m):
         from ..static_map.evaluation import precision
         from ..static_map.scoring import reproducible_encoding
@@ -63,11 +88,15 @@ class MapTraining:
         from ..static_map.views import clean_view
 
         scene = m.scene
-        if scene not in self.allowed and (
+        if scene in self.scale:
+            if self.current_scale is None or self.current_scale[0] is not m:
+                raise ValueError("Stale external navigation map")
+            inputs = self.current_scale[1]
+        elif scene not in self.allowed and (
             torch.is_grad_enabled() or scene not in self.valid
         ):
             raise ValueError("Gradients are restricted to training buildings")
-        if scene not in self.inputs:
+        elif scene not in self.inputs:
             item = load(self.root / "prepared" / (scene + ".pt"))
             if (
                 item["scene"] != scene
@@ -80,8 +109,10 @@ class MapTraining:
                 clean_view(to_device(item["inputs"], self.device)),
                 to_device(item["index"], self.device),
             )
+        if scene not in self.scale:
+            inputs = self.inputs[scene]
         with reproducible_encoding(), precision(self.device, self.precision):
-            result = self.model(*self.inputs[scene])
+            result = self.model(*inputs)
         return align_memory(m, result, self.align["mapping"])
 
     @torch.no_grad()

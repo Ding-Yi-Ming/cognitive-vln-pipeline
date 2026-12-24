@@ -110,8 +110,12 @@ def update(net, maps, reference, m, batch, c, optimizer, pair=None):
     batch.to(m.xyz.device)
     optimizer.zero_grad(set_to_none=True)
     old, original = reference
-    with torch.no_grad():
-        fixed = old(original[m.scene], batch.inputs)
+    # Extra buildings have no cached parent representation. Do not use the
+    # changing student map as a reference target.
+    fixed = None
+    if m.scene not in maps.scale:
+        with torch.no_grad():
+            fixed = old(original[m.scene], batch.inputs)
     m = maps.encode(m)
     with torch.autocast(m.xyz.device.type, dtype=torch.bfloat16, enabled=m.xyz.is_cuda):
         y = net(m, batch.inputs)
@@ -119,10 +123,14 @@ def update(net, maps, reference, m, batch, c, optimizer, pair=None):
             pair.batch.to(m.xyz.device)
             crossed = net(m, pair.batch.inputs)
     threshold = c["policy"]["stop_threshold"]
-    keep = retention_loss(y, fixed, batch, settings, threshold)
     stop, move = losses(y, batch, settings, threshold)
     if stop is None:
         raise ValueError("No supervised states")
+    keep = (
+        retention_loss(y, fixed, batch, settings, threshold)
+        if fixed is not None
+        else stop.new_zeros(())
+    )
     if move is None:
         move = stop.new_zeros(())
     path = path_supervision(m, y.diagnostics, batch, settings)
@@ -178,7 +186,7 @@ def update(net, maps, reference, m, batch, c, optimizer, pair=None):
 def initial_policy(c):
     maps = MapTraining(c, "cuda")
     net = Policy(c)
-    info = initialize(net, c, maps.align)
+    info = initialize(net, c, maps)
     net.cuda().eval()
     print("initialization", info, flush=True)
     return maps, net, info
@@ -226,17 +234,21 @@ def check_batch(batch, held):
 
 
 def run_identity(c, info):
-    return dict(
-        policy_version=VERSION,
-        teacher=c["teacher"],
-        language=file_info(Path(c["data"]["text_root"]) / "model.safetensors"),
-        tokenizer=file_info(Path(c["data"]["text_root"]) / "tokenizer.json"),
-        initialization=info,
-        protocol=protocol(c),
-        prepared=file_info(directory(c) / "ready.json"),
-        encoder=file_info(Path(c["data"]["memory_root"]).parent / "encoder_only.pt"),
-        alignment=file_info(Path(c["training"]["alignment"])),
-    )
+    return {
+        "policy_version": VERSION,
+        "teacher": c["teacher"],
+        "language": file_info(Path(c["data"]["text_root"]) / "model.safetensors"),
+        "tokenizer": file_info(Path(c["data"]["text_root"]) / "tokenizer.json"),
+        "initialization": info,
+        "protocol": protocol(c),
+        "prepared": file_info(directory(c) / "ready.json"),
+        "demonstrations": {
+            key: file_info(directory(c) / key / "verified.json")
+            for key in ("rxr", "scale")
+        },
+        "encoder": file_info(Path(c["data"]["memory_root"]).parent / "encoder_only.pt"),
+        "alignment": file_info(Path(c["training"]["alignment"])),
+    }
 
 
 def control(c):
@@ -251,6 +263,8 @@ def control(c):
         raise ValueError("Control validation buildings disagree")
     maps.refresh(valid)
     result = ValidationRollout(c, valid).run(net, info["threshold"], 0, out)
+    if list(validation_rank(result)) != info["initial_rank"]:
+        raise ValueError("Expanded training did not reproduce its T1 parent")
     print("control", validation_rank(result), flush=True)
     if run_identity(c, info) != identity:
         raise ValueError("Initial inputs changed during validation")
@@ -298,8 +312,10 @@ def train(c):
     print("history pairs", pool_size, "per epoch", expected_pairs, flush=True)
     batches = sum(sampler.batches.values())
     extra_data = ReviewedRoutes(training)
+    scale = ReviewedRoutes(training, maps)
+    sources = [extra_data, scale]
     counts = [
-        batches + extra_data.batch_count(epoch)
+        batches + sum(data.batch_count(epoch) for data in sources)
         for epoch in range(1, settings["max_epochs"] + 1)
     ]
     total = sum(counts)
@@ -336,9 +352,10 @@ def train(c):
             ],
             "reinforcement_learning": False,
             "auxiliary_routes": {
-                "rxr": {
-                    key: extra_data.meta[key] for key in ("routes", "states", "parts")
+                data.source: {
+                    key: data.meta[key] for key in ("routes", "states", "parts")
                 }
+                for data in sources
             },
             "held_training_instructions": sorted(training.held),
             "supervised": coverage["supervised"],
@@ -377,7 +394,7 @@ def train(c):
             paired = branches = 0
             pair_ids = []
             for step, (source, m, b) in enumerate(
-                extra_data.mix(epoch, batches, extra), 1
+                extra_data.mix(epoch, batches, extra, scale), 1
             ):
                 pair = sampler.take(m.scene) if source == "r2r" else None
                 check_pair = pair is not None and (
@@ -461,8 +478,9 @@ def train(c):
                         flush=True,
                     )
             target = {"r2r": coverage["supervised"]}
-            if extra_data.batch_count(epoch):
-                target["rxr"] = extra_data.counts(epoch)
+            for data in sources:
+                if data.batch_count(epoch):
+                    target[data.source] = data.counts(epoch)
             values = torch.stack(stats)
             if (
                 seen != target
@@ -555,12 +573,12 @@ def compare_control(c, best_epoch, trained):
     write(root / "training.json", dict(meta, control=initial))
     write(
         root / "selection.json",
-        dict(
-            control=rank,
-            trained=trained,
-            epoch=best_epoch,
-            recommended="best_rollout.pt" if trained > rank else "baseline.pt",
-        ),
+        {
+            "control": rank,
+            "trained": trained,
+            "epoch": best_epoch,
+            "recommended": "best_rollout.pt" if trained > rank else "baseline.pt",
+        },
     )
 
 

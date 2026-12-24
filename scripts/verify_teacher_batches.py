@@ -12,7 +12,7 @@ from cognitive_vln.map_policy.candidates import RouteState
 from cognitive_vln.map_policy.config import config, directory, read, write
 from cognitive_vln.map_policy.dataset import collate
 from cognitive_vln.map_policy.geometry_graph import GeometryGraph
-from cognitive_vln.map_policy.teacher_data import rxr_segments
+from cognitive_vln.map_policy.teacher_data import demonstration_segments
 from cognitive_vln.map_policy.train import check_batch, seed_all
 
 
@@ -113,7 +113,7 @@ def verify(c):
         meta["scenes"][scene] = []
         for i in range(parts):
             sub = rows[i::parts]
-            segments = rxr_segments(c, scene, sub, ids)
+            segments = demonstration_segments(c, scene, sub, ids)
             n = 0
             for j in range(0, len(segments), cfg["rxr_batch_size"]):
                 b = collate(segments[j : j + cfg["rxr_batch_size"]], shuffle=True)

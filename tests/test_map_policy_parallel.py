@@ -11,29 +11,31 @@ def prepare_run(tmp_path, monkeypatch):
     cfg = {"run": str(tmp_path)}
     (tmp_path / "data").mkdir()
     (tmp_path / "control").mkdir()
-    info = dict(threshold=0.25)
-    identity = dict(
-        initialization=info, protocol=dict(version="fixture"), prepared={"mtime_ns": 12}
-    )
+    info = {"threshold": 0.25}
+    identity = {
+        "initialization": info,
+        "protocol": {"version": "fixture"},
+        "prepared": {"mtime_ns": 12},
+    }
     monkeypatch.setattr(train, "run_identity", lambda c, i: identity)
-    write(tmp_path / "training.json", dict(initialization=info, identity=identity))
-    write(tmp_path / "data/budget.json", dict(max_moves=117))
+    write(tmp_path / "training.json", {"initialization": info, "identity": identity})
+    write(tmp_path / "data/budget.json", {"max_moves": 117})
     write(tmp_path / "control/identity.json", identity)
-    control = dict(
-        epoch=0,
-        max_moves=117,
-        threshold=0.25,
-        split="val_unseen",
-        episodes=1839,
-        counts={"success": 1188},
-        success=1188 / 1839,
-        spl=0.6,
-        ndtw=0.71,
-    )
+    control = {
+        "epoch": 0,
+        "max_moves": 117,
+        "threshold": 0.25,
+        "split": "val_unseen",
+        "episodes": 1839,
+        "counts": {"success": 1188},
+        "success": 1188 / 1839,
+        "spl": 0.6,
+        "ndtw": 0.71,
+    }
     write(tmp_path / "control/rollout.json", control)
     save(
         tmp_path / "baseline.pt",
-        dict(epoch=0, protocol=identity["protocol"], closed_loop=None),
+        {"epoch": 0, "protocol": identity["protocol"], "closed_loop": None},
     )
     return cfg, identity, control
 
@@ -48,12 +50,12 @@ def test_join_preserves_original_and_trained_scores(
     train.compare_control(c, 2, (success, 0.58, 0.69))
     assert load(tmp_path / "baseline.pt")["closed_loop"] == result
     assert read(tmp_path / "training.json")["control"] == result
-    assert read(tmp_path / "selection.json") == dict(
-        epoch=2,
-        control=[1188, 0.6, 0.71],
-        trained=[success, 0.58, 0.69],
-        recommended=winner,
-    )
+    assert read(tmp_path / "selection.json") == {
+        "epoch": 2,
+        "control": [1188, 0.6, 0.71],
+        "trained": [success, 0.58, 0.69],
+        "recommended": winner,
+    }
 
 
 @pytest.mark.parametrize(
@@ -84,7 +86,7 @@ def test_control_uses_only_validation_and_never_writes_training_checkpoint(
     identity = {"protocol": "test"}
 
     class Maps:
-        valid = {"house"}
+        valid = frozenset({"house"})
 
         def refresh(self, data):
             assert data.split == "val_unseen"
@@ -103,17 +105,23 @@ def test_control_uses_only_validation_and_never_writes_training_checkpoint(
             assert model is net and epoch == 0 and threshold == 0.25
             assert out == tmp_path / "control"
             out.mkdir()
-            return dict(
-                split="val_unseen",
-                episodes=1839,
-                counts={"success": 1188},
-                success=1188 / 1839,
-                spl=0.6,
-                ndtw=0.71,
-            )
+            return {
+                "split": "val_unseen",
+                "episodes": 1839,
+                "counts": {"success": 1188},
+                "success": 1188 / 1839,
+                "spl": 0.6,
+                "ndtw": 0.71,
+            }
 
     monkeypatch.setattr(
-        train, "initial_policy", lambda cfg: (Maps(), net, {"threshold": 0.25})
+        train,
+        "initial_policy",
+        lambda cfg: (
+            Maps(),
+            net,
+            {"threshold": 0.25, "initial_rank": [1188, 0.60, 0.71]},
+        ),
     )
     monkeypatch.setattr(train, "run_identity", lambda c, info: identity)
     monkeypatch.setattr(train, "Dataset", Dataset)
