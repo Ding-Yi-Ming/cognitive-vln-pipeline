@@ -1,17 +1,9 @@
-"""C8 graph execution for joint actions. Only train roll-ins see expert labels."""
+"""Full C8 graph execution for joint actions. Goals enter only the scorer."""
 
-import math
-import random
-from collections import Counter, defaultdict
-
-import numpy as np
 import torch
 from c8_actions import action_scores, choose
-from scipy.sparse.csgraph import dijkstra
 
-from cognitive_vln.map_policy.candidates import RouteState
-from cognitive_vln.map_policy.config import directory, read, write
-from cognitive_vln.map_policy.corrections import Rollin, reversed_arcs
+from cognitive_vln.map_policy.config import write
 from cognitive_vln.map_policy.dataset import Segment, collate
 from cognitive_vln.map_policy.geometry_graph import GeometryGraph
 from cognitive_vln.map_policy.memory_adapter import MemoryAdapter
@@ -62,6 +54,7 @@ def navigate(net, m, graph, starts, budget):
                     "candidates": row["candidate_ids"],
                     "stop_probability": probs[j],
                     "stop_logit": float(scores[j, 0]),
+                    "move_score_type": "conditional_log_probability",
                     "move_logits": scores[j, 1 : 1 + len(row["rows"])].tolist(),
                     "decision": cmd,
                     "selected": graph.ids[target] if slot else None,
@@ -142,114 +135,3 @@ class Evaluation:
             validation_rank(scores)
         write(dest / "rollout.json", scores)
         return scores
-
-
-def lanes_for_scene(data, scene, segments, route, rng):
-    """Sample one wording per route, never more corrections than available batches."""
-    cfg = data.c["training"]
-    graph = GeometryGraph.load(data.c, scene)
-    if graph.ids != data.memories[scene].ids:
-        raise ValueError("Training graph mismatch")
-    rows = defaultdict(list)
-    families = defaultdict(list)
-    words = {}
-    for seg in segments:
-        if not rows[seg.eid]:
-            families[route[seg.eid]].append(seg.eid)
-        rows[seg.eid].extend(seg.samples)
-        words[seg.eid] = seg.words
-    count = min(
-        len(families),
-        cfg["correction_rollouts_per_scene"],
-        math.ceil(len(segments) / cfg["segments_per_batch"]),
-    )
-    selected = [
-        rng.choice(options) for options in rng.sample(list(families.values()), count)
-    ]
-    visited = frozenset(r["node"] for path in rows.values() for r in path)
-    nodes = [r["node"] for k in selected for r in rows[k]]
-    ids, inverse = np.unique(nodes, return_inverse=True)
-    costs = dijkstra(reversed_arcs(graph), directed=True, indices=ids).astype("f")
-    lanes = []
-    offset = 0
-    for k in selected:
-        seq = rows[k]
-        first = seq[0]
-        state = RouteState(graph, first["start"], first["initial_rotation"])
-        lanes.append(
-            Rollin(
-                Segment(scene, k, words[k], [], seq),
-                state,
-                costs[inverse[offset : offset + len(seq)]],
-                visited_by_expert=visited,
-            )
-        )
-        offset += len(seq)
-    return lanes
-
-
-@torch.no_grad()
-def corrections(net, maps, data, epoch, only=None):
-    if data.split != "train" or not set(data.segments) <= maps.allowed:
-        raise ValueError("Training-only correction labels")
-    net.eval()
-    c = data.c
-    settings = c["training"]
-    jobs = read(directory(c) / "jobs.json")
-    rng = random.Random(c["seed"] + epoch * 117)
-    stats = Counter()
-    groups = {}
-    for s, segments in data.segments.items():
-        if only is not None and s not in only:
-            continue
-        m = maps(data.memories[s])
-        route = {e["id"]: e["trajectory"] for e in jobs[s]["train"]}
-        lanes = lanes_for_scene(data, s, segments, route, rng)
-        stats["rollouts"] += len(lanes)
-        live = lanes
-        for _ in range(settings["correction_steps"]):
-            if not live:
-                break
-            steps = [
-                Segment(
-                    s,
-                    l.segment.eid,
-                    l.segment.words,
-                    l.history,
-                    [l.state.snapshot(len(l.history) - 1)],
-                )
-                for l in live
-            ]
-            x = collate(steps).to(m.xyz.device).inputs
-            scores = action_scores(net(m, x), x["valid"])
-            actions = choose(scores).tolist()
-            # The recovery oracle can override an early STOP to collect a
-            # training history. Only roll-ins may make such an intervention.
-            moves = (
-                scores[:, 1:].argmax(1).tolist()
-                if scores.size(1) > 1
-                else [0] * len(live)
-            )
-            following = []
-            for lane, seg, a, j in zip(live, steps, actions, moves, strict=True):
-                row = seg.samples[0]
-                if row["rows"] and lane.advance(
-                    row, j, a == 0, rng, stats, 117, settings["probe_probability"]
-                ):
-                    following.append(lane)
-            live = following
-        groups[s] = [
-            Segment(
-                s,
-                l.segment.eid,
-                l.segment.words,
-                l.history[: l.samples[-1]["t"] + 1],
-                l.samples,
-            )
-            for l in lanes
-            if l.samples
-        ]
-    stats["segments"] = sum(map(len, groups.values()))
-    if not stats["labels"]:
-        raise ValueError("No training corrections")
-    return groups, dict(stats)

@@ -1,8 +1,8 @@
-"""C8-J1. Slot zero means STOP here. All remaining slots are legal local waypoints.
+"""C8-J2. A single decision among STOP here and all legal local waypoints.
 
-ETP-R1 (arXiv:2512.20940, ss_trainer_ETP_R1.py) uses one distribution over
-STOP and graph actions. Here multiple waypoint actions can be equivalent,
-and STOP never teleports the agent to an earlier node.
+C8 learned binary STOP odds and a conditional waypoint ranking. Reconstruct
+the joint distribution without comparing raw, shift-dependent waypoint
+scores to STOP or fitting a validation cutoff.
 """
 
 from dataclasses import replace
@@ -12,8 +12,12 @@ import torch
 from torch import nn
 
 
-def action_scores(output, valid):
-    """Keep the native C8 scores. No per-head probability or stopping cutoff."""
+def action_scores(output, valid, temperature=1.0):
+    """Softmax over the result gives [p(stop), p(go) * p(waypoint | go)].
+
+    Exploration temperature affects conditional movement only. A dead end
+    has a single admissible action, independent of the learned STOP odds.
+    """
     moves = output.move_logits.float()
     stop = output.stop_logit.float()
     if (
@@ -24,28 +28,59 @@ def action_scores(output, valid):
         raise ValueError("Inconsistent action slots")
     if not (stop.isfinite().all() & (moves.isfinite() | ~valid).all()):
         raise ValueError("Non-finite legal action")
-    return torch.cat((stop[:, None], moves.masked_fill(~valid, -torch.inf)), 1)
+    if temperature <= 0:
+        raise ValueError("Invalid movement temperature")
+    padded = (moves / temperature).masked_fill(~valid, -torch.inf)
+    conditional = padded.masked_fill(~valid.any(1, keepdim=True), 0.0).log_softmax(1)
+    return torch.cat((stop[:, None], conditional.masked_fill(~valid, -torch.inf)), 1)
 
 
-def action_targets(valid, positive, stop, reliable):
-    if (positive & ~valid).any() or (stop & positive.any(1)).any():
-        raise ValueError("Contradictory or padded expert action")
-    # When a demonstration says continue but its exact waypoint is missing,
-    # supervise only that event. No arbitrary waypoint is chosen as a target.
-    moves = torch.where(positive.any(1, keepdim=True), positive, valid & ~stop[:, None])
-    return torch.cat((stop[:, None], moves), 1) & reliable[:, None]
+def marginal_objective(stop, selected_logp, reward, present, kl, beta):
+    """Average over all possible STOP times on a group of sampled routes.
 
-
-def action_loss(scores, targets, weight):
-    """Negative log probability of the union of all acceptable actions."""
-    if (targets & ~scores.isfinite()).any() or (weight < 0).any():
-        raise ValueError("Invalid action supervision")
-    used = targets.any(1) & (weight > 0)
-    if not used.any():
-        return scores[:, 0].sum() * 0
-    z = scores[used]
-    loss = z.logsumexp(1) - z.masked_fill(~targets[used], -torch.inf).logsumexp(1)
-    return (loss * weight[used]).sum() / weight[used].sum()
+    Rows are independent movement samples for a single instruction. Columns
+    are decisions, not edges. The missing probability after the last
+    recorded decision receives zero success. The reach probabilities and
+    leave-one-out baseline for movement credit are stop-gradient weights.
+    """
+    if (
+        stop.ndim != 2
+        or stop.shape[0] < 2
+        or stop.shape[1] == 0
+        or any(t.shape != stop.shape for t in (selected_logp, reward, present, kl))
+        or present.dtype != torch.bool
+    ):
+        raise ValueError("Expected multiple complete movement samples")
+    if (
+        (~present[:, 0]).any()
+        or (present[:, 1:] & ~present[:, :-1]).any()
+        or ((reward != 0) & (reward != 1)).any()
+        or ((stop < 0) | (stop > 1)).any()
+    ):
+        raise ValueError("Invalid prefix, label or STOP probability")
+    stop = stop.masked_fill(~present, 0.0)
+    go = 1 - stop
+    after = go.cumprod(1)
+    reach = torch.cat((torch.ones_like(stop[:, :1]), after[:, :-1]), dim=1)
+    success = (reach * stop * reward).sum(dim=1)
+    with torch.no_grad():
+        # V(t+1) is the return after choosing the sampled movement at t.
+        # Other independent paths are a baseline independent of this choice.
+        following = torch.zeros_like(stop)
+        for i in range(stop.size(1) - 2, -1, -1):
+            following[:, i] = (
+                stop[:, i + 1] * reward[:, i + 1] + go[:, i + 1] * following[:, i + 1]
+            )
+        other = (following.sum(0, keepdim=True) - following) / (stop.size(0) - 1)
+        advantage = after * (following - other)
+        # A movement can run into the edge budget. It still gets credit
+        # (a zero future return) if sampled before the training horizon.
+        moved = present.clone()
+        moved[:, -1] = False
+    reinforce = (advantage * selected_logp.masked_fill(~moved, 0.0)).sum(1)
+    anchor = (reach.detach() * kl.masked_fill(~present, 0.0)).sum(1)
+    loss = (-success - reinforce + beta * anchor).mean()
+    return loss, success.detach(), after[:, -1].detach(), anchor.detach()
 
 
 def choose(scores):
@@ -158,13 +193,13 @@ def initialize(out, device):
     net, _ = export.restore(C8 / "best_rollout.pt", c, device)
     maps = Nav2(NAV2, contract["static_source"]["run_id"], device)
     c["run"] = str(out)
-    c["name"] = "C8-J1"
+    c["name"] = "C8-J2"
     c["data"]["memory_root"] = str(NAV2 / "memories")
     c["training"].update(
         initialize=str(C8 / "best_rollout.pt"), freeze_map_backbone=False
     )
     c["policy"] = {
-        "actions": "stop_here_and_legal_waypoints",
+        "actions": "joint_stop_and_conditional_waypoints",
         "shared_candidate_scorer": True,
     }
     data = out / "data"
