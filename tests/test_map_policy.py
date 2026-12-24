@@ -251,6 +251,39 @@ def example(tmp_path):
     return cfg, m, Segment("a", "id", torch.randn(3, 8), events, [x, y])
 
 
+def test_joint_map_optimizer_and_layer_audit(example):
+    from cognitive_vln.map_policy.train import make_optimizer, map_updates
+
+    cfg, _, _ = example
+    model = torch.nn.ModuleDict(
+        {key: torch.nn.Linear(2, 2) for key in ("local", "topology", "content")}
+    )
+    model["local"].bias.requires_grad_(False)
+    net = Policy(cfg)
+    optimizer = make_optimizer(
+        net,
+        SimpleNamespace(model=model),
+        {"lr": 1e-3, "backbone_lr": 1e-4, "map_lr": 1e-5, "weight_decay": 0.0},
+    )
+    group = optimizer.param_groups[-1]
+    assert group["lr"] == 1e-5
+    assert set(group["params"]) == {p for p in model.parameters() if p.requires_grad}
+    before = {k: p.detach().clone() for k, p in model.named_parameters()}
+    # A scene without topology evidence can leave one group inactive.
+    x = torch.ones(1, 2)
+    (model["local"](x) + model["content"](x)).sum().backward()
+    optimizer.step()
+    updates = map_updates(model, before)
+    for key in ("local", "content"):
+        assert updates[key]["max_grad"] == 1.0
+        assert updates[key]["max_delta"] > 0
+    assert updates["topology"] == {"max_grad": 0.0, "max_delta": 0.0}
+    torch.testing.assert_close(model["local"].bias, before["local.bias"])
+    model["local"].bias.grad = torch.ones(2)
+    with pytest.raises(ValueError, match="Frozen map layer"):
+        map_updates(model, before)
+
+
 def test_independent_stop_padding_order_and_export(example, tmp_path):
     cfg, m, s = example
     batch = collate([s])

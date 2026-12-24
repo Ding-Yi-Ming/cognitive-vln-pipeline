@@ -325,6 +325,12 @@ def test_single_run(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         load_memory(dummy)
     enc = open_encoder(out / "encoder_only.pt")
+    assert not any(p.requires_grad for p in enc.model.parameters())
+    joint = open_encoder(out / "encoder_only.pt", trainable=True)
+    assert not joint.model.training
+    for key, p in joint.model.named_parameters():
+        assert p.requires_grad == (".attention.lin_skip." not in key)
+        torch.testing.assert_close(p, enc.model.state_dict()[key])
     raw["source"] = dict(scene="map_test", split="test")
     cache = load(tmp_path / "neobert.pt")
     again = enc.encode_graph(

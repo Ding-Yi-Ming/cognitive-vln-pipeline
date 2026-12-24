@@ -1,4 +1,4 @@
-"""Navigation-supervised region encoding on training maps only."""
+"""Jointly optimize the static graph encoder and the policy on training maps."""
 
 from dataclasses import replace
 from pathlib import Path
@@ -35,7 +35,9 @@ class MapTraining:
         self.allowed = set(split["train"])
         self.valid = set(split["val_unseen"])
         self.align = load(Path(c["training"]["alignment"]), self.device)
-        reader = open_encoder(self.root / "encoder_only.pt", self.device)
+        reader = open_encoder(
+            self.root / "encoder_only.pt", self.device, trainable=True
+        )
         if (
             any(
                 reader.meta[k] != v
@@ -47,14 +49,9 @@ class MapTraining:
             or self.allowed & (self.valid | set(split["test"]))
         ):
             raise ValueError("Map encoder, split or alignment mismatch")
+        # Keep dropout off for the same static representation as in rollout.
+        # Each training batch still re-encodes the map with gradients enabled.
         self.model = reader.model
-        self.model.eval().requires_grad_(False)
-        for layer in (
-            self.model.region_content_encoder,
-            self.model.region_to_local,
-            self.model.content_output,
-        ):
-            layer.requires_grad_(True)
         self.precision = reader.cfg["training"]["precision"]
         self.inputs = {}
         self.cache = {}

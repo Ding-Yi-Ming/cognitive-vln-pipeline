@@ -13,13 +13,13 @@ from .targets import to_device
 from .views import clean_view, inputs
 
 
-def open_encoder(path, device="cpu"):
+def open_encoder(path, device="cpu", *, trainable=False):
     state = load(Path(path))
-    return StaticMapEncoder(state, device)
+    return StaticMapEncoder(state, device, trainable=trainable)
 
 
 class StaticMapEncoder:
-    def __init__(self, state, device="cpu"):
+    def __init__(self, state, device="cpu", *, trainable=False):
         if isinstance(state, (str, Path)):
             state = load(Path(state))
         if (
@@ -39,7 +39,11 @@ class StaticMapEncoder:
             self.schema, self.text["dimension"], self.cfg["architecture"]
         )
         self.model.load_state_dict(state["encoder"])
-        self.model.requires_grad_(False).to(self.device).eval()
+        # Keep the architecture's native gradient flags for fine-tuning. In
+        # particular, unused TransformerConv skip projections stay disabled.
+        if not trainable:
+            self.model.requires_grad_(False)
+        self.model.to(self.device).eval()
 
     @torch.inference_mode()
     def encode_graph(self, raw, vectors, text_metadata, node_ids, texts, map_version):

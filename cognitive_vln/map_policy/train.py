@@ -54,7 +54,7 @@ def schedule(i, total, warmup):
 
 def make_optimizer(net, maps, settings):
     # The merged decoder and route-conditioned history have new connections.
-    # Inherited features and offline region encoding move more slowly.
+    # Inherited features and the static graph encoder move more slowly.
     trunk, joint = [], []
     for name, param in net.named_parameters():
         group = (
@@ -63,15 +63,38 @@ def make_optimizer(net, maps, settings):
             else trunk
         )
         group.append(param)
-    regions = [p for p in maps.model.parameters() if p.requires_grad]
+    encoder = [p for p in maps.model.parameters() if p.requires_grad]
     return torch.optim.AdamW(
         [
             {"params": trunk, "lr": settings["backbone_lr"]},
             {"params": joint, "lr": settings["lr"]},
-            {"params": regions, "lr": settings["map_lr"]},
+            {"params": encoder, "lr": settings["map_lr"]},
         ],
         weight_decay=settings["weight_decay"],
     )
+
+
+@torch.no_grad()
+def map_updates(model, before):
+    """Track gradient flow and real weight changes for every encoder stage."""
+    stats = {}
+    for name, layer in model.named_children():
+        fields = []
+        for key, p in layer.named_parameters():
+            if not p.requires_grad:
+                if p.grad is not None:
+                    raise ValueError("Frozen map layer received gradients")
+                continue
+            grad = p.grad.abs().amax() if p.grad is not None else p.new_zeros(())
+            delta = (p - before[f"{name}.{key}"]).abs().amax()
+            fields.append(torch.stack([grad, delta]))
+        if fields:
+            stats[name] = torch.stack(fields).amax(0)
+    maxima = torch.stack(list(stats.values())).tolist()
+    return {
+        name: {"max_grad": grad, "max_delta": delta}
+        for name, (grad, delta) in zip(stats, maxima, strict=True)
+    }
 
 
 def update(net, maps, reference, m, batch, c, optimizer, pair=None):
@@ -277,6 +300,11 @@ def train(c):
             "identity": identity,
             "frozen": ["NeoBERT"],
             "map_trainable": static_count,
+            "map_parameters": sum(p.numel() for p in maps.model.parameters()),
+            "map_fixed_parameters": [
+                name for name, p in maps.model.named_parameters() if not p.requires_grad
+            ],
+            "fixed_map_alignment": True,
             "map_layers": [
                 name
                 for name, layer in maps.model.named_children()
@@ -291,7 +319,7 @@ def train(c):
             "protocol": protocol(c),
         },
     )
-    print("schedule", counts, "region parameters", static_count, flush=True)
+    print("schedule", counts, "map encoder parameters", static_count, flush=True)
     best = None
     best_epoch = 0
     with (root / "epochs.jsonl").open("x") as output:
@@ -309,7 +337,7 @@ def train(c):
             seen = {}
             checked = []
             sample = random.Random(c["seed"] + epoch).randint(1, expected)
-            probes = (net.places.score.weight, maps.model.content_output[1].weight)
+            policy_probe = net.places.score.weight
             need_correction = bool(extra)
             sampler.start_epoch(epoch)
             paired = branches = 0
@@ -337,22 +365,23 @@ def train(c):
                     if pair is not None:
                         audit["pair"] = detail
                     need_correction = need_correction and not audit["corrections"]
-                    before = [p.detach().clone() for p in probes]
+                    before = policy_probe.detach().clone()
+                    previous_map = {
+                        name: p.detach().clone()
+                        for name, p in maps.model.named_parameters()
+                        if p.requires_grad
+                    }
                 values = update(net, maps, reference, m, b, c, optimizer, pair)
                 if inspect:
-                    if any(
-                        p.grad is not None
-                        for p in maps.model.parameters()
-                        if not p.requires_grad
-                    ):
-                        raise ValueError("Frozen map layer received gradients")
-                    changes = [
-                        (p.detach() - old).abs().max().item()
-                        for p, old in zip(probes, before, strict=True)
-                    ]
+                    layers = map_updates(maps.model, previous_map)
+                    del previous_map
                     audit.update(
                         batch=step,
-                        max_delta_policy_map=changes,
+                        map_updates=layers,
+                        max_delta_policy_map=[
+                            (policy_probe.detach() - before).abs().max().item(),
+                            max(layer["max_delta"] for layer in layers.values()),
+                        ],
                         losses_and_gradients=values.tolist(),
                     )
                     checked.append(audit)
