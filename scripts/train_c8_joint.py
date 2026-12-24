@@ -306,10 +306,10 @@ def fit(
     return best
 
 
-def verify(out, net, maps, best, evaluator):
+def verify(out, net, maps, best, evaluator, *, expected_format=FORMAT):
     state = load(out / "best.pt")
     epoch = best["epoch"]
-    if state["format"] != FORMAT or state["epoch"] != epoch:
+    if state["format"] != expected_format or state["epoch"] != epoch:
         raise ValueError("Checkpoint mismatch")
     net.load_state_dict(state["policy"], strict=True)
     maps.load_state_dict(state["maps"], strict=True)

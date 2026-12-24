@@ -55,6 +55,57 @@ def paired_epochs(roster, epochs, steps, per_source, seed):
         yield batches
 
 
+def additive_online_epochs(roster, previous, epochs, steps, per_source, seed):
+    """Keep every per-epoch R2R exposure and the RxR subset used in the mixed arm.
+
+    Draw the extra slots without replacement, reserving later epochs' mandated
+    IDs. The J2 schedule can repeat a task across epochs in a small building.
+    """
+    available = {eid: (src, scene) for src, scene, eid in roster}
+    if (
+        len(available) != len(roster)
+        or not previous
+        or any(len(plan) != epochs for plan in previous.values())
+    ):
+        raise ValueError("Incomplete reference schedule or duplicate ID")
+    reserved = set()
+    plans = []
+    for epoch in range(epochs):
+        rows = []
+        for scene in sorted(previous):
+            old = previous[scene][epoch]
+            for eid in old["r2r"]:
+                rows.append(("r2r", scene, eid))
+            for eid in old["mixed"]:
+                if eid.startswith("rxr/"):
+                    rows.append(("rxr", scene, eid))
+                elif eid not in old["r2r"]:
+                    raise ValueError("Unexpected R2R exposure in mixed reference")
+        if any(available.get(eid) != (src, scene) for src, scene, eid in rows):
+            raise ValueError("Reference task missing from the verified training pool")
+        if len(set(rows)) != len(rows):
+            raise ValueError("Duplicate reference task within epoch")
+        reserved.update(rows)
+        plans.append(rows)
+    for name in ("r2r", "rxr"):
+        extra = sorted(
+            tuple(row)
+            for row in roster
+            if row[0] == name and tuple(row) not in reserved
+        )
+        random.Random(f"{seed}/{name}/additional").shuffle(extra)
+        for rows in plans:
+            n = steps * per_source - sum(src == name for src, _, _ in rows)
+            if n < 0 or n > len(extra):
+                raise ValueError(
+                    "Cannot add training without replacing reference tasks"
+                )
+            rows.extend(extra[:n])
+            del extra[:n]
+    for epoch, rows in enumerate(plans):
+        yield next(paired_epochs(rows, 1, steps, per_source, seed + epoch))
+
+
 def dense_nll(output, batch):
     """Return one mean negative log likelihood per instruction, not per token.
 
@@ -94,7 +145,33 @@ def dense_nll(output, batch):
     return loss.new_zeros(n).index_add(0, ep, loss) / count
 
 
-def backward_demonstrations(net, maps, memories, segments, per_source, *, weight=1.0):
+def check_dense_batch(batch, items):
+    """Independently check the shuffled candidate slots against original labels."""
+    x, y = batch.inputs, batch.targets
+    i = 0
+    for index, seg in enumerate(items):
+        for t, row in enumerate(seg.samples):
+            label = row["label"]
+            slots = x["candidates"][i]
+            target = {row["rows"][k] for k in label["positive"]}
+            if (
+                x["episode"][i].item() != index
+                or x["step"][i].item() != t
+                or x["anchors"][index, t].item() != row["node"]
+                or x["start"][i].item() != row["start"]
+                or sorted(slots[x["valid"][i]].tolist()) != sorted(row["rows"])
+                or set(slots[y["positive"][i]].tolist()) != target
+                or bool(y["stop"][i]) != bool(label["stop"])
+            ):
+                raise ValueError("Shuffled supervision differs from its demonstration")
+            i += 1
+    if i != len(x["episode"]):
+        raise ValueError("Extra demonstration rows")
+
+
+def backward_demonstrations(
+    net, maps, memories, segments, per_source, *, weight=1.0, check=False
+):
     """Accumulate one balanced gradient before clipping or taking an optimizer step."""
     from cognitive_vln.map_policy.dataset import collate
 
@@ -118,9 +195,22 @@ def backward_demonstrations(net, maps, memories, segments, per_source, *, weight
         grouped[seg.scene].append(seg)
     totals = Counter()
     net.train()
-    for scene, items in grouped.items():
+    # Bound memory for long demonstrations without shortening any prefix.
+    chunks = []
+    for scene, group in grouped.items():
+        size = 0
+        for seg in group:
+            if not size or size + len(seg.samples) > 80:
+                chunks.append((scene, []))
+                size = 0
+            chunks[-1][1].append(seg)
+            size += len(seg.samples)
+    for scene, items in chunks:
         base = memories[scene]
-        b = collate(items, shuffle=True).to(base.xyz.device)
+        b = collate(items, shuffle=True)
+        if check:
+            check_dense_batch(b, items)
+        b = b.to(base.xyz.device)
         m = maps(base)
         if not m.local.requires_grad or not m.topology.requires_grad:
             raise ValueError("Missing map gradients")
@@ -194,7 +284,7 @@ def dual_step(
 
     from cognitive_vln.map_policy.rollout import Start
 
-    per_source = len(demos) // 2
+    per_source = len(online) // 2
     if (
         not per_source
         or len(online) != 2 * per_source
@@ -205,7 +295,9 @@ def dual_step(
     if any(p.requires_grad for p in reference.parameters()) or reference.training:
         raise ValueError("Expected a frozen reference")
     optimizer.zero_grad(set_to_none=True)
-    result = backward_demonstrations(net, maps, memories, demos, per_source)
+    result = backward_demonstrations(
+        net, maps, memories, demos, len(demos) // 2, check=check
+    )
     by_scene = defaultdict(list)
     for seg in online:
         if seg.scene not in maps.allowed or seg.words.requires_grad:
@@ -244,6 +336,8 @@ def dual_step(
             (loss / (2 * per_source)).backward()
             src = "rxr" if start.eid.startswith("rxr/") else "r2r"
             costs[src + "_online"] += 1
+            costs[src + "_paths"] += len(trials[sub])
+            costs[src + "_decisions"] += sum(len(t.slots) for t in trials[sub])
             for k, v in zip(
                 ("expected", "residual", "kl", "visited"),
                 stats.detach().tolist(),
@@ -255,6 +349,11 @@ def dual_step(
             obj.parameters(), 1.0, error_if_nonfinite=True
         ).item()
     if check:
+        if any(
+            not any(p.grad is not None for layer in layers for p in layer.parameters())
+            for layers in net.groups().values()
+        ):
+            raise ValueError("A policy module received no gradients")
         saved = {
             g["name"]: [
                 (p, p.detach().clone()) for p in g["params"] if p.grad is not None

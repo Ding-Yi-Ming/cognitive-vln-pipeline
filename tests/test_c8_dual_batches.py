@@ -93,3 +93,67 @@ def test_labels(invalid):
         b.targets["stop"][4] = False
     with pytest.raises(ValueError):
         dense_nll(y, b)
+
+
+def test_additive_budget_preserves_each_epoch_and_never_borrows_future_ids():
+    from scripts.c8_dual_batches import additive_online_epochs
+
+    roster = [["r2r", "a", str(i)] for i in range(10)] + [
+        ["rxr", "b", "rxr/" + str(i)] for i in range(12)
+    ]
+    old = {"a": [], "b": []}
+    for i in range(2):
+        ids = ["0", str(i + 1)]
+        old["a"].append({"r2r": ids, "mixed": ids})
+        old["b"].append({"r2r": [], "mixed": [f"rxr/{i}"]})
+    batches = list(additive_online_epochs(roster, old, 2, 2, 2, 173))
+    extras = set()
+    for epoch, plan in enumerate(batches):
+        taken = {(s, i) for batch in plan for s, ids in batch.items() for i in ids}
+        assert len(taken) == 8
+        assert all(len(b["a"]) == len(b["b"]) == 2 for b in plan)
+        keep = {("a", "0"), ("a", str(epoch + 1)), ("b", f"rxr/{epoch}")}
+        assert keep <= taken
+        assert not (taken - keep) & extras
+        assert ("a", str(2 - epoch)) not in taken
+        assert ("b", f"rxr/{1 - epoch}") not in taken
+        extras.update(taken - keep)
+    with pytest.raises(ValueError, match="missing"):
+        list(additive_online_epochs(roster[1:], old, 2, 2, 2, 173))
+    with pytest.raises(ValueError, match="replacing"):
+        list(additive_online_epochs(roster, old, 2, 1, 1, 173))
+
+
+def test_demo_audit_checks_shuffled_targets_and_history():
+    from scripts.c8_dual_batches import check_dense_batch
+
+    b = SimpleNamespace(
+        inputs={
+            "episode": torch.tensor([0]),
+            "step": torch.tensor([0]),
+            "anchors": torch.tensor([[9]]),
+            "start": torch.tensor([9]),
+            "valid": torch.tensor([[True, True, False]]),
+            "candidates": torch.tensor([[21, 10, -1]]),
+        },
+        targets={
+            "stop": torch.tensor([False]),
+            "positive": torch.tensor([[False, True, False]]),
+        },
+    )
+    row = {
+        "start": 9,
+        "node": 9,
+        "rows": [10, 21],
+        "label": {"positive": [0], "stop": False},
+    }
+    group = [SimpleNamespace(samples=[row])]
+    check_dense_batch(b, group)
+    for key in ("anchors", "candidates"):
+        b.inputs[key][0, 0] += 1
+        with pytest.raises(ValueError, match="supervision"):
+            check_dense_batch(b, group)
+        b.inputs[key][0, 0] -= 1
+    b.targets["positive"][0] = torch.tensor([True, False, False])
+    with pytest.raises(ValueError, match="supervision"):
+        check_dense_batch(b, group)
