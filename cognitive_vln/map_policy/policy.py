@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import perf_counter
 
 import torch
@@ -6,10 +6,53 @@ from torch import nn
 
 from .candidates import CANDIDATE_DIM
 from .history import History
+from .memory_adapter import SceneMemory
 from .proposals import RouteMemory
 from .reader import MapAdapters, Reader, SemanticGraph, mlp
 from .targets import ROUTE_POINTS
 from .waypoints import RouteUpdate, expected_advance
+
+
+@dataclass(frozen=True)
+class EpisodeContext:
+    """Static scene and instruction evidence shared by one rollout batch."""
+
+    memory: SceneMemory
+    columns: torch.Tensor
+    words: torch.Tensor
+    summary: torch.Tensor
+    anchored: torch.Tensor
+    cells: torch.Tensor
+    prior: torch.Tensor
+    proposal: torch.Tensor
+    first: torch.Tensor
+
+    def survivors(self, keep):
+        # navigate supplies a single decision per live instruction, in order.
+        if len(keep) == len(self.words):
+            return self
+        return replace(
+            self,
+            words=self.words[keep],
+            summary=self.summary[keep],
+            anchored=self.anchored[keep],
+            cells=self.cells[keep],
+            prior=self.prior[keep],
+            proposal=self.proposal[keep],
+            first=torch.arange(len(keep), device=self.first.device),
+        )
+
+    def restore_columns(self, diagnostics, original, start):
+        # Labels and diagnostic tools use building-wide indices. Keep their
+        # order intact, with an impossible score for every omitted reference.
+        if len(self.columns) != len(original.centers):
+            for key in ("prior_logits", "route_logits", "proposal_logits"):
+                values = diagnostics[key]
+                expanded = values.new_full(
+                    (*values.shape[:-1], len(original.centers)), -torch.inf
+                )
+                diagnostics[key] = expanded.index_copy(-1, self.columns, values)
+        diagnostics["proposal_paths"] = original.paths[start[self.first]]
 
 
 @dataclass
@@ -19,6 +62,7 @@ class PolicyOutput:
     stop_logit: torch.Tensor
     history_state: torch.Tensor
     diagnostics: dict
+    context: EpisodeContext
 
 
 class Timer:
@@ -187,7 +231,7 @@ class Policy(nn.Module):
         d, h, p = m["hidden_dim"], m["action_dim"], m["dropout"]
         self.maps = MapAdapters(d, p)
         self.graph = SemanticGraph(d, h, p)
-        self.reader = Reader(m)
+        self.reader = Reader(m, c["candidates"].get("radius_m", 3.0))
         self.routes = RouteMemory(d, h, m["attention_heads"], p)
         self.history = History(m, c["history"])
         self.plan = RouteUpdate(m)
@@ -201,40 +245,79 @@ class Policy(nn.Module):
         }
         return {"total": sum(modules.values()), "modules": modules}
 
-    def forward(self, m, x, timer=None, previous=None):
-        timer = timer or Timer(m.xyz.device, False)
+    def prepare(self, m, x, timer):
         if self.deployment_maps is not None:
             m = self.deployment_maps(m)
         m, descriptions = self.graph(self.maps(m), self.reader.language.adapter)
+        # Do not score other islands just because they share a building ID.
+        start = m.travel[x["start"]].isfinite()
+        columns = torch.where(start.any(0))[0]
+        if len(columns) != len(m.centers):
+            m = replace(
+                m,
+                centers=m.centers[columns],
+                center_regions=m.center_regions[columns],
+                travel=m.travel.index_select(1, columns),
+                paths=m.paths.index_select(1, columns),
+            )
+            start = start[:, columns]
         words, summary = self.reader.language(x["words"], x["mask"])
         timer.mark("map_adapt")
         anchored, cells, diagnostics = self.routes(m, x, words, x["mask"], descriptions)
-        episode = x["episode"]
-        start = m.travel[x["start"]].isfinite()
         # History and arrival use the original confidence. Only the route
         # update needs to scale it relative to the live observation.
         prior = anchored.masked_fill(
             ~start[diagnostics["proposal_first"]][:, None], -torch.inf
         )
         timer.mark("route")
-        prefix, state = self.history(x, m, cells, prior, previous)
+        return EpisodeContext(
+            m,
+            columns,
+            words,
+            summary,
+            anchored,
+            cells,
+            prior,
+            diagnostics["proposal_logits"],
+            diagnostics["proposal_first"],
+        )
+
+    def forward(self, original, x, timer=None, previous=None, context=None):
+        timer = timer or Timer(original.xyz.device, False)
+        if context is None:
+            context = self.prepare(original, x, timer)
+        elif (
+            self.training or original.scene != context.memory.scene or previous is None
+        ):
+            raise ValueError("Cached routes require a continuation of the same rollout")
+        m = context.memory
+        episode = x["episode"]
+        prefix, state = self.history(x, m, context.cells, context.prior, previous)
         h = prefix[episode, x["step"]]
         pose = self.reader.pose(x["rotation"].flatten(1))
-        query = self.reader.query(torch.cat([summary[episode], h, pose], -1))
+        query = self.reader.query(torch.cat([context.summary[episode], h, pose], -1))
+        words = context.words[:, : x["mask"].size(1)]
         task = query, words[episode], x["mask"][episode]
         timer.mark("history")
-        z = self.reader(m, task, x["position"], x["rotation"])
+        z = self.reader(m, task, x)
         token, logits, passed = self.plan(
-            m, x, z, task, anchored[episode] * self.routes.strength
+            m, x, z, task, context.anchored[episode] * self.routes.strength
         )
-        diagnostics.update(
-            prior_logits=prior[episode], route_logits=logits, traversed_logits=passed
-        )
+        diagnostics = {
+            "proposal_logits": context.proposal,
+            "proposal_first": context.first,
+            "prior_logits": context.prior[episode],
+            "route_logits": logits,
+            "traversed_logits": passed,
+        }
         timer.mark("map_read")
-        move, arrival = self.places(m, x, token, task, diagnostics, cells[episode])
+        move, arrival = self.places(
+            m, x, token, task, diagnostics, context.cells[episode]
+        )
+        context.restore_columns(diagnostics, original, x["start"])
         diagnostics["outcome"] = arrival
         timer.mark("score")
-        return PolicyOutput(token, move, arrival[:, 0], state, diagnostics)
+        return PolicyOutput(token, move, arrival[:, 0], state, diagnostics, context)
 
 
 def action(rows, move_logits, stop_probability, threshold):

@@ -1,4 +1,4 @@
-"""Three independent query updates over a shared, complete scene directory."""
+"""Read the full map at departure and nearby evidence on later decisions."""
 
 import math
 from dataclasses import replace
@@ -17,15 +17,15 @@ def mlp(a, d, out, drop):
 
 
 def relative(xyz, position, rotation, valid):
-    delta = (xyz[None] - position[:, None]) @ rotation
-    delta = delta.float() * valid[None, :, None]
+    delta = (xyz - position[:, None]) @ rotation
+    delta = delta.float() * valid[..., None]
     dist = delta.norm(dim=-1, keepdim=True)
     return torch.cat(
         [
             delta / (1 + dist),
             torch.log1p(dist),
             torch.exp(-dist),
-            valid[None, :, None].expand(len(position), -1, -1),
+            valid[..., None].expand(len(position), -1, -1),
         ],
         -1,
     ), dist[..., 0]
@@ -45,7 +45,7 @@ class MapAdapters(nn.Module):
 
 
 class FullMapRead(nn.Module):
-    """One global softmax per head. Chunks bound memory without pruning nodes."""
+    """Share projections for the scene directory and per-decision neighborhoods."""
 
     def __init__(self, d, heads):
         super().__init__()
@@ -65,21 +65,23 @@ class FullMapRead(nn.Module):
         maximum = q.new_full((b, h, 1), -torch.inf, dtype=torch.float32)
         denom = torch.zeros_like(maximum)
         moment = maximum.new_zeros(b, h, w + 16)
-        for sl, geo in chunks:
+        for sl, geo, valid in chunks:
             node = self.node_norm(nodes[sl])
-            keys = self.keys(node).view(-1, h, w)
-            values = self.values(node).view(-1, h, w)
+            keys = self.keys(node).view(*node.shape[:-1], h, w)
+            values = self.values(node).view(*node.shape[:-1], h, w)
             spatial = self.spatial(geo)
-            raw = torch.einsum("bhd,nhd->bhn", query[..., :w], keys)
+            raw = torch.einsum("...hd,...nhd->...hn", query[..., :w], keys)
             raw = raw + torch.einsum("bhd,bnd->bhn", query[..., w:], spatial)
             score = raw.float() / math.sqrt(w + 16)
+            if valid is not None:
+                score = score.masked_fill(~valid[:, None], -torch.inf)
             peak = torch.maximum(maximum, score.amax(-1, keepdim=True)).detach()
             rescale = (maximum - peak).exp()
             weights = (score - peak).exp()
             with torch.autocast(q.device.type, enabled=False):
                 update = torch.cat(
                     [
-                        torch.einsum("bhn,nhd->bhd", weights, values.float()),
+                        torch.einsum("...hn,...nhd->...hd", weights, values.float()),
                         torch.einsum("bhn,bnd->bhd", weights, spatial.float()),
                     ],
                     -1,
@@ -114,10 +116,11 @@ class Interaction(nn.Module):
 
 
 class Reader(nn.Module):
-    def __init__(self, m):
+    def __init__(self, m, radius):
         super().__init__()
         d, p = m["hidden_dim"], m["dropout"]
         self.chunk = m["chunk"]
+        self.radius = radius
         self.pose = mlp(9, 128, d, p)
         self.language = Language(m)
         self.query = mlp(3 * d, d, d, p)
@@ -130,14 +133,15 @@ class Reader(nn.Module):
         self.fuse = mlp(d, m["output_ffn_dim"], d, p)
         self.norm = nn.LayerNorm(d)
 
-    def forward(self, m, task, position, rotation):
-        q, words, mask = task
-        nodes = (
-            m.local
-            + self.kind_embedding(m.kind)
-            + self.approach(m.approach[:, None].float())
+    def nodes(self, m, ids):
+        return (
+            m.local[ids]
+            + self.kind_embedding(m.kind[ids])
+            + self.approach(m.approach[ids].float().unsqueeze(-1))
         )
 
+    def directory(self, m, position, rotation):
+        nodes = self.nodes(m, slice(None))
         # Append topology only for attention. Actions and graph distances always
         # use the original node indices, even when a scene has no region records.
         nodes = torch.cat([nodes, m.topology + self.kind_embedding.weight[-1]])
@@ -147,11 +151,48 @@ class Reader(nn.Module):
         for start in range(0, len(nodes), self.chunk):
             sl = slice(start, start + self.chunk)
             geo, _ = relative(xyz[sl], position, rotation, valid[sl])
-            chunks.append((sl, geo))
+            chunks.append((sl, geo, None))
+        return nodes, chunks
 
-        for layer in self.rounds:
-            q = layer(q, words, mask, nodes, chunks)
-        z = self.norm(q + self.fuse(q))
+    def neighborhood(self, m, x, rows):
+        current = x["anchors"][x["episode"][rows], x["step"][rows]]
+        objects = m.nearby[current]
+        ids = torch.cat(
+            [current[:, None], x["candidates"][rows], objects], 1
+        ).clamp_min(0)
+        with torch.autocast(m.xyz.device.type, enabled=False):
+            geo, distance = relative(
+                m.xyz[ids].float(),
+                x["position"][rows].float(),
+                x["rotation"][rows].float(),
+                m.valid[ids],
+            )
+        # The current node always participates, including at a dead end.
+        valid = torch.cat([x["valid"][rows], objects >= 0], 1)
+        valid = valid & m.valid[ids[:, 1:]] & (distance[:, 1:] <= self.radius + 1e-4)
+        valid = nn.functional.pad(valid, (1, 0), value=True)
+        return self.nodes(m, ids), [(slice(None), geo, valid)]
+
+    def forward(self, m, task, x):
+        q, words, mask = task
+        # Streaming batches restart their time index at zero on every call.
+        start = x["events"][x["episode"], x["step"], 0].bool()
+        merged = torch.zeros_like(q)
+        for full in (True, False):
+            rows = torch.where(start == full)[0]
+            if not len(rows):
+                continue
+            if full:
+                nodes, chunks = self.directory(
+                    m, x["position"][rows], x["rotation"][rows]
+                )
+            else:
+                nodes, chunks = self.neighborhood(m, x, rows)
+            state, text, valid = q[rows], words[rows], mask[rows]
+            for layer in self.rounds:
+                state = layer(state, text, valid, nodes, chunks)
+            merged = merged.index_copy(0, rows, state)
+        z = self.norm(merged + self.fuse(merged))
         return z[:, None]
 
 

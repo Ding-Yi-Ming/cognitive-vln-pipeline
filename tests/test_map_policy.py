@@ -327,6 +327,64 @@ def test_prefix_equivalence_causality_and_scene_guard(example):
         collate([s, Segment("other", "id2", s.words, s.events, s.samples)])
 
 
+def test_departure_cache_follows_live_lanes_and_updates_route(example):
+    cfg, m, s = example
+    net = Policy(cfg).eval()
+    full = net(m, collate([s]).inputs)
+    # The longest instruction finishes first. The streaming index for the
+    # remaining arrival returns to zero even though it is not a START event.
+    first = collate(
+        [
+            Segment("a", "long", s.words.repeat(2, 1), s.events[:1], s.samples[:1]),
+            Segment("a", s.eid, s.words, s.events[:1], s.samples[:1]),
+        ]
+    )
+    last = collate(
+        [Segment("a", s.eid, s.words, s.events[1:], [dict(s.samples[1], t=0)])]
+    )
+    calls = []
+    net.graph.register_forward_hook(lambda *args: calls.append("graph"))
+    net.routes.register_forward_hook(lambda *args: calls.append("prior"))
+    net.plan.register_forward_hook(lambda *args: calls.append("update"))
+    shapes = []
+    net.reader.rounds[0].full_map.register_forward_pre_hook(
+        lambda module, args: shapes.append(args[1].ndim)
+    )
+    initial = net(m, first.inputs)
+    result = net(
+        m,
+        last.inputs,
+        previous=initial.history_state[:, 1:].contiguous(),
+        context=initial.context.survivors([1]),
+    )
+    assert calls == ["graph", "prior", "update", "update"]
+    assert shapes == [2, 3]
+    assert result.diagnostics["proposal_first"].tolist() == [0]
+    torch.testing.assert_close(result.history_state, full.history_state)
+    torch.testing.assert_close(result.map_token, full.map_token[1:])
+    torch.testing.assert_close(result.stop_logit, full.stop_logit[1:])
+    for name in ("prior_logits", "route_logits", "traversed_logits"):
+        torch.testing.assert_close(result.diagnostics[name], full.diagnostics[name][1:])
+
+
+def test_local_read_masks_padding_and_distant_objects_without_pruning_actions(example):
+    cfg, m, s = example
+    net = Policy(cfg).eval()
+    x = collate([s]).inputs
+    x["position"].zero_()
+    m.xyz.zero_()
+    m.xyz[1, 0] = 3.1
+    nodes, chunks = net.reader.neighborhood(m, x, torch.arange(2))
+    assert nodes.shape[:2] == (2, 5)
+    assert chunks[0][2].tolist() == [
+        [True, True, True, False, False],
+        [True, False, False, False, False],
+    ]
+    m.xyz[1, 0] = 2.9
+    assert net.reader.neighborhood(m, x, torch.arange(2))[1][0][2][0, 3]
+    assert x["valid"].sum() == 2
+
+
 def test_variable_hop_gru_increment_matches_teacher_prefix(example):
     cfg, memory, sample = example
     net = Policy(cfg).eval()
@@ -405,9 +463,10 @@ def test_closed_loop_uses_own_route_and_only_issued_edges(example):
     _, m, s = example
 
     class Scripted:
-        def __call__(self, m, x, timer, previous):
+        def __call__(self, m, x, timer, previous, context):
             node = int(x["anchors"][0, x["step"][0]])
             assert (previous is None) == (node == 0)
+            assert context == (None if node == 0 else [0])
             if previous is not None:
                 assert x["anchors"].tolist() == [[1, 3]]
                 assert x["step"].tolist() == [1]
@@ -415,6 +474,7 @@ def test_closed_loop_uses_own_route_and_only_issued_edges(example):
                 move_logits=torch.tensor([[5.0, 0.0]]),
                 stop_logit=torch.tensor([10.0 if node == 3 else -10.0]),
                 history_state=torch.zeros((2, 1, 32)),
+                context=SimpleNamespace(survivors=lambda keep: keep),
             )
 
     (result,) = navigate(

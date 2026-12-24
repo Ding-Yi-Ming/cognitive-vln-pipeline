@@ -40,6 +40,24 @@ def test_route_index_keeps_direction_and_shortest_parallel_edge():
     assert len(isolated) == 4 and table[valid].isfinite().sum() == 4
 
 
+def test_independent_center_coverage_survives_unrelated_islands():
+    torch = pytest.importorskip("torch")
+    from cognitive_vln.map_policy.memory_adapter import route_index
+
+    edges = torch.tensor([[0, 1, 1, 2, 3, 4, 4, 5], [1, 0, 2, 1, 4, 3, 5, 4]])
+    lengths = torch.tensor([1.0] * 4 + [3.0] * 4)
+    valid = torch.ones(6, dtype=torch.bool)
+    centers, costs, paths = route_index(valid, edges, lengths, 2)
+    assert set(centers.tolist()) == {0, 2, 3, 5}
+    for group in (torch.arange(6) < 3, torch.arange(6) >= 3):
+        single, travel, routes = route_index(group, edges, lengths, 2)
+        cols = group[centers]
+        assert torch.equal(centers[cols], single)
+        torch.testing.assert_close(costs[:, cols], travel)
+        assert torch.equal(paths[:, cols], routes)
+        assert costs[~group][:, cols].isinf().all()
+
+
 def test_waypoints_only_label_training_replay():
     c = {
         "candidates": {"radius_m": 3.0, "min_move_m": 0.30},

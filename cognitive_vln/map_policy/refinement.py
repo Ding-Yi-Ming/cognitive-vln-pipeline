@@ -76,7 +76,7 @@ class MapRefinement(nn.Module):
         weight = scores.float().masked_fill(~members.bool(), -1e9).softmax(-1) * members
         return memory.center_regions @ (weight @ values)
 
-    def forward(self, memory, cells, text, padding):
+    def forward(self, memory, cells, text, padding, reachable):
         nodes = self.map_norm(cells)
         words = self.text_norm(text)
         if len(memory.regions):
@@ -84,7 +84,10 @@ class MapRefinement(nn.Module):
         v = self.read_instruction(
             nodes, words, words, key_padding_mask=padding, need_weights=False
         )[0]
-        t = self.read_map(words, nodes, nodes, need_weights=False)[0]
+        # A batch may contain starts on opposite sides of a disconnected map.
+        t = self.read_map(
+            words, nodes, nodes, key_padding_mask=~reachable, need_weights=False
+        )[0]
         text_state = self.text_context(
             words + self.dropout(t), src_key_padding_mask=padding
         )

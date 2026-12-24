@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import dijkstra
+from scipy.sparse.csgraph import connected_components, dijkstra
 from torch import Tensor
 
 from ..static_map.common import load
@@ -156,7 +156,7 @@ def sample_tree(distances, successor, center):
 
 
 def route_index(valid, edges, lengths, count):
-    """Greedy graph covering, with explicit coverage of disconnected components."""
+    """Give each disconnected subgraph its own budget for directed coverage."""
     rows = np.flatnonzero(valid.numpy())
     if not len(rows) or count < 1:
         raise ValueError("No usable graph centers")
@@ -171,14 +171,21 @@ def route_index(valid, edges, lengths, count):
     reverse = csr_matrix(
         (weights[order[keep]], (b[keep], a[keep])), shape=(len(valid), len(valid))
     )
+    # Weak components only allocate capacity. A one-way sink still needs a
+    # reachable reference even after its component exhausts that budget.
+    n, labels = connected_components(reverse, directed=False)
+    group = labels[rows]
+    used = np.zeros(n, dtype=np.int64)
     best = np.full(len(rows), np.inf)
     centers = []
     costs = []
     paths = []
     while True:
-        idx = best.argmax()
-        if np.isfinite(best[idx]) and (len(centers) >= count or best[idx] <= 0.5):
+        eligible = ~np.isfinite(best) | ((used[group] < count) & (best > 0.5))
+        if not eligible.any():
             break
+        idx = np.where(eligible, best, -np.inf).argmax()
+        used[group[idx]] += 1
         center = rows[idx]
         distances, successor = dijkstra(
             reverse, directed=True, indices=int(center), return_predecessors=True

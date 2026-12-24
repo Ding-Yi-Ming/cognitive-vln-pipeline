@@ -84,6 +84,7 @@ def navigate(net, m, graph, starts, threshold, limit, profile=False):
     states, runs = zip(*(initialize(graph, e) for e in starts))
     active = [i for i, s in enumerate(states) if s is not None]
     previous = None
+    context = None
     pending = {i: [states[i].event] for i in active}
     while active:
         snapshots = [states[i].snapshot(len(pending[i]) - 1) for i in active]
@@ -94,7 +95,7 @@ def navigate(net, m, graph, starts, threshold, limit, profile=False):
         ]
         batch = collate(segments).to(m.xyz.device)
         timer.mark("transfer")
-        out = net(m, batch.inputs, timer, previous)
+        out = net(m, batch.inputs, timer, previous, context)
         scores = out.move_logits.cpu().numpy()
         probabilities = out.stop_logit.sigmoid().cpu().tolist()
         timer.mark("output")
@@ -122,6 +123,7 @@ def navigate(net, m, graph, starts, threshold, limit, profile=False):
                 keep.append(j)
         active = [active[j] for j in keep]
         previous = out.history_state[:, keep, :].contiguous() if active else None
+        context = out.context.survivors(keep) if active else None
     return runs
 
 

@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 SPLITS = ("train", "val_unseen", "val_seen")
-VERSION = "UnifiedRoutePolicy-v1"
+VERSION = "UnifiedRoutePolicy-v2"
 DATA_VERSION = "UnifiedRouteTraining-v3"
 # Freeze the calibration from the original training set. Re-exporting the
 # geometry must not buy extra actions or reduce the evaluation budget.

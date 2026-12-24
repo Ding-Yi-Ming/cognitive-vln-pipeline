@@ -11,7 +11,16 @@ import numpy as np
 import torch
 
 from ..static_map.common import file_info, load, save
-from .config import config, directory, parser, protocol, read, static_source, write
+from .config import (
+    VERSION,
+    config,
+    directory,
+    parser,
+    protocol,
+    read,
+    static_source,
+    write,
+)
 from .corrections import collect
 from .dataset import Dataset
 from .diagnostics import starts
@@ -179,6 +188,7 @@ def check_batch(batch, held):
 
 def run_identity(c, info):
     return dict(
+        policy_version=VERSION,
         initialization=info,
         protocol=protocol(c),
         prepared=file_info(directory(c) / "ready.json"),

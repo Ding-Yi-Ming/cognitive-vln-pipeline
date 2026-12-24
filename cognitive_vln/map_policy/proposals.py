@@ -157,7 +157,7 @@ class RouteMemory(nn.Module):
         )[0]
         cells = self.cells(torch.cat([keys, grounded, keys * grounded], -1))
         unimodal = text
-        cells, text = self.refine(m, cells, text, padding)
+        cells, text = self.refine(m, cells, text, padding, here.isfinite())
         queries = self.clause(
             stage, text, text, key_padding_mask=padding, need_weights=False
         )[0]
