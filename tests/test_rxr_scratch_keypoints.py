@@ -391,3 +391,75 @@ def test_trajectory_audit(kp, tmp_path):
     assert stats["moves"] == 1 and stats["episodes"] == 2
     assert stats["average_horizon"] == 2 and stats["average_points"] == 2631
     assert stats["consecutive_repeat_rate"] == pytest.approx(1 / 3)
+
+
+def test_only_j2_reader_history_and_semantic_map_are_transferred(kp):
+    from keypoint_policy import KeypointPolicy
+
+    modules = {
+        "maps": torch.nn.Linear(2, 3),
+        "semantic": torch.nn.Linear(3, 4),
+        "history": torch.nn.Linear(4, 5),
+        "reader": torch.nn.Linear(5, 6),
+    }
+    navigation = torch.nn.Linear(6, 7)
+    fresh = {k: v.clone() for k, v in navigation.state_dict().items()}
+    model = SimpleNamespace(**modules, navigation=navigation)
+    old = {}
+    for name, layer in modules.items():
+        prefix = "joint.map" if name == "semantic" else name
+        for key, value in layer.state_dict().items():
+            old[f"{prefix}.{key}"] = torch.ones_like(value)
+    for prefix in ("head.stop", "plan", "joint.ground", "navigation"):
+        old[prefix + ".weight"] = torch.zeros_like(navigation.weight)
+    counts = KeypointPolicy.initialize_front(model, old)
+    assert sum(counts.values()) == sum(
+        p.numel() for layer in modules.values() for p in layer.parameters()
+    )
+    assert all((p == 1).all() for layer in modules.values() for p in layer.parameters())
+    for key, v in navigation.state_dict().items():
+        assert torch.equal(v, fresh[key])
+    del old["reader.bias"]
+    with pytest.raises(RuntimeError, match="bias"):
+        KeypointPolicy.initialize_front(model, old)
+
+
+def test_navigation_uses_only_map_points_and_causal_state(kp):
+    from keypoint_policy import Encoded, RollingNavigation
+
+    torch.manual_seed(173)
+    model = {"hidden_dim": 16, "action_dim": 8, "attention_heads": 2, "dropout": 0.0}
+    nav = RollingNavigation(model, budget=5)
+    # No local candidate table, region routing or old route-center features.
+    m = SimpleNamespace(
+        local=torch.randn(7, 16, requires_grad=True),
+        rows=torch.tensor([0, 2, 5, 6]),
+        xyz=torch.tensor([[float(i), 0.0, 0.0] for i in range(7)]),
+    )
+    x = {
+        "position": torch.zeros(1, 3),
+        "rotation": torch.eye(3)[None],
+        "edges": torch.tensor([1]),
+        "visits": torch.tensor([[1, 0, 0, 0]]),
+        "accessible": torch.tensor([[True, True, False, True]]),
+    }
+    z = torch.randn(1, 16, requires_grad=True)
+    encoded = Encoded(m, nav.key(m.local[m.rows]))
+    task = (None, torch.randn(1, 3, 16), torch.ones(1, 3, dtype=torch.bool))
+    y = nav(encoded, x, task, z, torch.tensor([0]), None)
+    assert y.points.shape == (1, 5, 4)
+    assert y.points[0, 0].isfinite().tolist() == [False, True, False, True]
+    assert torch.equal(y.goal.isfinite(), x["accessible"])
+    assert y.points[0, 1:, 0].isfinite().all() and y.points[0, :, 2].isneginf().all()
+    assert y.length[0, 4].isneginf()
+    (-y.points[0, 0].log_softmax(0)[3] + y.stop.square().sum()).backward()
+    assert z.grad.abs().sum() > 0 and m.local.grad[6].abs().sum() > 0
+    assert m.local.grad[5].abs().sum() == 0
+    for parts in nav.groups().values():
+        assert all(
+            any(
+                p.grad is not None and p.grad.abs().sum() > 0
+                for p in layer.parameters()
+            )
+            for layer in parts
+        )

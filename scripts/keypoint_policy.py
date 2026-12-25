@@ -102,18 +102,13 @@ class Itinerary(nn.Module):
         return result, length
 
 
-class KeypointPolicy(nn.Module):
-    def __init__(self, c):
-        super().__init__()
-        from cognitive_vln.map_policy.joint import SemanticGraph
+class RollingNavigation(nn.Module):
+    """Fresh navigation decoder; its only map inputs come from the shared encoder."""
 
-        model = c["model"]
+    def __init__(self, model, budget):
+        super().__init__()
         d, h, p = model["hidden_dim"], model["action_dim"], model["dropout"]
-        self.budget = c["policy"]["edge_budget"]
-        self.maps = MapAdapters(d, p)
-        self.semantic = SemanticGraph(d, h, p)
-        self.history = History(model, c["history"])
-        self.reader = Reader(model)
+        self.budget = budget
         self.key = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, h))
         self.geometry = mlp(9, h, h, 0.0)
         self.destination = nn.Linear(d, h)
@@ -123,43 +118,15 @@ class KeypointPolicy(nn.Module):
         self.stop = mlp(d + h, h, 1, p)
 
     def groups(self):
-        r = self.reader
         return {
-            "language": (r.language,),
-            "map": (self.maps, self.semantic),
-            "history": (self.history,),
-            "query": (r.pose, r.query, r.kind_embedding, r.approach, r.fuse, r.norm),
-            **{f"round_{i}": (layer,) for i, layer in enumerate(r.rounds, 1)},
             "pointer": (self.key, self.query, self.geometry),
             "goal": (self.destination, self.fusion),
             "plan": (self.plan,),
             "stop": (self.stop,),
         }
 
-    def parameter_counts(self):
-        counts = {
-            k: sum(p.numel() for module in group for p in module.parameters())
-            for k, group in self.groups().items()
-        }
-        if sum(counts.values()) != sum(p.numel() for p in self.parameters()):
-            raise ValueError("Incomplete policy parameter audit")
-        return {"total": sum(counts.values()), "modules": counts}
-
-    def encode(self, m):
-        m, _ = self.semantic(self.maps(m), self.reader.language.adapter)
-        return Encoded(m, self.key(m.local[m.rows]))
-
-    def forward(self, encoded, x, previous=None):
+    def forward(self, encoded, x, task, z, current, history):
         m = encoded.memory
-        prefix, history = self.history(x, m, previous)
-        idx = x["episode"], x["step"]
-        current = x["anchors"][idx]
-        task = self.reader.ask(
-            prefix[idx], x["rotation"], x["words"], x["mask"], x["episode"]
-        )
-        # All map nodes participate in every interaction round, including geometry.
-        z, _ = self.reader(m, task, x["position"], x["rotation"])
-        z = z[:, 0]
         delta = (m.xyz[m.rows][None] - x["position"][:, None]) @ x["rotation"]
         keys = encoded.points[None] + self.geometry(spatial(delta, x["visits"]))
         reachable = x["accessible"]
@@ -175,3 +142,71 @@ class KeypointPolicy(nn.Module):
         points = point_logits(self.query(steps), keys, reachable, m.rows, current)
         stop = self.stop(torch.cat([state, steps[:, 0]], -1)).squeeze(-1).float()
         return Prediction(encoded, points, current, history, goal, length, stop)
+
+
+class KeypointPolicy(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        from cognitive_vln.map_policy.joint import SemanticGraph
+
+        model = c["model"]
+        d, h, p = model["hidden_dim"], model["action_dim"], model["dropout"]
+        self.maps = MapAdapters(d, p)
+        self.semantic = SemanticGraph(d, h, p)
+        self.history = History(model, c["history"])
+        self.reader = Reader(model)
+        self.navigation = RollingNavigation(model, c["policy"]["edge_budget"])
+
+    def initialize_front(self, source):
+        """Strictly import only the J2 modules upstream of the navigation decoder."""
+        modules = {
+            "maps": self.maps,
+            "joint.map": self.semantic,
+            "history": self.history,
+            "reader": self.reader,
+        }
+        counts = {}
+        for name, module in modules.items():
+            prefix = name + "."
+            tensors = {
+                k[len(prefix) :]: v for k, v in source.items() if k.startswith(prefix)
+            }
+            module.load_state_dict(tensors, strict=True)
+            counts[name] = sum(p.numel() for p in module.parameters())
+        return counts
+
+    def groups(self):
+        r = self.reader
+        return {
+            "language": (r.language,),
+            "map": (self.maps, self.semantic),
+            "history": (self.history,),
+            "query": (r.pose, r.query, r.kind_embedding, r.approach, r.fuse, r.norm),
+            **{f"round_{i}": (layer,) for i, layer in enumerate(r.rounds, 1)},
+            **self.navigation.groups(),
+        }
+
+    def parameter_counts(self):
+        counts = {
+            k: sum(p.numel() for module in group for p in module.parameters())
+            for k, group in self.groups().items()
+        }
+        if sum(counts.values()) != sum(p.numel() for p in self.parameters()):
+            raise ValueError("Incomplete policy parameter audit")
+        return {"total": sum(counts.values()), "modules": counts}
+
+    def encode(self, m):
+        m, _ = self.semantic(self.maps(m), self.reader.language.adapter)
+        return Encoded(m, self.navigation.key(m.local[m.rows]))
+
+    def forward(self, encoded, x, previous=None):
+        m = encoded.memory
+        prefix, history = self.history(x, m, previous)
+        idx = x["episode"], x["step"]
+        current = x["anchors"][idx]
+        task = self.reader.ask(
+            prefix[idx], x["rotation"], x["words"], x["mask"], x["episode"]
+        )
+        # All map nodes participate in every interaction round, including geometry.
+        z, _ = self.reader(m, task, x["position"], x["rotation"])
+        return self.navigation(encoded, x, task, z[:, 0], current, history)

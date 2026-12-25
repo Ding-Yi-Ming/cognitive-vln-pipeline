@@ -282,7 +282,11 @@ def update(net, maps, pool, batch, opt, check):
         )
     )
     if check:
-        groups = {**net.groups(), "map_encoder": (maps,)}
+        groups = {
+            **net.groups(),
+            "map_encoder": (maps.model,),
+            "projection": (maps.projection,),
+        }
         before = {}
         for name, layers in groups.items():
             grad = [

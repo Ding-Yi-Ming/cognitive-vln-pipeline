@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Start in tmux. The environment provides the joint C8/Nav2 architecture
-# and the Habitat simulator. No pretrained policy or map checkpoint is used.
+# and the Habitat simulator. Only J2 map and reader weights are transferred.
 set -euo pipefail
 umask 077
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -29,5 +29,5 @@ date -u
 if [[ ! -s "$pool/data/words/metadata.json" ]];then
   HF_MODULES_CACHE="$pool/hf_modules" "$root/artifacts/reconverted-export-20261220/training/text-env/bin/python" "$root/scripts/rxr_fit_pool.py" tokens "$pool"
 fi
-"$root/.model/bin/python" "$root/scripts/train_rxr_scratch.py" "$out" "$@"
+"$root/.model/bin/python" "$root/scripts/train_k4.py" "$out" "$@"
 date -u

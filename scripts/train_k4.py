@@ -1,4 +1,4 @@
-"""Fresh English RxR training followed by R2R, with two separate unseen evaluations."""
+"""K4. Train a new global keypoint decoder on the J2 map and reader."""
 
 import argparse
 import json
@@ -8,14 +8,13 @@ import subprocess
 import time
 from collections import Counter
 from pathlib import Path
-from unittest.mock import patch
 
 import rxr_fit_pool
 import torch
 from c8_generalization import stage
 from c8_rxr_validation import POOL as RXR_VALIDATION
 from c8_rxr_validation import validate
-from keypoint_policy import KeypointPolicy
+from keypoint_model import configure, initialize
 from keypoint_rollout import Evaluation, navigate, plan_statistics
 from keypoint_supervision import COUNT_WEIGHT, FUTURE_WEIGHT
 from rxr_fit_pool import (
@@ -36,7 +35,6 @@ from rxr_scratch_batches import (
     schedule,
     update,
 )
-from rxr_scratch_model import FreshMaps, configure
 from train_c8_joint import outcomes, record
 
 from cognitive_vln.map_policy.config import write
@@ -47,40 +45,30 @@ from cognitive_vln.static_map.common import load, save
 
 # Reset Adam moments at the dataset switch, retain the same learned parameters.
 PHASES = {
-    "rxr": {"decay_epochs": 6, "policy_lr": 0.00015, "map_lr": 0.00006},
-    "r2r": {"decay_epochs": 5, "policy_lr": 0.00005, "map_lr": 0.00002},
+    "rxr": {
+        "decay_epochs": 6,
+        "navigation_lr": 1.5e-4,
+        "front_lr": 5e-6,
+        "map_lr": 2e-6,
+    },
+    "r2r": {"decay_epochs": 5, "navigation_lr": 5e-5, "front_lr": 3e-6, "map_lr": 1e-6},
 }
 FOLDER = Path("runs/v3_research/rxr-scratch-checks/en")
 
 
-def fresh(c, info):
-    # Fail closed if a legacy reader ever requests pretrained navigation
-    # weights, alignment or exported memory during construction.
-    raw = Path(c["data"]["map_text"]).resolve()
-    allowed = {raw / "text_index.pt", raw / "neobert.pt"}
-    allowed.update(raw / "graphs" / f"{s}.pt" for s in info["train"] + info["unseen"])
-    original = torch.load
-
-    def guard(path, *args, **kwargs):
-        if Path(path).resolve() not in allowed:
-            raise ValueError(f"Unexpected initialization source {path}")
-        return original(path, *args, **kwargs)
-
-    with patch.object(torch, "load", guard):
-        seed_all(SEED)
-        net = KeypointPolicy(c).cuda()
-        maps = FreshMaps(c, info, "cuda")
-    return net, maps
-
-
-def optimizer(net, maps, hp, steps, completed=0):
+def optimizer(net, maps, hp, steps):
+    # Fine-tune the learned representation more slowly than the untrained decoder.
+    groups = {
+        "navigation": list(net.navigation.parameters()),
+        "front": [
+            p for k, p in net.named_parameters() if not k.startswith("navigation.")
+        ],
+        "map": [p for p in maps.parameters() if p.requires_grad],
+    }
     opt = torch.optim.AdamW(
         [
-            {"params": net.parameters(), "lr": hp["policy_lr"]},
-            {
-                "params": [p for p in maps.parameters() if p.requires_grad],
-                "lr": hp["map_lr"],
-            },
+            {"name": name, "params": ps, "lr": hp[name + "_lr"]}
+            for name, ps in groups.items()
         ],
         weight_decay=0.01,
         fused=True,
@@ -89,7 +77,7 @@ def optimizer(net, maps, hp, steps, completed=0):
 
     def factor(i):
         # The original cosine determines the decay window, never a stop or restart.
-        i = min(steps, i + completed)
+        i = min(steps, i)
         if i < warmup:
             return (i + 1) / warmup
         return 0.55 + 0.45 * math.cos(math.pi * (i - warmup) / max(steps - warmup, 1))
@@ -322,7 +310,6 @@ def fit_phase(out, c, net, maps, ev, pools, rows, src):
                     maps,
                     hp,
                     len(plan) * hp["decay_epochs"],
-                    completed=(epoch - 1) * len(plan),
                 )
             stats = train(out, net, maps, pool, plan, opt, lr, tag)
             opt.zero_grad(set_to_none=True)
@@ -362,13 +349,14 @@ def run(out):
                 "contrastive_weight": TEXT_WEIGHT,
                 "temperature": TEMPERATURE,
                 "freeze_text_backbone": True,
-                "initialization": "fresh policy and map encoder",
+                "initialization": "J2 mixed map, projection and reader, random rolling navigation",
                 "precision": "bf16",
             },
         )
         write(out / "english.json", info)
         rows = []
-        net, maps = fresh(c, info)
+        seed_all(SEED)
+        net, maps, provenance = initialize(c, info, "cuda")
         pools = load_training(FOLDER, info, c)
         ev = Evaluation(c, "cuda", memories=maps.memories)
         init = {
@@ -376,7 +364,7 @@ def run(out):
             "trainable_map": sum(
                 p.numel() for p in maps.parameters() if p.requires_grad
             ),
-            "inherited_checkpoints": [],
+            **provenance,
             "neobert": read(FOLDER / "data/words/metadata.json")["weights"],
         }
         write(out / "initialization.json", init)
