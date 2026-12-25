@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import torch
 from c8_equal_routes import C8, NAV2, read
-from keypoint_paths import Blocks
+from keypoint_paths import RegionIndex
 from torch import nn
 
 from cognitive_vln.map_policy.config import write
@@ -29,11 +29,10 @@ def configure(out, training):
     c["history"].update(mode="physical_edge_events", execution_events=True)
     c.update(
         run=str(out),
-        name="K1-English-keypoints",
+        name="K2-English-rolling-plan",
         candidates={
-            "mode": "reachable_blocks",
-            "width": 32,
-            "shortlist": 4,
+            "mode": "native_regions",
+            "search": "exact_region_probability_bound",
             "allow_revisit": True,
         },
         labels={
@@ -41,7 +40,8 @@ def configure(out, training):
             "stop": "first_demonstrated_stop",
         },
         policy={
-            "actions": "stop_or_keypoint_then_shortest_path",
+            "actions": "predict_remaining_keypoints_execute_first",
+            "edge_budget": read(C8 / "budget.json")["max_moves"],
             "shared_candidate_scorer": True,
         },
         map_architecture=read(NAV2 / "resolved_config.json")["architecture"],
@@ -76,7 +76,10 @@ class KeypointMap:
     link_features: torch.Tensor
     link_counts: torch.Tensor
     members: torch.Tensor
-    blocks: Blocks
+    index: RegionIndex
+    sizes: torch.Tensor
+    offsets: torch.Tensor
+    component: torch.Tensor
     rows: torch.Tensor
     owner: torch.Tensor
 
@@ -96,7 +99,7 @@ class GraphInputs(MemoryAdapter):
         )
         self.d = export_memory(empty, raw, index, {})
 
-    def directory(self, graph, width, device):
+    def directory(self, graph, device):
         d = self.d
         valid = d["coordinate_valid"].all(1)
         owner = [-1] * len(graph.ids)
@@ -109,9 +112,11 @@ class GraphInputs(MemoryAdapter):
             d["region_member_source"].tolist(),
             strict=True,
         ):
-            if (kind & DIRECT) and owner[u] < 0:
+            if (kind & DIRECT) and u in graph.links:
+                if owner[u] >= 0 and owner[u] != r:
+                    raise ValueError("Ambiguous direct region for a physical point")
                 owner[u] = r
-        blocks = Blocks(graph, owner, width)
+        index = RegionIndex(graph, owner)
         arrays = (
             d["node_embeddings"],
             d["coordinates"].masked_fill(~valid[:, None], 0),
@@ -125,9 +130,17 @@ class GraphInputs(MemoryAdapter):
             self.scene,
             d["node_ids"],
             *(x.to(device) for x in arrays),
-            blocks,
-            torch.as_tensor(blocks.rows, device=device),
-            torch.tensor(blocks.owner, device=device),
+            index,
+            *(
+                torch.as_tensor(v, device=device)
+                for v in (
+                    index.sizes,
+                    index.offsets,
+                    index.component,
+                    index.rows,
+                    index.owner,
+                )
+            ),
         )
 
 
@@ -176,9 +189,7 @@ class FreshMaps(nn.Module):
                     )
                 ):
                     raise ValueError(f"Stale action graph in {scene}")
-                self.memories[scene] = adapter.directory(
-                    graph, c["candidates"]["width"], self.device
-                )
+                self.memories[scene] = adapter.directory(graph, self.device)
                 self.inputs[scene] = (
                     clean_view(to_device(g, self.device)),
                     to_device(index, self.device),

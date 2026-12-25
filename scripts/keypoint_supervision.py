@@ -117,55 +117,68 @@ def inputs(segments, m, histories=None):
     if [h[-1] for h in histories] != rows:
         raise ValueError("Pose and causal history disagree")
     n = len(rows)
-    visited = np.full((n, max(map(len, histories))), -1, dtype=np.int64)
-    counts = np.zeros((n, len(m.blocks.rows)), dtype=np.int64)
+    visits = np.zeros((n, len(m.ids)), dtype=np.int16)
+    counts = np.zeros((n, len(m.index.owner)), dtype=np.int32)
     here = []
     for i, h in enumerate(histories):
-        visited[i, : len(h)] = h
         for u in h:
-            counts[i, m.blocks.slots[u][0]] += 1
-        here.append(m.blocks.slots[h[-1]][0])
-    available = m.blocks.available(rows)
-    reachable = available.copy()
-    reachable[np.arange(n), here] = True
+            visits[i, u] += 1
+            counts[i, m.index.slots[u][0]] += 1
+        here.append(m.index.slots[h[-1]][0])
+    components, sizes = m.index.accessible(rows)
     for k, values in {
-        "available": available,
-        "reachable": reachable,
-        "current_block": here,
-        "block_visits": counts,
-        "visited": visited,
+        "components": components,
+        "counts": sizes,
+        "current_region": here,
+        "region_visits": counts,
+        "visits": visits,
+        "edges": [len(h) - 1 for h in histories],
     }.items():
         data[k] = torch.as_tensor(values, device=m.xyz.device)
     return data
 
 
 def targets(segments, m):
-    """Factor the marginal over valid keypoints into block and conditional terms."""
-    slots = m.blocks.slots
-    stops, goals, moving, query, blocks, positive, optimal = [], [], [], [], [], [], []
+    """Predict the whole ordered suffix at each real decision. No future poses enter x."""
+    index = m.index
+    lengths, goals, query, step, regions = [], [], [], [], []
+    origin, horizon, legal, efficient = [], [], [], []
+    offset = 0
     for s in segments:
-        goal = slots[s.samples[-1]["node"]][0]
-        for x in s.samples:
-            t = len(stops)
-            stops.append(not x["options"])
+        goal = index.slots[s.samples[-1]["node"]][0]
+        for i, current in enumerate(s.samples):
+            t = len(lengths)
+            length = len(s.samples) - 1 - i
+            if bool(current["options"]) != bool(length):
+                raise ValueError("Only the last decision can be STOP")
+            lengths.append(length)
             goals.append(goal)
-            if stops[-1]:
-                continue
-            moving.append(t)
-            seen = {}
-            yes, best = [], []
-            for u, good in x["options"]:
-                block, k = slots[u]
-                if block not in seen:
-                    seen[block] = len(query)
-                    query.append(t)
-                    blocks.append(block)
-                idx = seen[block] * m.rows.shape[1] + k
-                yes.append(idx)
-                if good:
-                    best.append(idx)
-            positive.append(yes)
-            optimal.append(best)
+            for ahead in range(length):
+                origin.append(t)
+                horizon.append(ahead)
+                # Preserve equivalence for the first action. Later labels follow
+                # the selected coherent, minimum-decision demonstration.
+                choices = (
+                    current["options"]
+                    if ahead == 0
+                    else [(s.samples[i + ahead + 1]["node"], True)]
+                )
+                starts = {}
+                valid, best = [], []
+                for u, good in choices:
+                    region, k = index.slots[u]
+                    if region not in starts:
+                        starts[region] = offset
+                        offset += int(index.sizes[region])
+                        query.append(t)
+                        step.append(ahead)
+                        regions.append(region)
+                    point = starts[region] + k
+                    valid.append(point)
+                    if good:
+                        best.append(point)
+                legal.append(valid)
+                efficient.append(best)
 
     def padded(rows):
         width = max(map(len, rows), default=0)
@@ -174,42 +187,53 @@ def targets(segments, m):
     return {
         key: torch.tensor(values, device=m.xyz.device, dtype=torch.long)
         for key, values in {
-            "stop": stops,
+            "length": lengths,
             "goal": goals,
-            "moving": moving,
+            "origin": origin,
+            "horizon": horizon,
             "query": query,
-            "block": blocks,
-            "legal": padded(positive),
-            "efficient": padded(optimal),
+            "step": step,
+            "region": regions,
+            "legal": padded(legal),
+            "efficient": padded(efficient),
         }.items()
     }
 
 
 def segment_loss(log_probs, indices):
-    selected = log_probs.flatten()[indices.clamp_min(0)].masked_fill(
-        indices < 0, -torch.inf
-    )
+    selected = log_probs[indices.clamp_min(0)].masked_fill(indices < 0, -torch.inf)
     return -selected.logsumexp(1)
 
 
+FUTURE_WEIGHT = 0.5
+COUNT_WEIGHT = 0.25
+
+
 def loss(net, output, x, t):
-    """Endpoint-set likelihood and binary STOP, normalized per instruction."""
     from torch.nn import functional as F
 
+    length = t["length"]
     stop = F.binary_cross_entropy_with_logits(
-        output.stop, t["stop"].float(), reduction="none"
+        output.stop, (length == 0).float(), reduction="none"
     )
     goal = F.cross_entropy(output.goal, t["goal"], reduction="none")
-    if t["moving"].numel():
-        conditional = net.points(output, x, t["query"], t["block"])
-        joint = conditional + output.block[t["query"], t["block"], None]
-        move = 0.5 * (
+    count = F.cross_entropy(
+        output.length, length - 1, ignore_index=-1, reduction="none"
+    )
+    first, future = torch.zeros_like(stop), torch.zeros_like(stop)
+    if t["query"].numel():
+        joint, _, _, _ = net.points(output, x, t["query"], t["step"], t["region"])
+        movement = 0.5 * (
             segment_loss(joint, t["legal"]) + segment_loss(joint, t["efficient"])
         )
-        stop = stop.index_add(0, t["moving"], move)
+        now = t["horizon"] == 0
+        first = first.index_add(0, t["origin"], movement * now)
+        future = future.index_add(0, t["origin"], movement * (~now)) / (
+            length - 1
+        ).clamp_min(1)
 
     def per_instruction(values):
         counts = torch.bincount(x["episode"], minlength=len(x["words"]))
         return values.new_zeros(len(counts)).index_add(0, x["episode"], values) / counts
 
-    return per_instruction(stop), per_instruction(goal)
+    return tuple(per_instruction(v) for v in (stop + first, goal, future, count))

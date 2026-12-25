@@ -1,11 +1,13 @@
 """Retrieve a subgoal, run one conventional shortest-path query, then decide again."""
 
 import math
+from itertools import groupby
 from time import perf_counter
 
 import torch
 from c8_joint_rollout import Evaluation as GraphEvaluation
 from keypoint_paths import shortest_path
+from keypoint_search import search
 from keypoint_supervision import inputs, pose
 
 from cognitive_vln.map_policy.dataset import Segment
@@ -63,33 +65,26 @@ def navigate(net, encoded, graph, starts, budget):
         timer.mark("transfer")
         y = net(encoded, x, previous)
         timer.mark("map_read")
-        ids, scores, blocks = net.choose(y, x)
-        scores = scores.tolist()
-        ids = ids.tolist()
+        plans = search(net, y, x)
         stops = y.stop.tolist()
-        block_ids = blocks.tolist()
         timer.mark("selection")
         keep = []
         for j, i in enumerate(active):
             state, run = states[i], runs[i]
             start = perf_counter()
-            ranks = [
-                (v, value)
-                for v, value in zip(ids[j], scores[j], strict=True)
-                if value != -float("inf")
-            ]
+            plan = plans[j]
+            # Consecutive copies denote a single arrival. Keep the original
+            # forecast for diagnostics, including any nonconsecutive returns.
+            itinerary = [u for u, _ in groupby(plan.nodes)]
+            target = itinerary[0] if itinerary else None
             if not math.isfinite(stops[j]) or any(
-                v < 0 or not math.isfinite(value) for v, value in ranks
+                not math.isfinite(v) for _, _, v in plan.finalists
             ):
                 raise ValueError("Invalid action scores")
-            choice = (
-                max(range(len(ranks)), key=lambda k: ranks[k][1]) if ranks else None
-            )
-            target = (
-                None
-                if choice is None or stops[j] >= ranks[choice][1]
-                else ranks[choice][0]
-            )
+            if target is not None and (target == state.node or stops[j] >= 0):
+                raise ValueError("Invalid first keypoint")
+            # Preserve binary STOP odds and the full ordering of region winners.
+            ranks = [(u, v - plan.finalists[0][2]) for _, u, v in plan.finalists]
             node = state.node
             rotation = state.rotation
             edge_index = len(run["nodes"]) - 1
@@ -105,7 +100,16 @@ def navigate(net, encoded, graph, starts, budget):
                     "stop_logit": stops[j],
                     "decision": "STOP" if target is None else "GO_TO",
                     "selected": graph.ids[target] if target is not None else None,
-                    "blocks": block_ids[j],
+                    "plan": [graph.ids[u] for u in itinerary],
+                    "raw_plan": [graph.ids[u] for u in plan.nodes],
+                    "expanded_regions": plan.expanded,
+                    "first_region_indices": [
+                        m.index.owner[r] for r, _, _ in plan.finalists
+                    ],
+                    "first_points_scored": sum(
+                        int(m.index.sizes[r]) for r, _, _ in plan.finalists
+                    ),
+                    "score_scope": "best_per_expanded_region",
                     "planned_m": length,
                     "executed_edges": len(pending[i]),
                     "batch_size": len(active),
@@ -124,7 +128,56 @@ def navigate(net, encoded, graph, starts, budget):
 
 class Evaluation(GraphEvaluation):
     rollout = staticmethod(navigate)
-    decision = "stop_or_keypoint_then_shortest_path"
+    decision = "rolling_plan_first_keypoint_then_shortest_path"
 
     def encode(self, net, maps, scene):
         return net.encode(maps(self.memories[scene]))
+
+
+def plan_statistics(traces):
+    """Inspect actual decisions after scoring, including unfinished final segments."""
+    import gzip
+    import json
+    from collections import Counter
+
+    totals = Counter()
+    for trace in traces:
+        with gzip.open(trace, "rt") as stream:
+            for run in map(json.loads, stream):
+                totals["episodes"] += 1
+                cursor = 0
+                for d in run["decisions"]:
+                    if d["edge_index"] != cursor or d["node"] != run["nodes"][cursor]:
+                        raise ValueError("Discontinuous keypoint history")
+                    if d["decision"] == "STOP":
+                        if d["plan"] or d["executed_edges"]:
+                            raise ValueError("Unexpected movement on STOP")
+                        continue
+                    if d["plan"][0] != d["selected"]:
+                        raise ValueError("The first keypoint must control execution")
+                    cursor += d["executed_edges"]
+                    if run["nodes"][cursor] != d["selected"] and not (
+                        run["status"] == "MOVE_LIMIT" and cursor == 117
+                    ):
+                        raise ValueError("The planner skipped a keypoint")
+                    totals.update(
+                        moves=1,
+                        forecasts=len(d["raw_plan"]),
+                        keypoints=len(d["plan"]),
+                        regions=d["expanded_regions"][0],
+                        points=d["first_points_scored"],
+                        multi=int(len(d["plan"]) > 1),
+                    )
+                if cursor != max(0, len(run["nodes"]) - 1):
+                    raise ValueError("Unaccounted movement")
+    n = max(1, totals["moves"])
+    return {
+        "episodes": totals["episodes"],
+        "moves": totals["moves"],
+        "average_regions": totals["regions"] / n,
+        "average_points": totals["points"] / n,
+        "multi_keypoint_rate": totals["multi"] / n,
+        "average_horizon": totals["keypoints"] / n,
+        "consecutive_repeat_rate": (totals["forecasts"] - totals["keypoints"])
+        / max(1, totals["forecasts"]),
+    }

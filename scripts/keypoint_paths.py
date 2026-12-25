@@ -86,86 +86,67 @@ def teaching_plan(graph, route):
     return route, end, cost
 
 
-class Blocks:
-    """A partition of real landing points, built once without language or goals.
+class RegionIndex:
+    """Ragged lists of *all* landing points, keyed by map region.
 
-    Keep each block inside one mapped region and one strongly connected
-    component. Shared boundaries and unassigned points remain selectable.
+    Region rows use the semantic directory's order. Points lacking a region
+    remain in a shared unassigned entry. Connectivity never splits a region.
     """
 
-    def __init__(self, graph, owners, width):
-        from collections import deque
+    def __init__(self, graph, owners):
         from functools import lru_cache
 
         import numpy as np
         from scipy.sparse import csr_matrix
         from scipy.sparse.csgraph import connected_components
 
-        if width < 1 or not graph.links:
-            raise ValueError("Missing keypoint blocks")
-        nodes = sorted(graph.links)
-        rows = {u: i for i, u in enumerate(nodes)}
-        src, dst = [], []
-        for u in nodes:
-            for v in graph.links[u]:
-                src.append(rows[u])
-                dst.append(rows[v])
-        edges = csr_matrix(
-            (np.ones(len(src)), (src, dst)), shape=(len(nodes), len(nodes))
+        if not graph.links:
+            raise ValueError("Missing geometry")
+        groups = {}
+        for u in sorted(graph.links):
+            groups.setdefault(owners[u], []).append(u)
+        self.owner = sorted(groups)
+        self.sizes = np.array([len(groups[r]) for r in self.owner], dtype=np.int64)
+        self.offsets = self.sizes.cumsum() - self.sizes
+        self.rows = np.asarray(
+            [u for r in self.owner for u in groups[r]], dtype=np.int64
         )
-        count, label = connected_components(edges, directed=True, connection="strong")
-        self.components = {v: int(label[i]) for v, i in rows.items()}
+        self.slots = {
+            u: (i, k) for i, r in enumerate(self.owner) for k, u in enumerate(groups[r])
+        }
+        row = {u: i for i, u in enumerate(self.rows)}
+        src, dst = [], []
+        for u, links in graph.links.items():
+            for v in links:
+                src.append(row[u])
+                dst.append(row[v])
+        edges = csr_matrix((np.ones(len(src)), (src, dst)), shape=(len(row), len(row)))
+        count, labels = connected_components(edges, directed=True, connection="strong")
+        self.component = labels.astype(np.int64)
+        self.components = {u: int(labels[i]) for u, i in row.items()}
         dag = [set() for _ in range(count)]
-        for a, b in zip(src, dst):
-            if label[a] != label[b]:
-                dag[label[a]].add(label[b])
-        self.slots = {}
-        groups = []
-        for seed in nodes:
-            if seed in self.slots:
-                continue
-            group = []
-            queue = deque([seed])
-            queued = {seed}
-            while queue and len(group) < width:
-                u = queue.popleft()
-                self.slots[u] = len(groups), len(group)
-                group.append(u)
-                for v in sorted(graph.links[u]):
-                    if (
-                        v not in self.slots
-                        and v not in queued
-                        and self.components[v] == self.components[seed]
-                        and owners[v] == owners[seed]
-                    ):
-                        queued.add(v)
-                        queue.append(v)
-            groups.append(group)
-        self.rows = np.full((len(groups), width), -1, dtype=np.int64)
-        for j, group in enumerate(groups):
-            self.rows[j, : len(group)] = group
-        self.owner = [int(owners[g[0]]) for g in groups]
-        group_component = [self.components[g[0]] for g in groups]
+        for u, v in zip(src, dst, strict=True):
+            if labels[u] != labels[v]:
+                dag[labels[u]].add(labels[v])
 
-        # Reachability is shared within components. No path or distance matrix.
         @lru_cache(maxsize=32)
         def reachable(root):
-            stack, seen = [root], {root}
+            seen = np.zeros(count, dtype=bool)
+            seen[root] = True
+            stack = [root]
             while stack:
-                for child in dag[stack.pop()]:
-                    if child not in seen:
-                        seen.add(child)
-                        stack.append(child)
-            return np.asarray([c in seen for c in group_component], dtype=bool)
+                for v in dag[stack.pop()]:
+                    if not seen[v]:
+                        seen[v] = True
+                        stack.append(v)
+            return seen, np.add.reduceat(seen[labels].astype(np.int64), self.offsets)
 
         self.reachable = reachable
 
-    def available(self, nodes):
+    def accessible(self, nodes):
         import numpy as np
 
-        mask = np.stack([self.reachable(self.components[u]) for u in nodes])
-        for i, u in enumerate(nodes):
-            g, _ = self.slots[u]
-            if self.rows.shape[1] == 1 or self.rows[g, 1] < 0:
-                mask[i, g] = False
-        return mask
+        components, sizes = zip(
+            *(self.reachable(self.components[u]) for u in nodes), strict=True
+        )
+        return np.stack(components), np.stack(sizes)

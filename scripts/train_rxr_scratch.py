@@ -16,7 +16,8 @@ from c8_generalization import stage
 from c8_rxr_validation import POOL as RXR_VALIDATION
 from c8_rxr_validation import validate
 from keypoint_policy import KeypointPolicy
-from keypoint_rollout import Evaluation, navigate
+from keypoint_rollout import Evaluation, navigate, plan_statistics
+from keypoint_supervision import COUNT_WEIGHT, FUTURE_WEIGHT
 from rxr_fit_pool import (
     MIN_EPOCHS,
     PATIENCE,
@@ -144,8 +145,8 @@ def train(out, net, maps, pool, plan, opt, lr, tag):
                 round(sums["action"] / step, 4),
                 "route",
                 round(sums["route"] / step, 4),
-                "block recall",
-                round(sums["shortlist_hits"] / max(1, sums["go_labels"]), 4),
+                "region top1",
+                round(sums["region_hits"] / max(1, sums["go_labels"]), 4),
                 "seconds",
                 round(time.perf_counter() - tic, 1),
                 flush=True,
@@ -156,9 +157,12 @@ def train(out, net, maps, pool, plan, opt, lr, tag):
         raise ValueError("Expected one STOP per demonstration")
     return dict(
         steps=len(plan),
-        shortlist_coverage=sums["shortlist_hits"] / sums["go_labels"],
+        region_top1_coverage=sums["region_hits"] / sums["go_labels"],
+        length_accuracy=sums["length_hits"] / sums["go_labels"],
+        forecast_labels=int(sums.pop("forecast_labels")),
+        length_hits=int(sums.pop("length_hits")),
         go_labels=int(sums.pop("go_labels")),
-        shortlist_hits=int(sums.pop("shortlist_hits")),
+        region_hits=int(sums.pop("region_hits")),
         decisions=int(sums.pop("decisions")),
         demos=len(seen),
         instructions=len(text),
@@ -246,9 +250,13 @@ def evaluate_epoch(out, c, net, maps, ev, pools, rows, src, tag):
     maps.eval()
     with stage(out, "r2r-" + tag):
         r2r = ev.run(net, maps, len(rows) + 1, dest / "r2r")
-        print("R2R unseen", tag, validation_rank(r2r), flush=True)
+        r2r_plan = plan_statistics([dest / "r2r/trajectories.jsonl.gz"])
+        print("R2R unseen", tag, validation_rank(r2r), r2r_plan, flush=True)
     with stage(out, "rxr-" + tag):
         rxr = validate(c, net, maps, ev, len(rows) + 1, dest / "rxr")["all"]
+        rxr_plan = plan_statistics(sorted((dest / "rxr").glob("*.jsonl.gz")))
+        if rxr_plan["episodes"] != rxr["n"] or r2r_plan["episodes"] != r2r["episodes"]:
+            raise ValueError("Incomplete plan audit")
         by_length = distances(
             read(dest / "rxr/metrics.json"),
             read(RXR_VALIDATION / "audit.json")["entries"],
@@ -274,6 +282,7 @@ def evaluate_epoch(out, c, net, maps, ev, pools, rows, src, tag):
             "r2r": r2r,
             "rxr": rxr,
             "rxr_by_length": by_length,
+            "plan": {"rxr": rxr_plan, "r2r": r2r_plan},
         }
         rows.append(row)
         state = phase_status(rows, src)
@@ -348,6 +357,8 @@ def run(out):
                 "selection": "phase validation SR, SPL, nDTW",
                 "batch": BATCH,
                 "goal_weight": GOAL_WEIGHT,
+                "future_weight": FUTURE_WEIGHT,
+                "count_weight": COUNT_WEIGHT,
                 "contrastive_weight": TEXT_WEIGHT,
                 "temperature": TEMPERATURE,
                 "freeze_text_backbone": True,

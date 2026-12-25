@@ -7,7 +7,15 @@ from dataclasses import dataclass
 
 import torch
 from c8_dual_batches import load_scene
-from keypoint_supervision import decisions, inputs, loss, prepare, targets
+from keypoint_supervision import (
+    COUNT_WEIGHT,
+    FUTURE_WEIGHT,
+    decisions,
+    inputs,
+    loss,
+    prepare,
+    targets,
+)
 from rxr_fit_pool import POOL, jobs, read
 from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
@@ -186,7 +194,7 @@ def update(net, maps, pool, batch, opt, check):
     segments = [decisions(pool.demos[i], graph) for i in ids]
     device = base.xyz.device
     opt.zero_grad(set_to_none=True)
-    stats = torch.zeros(6, device=device)
+    stats = torch.zeros(10, device=device)
     for items in chunks(segments):
         x = inputs(items, base)
         t = targets(items, base)
@@ -195,24 +203,37 @@ def update(net, maps, pool, batch, opt, check):
             raise ValueError("Missing gradients for map readout")
         with torch.autocast("cuda", dtype=torch.bfloat16):
             y = net(net.encode(m), x)
-            nll, route = loss(net, y, x, t)
-        ((nll + GOAL_WEIGHT * route).sum() / len(ids)).backward()
-        stats[:2] += torch.stack([nll.detach().sum(), route.detach().sum()]) / len(ids)
+            nll, route, future, count = loss(net, y, x, t)
+        total = (
+            nll + GOAL_WEIGHT * route + FUTURE_WEIGHT * future + COUNT_WEIGHT * count
+        )
+        (total.sum() / len(ids)).backward()
         with torch.no_grad():
-            top = y.block.topk(min(net.shortlist, y.block.shape[1]), 1).indices
-            match = (top[t["query"]] == t["block"][:, None]).any(1)
-            hits = torch.zeros_like(t["stop"]).index_add_(0, t["query"], match.long())
-            stats[2] += (hits > 0).sum()
-            stats[4] += len(t["moving"])
-            stats[5] += len(t["stop"])
-        if check and (
-            y.current.tolist()
-            != [row["node"] for item in items for row in item.samples]
-            or not x["available"][t["query"], t["block"]].all()
-            or not torch.isfinite(nll).all()
-            or not (t["stop"].sum() == len(items))
-        ):
-            raise ValueError("Invalid current position, action mask, loss or STOP")
+            stats[:4] += torch.stack(
+                [v.sum() for v in (nll, route, future, count)]
+            ) / len(ids)
+            length = t["length"]
+            now = t["step"] == 0
+            matches = (y.region[:, 0].argmax(1)[t["query"]] == t["region"]) & now
+            hits = torch.zeros_like(length).index_add_(0, t["query"], matches.long())
+            stats[4] += (hits > 0).sum()
+            stats[5] += (length > 0).sum()
+            stats[6] += len(length)
+            stats[7] += (y.length.argmax(1) + 1 == length).sum()
+            stats[8] += len(t["origin"])
+        if check:
+            expected = [
+                len(s.samples) - 1 - j for s in items for j in range(len(s.samples))
+            ]
+            if (
+                y.current.tolist()
+                != [row["node"] for item in items for row in item.samples]
+                or length.tolist() != expected
+                or not torch.isfinite(total).all()
+                or not y.region[t["query"], t["step"], t["region"]].isfinite().all()
+                or len(t["origin"]) != sum(expected)
+            ):
+                raise ValueError("Invalid keypoint sequence, history, region or STOP")
         del y, m, x, t
     rows = [(k, pool.texts[i]) for k, g in enumerate(groups) for i in g]
     labels = torch.tensor([k for k, _ in rows], device=device)
@@ -225,7 +246,7 @@ def update(net, maps, pool, batch, opt, check):
         _, summary = net.reader.language(tokens, mask)
     alignment = contrastive(summary, labels)
     (TEXT_WEIGHT * alignment).backward()
-    stats[3] = alignment.detach()
+    stats[9] = alignment.detach()
     norms = [
         torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0, error_if_nonfinite=True)
         for m in (net, maps)
@@ -235,10 +256,14 @@ def update(net, maps, pool, batch, opt, check):
             (
                 "action",
                 "route",
-                "shortlist_hits",
-                "text",
+                "future",
+                "count",
+                "region_hits",
                 "go_labels",
                 "decisions",
+                "length_hits",
+                "forecast_labels",
+                "text",
                 "policy_norm",
                 "map_norm",
             ),
