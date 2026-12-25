@@ -86,14 +86,10 @@ def teaching_plan(graph, route):
     return route, end, cost
 
 
-class RegionIndex:
-    """Ragged lists of *all* landing points, keyed by map region.
+class PointIndex:
+    """All physical points, in node order. Only directed reachability restricts GO."""
 
-    Region rows use the semantic directory's order. Points lacking a region
-    remain in a shared unassigned entry. Connectivity never splits a region.
-    """
-
-    def __init__(self, graph, owners):
+    def __init__(self, graph):
         from functools import lru_cache
 
         import numpy as np
@@ -102,19 +98,9 @@ class RegionIndex:
 
         if not graph.links:
             raise ValueError("Missing geometry")
-        groups = {}
-        for u in sorted(graph.links):
-            groups.setdefault(owners[u], []).append(u)
-        self.owner = sorted(groups)
-        self.sizes = np.array([len(groups[r]) for r in self.owner], dtype=np.int64)
-        self.offsets = self.sizes.cumsum() - self.sizes
-        self.rows = np.asarray(
-            [u for r in self.owner for u in groups[r]], dtype=np.int64
-        )
-        self.slots = {
-            u: (i, k) for i, r in enumerate(self.owner) for k, u in enumerate(groups[r])
-        }
-        row = {u: i for i, u in enumerate(self.rows)}
+        self.rows = np.asarray(sorted(graph.links), dtype=np.int64)
+        self.column = {u: i for i, u in enumerate(self.rows)}
+        row = self.column
         src, dst = [], []
         for u, links in graph.links.items():
             for v in links:
@@ -122,7 +108,6 @@ class RegionIndex:
                 dst.append(row[v])
         edges = csr_matrix((np.ones(len(src)), (src, dst)), shape=(len(row), len(row)))
         count, labels = connected_components(edges, directed=True, connection="strong")
-        self.component = labels.astype(np.int64)
         self.components = {u: int(labels[i]) for u, i in row.items()}
         dag = [set() for _ in range(count)]
         for u, v in zip(src, dst, strict=True):
@@ -139,14 +124,11 @@ class RegionIndex:
                     if not seen[v]:
                         seen[v] = True
                         stack.append(v)
-            return seen, np.add.reduceat(seen[labels].astype(np.int64), self.offsets)
+            return seen[labels]
 
         self.reachable = reachable
 
     def accessible(self, nodes):
         import numpy as np
 
-        components, sizes = zip(
-            *(self.reachable(self.components[u]) for u in nodes), strict=True
-        )
-        return np.stack(components), np.stack(sizes)
+        return np.stack([self.reachable(self.components[u]) for u in nodes])

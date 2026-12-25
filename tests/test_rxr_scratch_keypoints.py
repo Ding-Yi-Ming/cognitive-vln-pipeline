@@ -58,7 +58,7 @@ def test_nonshortest_edge_replayed_and_uturn(kp):
     assert kp.teaching_plan(g, (3,)) == ((3,), [], [0])
 
 
-def test_directory_preserves_reachable_unassigned_nodes(kp):
+def test_directed_reachability_includes_unassigned_geometry(kp):
     g = graph(
         7,
         [
@@ -72,9 +72,8 @@ def test_directory_preserves_reachable_unassigned_nodes(kp):
             (4, 5, 1),
         ],
     )
-    d = kp.RegionIndex(g, [0, 0, 0, 1, 1, -1, -1])
+    d = kp.PointIndex(g)
     assert sorted(d.rows.tolist()) == list(range(7))
-    assert d.owner == [-1, 0, 1]
     for u, moves in enumerate(
         (
             {1, 2, 3, 4, 5},
@@ -86,20 +85,43 @@ def test_directory_preserves_reachable_unassigned_nodes(kp):
             set(),
         )
     ):
-        components, counts = d.accessible([u])
-        assert set(d.rows[components[0, d.component]]) - {u} == moves
-        assert counts.sum() == len(moves) + 1
+        reachable = d.accessible([u])
+        assert set(d.rows[reachable[0]]) == moves | {u}
 
 
-def test_region_has_no_width_limit(kp):
-    n = 2631
+def test_full_map_point_scoring_and_gradients(kp):
+    from keypoint_policy import point_logits
+    from keypoint_search import search
+
+    n = 6699
     g = graph(n, [(i, (i + 1) % n, 1.0) for i in range(n)])
-    d = kp.RegionIndex(g, [5] * n)
-    assert d.owner == [5] and d.sizes.tolist() == [n]
-    assert d.slots[n - 1] == (0, n - 1)
+    index = kp.PointIndex(g)
+    rows = torch.as_tensor(index.rows)
+    assert index.column[n - 1] == n - 1
+    x = torch.ones(1, 2, 1, requires_grad=True)
+    keys = torch.zeros(1, n, 1)
+    keys[0, -1, 0] = 1
+    keys[0, 0, 0] = 2
+    keys.requires_grad_()
+    y = point_logits(x, keys, torch.tensor(index.accessible([0])), rows, rows[:1])
+    assert y.shape == (1, 2, n)
+    assert y[0, 0, 0].isneginf() and y[0, 1, 0] == 2
+    assert y[0, 0].softmax(0)[-1].item() == pytest.approx(np.e / (n - 2 + np.e))
+    (plan,) = search(
+        SimpleNamespace(
+            encoded=SimpleNamespace(memory=SimpleNamespace(rows=rows)),
+            length=torch.tensor([[0.0, 1.0]]),
+            stop=torch.tensor([-0.5]),
+            points=y,
+        )
+    )
+    assert plan.nodes == [n - 1, 0] and plan.scored == n - 1
+    (-y[0, 0].log_softmax(0)[1]).backward()
+    assert keys.grad[0, 0] == 0 and keys.grad[0, 1] < 0
+    assert (keys.grad[0, 2:] > 0).all()
 
 
-def test_boundary_labels_cover_regions_and_only_causal_history(kp):
+def test_boundary_labels_cover_points_and_only_causal_history(kp):
     from keypoint_supervision import (
         Demo,
         decisions,
@@ -123,21 +145,27 @@ def test_boundary_labels_cover_regions_and_only_causal_history(kp):
         cost,
     )
     seg = decisions(d, g)
-    index = kp.RegionIndex(g, list(range(4)))
-    memory = SimpleNamespace(index=index, ids=g.ids, xyz=torch.tensor(g.xyz))
+    index = kp.PointIndex(g)
+    memory = SimpleNamespace(
+        index=index,
+        rows=torch.as_tensor(index.rows),
+        ids=g.ids,
+        xyz=torch.tensor(g.xyz),
+    )
     batch = inputs([seg], memory)
     t = targets([seg], memory)
     assert batch["step"].tolist() == [0, 3]
     assert batch["visits"].tolist() == [[1, 0, 0, 0], [1, 1, 1, 1]]
-    assert batch["region_visits"].tolist() == [[1, 0, 0, 0], [1, 1, 1, 1]]
-    assert t["legal"].tolist() == [[0, 1, 2]] and t["efficient"].tolist() == [[2]]
+    assert batch["accessible"].tolist() == [[True] * 4, [False, False, False, True]]
+    assert t["legal"].tolist() == [[1, 2, 3]] and t["efficient"].tolist() == [[3]]
+    assert t["goal"].tolist() == [3, 3]
     assert t["length"].tolist() == [1, 0]
-    scores = torch.zeros(6, requires_grad=True)
-    loss = segment_loss(scores.log_softmax(0), t["legal"]) + segment_loss(
-        scores.log_softmax(0), t["efficient"]
+    scores = torch.zeros(1, 6, requires_grad=True)
+    loss = segment_loss(scores.log_softmax(1), t["legal"]) + segment_loss(
+        scores.log_softmax(1), t["efficient"]
     )
     loss.sum().backward()
-    assert scores.grad[2] < scores.grad[0] < scores.grad[3]
+    assert scores.grad[0, 3] < scores.grad[0, 1] < scores.grad[0, 4]
 
 
 def test_low_level_traversal_and_budget(kp):
@@ -161,38 +189,54 @@ def test_low_level_traversal_and_budget(kp):
             assert r["status"] == "STOP"
 
 
-def test_adaptive_search_can_take_fifth_region_or_stop_after_one(kp):
+def test_ties_unreachable_and_binary_stop(kp):
+    from keypoint_policy import point_logits
     from keypoint_search import search
 
-    sizes = torch.tensor([64, 64, 64, 64, 1])
-    m = SimpleNamespace(ids=range(257), sizes=sizes)
-    y = SimpleNamespace(
-        encoded=SimpleNamespace(memory=m),
-        region=torch.tensor(
-            [[[0.3, 0.25, 0.2, 0.15, 0.1]], [[0.01, 0.02, 0.03, 0.04, 0.9]]]
-        ).log(),
-        length=torch.zeros(2, 1),
-        stop=torch.tensor([-1.0, -1.0]),
+    # Map row ids include non-geometric gaps. The last point has a large
+    # score but is not reachable from the first three positions.
+    rows = torch.tensor([1, 5, 9, 30])
+    valid = torch.tensor(
+        [[True, True, True, False]] * 3 + [[False, False, False, True]]
     )
+    logits = point_logits(
+        torch.ones(4, 1, 1),
+        torch.tensor([0.0, 1.0, 1.0, 99.0]).reshape(1, 4, 1),
+        valid,
+        rows,
+        rows,
+    )
+    y = SimpleNamespace(
+        encoded=SimpleNamespace(memory=SimpleNamespace(rows=rows)),
+        points=logits,
+        length=torch.zeros(4, 1),
+        stop=torch.tensor([-1.0, -1.0, 0.0, -1.0]),
+    )
+    first, second, stopped, isolated = search(y)
+    assert first.nodes == [5] and first.finalists == [(5, 1.0), (9, 1.0)]
+    assert second.nodes == [9] and second.scored == 2
+    assert stopped.nodes == [] and stopped.scored == 2
+    assert isolated.nodes == [] and isolated.scored == 0
 
-    class Uniform:
-        def points(self, y, x, src, t, region):
-            lengths = sizes[region]
-            group = torch.arange(len(src)).repeat_interleave(lengths)
-            rows = (
-                torch.arange(int(lengths.sum()))
-                + (64 * region - lengths.cumsum(0) + lengths)[group]
-            )
-            return (
-                (y.region[src, t, region] - lengths.float().log())[group],
-                rows,
-                lengths,
-                group,
-            )
 
-    first, second = search(Uniform(), y, {})
-    assert first.nodes == second.nodes == [256]
-    assert first.expanded == [5] and second.expanded == [1]
+def test_stop_only_loss_is_finite(kp):
+    from keypoint_supervision import loss, targets
+
+    index = kp.PointIndex(graph(1, []))
+    m = SimpleNamespace(index=index, xyz=torch.zeros(1, 3))
+    t = targets([SimpleNamespace(samples=[{"node": 0, "options": []}])], m)
+    y = SimpleNamespace(
+        stop=torch.zeros(1, requires_grad=True),
+        goal=torch.zeros(1, 1),
+        length=torch.zeros(1, 1),
+        points=torch.full((1, 1, 1), -torch.inf),
+    )
+    x = {"episode": torch.tensor([0]), "words": torch.ones(1, 1, 1)}
+    action, goal, future, count = loss(y, x, t)
+    assert action.item() == pytest.approx(np.log(2))
+    assert goal.item() == future.item() == count.item() == 0
+    action.sum().backward()
+    assert y.stop.grad.item() < 0
 
 
 def test_suffix_supervision_has_no_future_inputs(kp):
@@ -201,8 +245,13 @@ def test_suffix_supervision_has_no_future_inputs(kp):
     from cognitive_vln.map_policy.dataset import Segment
 
     g = graph(4, [(i, (i + 1) % 4, 1.0) for i in range(4)])
-    index = kp.RegionIndex(g, [0] * 4)
-    m = SimpleNamespace(ids=g.ids, index=index, xyz=torch.tensor(g.xyz))
+    index = kp.PointIndex(g)
+    m = SimpleNamespace(
+        ids=g.ids,
+        index=index,
+        rows=torch.as_tensor(index.rows),
+        xyz=torch.tensor(g.xyz),
+    )
     q = [0.0, 0.0, 0.0, 1.0]
     rows = [
         dict(
@@ -218,7 +267,7 @@ def test_suffix_supervision_has_no_future_inputs(kp):
     assert t["length"].tolist() == [3, 2, 1, 0]
     assert t["origin"].tolist() == [0, 0, 0, 1, 1, 2]
     assert t["horizon"].tolist() == [0, 1, 2, 0, 1, 0]
-    assert t["legal"].flatten().tolist() == [1, 6, 11, 14, 19, 23]
+    assert t["legal"].flatten().tolist() == [1, 2, 3, 2, 3, 3]
     x = inputs([s], m)
     assert x["visits"].tolist()[1] == [1, 1, 0, 0]
     assert "options" not in x and "goal" not in x and "horizon" not in x
@@ -242,7 +291,7 @@ def test_forecast_reaches_first_decision(kp):
         torch.randn(1, 3, 16),
         torch.ones(1, 3, dtype=torch.bool),
         torch.randn(1, 2, 8),
-        torch.tensor([[32, 200]]),
+        torch.tensor([[True, True]]),
         torch.tensor([3]),
     )
     steps[0, 0, 0].backward()
@@ -258,8 +307,14 @@ def test_policy_called_only_at_keypoints(kp, monkeypatch):
     start = SimpleNamespace(
         node=0, eid="a", rotation=[0.0, 0.0, 0.0, 1.0], words=torch.randn(2, 768)
     )
-    index = kp.RegionIndex(g, [0] * 12)
-    m = SimpleNamespace(ids=g.ids, scene="a", xyz=torch.tensor(g.xyz), index=index)
+    index = kp.PointIndex(g)
+    m = SimpleNamespace(
+        ids=g.ids,
+        scene="a",
+        xyz=torch.tensor(g.xyz),
+        index=index,
+        rows=torch.as_tensor(index.rows),
+    )
     encoded = SimpleNamespace(memory=m)
     calls = []
     searches = []
@@ -283,10 +338,10 @@ def test_policy_called_only_at_keypoints(kp, monkeypatch):
 
     from keypoint_search import Plan
 
-    def choose(net, y, x):
+    def choose(y):
         if len(calls) == 1:
-            return [Plan([11, 11, 10, 11], [(0, 11, -1.0)], [1, 1, 1, 1])]
-        return [Plan([], [], [])]
+            return [Plan([11, 11, 10, 11], [(11, -1.0)], 11)]
+        return [Plan([], [], 0)]
 
     monkeypatch.setattr(keypoint_rollout, "search", choose)
     (run,) = keypoint_rollout.navigate(Net(), encoded, g, [start], 117)
@@ -312,7 +367,6 @@ def test_trajectory_audit(kp, tmp_path):
         "decision": "GO_TO",
         "selected": "c",
         "executed_edges": 2,
-        "expanded_regions": [1, 2, 1],
         "first_points_scored": 2631,
     }
     stop = {

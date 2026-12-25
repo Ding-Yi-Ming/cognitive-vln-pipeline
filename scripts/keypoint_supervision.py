@@ -116,21 +116,12 @@ def inputs(segments, m, histories=None):
         ]
     if [h[-1] for h in histories] != rows:
         raise ValueError("Pose and causal history disagree")
-    n = len(rows)
-    visits = np.zeros((n, len(m.ids)), dtype=np.int16)
-    counts = np.zeros((n, len(m.index.owner)), dtype=np.int32)
-    here = []
+    visits = np.zeros((len(rows), len(m.rows)), dtype=np.int16)
     for i, h in enumerate(histories):
         for u in h:
-            visits[i, u] += 1
-            counts[i, m.index.slots[u][0]] += 1
-        here.append(m.index.slots[h[-1]][0])
-    components, sizes = m.index.accessible(rows)
+            visits[i, m.index.column[u]] += 1
     for k, values in {
-        "components": components,
-        "counts": sizes,
-        "current_region": here,
-        "region_visits": counts,
+        "accessible": m.index.accessible(rows),
         "visits": visits,
         "edges": [len(h) - 1 for h in histories],
     }.items():
@@ -141,11 +132,10 @@ def inputs(segments, m, histories=None):
 def targets(segments, m):
     """Predict the whole ordered suffix at each real decision. No future poses enter x."""
     index = m.index
-    lengths, goals, query, step, regions = [], [], [], [], []
+    lengths, goals = [], []
     origin, horizon, legal, efficient = [], [], [], []
-    offset = 0
     for s in segments:
-        goal = index.slots[s.samples[-1]["node"]][0]
+        goal = index.column[s.samples[-1]["node"]]
         for i, current in enumerate(s.samples):
             t = len(lengths)
             length = len(s.samples) - 1 - i
@@ -163,22 +153,8 @@ def targets(segments, m):
                     if ahead == 0
                     else [(s.samples[i + ahead + 1]["node"], True)]
                 )
-                starts = {}
-                valid, best = [], []
-                for u, good in choices:
-                    region, k = index.slots[u]
-                    if region not in starts:
-                        starts[region] = offset
-                        offset += int(index.sizes[region])
-                        query.append(t)
-                        step.append(ahead)
-                        regions.append(region)
-                    point = starts[region] + k
-                    valid.append(point)
-                    if good:
-                        best.append(point)
-                legal.append(valid)
-                efficient.append(best)
+                legal.append([index.column[u] for u, _ in choices])
+                efficient.append([index.column[u] for u, good in choices if good])
 
     def padded(rows):
         width = max(map(len, rows), default=0)
@@ -191,9 +167,6 @@ def targets(segments, m):
             "goal": goals,
             "origin": origin,
             "horizon": horizon,
-            "query": query,
-            "step": step,
-            "region": regions,
             "legal": padded(legal),
             "efficient": padded(efficient),
         }.items()
@@ -201,7 +174,9 @@ def targets(segments, m):
 
 
 def segment_loss(log_probs, indices):
-    selected = log_probs[indices.clamp_min(0)].masked_fill(indices < 0, -torch.inf)
+    selected = log_probs.gather(1, indices.clamp_min(0)).masked_fill(
+        indices < 0, -torch.inf
+    )
     return -selected.logsumexp(1)
 
 
@@ -209,7 +184,7 @@ FUTURE_WEIGHT = 0.5
 COUNT_WEIGHT = 0.25
 
 
-def loss(net, output, x, t):
+def loss(output, x, t):
     from torch.nn import functional as F
 
     length = t["length"]
@@ -221,8 +196,10 @@ def loss(net, output, x, t):
         output.length, length - 1, ignore_index=-1, reduction="none"
     )
     first, future = torch.zeros_like(stop), torch.zeros_like(stop)
-    if t["query"].numel():
-        joint, _, _, _ = net.points(output, x, t["query"], t["step"], t["region"])
+    if t["origin"].numel():
+        # Only moving decisions have a distribution. All valid points, including
+        # those absent from the demonstration, contribute to its denominator.
+        joint = output.points[t["origin"], t["horizon"]].log_softmax(-1)
         movement = 0.5 * (
             segment_loss(joint, t["legal"]) + segment_loss(joint, t["efficient"])
         )

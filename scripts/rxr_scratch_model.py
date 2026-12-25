@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import torch
 from c8_equal_routes import C8, NAV2, read
-from keypoint_paths import RegionIndex
+from keypoint_paths import PointIndex
 from torch import nn
 
 from cognitive_vln.map_policy.config import write
@@ -15,7 +15,7 @@ from cognitive_vln.map_policy.memory_adapter import MemoryAdapter, graph_evidenc
 from cognitive_vln.static_map.common import load
 from cognitive_vln.static_map.dataset import Dataset
 from cognitive_vln.static_map.evaluation import precision
-from cognitive_vln.static_map.map_index import DIRECT, build_index
+from cognitive_vln.static_map.map_index import build_index
 from cognitive_vln.static_map.memory import export_memory
 from cognitive_vln.static_map.model import IndexedMapEncoder
 from cognitive_vln.static_map.targets import to_device
@@ -29,15 +29,16 @@ def configure(out, training):
     c["history"].update(mode="physical_edge_events", execution_events=True)
     c.update(
         run=str(out),
-        name="K2-English-rolling-plan",
+        name="K3-English-global-points",
         candidates={
-            "mode": "native_regions",
-            "search": "exact_region_probability_bound",
+            "mode": "all_reachable_geometry",
+            "normalization": "single_global_softmax",
             "allow_revisit": True,
         },
         labels={
             "move": "all_order_preserving_shortest_segments",
             "stop": "first_demonstrated_stop",
+            "goal": "final_geometry_point",
         },
         policy={
             "actions": "predict_remaining_keypoints_execute_first",
@@ -76,12 +77,9 @@ class KeypointMap:
     link_features: torch.Tensor
     link_counts: torch.Tensor
     members: torch.Tensor
-    index: RegionIndex
-    sizes: torch.Tensor
-    offsets: torch.Tensor
-    component: torch.Tensor
+    index: PointIndex
     rows: torch.Tensor
-    owner: torch.Tensor
+    approach: torch.Tensor
 
 
 class GraphInputs(MemoryAdapter):
@@ -99,24 +97,12 @@ class GraphInputs(MemoryAdapter):
         )
         self.d = export_memory(empty, raw, index, {})
 
-    def directory(self, graph, device):
+    def memory(self, graph, device):
         d = self.d
         valid = d["coordinate_valid"].all(1)
-        owner = [-1] * len(graph.ids)
-        region = torch.arange(len(d["region_rows"])).repeat_interleave(
-            d["region_member_ptr"].diff()
-        )
-        for u, r, kind in zip(
-            d["region_member_rows"].tolist(),
-            region.tolist(),
-            d["region_member_source"].tolist(),
-            strict=True,
-        ):
-            if (kind & DIRECT) and u in graph.links:
-                if owner[u] >= 0 and owner[u] != r:
-                    raise ValueError("Ambiguous direct region for a physical point")
-                owner[u] = r
-        index = RegionIndex(graph, owner)
+        index = PointIndex(graph)
+        approach = torch.zeros(len(graph.ids), dtype=torch.bool)
+        approach[d["object_approach_index"][1]] = True
         arrays = (
             d["node_embeddings"],
             d["coordinates"].masked_fill(~valid[:, None], 0),
@@ -131,16 +117,8 @@ class GraphInputs(MemoryAdapter):
             d["node_ids"],
             *(x.to(device) for x in arrays),
             index,
-            *(
-                torch.as_tensor(v, device=device)
-                for v in (
-                    index.sizes,
-                    index.offsets,
-                    index.component,
-                    index.rows,
-                    index.owner,
-                )
-            ),
+            torch.as_tensor(index.rows, device=device),
+            approach.to(device),
         )
 
 
@@ -189,7 +167,7 @@ class FreshMaps(nn.Module):
                     )
                 ):
                     raise ValueError(f"Stale action graph in {scene}")
-                self.memories[scene] = adapter.directory(graph, self.device)
+                self.memories[scene] = adapter.memory(graph, self.device)
                 self.inputs[scene] = (
                     clean_view(to_device(g, self.device)),
                     to_device(index, self.device),

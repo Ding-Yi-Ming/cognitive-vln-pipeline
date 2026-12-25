@@ -65,7 +65,7 @@ def navigate(net, encoded, graph, starts, budget):
         timer.mark("transfer")
         y = net(encoded, x, previous)
         timer.mark("map_read")
-        plans = search(net, y, x)
+        plans = search(y)
         stops = y.stop.tolist()
         timer.mark("selection")
         keep = []
@@ -78,13 +78,13 @@ def navigate(net, encoded, graph, starts, budget):
             itinerary = [u for u, _ in groupby(plan.nodes)]
             target = itinerary[0] if itinerary else None
             if not math.isfinite(stops[j]) or any(
-                not math.isfinite(v) for _, _, v in plan.finalists
+                not math.isfinite(v) for _, v in plan.finalists
             ):
                 raise ValueError("Invalid action scores")
             if target is not None and (target == state.node or stops[j] >= 0):
                 raise ValueError("Invalid first keypoint")
-            # Preserve binary STOP odds and the full ordering of region winners.
-            ranks = [(u, v - plan.finalists[0][2]) for _, u, v in plan.finalists]
+            # Preserve binary STOP odds and the point score margin for replay.
+            ranks = [(u, v - plan.finalists[0][1]) for u, v in plan.finalists]
             node = state.node
             rotation = state.rotation
             edge_index = len(run["nodes"]) - 1
@@ -102,14 +102,8 @@ def navigate(net, encoded, graph, starts, budget):
                     "selected": graph.ids[target] if target is not None else None,
                     "plan": [graph.ids[u] for u in itinerary],
                     "raw_plan": [graph.ids[u] for u in plan.nodes],
-                    "expanded_regions": plan.expanded,
-                    "first_region_indices": [
-                        m.index.owner[r] for r, _, _ in plan.finalists
-                    ],
-                    "first_points_scored": sum(
-                        int(m.index.sizes[r]) for r, _, _ in plan.finalists
-                    ),
-                    "score_scope": "best_per_expanded_region",
+                    "first_points_scored": plan.scored,
+                    "score_scope": "top_two_after_global_scoring",
                     "planned_m": length,
                     "executed_edges": len(pending[i]),
                     "batch_size": len(active),
@@ -164,7 +158,6 @@ def plan_statistics(traces):
                         moves=1,
                         forecasts=len(d["raw_plan"]),
                         keypoints=len(d["plan"]),
-                        regions=d["expanded_regions"][0],
                         points=d["first_points_scored"],
                         multi=int(len(d["plan"]) > 1),
                     )
@@ -174,7 +167,6 @@ def plan_statistics(traces):
     return {
         "episodes": totals["episodes"],
         "moves": totals["moves"],
-        "average_regions": totals["regions"] / n,
         "average_points": totals["points"] / n,
         "multi_keypoint_rate": totals["multi"] / n,
         "average_horizon": totals["keypoints"] / n,

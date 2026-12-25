@@ -1,7 +1,6 @@
 """Plan ordered subgoals over the native semantic map and execute the first one."""
 
 from dataclasses import dataclass
-from types import SimpleNamespace
 
 import torch
 from torch import nn
@@ -14,40 +13,26 @@ from cognitive_vln.map_policy.reader import MapAdapters, Reader, mlp
 @dataclass
 class Encoded:
     memory: object
-    directory: object
-    regions: torch.Tensor
-    centers: torch.Tensor
     points: torch.Tensor
 
 
 @dataclass
 class Prediction:
     encoded: Encoded
-    state: torch.Tensor
+    points: torch.Tensor
     current: torch.Tensor
     history: torch.Tensor
     goal: torch.Tensor
-    region: torch.Tensor
     length: torch.Tensor
     stop: torch.Tensor
 
 
-def masked_logprob(logits, mask):
-    values = logits.float().masked_fill(~mask, -torch.inf)
-    return (
-        values.masked_fill(~mask.any(-1, keepdim=True), 0)
-        .log_softmax(-1)
-        .masked_fill(~mask, -torch.inf)
-    )
-
-
-def segment_logprob(values, lengths, group):
-    """One softmax per variable-sized region, regardless of point count."""
-    values = values.float()
-    peak = torch.segment_reduce(values.detach(), "max", lengths=lengths)
-    centered = values - peak[group]
-    norm = torch.segment_reduce(centered.exp(), "sum", lengths=lengths)
-    return centered - norm.log()[group]
+def point_logits(queries, keys, reachable, rows, current):
+    """One score per physical point. Only the next move cannot revisit itself."""
+    logits = (queries @ keys.transpose(1, 2)).float() / (keys.size(-1) ** 0.5)
+    logits.masked_fill_(~reachable[:, None], -torch.inf)
+    logits[:, 0].masked_fill_(rows[None] == current[:, None], -torch.inf)
+    return logits
 
 
 def spatial(delta, visits):
@@ -87,7 +72,7 @@ class Itinerary(nn.Module):
         self.out = nn.LayerNorm(h)
         self.register_buffer("index", torch.arange(budget), persistent=False)
 
-    def forward(self, state, words, mask, keys, sizes, remaining):
+    def forward(self, state, words, mask, keys, reachable, remaining):
         length = self.length(state).float()
         length = length.masked_fill(
             self.index[None] >= remaining.clamp_min(1)[:, None], -torch.inf
@@ -103,11 +88,12 @@ class Itinerary(nn.Module):
             q, words, words, key_padding_mask=~mask, need_weights=False
         )
         q = self.norm(q + clauses + initial[:, None])
-        prior = (self.read(q) @ keys.transpose(1, 2)).float() / (keys.size(-1) ** 0.5)
-        distribution = masked_logprob(
-            prior + sizes.float().clamp_min(1).log()[:, None], sizes[:, None] > 0
-        ).exp()
-        planned = distribution @ keys
+        planned = F.scaled_dot_product_attention(
+            self.read(q)[:, None],
+            keys[:, None],
+            keys[:, None],
+            attn_mask=reachable[:, None, None, :],
+        )[:, 0]
         # Future landmarks and order influence the first pointer, even at inference.
         future = self.feedback(torch.cat([q, planned], -1))[:, 1:]
         weight = survival[:, 1:, None]
@@ -128,8 +114,6 @@ class KeypointPolicy(nn.Module):
         self.semantic = SemanticGraph(d, h, p)
         self.history = History(model, c["history"])
         self.reader = Reader(model)
-        self.pool = nn.Sequential(nn.LayerNorm(2 * d), mlp(2 * d, d, d, p))
-        self.weight = nn.Linear(d, 1)
         self.key = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, h))
         self.geometry = mlp(9, h, h, 0.0)
         self.destination = nn.Linear(d, h)
@@ -146,7 +130,6 @@ class KeypointPolicy(nn.Module):
             "history": (self.history,),
             "query": (r.pose, r.query, r.kind_embedding, r.approach, r.fuse, r.norm),
             **{f"round_{i}": (layer,) for i, layer in enumerate(r.rounds, 1)},
-            "directory": (self.pool, self.weight),
             "pointer": (self.key, self.query, self.geometry),
             "goal": (self.destination, self.fusion),
             "plan": (self.plan,),
@@ -164,38 +147,7 @@ class KeypointPolicy(nn.Module):
 
     def encode(self, m):
         m, _ = self.semantic(self.maps(m), self.reader.language.adapter)
-        nodes = m.local[m.rows]
-        labels = torch.arange(len(m.sizes), device=nodes.device).repeat_interleave(
-            m.sizes, output_size=len(m.rows)
-        )
-        w = segment_logprob(self.weight(nodes).squeeze(-1), m.sizes, labels).exp()
-        pooled = torch.segment_reduce(w[:, None] * nodes, "sum", lengths=m.sizes)
-        region = m.local[m.regions]
-        # One extra entry is reserved only for maps containing unassigned geometry.
-        n = len(region)
-        extra = int(m.index.owner[0] == -1)
-        owner = m.owner.remainder(n + 1)
-        base = F.pad(region, (0, 0, 0, extra))
-        fused = pooled + self.pool(torch.cat([pooled, base[owner]], -1))
-        content = base.index_add(0, owner, fused)
-        centers = torch.segment_reduce(m.xyz[m.rows], "mean", lengths=m.sizes)
-        xyz = F.pad(m.xyz[m.regions], (0, 0, 0, extra)).index_copy(0, owner, centers)
-        valid = F.pad(m.valid[m.regions], (0, extra)).index_fill(0, owner, True)
-        linked = torch.zeros(len(m.ids), device=xyz.device)
-        linked[m.links[1, m.link_features[:, -1].bool()]] = 1
-        near = torch.segment_reduce(linked[m.rows], "max", lengths=m.sizes)
-        approach = near.new_zeros(len(content)).index_copy(0, owner, near)
-        directory = SimpleNamespace(
-            ids=range(len(content)),
-            local=content,
-            kind=F.pad(m.kind[m.regions], (0, extra)),
-            approach=approach,
-            topology=m.topology,
-            regions=torch.arange(n, device=xyz.device),
-            xyz=xyz,
-            valid=valid,
-        )
-        return Encoded(m, directory, content[owner], centers, self.key(nodes))
+        return Encoded(m, self.key(m.local[m.rows]))
 
     def forward(self, encoded, x, previous=None):
         m = encoded.memory
@@ -205,57 +157,21 @@ class KeypointPolicy(nn.Module):
         task = self.reader.ask(
             prefix[idx], x["rotation"], x["words"], x["mask"], x["episode"]
         )
-        z, _ = self.reader(encoded.directory, task, x["position"], x["rotation"])
+        # All map nodes participate in every interaction round, including geometry.
+        z, _ = self.reader(m, task, x["position"], x["rotation"])
         z = z[:, 0]
-        delta = (encoded.centers[None] - x["position"][:, None]) @ x["rotation"]
-        keys = self.key(encoded.regions) + self.geometry(
-            spatial(delta, x["region_visits"])
-        )
-        scale = keys.size(-1) ** 0.5
-        counts = x["counts"]
-        goal = (self.destination(z)[:, None] * keys).sum(
-            -1
-        ).float() / scale + counts.float().log()
-        context = goal.softmax(1) @ encoded.regions
-        state = z + self.fusion(torch.cat([z, m.local[current], context], -1))
-        steps, length = self.plan(
-            state, task[1], task[2], keys, counts, self.budget - x["edges"]
-        )
-        queries = self.query(steps)
-        logits = (queries @ keys.transpose(1, 2)).float() / scale
-        # Only the immediately executed action must exclude the current position.
-        sizes = counts[:, None].expand_as(logits).clone()
-        sizes[:, 0].scatter_add_(
-            1, x["current_region"][:, None], -torch.ones_like(counts[:, :1])
-        )
-        region = masked_logprob(logits + sizes.float().clamp_min(1).log(), sizes > 0)
-        stop = self.stop(torch.cat([state, steps[:, 0]], -1)).squeeze(-1).float()
-        return Prediction(
-            encoded, queries, current, history, goal, region, length, stop
-        )
-
-    def points(self, y, x, query, step, region):
-        """Batch complete ragged regions. No all-pairs path scoring or truncation."""
-        m = y.encoded.memory
-        lengths = m.sizes[region]
-        total = int(lengths.sum())
-        group = torch.arange(len(region), device=query.device).repeat_interleave(
-            lengths, output_size=total
-        )
-        offsets = m.offsets[region] - lengths.cumsum(0) + lengths
-        packed = offsets[group] + torch.arange(total, device=query.device)
-        row = m.rows[packed]
-        q = query[group]
-        delta = m.xyz[row] - x["position"][q]
-        local = torch.bmm(delta[:, None], x["rotation"][q])[:, 0]
-        features = spatial(local, x["visits"][q, row])
-        keys = y.encoded.points[packed] + self.geometry(features)
-        scores = (y.state[query, step][group] * keys).sum(-1).float() / (
+        delta = (m.xyz[m.rows][None] - x["position"][:, None]) @ x["rotation"]
+        keys = encoded.points[None] + self.geometry(spatial(delta, x["visits"]))
+        reachable = x["accessible"]
+        goal = (self.destination(z)[:, None] * keys).sum(-1).float() / (
             keys.size(-1) ** 0.5
         )
-        valid = x["components"][q, m.component[packed]]
-        valid = valid & ((step[group] > 0) | (row != y.current[q]))
-        conditional = segment_logprob(
-            scores.masked_fill(~valid, -torch.inf), lengths, group
+        goal = goal.masked_fill(~reachable, -torch.inf)
+        context = goal.softmax(1) @ m.local[m.rows]
+        state = z + self.fusion(torch.cat([z, m.local[current], context], -1))
+        steps, length = self.plan(
+            state, task[1], task[2], keys, reachable, self.budget - x["edges"]
         )
-        return conditional + y.region[query, step, region][group], row, lengths, group
+        points = point_logits(self.query(steps), keys, reachable, m.rows, current)
+        stop = self.stop(torch.cat([state, steps[:, 0]], -1)).squeeze(-1).float()
+        return Prediction(encoded, points, current, history, goal, length, stop)

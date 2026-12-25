@@ -203,7 +203,7 @@ def update(net, maps, pool, batch, opt, check):
             raise ValueError("Missing gradients for map readout")
         with torch.autocast("cuda", dtype=torch.bfloat16):
             y = net(net.encode(m), x)
-            nll, route, future, count = loss(net, y, x, t)
+            nll, route, future, count = loss(y, x, t)
         total = (
             nll + GOAL_WEIGHT * route + FUTURE_WEIGHT * future + COUNT_WEIGHT * count
         )
@@ -213,10 +213,10 @@ def update(net, maps, pool, batch, opt, check):
                 [v.sum() for v in (nll, route, future, count)]
             ) / len(ids)
             length = t["length"]
-            now = t["step"] == 0
-            matches = (y.region[:, 0].argmax(1)[t["query"]] == t["region"]) & now
-            hits = torch.zeros_like(length).index_add_(0, t["query"], matches.long())
-            stats[4] += (hits > 0).sum()
+            now = t["horizon"] == 0
+            best = y.points[:, 0].argmax(1)
+            hits = (best[t["origin"][now], None] == t["legal"][now]).any(1)
+            stats[4] += hits.sum()
             stats[5] += (length > 0).sum()
             stats[6] += len(length)
             stats[7] += (y.length.argmax(1) + 1 == length).sum()
@@ -230,10 +230,20 @@ def update(net, maps, pool, batch, opt, check):
                 != [row["node"] for item in items for row in item.samples]
                 or length.tolist() != expected
                 or not torch.isfinite(total).all()
-                or not y.region[t["query"], t["step"], t["region"]].isfinite().all()
+                or not torch.equal(y.goal.isfinite(), x["accessible"])
+                or not torch.equal(
+                    y.points[:, 0].isfinite(),
+                    x["accessible"] & (base.rows[None] != y.current[:, None]),
+                )
+                or not torch.equal(
+                    y.points[:, 1:].isfinite(),
+                    x["accessible"][:, None].expand_as(y.points[:, 1:]),
+                )
+                or base.rows[t["goal"]].tolist()
+                != [s.samples[-1]["node"] for s in items for _ in s.samples]
                 or len(t["origin"]) != sum(expected)
             ):
-                raise ValueError("Invalid keypoint sequence, history, region or STOP")
+                raise ValueError("Invalid keypoint sequence, history, point or STOP")
         del y, m, x, t
     rows = [(k, pool.texts[i]) for k, g in enumerate(groups) for i in g]
     labels = torch.tensor([k for k, _ in rows], device=device)
@@ -258,7 +268,7 @@ def update(net, maps, pool, batch, opt, check):
                 "route",
                 "future",
                 "count",
-                "region_hits",
+                "point_hits",
                 "go_labels",
                 "decisions",
                 "length_hits",
