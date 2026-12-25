@@ -1,0 +1,234 @@
+"""Audit the entire English training pool. Keep missing action labels missing."""
+
+import json
+import pickle
+import random
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from c8_equal_routes import C8, load_gz, read, save_json
+
+POOL = Path("runs/v3_research/c8-equal-data")
+ENGLISH = {"en-US", "en-IN"}
+SEED = 173
+
+
+def jobs(scene):
+    with (POOL / "jobs" / (scene + ".pkl")).open("rb") as f:
+        return pickle.load(f)
+
+
+def english_guides(raw):
+    english = {}
+    for e in raw:
+        instr = e["instruction"]
+        if instr["language"] not in ENGLISH:
+            continue
+        eid = "rxr/" + str(e["episode_id"])
+        if eid in english or e["info"]["role"] != "guide":
+            raise ValueError("Repeated or non-guide RxR record")
+        english[eid] = (
+            Path(e["scene_id"]).stem,
+            e["trajectory_id"],
+            instr["language"],
+            instr["instruction_text"],
+        )
+    return english
+
+
+def audit(out):
+    """Reconcile ids, scenes, raw text, languages, validation and action coverage."""
+    from cognitive_vln.map_policy.auxiliary import route_key
+    from cognitive_vln.map_policy.ce_data import corpus
+
+    c = read(C8 / "config.json")
+    data = corpus(c)
+    val = read(Path("runs/v3_research/c8-j2-rxr-en/inputs.json"))
+    train = set(data["train"])
+    if (
+        train & set(val)
+        or set(val) != set(data["val_unseen"])
+        or len(val) != 11
+        or sum(map(len, val.values())) != 3669
+        or sum(map(len, data["val_unseen"].values())) != 1839
+    ):
+        raise ValueError("Unseen building split mismatch")
+    seen = {
+        route_key(s, e["start"], e["goal"])
+        for s, eps in data["val_seen"].items()
+        for e in eps
+    }
+    path = Path(c["training"]["auxiliary"]["rxr_root"]) / "train_guide.json.gz"
+    raw = load_gz(path)["episodes"]
+    guides = english_guides(raw)
+    if len(guides) != 19996:
+        raise ValueError("Unexpected English training population")
+    removed = {
+        "rxr/" + str(e["episode_id"])
+        for e in raw
+        if e["instruction"]["language"] in ENGLISH
+        and route_key(
+            Path(e["scene_id"]).stem, e["start_position"], e["goals"][0]["position"]
+        )
+        in seen
+    }
+    del raw
+    ref = {
+        e["id"]: (s, e["trajectory"], "r2r-en", e["text"])
+        for s, eps in data["train"].items()
+        for e in eps
+    }
+    ref.update({k: v for k, v in guides.items() if k not in removed})
+    roster = read(POOL / "roster.json")
+    dense = {i: (src, s) for src, s, i in roster["dense"]}
+    live = {i: (src, s) for src, s, i in roster["online"]}
+    if (
+        len(dense) != len(roster["dense"])
+        or not live.items() <= dense.items()
+        or not dense.keys() <= ref.keys()
+        or train != set(read(POOL / "index.json")["scenes"])
+    ):
+        raise ValueError("Invalid demonstration roster")
+    counts = defaultdict(Counter)
+    routes = defaultdict(list)
+    probes = defaultdict(list)
+    missing = defaultdict(list)
+    rng = random.Random(SEED)
+    used = set()
+    for s in sorted(train):
+        for src, e in jobs(s):
+            i = e["id"]
+            scene, route, lang, text = ref[i]
+            if (
+                i in used
+                or scene != s
+                or e["scene"] != s
+                or e["text"] != text
+                or e["trajectory"] != route
+                or src != ("rxr" if i.startswith("rxr/") else "r2r")
+                or dense.get(i, (src, s)) != (src, s)
+                or route_key(s, e["start"], e["goal"]) in seen
+            ):
+                raise ValueError("Wrong source, split or episode")
+            used.add(i)
+            routes[src, s, route].append(i)
+            counts[lang].update(instructions=1, demonstrations=int(i in dense))
+            if i not in dense:
+                missing[s].append({"id": i, "text": text})
+            if i in live:
+                probes[src].append((s, i))
+    if used != ref.keys() or len(removed) != 9:
+        raise ValueError("Incomplete English data coverage")
+    result = {
+        "languages": counts,
+        "held_out_rxr": sorted(removed),
+        "train": sorted(train),
+        "unseen": sorted(val),
+        "group_sizes": Counter(map(len, routes.values())),
+        "diagnostic": {src: rng.sample(rows, 256) for src, rows in probes.items()},
+    }
+    out.mkdir(exist_ok=True, parents=True)
+    save_json(out / "missing.json", missing)
+    save_json(out / "english.json", result)
+    print(
+        "English only",
+        dict(counts),
+        "held",
+        len(removed),
+        "group sizes",
+        result["group_sizes"],
+        flush=True,
+    )
+
+
+def tokens(out):
+    """Encode only additional English instructions using the identical frozen encoder."""
+    from unittest.mock import patch
+
+    from cognitive_vln.map_policy import language
+
+    c = read(C8 / "config.json")
+    with patch.object(
+        language, "corpus", lambda _: {"train": read(out / "missing.json")}
+    ):
+        language.cache({**c, "run": str(out)})
+    meta = read(out / "data/words/metadata.json")
+    original = read(POOL / "data/words/metadata.json")
+    if any(meta[k] != original[k] for k in ("repo", "revision", "weights")):
+        raise ValueError("Text snapshot mismatch")
+    print("Frozen English text", meta["count"] + original["count"])
+
+
+def measure(dest, folder, cfg):
+    """Apply the same Habitat scorer separately to fixed TRAINING diagnostics."""
+    from cognitive_vln.map_policy.geometry_graph import Surface
+    from cognitive_vln.map_policy.scoring import score
+
+    probes = read(folder / "english.json")["diagnostic"]
+    cfg = read(cfg)
+    by_scene = defaultdict(dict)
+    for src, ids in probes.items():
+        for s, i in ids:
+            by_scene[s][i] = src
+    results = defaultdict(dict)
+    with (dest / "paths.jsonl").open() as f:
+        rows = defaultdict(list)
+        for r in map(json.loads, f):
+            rows[r["scene"]].append(r)
+    for s, items in rows.items():
+        records = {e["id"]: e for _, e in jobs(s)}
+        surface = Surface(cfg, next(iter(records.values()))["asset"])
+        for r in items:
+            i = r["episode"]
+            src = by_scene[s].pop(i)
+            if len(r["nodes"]) > 118 or r["status"] not in ("STOP", "MOVE_LIMIT"):
+                raise ValueError("Unexpected diagnostic path")
+            results[src][i] = score(
+                surface, records[i], r, cfg["navigation"]["success_m"]
+            )
+    stats = {}
+    for src, entries in results.items():
+        n = len(entries)
+        if set(entries) != {i for _, i in probes[src]}:
+            raise ValueError("Incomplete diagnostic paths")
+        stats[src] = {
+            "n": n,
+            **{
+                k: sum(x[k] for x in entries.values()) / n
+                for k in ("success", "spl", "ndtw", "entered", "missed")
+            },
+        }
+    save_json(dest / "metrics.json", results)
+    save_json(dest / "result.json", stats)
+    print("Train probes", stats, flush=True)
+
+
+def select(rows):
+    """Never splice the scores of different checkpoints or pool the suites."""
+    from cognitive_vln.map_policy.series import validation_rank
+
+    winner = max(rows, key=lambda r: validation_rank(r["r2r"]))
+    prior = [r for r in rows if r["phase"] == "rxr"][-1]
+    last = rows[-1]
+    if last["phase"] != "r2r" or any(r["rxr"]["n"] != 3669 for r in rows):
+        raise ValueError("Both phases and unseen evaluations required")
+    return {
+        "best_r2r": winner,
+        "rxr_boundary": prior,
+        "final": last,
+        "rxr_change_during_r2r": last["rxr"]["sr"] - prior["rxr"]["sr"],
+        "r2r_change_during_r2r": last["r2r"]["success"] - prior["r2r"]["success"],
+    }
+
+
+if __name__ == "__main__":
+    action, path, *extra = sys.argv[1:]
+    if action == "audit":
+        audit(Path(path))
+    elif action == "tokens":
+        tokens(Path(path))
+    elif action == "measure":
+        measure(Path(path), *map(Path, extra))
+    else:
+        raise ValueError(action)
