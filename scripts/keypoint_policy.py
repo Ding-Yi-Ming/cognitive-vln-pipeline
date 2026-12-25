@@ -150,9 +150,9 @@ class KeypointPolicy(nn.Module):
         from cognitive_vln.map_policy.joint import SemanticGraph
 
         model = c["model"]
-        d, h, p = model["hidden_dim"], model["action_dim"], model["dropout"]
+        d, p = model["hidden_dim"], model["dropout"]
         self.maps = MapAdapters(d, p)
-        self.semantic = SemanticGraph(d, h, p)
+        self.semantic = SemanticGraph(d, model["semantic_dim"], p)
         self.history = History(model, c["history"])
         self.reader = Reader(model)
         self.navigation = RollingNavigation(model, c["policy"]["edge_budget"])

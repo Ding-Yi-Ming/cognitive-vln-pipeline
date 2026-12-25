@@ -19,11 +19,16 @@ BEST = J2 / "mixed" / "best.pt"
 
 def configure(out, training):
     c = read(J2 / "data/config.json")
-    c["model"].pop("route_centers")
+    model = c["model"]
+    model.pop("route_centers")
+    # J2 shared the old action width with its semantic graph. Preserve that
+    # checkpoint's graph layers while matching the new decoder to the reader.
+    model["semantic_dim"] = model["action_dim"]
+    model["action_dim"] = model["hidden_dim"]
     c["history"].update(mode="physical_edge_events", execution_events=True)
     c.update(
         run=str(out),
-        name="K4-J2-reader-global-keypoints",
+        name=f"K4-{model['action_dim']}-J2-reader-global-keypoints",
         candidates={
             "mode": "all_reachable_geometry",
             "normalization": "single_global_softmax",
