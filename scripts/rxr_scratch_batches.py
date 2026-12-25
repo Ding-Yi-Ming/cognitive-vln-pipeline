@@ -6,12 +6,13 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 import torch
-from c8_dual_batches import check_dense_batch, dense_nll, load_scene
-from c8_route_supervision import ROUTE_WEIGHT, demo_localization
+from c8_dual_batches import load_scene
+from keypoint_supervision import decisions, inputs, loss, prepare, targets
 from rxr_fit_pool import POOL, jobs, read
 from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 
+GOAL_WEIGHT = 0.25
 BATCH = 8
 MAX_STATES = 256
 TEXT_WEIGHT = 0.1
@@ -26,13 +27,17 @@ class Pool:
     starts: dict
 
 
-def load_training(folder, manifest):
+def load_training(folder, manifest, c):
+    from cognitive_vln.map_policy.geometry_graph import GeometryGraph
     from cognitive_vln.map_policy.rollout import Start
 
     result = {name: Pool({}, {}, defaultdict(list), {}) for name in ("rxr", "r2r")}
     coverage = read(POOL / "coverage.json")
     selected = {k: set(map(tuple, v)) for k, v in manifest["diagnostic"].items()}
-    for scene in manifest["train"]:
+    raw_counts = defaultdict(int)
+    for number, scene in enumerate(manifest["train"], 1):
+        graph = GeometryGraph.load(c, scene)
+        cache = {}
         segments, live = load_scene(POOL, scene)
         f = folder / "data/words" / f"train-{scene}.pt"
         extra = (
@@ -58,7 +63,8 @@ def load_training(folder, manifest):
                     for j, r in enumerate(seg.samples)
                 ):
                     raise ValueError("Incomplete prefix or repeated STOP")
-                p.demos[i] = seg
+                raw_counts[src] += len(seg.samples)
+                p.demos[i] = prepare(seg, graph, cache)
                 words = seg.words
                 if (scene, i) in selected[src]:
                     if i not in live:
@@ -78,6 +84,14 @@ def load_training(folder, manifest):
             p.routes[scene, str(e["trajectory"])].append(i)
         if segments or extra:
             raise ValueError("Unmatched inputs")
+        if number == 1 or number % 10 == 0:
+            print(
+                "verified keypoint labels",
+                number,
+                "/",
+                len(manifest["train"]),
+                flush=True,
+            )
     for src, p in result.items():
         count = coverage["counts"][src]
         if (
@@ -88,12 +102,22 @@ def load_training(folder, manifest):
                 if (k == "r2r-en") == (src == "r2r")
             )
             or len(p.demos) != count["demos"]
-            or sum(len(x.samples) for x in p.demos.values()) != count["steps"]
+            or raw_counts[src] != count["steps"]
             or sum(map(len, p.starts.values())) != 256
             or any(len(ids) < 2 for ids in p.routes.values())
         ):
             raise ValueError("Incomplete training or diagnostic coverage")
-        print("pool", src, len(p.texts), len(p.demos), len(p.routes), count["steps"])
+        print(
+            "pool",
+            src,
+            len(p.texts),
+            len(p.demos),
+            len(p.routes),
+            "arrivals",
+            sum(len(d.samples) for d in p.demos.values()),
+            "decisions",
+            sum(1 + d.cost[0] for d in p.demos.values()),
+        )
     return result
 
 
@@ -149,41 +173,47 @@ def chunks(segments):
 
 
 def update(net, maps, pool, batch, opt, check):
-    from cognitive_vln.map_policy.dataset import collate
-
     ids, groups = batch
-    segments = [pool.demos[i] for i in ids]
-    scene = segments[0].scene
-    if any(seg.scene != scene for seg in segments) or scene not in maps.allowed:
+    scene = pool.demos[ids[0]].scene
+    if any(pool.demos[i].scene != scene for i in ids) or scene not in maps.allowed:
         raise ValueError("Invalid training building")
     base = maps.memories[scene]
+    graph = None
+    if check:
+        from cognitive_vln.map_policy.geometry_graph import GeometryGraph
+
+        graph = GeometryGraph.load(maps.config, scene)
+    segments = [decisions(pool.demos[i], graph) for i in ids]
     device = base.xyz.device
     opt.zero_grad(set_to_none=True)
-    stats = torch.zeros(4, device=device)
-    # Do not retain a graph across long sequences or reuse map outputs after updates.
+    stats = torch.zeros(6, device=device)
     for items in chunks(segments):
-        b = collate(items, shuffle=True)
-        if check:
-            check_dense_batch(b, items)
-        b = b.to(device)
+        x = inputs(items, base)
+        t = targets(items, base)
         m = maps(base)
         if not m.local.requires_grad or not m.topology.requires_grad:
             raise ValueError("Missing gradients for map readout")
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            y = net(m, b.inputs)
-        nll = dense_nll(y, b)
-        route, missing = demo_localization(
-            y.diagnostics["route_logits"],
-            m.travel,
-            items,
-            b.inputs["episode"],
-            net.success_radius,
-        )
-        ((nll + ROUTE_WEIGHT * route).sum() / len(ids)).backward()
-        stats[:3] += torch.stack(
-            [nll.detach().sum(), route.detach().sum(), missing.sum()]
-        ) / len(ids)
-        del y, m, b
+            y = net(net.encode(m), x)
+            nll, route = loss(net, y, x, t)
+        ((nll + GOAL_WEIGHT * route).sum() / len(ids)).backward()
+        stats[:2] += torch.stack([nll.detach().sum(), route.detach().sum()]) / len(ids)
+        with torch.no_grad():
+            top = y.block.topk(min(net.shortlist, y.block.shape[1]), 1).indices
+            match = (top[t["query"]] == t["block"][:, None]).any(1)
+            hits = torch.zeros_like(t["stop"]).index_add_(0, t["query"], match.long())
+            stats[2] += (hits > 0).sum()
+            stats[4] += len(t["moving"])
+            stats[5] += len(t["stop"])
+        if check and (
+            y.current.tolist()
+            != [row["node"] for item in items for row in item.samples]
+            or not x["available"][t["query"], t["block"]].all()
+            or not torch.isfinite(nll).all()
+            or not (t["stop"].sum() == len(items))
+        ):
+            raise ValueError("Invalid current position, action mask, loss or STOP")
+        del y, m, x, t
     rows = [(k, pool.texts[i]) for k, g in enumerate(groups) for i in g]
     labels = torch.tensor([k for k, _ in rows], device=device)
     tokens = pad_sequence([t for _, t in rows], batch_first=True).to(device)
@@ -202,7 +232,16 @@ def update(net, maps, pool, batch, opt, check):
     ]
     result = dict(
         zip(
-            ("action", "route", "missing_stages", "text", "policy_norm", "map_norm"),
+            (
+                "action",
+                "route",
+                "shortlist_hits",
+                "text",
+                "go_labels",
+                "decisions",
+                "policy_norm",
+                "map_norm",
+            ),
             torch.cat([stats, torch.stack(norms)]).tolist(),
             strict=True,
         )
@@ -224,5 +263,10 @@ def update(net, maps, pool, batch, opt, check):
                 [p.isfinite().all() for p, _ in params]
             ).all() or not any(not torch.equal(p, v) for p, v in params):
                 raise ValueError("Missing or invalid update in " + name)
-        result.update(scene=scene, ids=ids, changed=list(before))
+        result.update(
+            scene=scene,
+            ids=ids,
+            changed=list(before),
+            sampled_steps=[[x["t"] for x in s.samples] for s in segments],
+        )
     return result

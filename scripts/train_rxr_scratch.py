@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import random
 import subprocess
 import time
 from collections import Counter
@@ -12,9 +13,10 @@ from unittest.mock import patch
 import rxr_fit_pool
 import torch
 from c8_generalization import stage
-from c8_joint_rollout import Evaluation, navigate
-from c8_route_supervision import ROUTE_WEIGHT
+from c8_rxr_validation import POOL as RXR_VALIDATION
 from c8_rxr_validation import validate
+from keypoint_policy import KeypointPolicy
+from keypoint_rollout import Evaluation, navigate
 from rxr_fit_pool import (
     MIN_EPOCHS,
     PATIENCE,
@@ -26,6 +28,7 @@ from rxr_fit_pool import (
 )
 from rxr_scratch_batches import (
     BATCH,
+    GOAL_WEIGHT,
     TEMPERATURE,
     TEXT_WEIGHT,
     load_training,
@@ -37,7 +40,6 @@ from train_c8_joint import outcomes, record
 
 from cognitive_vln.map_policy.config import write
 from cognitive_vln.map_policy.geometry_graph import GeometryGraph
-from cognitive_vln.map_policy.policy import Policy
 from cognitive_vln.map_policy.series import validation_rank
 from cognitive_vln.map_policy.train import seed_all
 from cognitive_vln.static_map.common import load, save
@@ -65,7 +67,7 @@ def fresh(c, info):
 
     with patch.object(torch, "load", guard):
         seed_all(SEED)
-        net = Policy(c).cuda()
+        net = KeypointPolicy(c).cuda()
         maps = FreshMaps(c, info, "cuda")
     return net, maps
 
@@ -103,6 +105,7 @@ def train(out, net, maps, pool, plan, opt, lr, tag):
     text = set()
     states = 0
     torch.cuda.reset_peak_memory_stats()
+    spot = random.Random(f"{SEED}/{tag}/audit").randint(1, len(plan))
     for step, batch in enumerate(plan, 1):
         ids, groups = batch
         texts = [i for g in groups for i in g]
@@ -110,8 +113,8 @@ def train(out, net, maps, pool, plan, opt, lr, tag):
             raise ValueError("Repeated training instruction")
         seen.update(ids)
         text.update(texts)
-        states += sum(len(pool.demos[i].samples) for i in ids)
-        check = step in (1, len(plan) // 2, len(plan))
+        states += sum(1 + pool.demos[i].cost[0] for i in ids)
+        check = step in (1, spot, len(plan) // 2, len(plan))
         stats = update(net, maps, pool, batch, opt, check)
         record(
             out,
@@ -141,14 +144,22 @@ def train(out, net, maps, pool, plan, opt, lr, tag):
                 round(sums["action"] / step, 4),
                 "route",
                 round(sums["route"] / step, 4),
+                "block recall",
+                round(sums["shortlist_hits"] / max(1, sums["go_labels"]), 4),
                 "seconds",
                 round(time.perf_counter() - tic, 1),
                 flush=True,
             )
     if seen != pool.demos.keys() or text != pool.texts.keys():
         raise ValueError("Incomplete epoch")
+    if sums["decisions"] != states or sums["go_labels"] != states - len(seen):
+        raise ValueError("Expected one STOP per demonstration")
     return dict(
         steps=len(plan),
+        shortlist_coverage=sums["shortlist_hits"] / sums["go_labels"],
+        go_labels=int(sums.pop("go_labels")),
+        shortlist_hits=int(sums.pop("shortlist_hits")),
+        decisions=int(sums.pop("decisions")),
         demos=len(seen),
         instructions=len(text),
         states=states,
@@ -166,7 +177,7 @@ def probes(c, net, maps, pools, dest):
         for pool in pools:
             for scene, starts in pool.starts.items():
                 graph = GeometryGraph.load(c, scene)
-                memory = maps(maps.memories[scene])
+                memory = net.encode(maps(maps.memories[scene]))
                 for offset in range(0, len(starts), 32):
                     part = starts[offset : offset + 32]
                     runs = navigate(net, memory, graph, part, 117)
@@ -208,71 +219,25 @@ def restore(folder, tag, net, maps):
     maps.eval()
 
 
-def transfer_prefix(out, root, c, info):
-    """Keep the validated history and the last fitted epoch of this scratch run."""
-    origin = read(root / "data/config.json")
-    initial = read(root / "initialization.json")
-    if (
-        origin["name"] != c["name"]
-        or Path(origin["run"]).resolve() != root
-        or any(origin[k] != c[k] for k in c if k not in {"training", "run"})
-        or any(
-            origin["training"][k] != c["training"][k]
-            for k in (
-                "seed",
-                "batch",
-                "route_weight",
-                "contrastive_weight",
-                "temperature",
-                "freeze_text_backbone",
-                "precision",
-                "initialization",
-            )
-        )
-        or initial["inherited_checkpoints"]
-        or initial["neobert"] != read(FOLDER / "data/words/metadata.json")["weights"]
-        or read(root / "english.json") != info
-        or any(root.glob("r2r-[0-9]*"))
-    ):
-        raise ValueError(
-            "Expected an uncontaminated prefix of this English scratch experiment"
-        )
-    rows = [
-        json.loads(line) for line in (root / "epochs.jsonl").read_text().splitlines()
-    ]
-    if (
-        not rows
-        or any(r["phase"] != "rxr" for r in rows)
-        or phase_status(rows, "rxr")["stop"]
-    ):
-        raise ValueError("Unexpected RxR prefix")
-    for row in rows:
-        tag = row["tag"]
-        loc = root / tag
-        if (
-            any(
-                read(root / f"{s}-{tag}.exit") != 0
-                for s in ("fit", "rxr", "r2r", "probes")
-            )
-            or read(loc / "fit.json") != row["training"]
-            or read(loc / "rxr/result.json")["all"] != row["rxr"]
-            or read(loc / "r2r/rollout.json") != row["r2r"]
-            or read(loc / "train/result.json") != row["train_probe"]
-            or not (loc / "weights.pt").is_file()
-        ):
-            raise ValueError(f"Unverified prefix at {tag}")
-        validation_rank(row["r2r"])
-    tag = f"rxr-{len(rows) + 1:02d}"
-    if read(root / f"fit-{tag}.exit") != 0 or not (root / tag / "weights.pt").is_file():
-        raise ValueError("No complete training checkpoint for handoff")
-    for row in rows:
-        (out / row["tag"]).symlink_to(root / row["tag"])
-        record(out, "epochs.jsonl", row)
-    (out / tag).mkdir()
-    for file in ("weights.pt", "fit.json"):
-        (out / tag / file).symlink_to((root / tag / file).resolve(strict=True))
-    write(out / ("fit-" + tag + ".exit"), 0)
-    return rows, tag
+def distances(metrics, entries):
+    """Offline reporting only. Do not tune the policy or early stopping by distance."""
+    if metrics.keys() != entries.keys():
+        raise ValueError("RxR diagnostic and scored episodes differ")
+    result = {}
+    for name, lo, hi in (("short", 0, 8), ("medium", 8, 16), ("long", 16, math.inf)):
+        rows = [v for i, v in metrics.items() if lo <= entries[i]["length"] < hi]
+        n = len(rows)
+        counts = {
+            k: sum(int(r[k]) for r in rows)
+            for k in ("success", "entered", "missed", "unattached")
+        }
+        result[name] = {
+            "n": n,
+            "counts": counts,
+            "sr": counts["success"] / n,
+            **{k: sum(r[k] for r in rows) / n for k in ("spl", "ndtw")},
+        }
+    return result
 
 
 def evaluate_epoch(out, c, net, maps, ev, pools, rows, src, tag):
@@ -284,7 +249,18 @@ def evaluate_epoch(out, c, net, maps, ev, pools, rows, src, tag):
         print("R2R unseen", tag, validation_rank(r2r), flush=True)
     with stage(out, "rxr-" + tag):
         rxr = validate(c, net, maps, ev, len(rows) + 1, dest / "rxr")["all"]
-        print("RxR unseen", tag, phase_rank({"rxr": rxr}, "rxr"), flush=True)
+        by_length = distances(
+            read(dest / "rxr/metrics.json"),
+            read(RXR_VALIDATION / "audit.json")["entries"],
+        )
+        print(
+            "RxR unseen",
+            tag,
+            phase_rank({"rxr": rxr}, "rxr"),
+            "long",
+            by_length["long"],
+            flush=True,
+        )
     with stage(out, "probes-" + tag):
         seen = [pools["rxr"]] if src == "rxr" else list(pools.values())
         diag = probes(c, net, maps, seen, dest / "train")
@@ -297,6 +273,7 @@ def evaluate_epoch(out, c, net, maps, ev, pools, rows, src, tag):
             "train_probe": diag,
             "r2r": r2r,
             "rxr": rxr,
+            "rxr_by_length": by_length,
         }
         rows.append(row)
         state = phase_status(rows, src)
@@ -315,13 +292,9 @@ def evaluate_epoch(out, c, net, maps, ev, pools, rows, src, tag):
         )
 
 
-def fit_phase(out, c, net, maps, ev, pools, rows, src, pending):
+def fit_phase(out, c, net, maps, ev, pools, rows, src):
     pool = pools[src]
     hp = PHASES[src]
-    if pending is not None:
-        if src != "rxr" or pending != f"rxr-{len(rows) + 1:02d}":
-            raise ValueError("RxR continuation out of order")
-        evaluate_epoch(out, c, net, maps, ev, pools, rows, src, pending)
     opt = None
     while True:
         state = phase_status(rows, src)
@@ -362,7 +335,7 @@ def fit_phase(out, c, net, maps, ev, pools, rows, src, pending):
         evaluate_epoch(out, c, net, maps, ev, pools, rows, src, tag)
 
 
-def run(out, prefix=None):
+def run(out):
     with stage(out, "preflight"):
         info = read(FOLDER / "english.json")
         c = configure(
@@ -374,7 +347,7 @@ def run(out, prefix=None):
                 "patience": PATIENCE,
                 "selection": "phase validation SR, SPL, nDTW",
                 "batch": BATCH,
-                "route_weight": ROUTE_WEIGHT,
+                "goal_weight": GOAL_WEIGHT,
                 "contrastive_weight": TEXT_WEIGHT,
                 "temperature": TEMPERATURE,
                 "freeze_text_backbone": True,
@@ -383,28 +356,22 @@ def run(out, prefix=None):
             },
         )
         write(out / "english.json", info)
-        rows, pending = transfer_prefix(out, prefix, c, info) if prefix else ([], None)
+        rows = []
         net, maps = fresh(c, info)
-        if pending:
-            restore(out, pending, net, maps)
-            seed_all(SEED + len(rows) + 1)
-        pools = load_training(FOLDER, info)
+        pools = load_training(FOLDER, info, c)
         ev = Evaluation(c, "cuda", memories=maps.memories)
         init = {
             "policy": net.parameter_counts(),
             "trainable_map": sum(
                 p.numel() for p in maps.parameters() if p.requires_grad
             ),
-            "inherited_checkpoints": []
-            if not pending
-            else [str((prefix / pending / "weights.pt").resolve())],
-            "optimizer_reset_at_handoff": bool(pending),
+            "inherited_checkpoints": [],
             "neobert": read(FOLDER / "data/words/metadata.json")["weights"],
         }
         write(out / "initialization.json", init)
         print("initialization", init, flush=True)
     with stage(out, "rxr"):
-        tag = fit_phase(out, c, net, maps, ev, pools, rows, "rxr", pending)
+        tag = fit_phase(out, c, net, maps, ev, pools, rows, "rxr")
         restore(out, tag, net, maps)
         (out / "rxr_boundary.pt").symlink_to(Path(tag) / "weights.pt")
         write(
@@ -413,7 +380,7 @@ def run(out, prefix=None):
         )
         print("Starting R2R from best RxR", tag, flush=True)
     with stage(out, "r2r"):
-        fit_phase(out, c, net, maps, ev, pools, rows, "r2r", None)
+        fit_phase(out, c, net, maps, ev, pools, rows, "r2r")
     with stage(out, "verify"):
         result = select(rows)
         if result["rxr_boundary"]["tag"] != tag:
@@ -445,6 +412,5 @@ def run(out, prefix=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
-    parser.add_argument("--rxr-prefix", type=Path)
     args = parser.parse_args()
-    run(args.out.resolve(), args.rxr_prefix.resolve() if args.rxr_prefix else None)
+    run(args.out.resolve())

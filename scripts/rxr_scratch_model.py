@@ -1,20 +1,21 @@
 """Construct the joint point policy and its map encoder from raw inputs only."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 from c8_equal_routes import C8, NAV2, read
+from keypoint_paths import Blocks
 from torch import nn
 
 from cognitive_vln.map_policy.config import write
 from cognitive_vln.map_policy.geometry_graph import GeometryGraph
-from cognitive_vln.map_policy.memory_adapter import MemoryAdapter
+from cognitive_vln.map_policy.memory_adapter import MemoryAdapter, graph_evidence
 from cognitive_vln.static_map.common import load
 from cognitive_vln.static_map.dataset import Dataset
 from cognitive_vln.static_map.evaluation import precision
-from cognitive_vln.static_map.map_index import build_index
+from cognitive_vln.static_map.map_index import DIRECT, build_index
 from cognitive_vln.static_map.memory import export_memory
 from cognitive_vln.static_map.model import IndexedMapEncoder
 from cognitive_vln.static_map.targets import to_device
@@ -24,11 +25,23 @@ from cognitive_vln.static_map.views import clean_view
 def configure(out, training):
     c = read(C8 / "config.json")
     c["data"].pop("memory_root")
+    c["model"].pop("route_centers")
+    c["history"].update(mode="physical_edge_events", execution_events=True)
     c.update(
         run=str(out),
-        name="RxR-English-to-R2R",
+        name="K1-English-keypoints",
+        candidates={
+            "mode": "reachable_blocks",
+            "width": 32,
+            "shortlist": 4,
+            "allow_revisit": True,
+        },
+        labels={
+            "move": "all_order_preserving_shortest_segments",
+            "stop": "first_demonstrated_stop",
+        },
         policy={
-            "actions": "joint_stop_and_conditional_waypoints",
+            "actions": "stop_or_keypoint_then_shortest_path",
             "shared_candidate_scorer": True,
         },
         map_architecture=read(NAV2 / "resolved_config.json")["architecture"],
@@ -47,6 +60,27 @@ def configure(out, training):
     return c
 
 
+@dataclass(frozen=True)
+class KeypointMap:
+    scene: str
+    ids: list
+    local: torch.Tensor
+    xyz: torch.Tensor
+    kind: torch.Tensor
+    valid: torch.Tensor
+    regions: torch.Tensor
+    topology: torch.Tensor
+    descriptions: torch.Tensor
+    flags: torch.Tensor
+    links: torch.Tensor
+    link_features: torch.Tensor
+    link_counts: torch.Tensor
+    members: torch.Tensor
+    blocks: Blocks
+    rows: torch.Tensor
+    owner: torch.Tensor
+
+
 class GraphInputs(MemoryAdapter):
     """Use only the raw graph for geometry, language and action indexing."""
 
@@ -62,11 +96,46 @@ class GraphInputs(MemoryAdapter):
         )
         self.d = export_memory(empty, raw, index, {})
 
+    def directory(self, graph, width, device):
+        d = self.d
+        valid = d["coordinate_valid"].all(1)
+        owner = [-1] * len(graph.ids)
+        region = torch.arange(len(d["region_rows"])).repeat_interleave(
+            d["region_member_ptr"].diff()
+        )
+        for u, r, kind in zip(
+            d["region_member_rows"].tolist(),
+            region.tolist(),
+            d["region_member_source"].tolist(),
+            strict=True,
+        ):
+            if (kind & DIRECT) and owner[u] < 0:
+                owner[u] = r
+        blocks = Blocks(graph, owner, width)
+        arrays = (
+            d["node_embeddings"],
+            d["coordinates"].masked_fill(~valid[:, None], 0),
+            d["node_kind"],
+            valid,
+            d["region_rows"],
+            d["region_topology"],
+            *graph_evidence(d, self.scene, self.map_text),
+        )
+        return KeypointMap(
+            self.scene,
+            d["node_ids"],
+            *(x.to(device) for x in arrays),
+            blocks,
+            torch.as_tensor(blocks.rows, device=device),
+            torch.tensor(blocks.owner, device=device),
+        )
+
 
 class FreshMaps(nn.Module):
     def __init__(self, c, english, device):
         super().__init__()
         self.device = torch.device(device)
+        self.config = c
         root = Path(c["data"]["map_text"])
         train = Dataset(root, "train", "neobert")
         val = Dataset(root, "val_unseen", "neobert", vocabulary=train.vocabulary)
@@ -107,7 +176,9 @@ class FreshMaps(nn.Module):
                     )
                 ):
                     raise ValueError(f"Stale action graph in {scene}")
-                self.memories[scene] = adapter.tensors(self.device)
+                self.memories[scene] = adapter.directory(
+                    graph, c["candidates"]["width"], self.device
+                )
                 self.inputs[scene] = (
                     clean_view(to_device(g, self.device)),
                     to_device(index, self.device),

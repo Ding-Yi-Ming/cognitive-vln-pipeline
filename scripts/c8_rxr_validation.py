@@ -20,7 +20,6 @@ RAW = Path(
 
 def validate(c, net, maps, evaluator, epoch, dest):
     import torch
-    from c8_joint_rollout import navigate
 
     from cognitive_vln.map_policy.rollout import Start
     from cognitive_vln.static_map.common import load
@@ -54,7 +53,7 @@ def validate(c, net, maps, evaluator, epoch, dest):
                     )
                 starts.append(Start(row["id"], row["node"], row["orientation"], x))
             graph = evaluator.graphs[scene]
-            memory = maps(evaluator.memories[scene])
+            memory = evaluator.encode(net, maps, scene)
             parts = [starts[:1], starts[1:32]] + [
                 starts[i : i + 32] for i in range(32, len(starts), 32)
             ]
@@ -63,7 +62,9 @@ def validate(c, net, maps, evaluator, epoch, dest):
                     if not part:
                         continue
                     for start, run in zip(
-                        part, navigate(net, memory, graph, part, 117), strict=True
+                        part,
+                        evaluator.rollout(net, memory, graph, part, 117),
+                        strict=True,
                     ):
                         if (
                             run["episode"] != start.eid

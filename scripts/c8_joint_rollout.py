@@ -72,6 +72,12 @@ def navigate(net, m, graph, starts, budget):
 
 
 class Evaluation:
+    rollout = staticmethod(navigate)
+    decision = "argmax_stop_here_or_waypoint"
+
+    def encode(self, net, maps, scene):
+        return maps(self.memories[scene])
+
     def __init__(self, c, device, split="val_unseen", subset=None, memories=None):
         self.roster = ValidationRollout(c, split=split)
         if subset is not None:
@@ -99,7 +105,7 @@ class Evaluation:
         net.eval()
         runs = []
         for s, starts in self.roster.scenes.items():
-            m = maps(self.memories[s])
+            m = self.encode(net, maps, s)
             batch = starts if limit is None else starts[:limit]
             groups = [batch[:1], batch[1:32]] + [
                 batch[i : i + 32] for i in range(32, len(batch), 32)
@@ -107,7 +113,7 @@ class Evaluation:
             for part in groups:
                 if not part:
                     continue
-                for path in navigate(
+                for path in self.rollout(
                     net, m, self.graphs[s], part, self.roster.max_moves
                 ):
                     runs.append({"scene": s, **path})
@@ -129,7 +135,7 @@ class Evaluation:
             epoch=epoch,
             split=split if limit is None else "smoke",
             max_moves=117,
-            decision="argmax_stop_here_or_waypoint",
+            decision=self.decision,
         )
         if limit is None and split == "val_unseen":
             validation_rank(scores)
