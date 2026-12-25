@@ -6,6 +6,7 @@ umask 077
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 out=$(realpath -m "${1:?provide a new run directory}")
+shift
 mkdir -p "$out"
 if [[ -e "$out/runner.pid" || -e "$out/data" ]];then
   echo "Use a fresh directory" >&2
@@ -28,5 +29,5 @@ date -u
 if [[ ! -s "$pool/data/words/metadata.json" ]];then
   HF_MODULES_CACHE="$pool/hf_modules" "$root/artifacts/reconverted-export-20261220/training/text-env/bin/python" "$root/scripts/rxr_fit_pool.py" tokens "$pool"
 fi
-"$root/.model/bin/python" "$root/scripts/train_rxr_scratch.py" "$out"
+"$root/.model/bin/python" "$root/scripts/train_rxr_scratch.py" "$out" "$@"
 date -u

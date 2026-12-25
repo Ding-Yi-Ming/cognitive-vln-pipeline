@@ -204,21 +204,75 @@ def measure(dest, folder, cfg):
     print("Train probes", stats, flush=True)
 
 
-def select(rows):
-    """Never splice the scores of different checkpoints or pool the suites."""
+# Use the project's full-validation early stopping rule independently per dataset.
+MIN_EPOCHS = 8
+PATIENCE = 5
+
+
+def phase_rank(row, phase):
+    import math
+
     from cognitive_vln.map_policy.series import validation_rank
 
-    winner = max(rows, key=lambda r: validation_rank(r["r2r"]))
-    prior = [r for r in rows if r["phase"] == "rxr"][-1]
-    last = rows[-1]
-    if last["phase"] != "r2r" or any(r["rxr"]["n"] != 3669 for r in rows):
-        raise ValueError("Both phases and unseen evaluations required")
+    if phase == "r2r":
+        return validation_rank(row["r2r"])
+    if phase != "rxr":
+        raise ValueError("Unknown phase")
+    scores = row["rxr"]
+    n = scores["n"]
+    k = scores["counts"]["success"]
+    if (
+        n != 3669
+        or type(k) is not int
+        or not 0 <= k <= n
+        or not math.isclose(scores["sr"], k / n)
+        or not all(0 <= scores[key] <= 1 for key in ("spl", "ndtw"))
+    ):
+        raise ValueError("Expected complete English RxR unseen evaluation")
+    return k, scores["spl"], scores["ndtw"]
+
+
+def phase_status(rows, phase):
+    """Only the current phase's own validation can reset its patience."""
+    history = [row for row in rows if row["phase"] == phase]
+    if any(row["tag"] != f"{phase}-{i:02d}" for i, row in enumerate(history, 1)):
+        raise ValueError("Duplicate or incomplete epoch history")
+    if not history:
+        return {"epochs": 0, "best": None, "stale": 0, "stop": False}
+    ranks = [phase_rank(row, phase) for row in history]
+    peak = ranks.index(max(ranks))
+    stale = len(history) - 1 - peak
     return {
-        "best_r2r": winner,
+        "epochs": len(history),
+        "best": history[peak]["tag"],
+        "rank": ranks[peak],
+        "stale": stale,
+        "stop": len(history) >= MIN_EPOCHS and stale >= PATIENCE,
+    }
+
+
+def select(rows):
+    """Track the actual transfer checkpoint separately from the last RxR pass."""
+    for row in rows:
+        for src in ("rxr", "r2r"):
+            phase_rank(row, src)
+    rxr = [r for r in rows if r["phase"] == "rxr"]
+    r2r = [r for r in rows if r["phase"] == "r2r"]
+    if not rxr or not r2r or rxr + r2r != rows:
+        raise ValueError("Expected one RxR phase followed by one R2R phase")
+    prior = max(rxr, key=lambda r: phase_rank(r, "rxr"))
+    peak = max(r2r, key=lambda r: phase_rank(r, "r2r"))
+    last = r2r[-1]
+    return {
+        "best_r2r": max(rows, key=lambda r: phase_rank(r, "r2r")),
         "rxr_boundary": prior,
+        "rxr_last": rxr[-1],
+        "r2r_peak": peak,
         "final": last,
         "rxr_change_during_r2r": last["rxr"]["sr"] - prior["rxr"]["sr"],
         "r2r_change_during_r2r": last["r2r"]["success"] - prior["r2r"]["success"],
+        "rxr_change_at_r2r_peak": peak["rxr"]["sr"] - prior["rxr"]["sr"],
+        "r2r_change_at_r2r_peak": peak["r2r"]["success"] - prior["r2r"]["success"],
     }
 
 

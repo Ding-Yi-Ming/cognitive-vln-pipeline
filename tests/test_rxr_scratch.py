@@ -86,28 +86,80 @@ def test_keep_sequences_intact(modules):
     assert all(sum(len(x.samples) for x in group) <= b.MAX_STATES for group in parts)
 
 
-def test_selection_is_paired_and_not_pooled(modules):
+def row(phase, epoch, rxr=1150, r2r=500):
+    return {
+        "phase": phase,
+        "tag": f"{phase}-{epoch:02d}",
+        "rxr": {
+            "n": 3669,
+            "counts": {"success": rxr},
+            "sr": rxr / 3669,
+            "spl": 0.26,
+            "ndtw": 0.47,
+        },
+        "r2r": {
+            "split": "val_unseen",
+            "episodes": 1839,
+            "counts": {"success": r2r},
+            "success": r2r / 1839,
+            "spl": 0.25,
+            "ndtw": 0.45,
+        },
+    }
+
+
+def test_selection_transfers_best_not_last(modules):
     pool, _ = modules
-
-    def row(phase, k, sr):
-        return {
-            "phase": phase,
-            "rxr": {"n": 3669, "sr": sr},
-            "r2r": {
-                "split": "val_unseen",
-                "episodes": 1839,
-                "counts": {"success": k},
-                "success": k / 1839,
-                "spl": 0.25,
-                "ndtw": 0.45,
-            },
-        }
-
-    rows = [row("rxr", 500, 0.6), row("r2r", 980, 0.3), row("r2r", 970, 0.4)]
-    outcome = pool.select(rows)
-    assert outcome["best_r2r"] == rows[1]
-    assert outcome["final"] == rows[2]
-    assert outcome["rxr_change_during_r2r"] == pytest.approx(-0.2)
+    rows = [
+        row("rxr", 1, 1800, 500),
+        row("rxr", 2, 1500, 650),
+        row("r2r", 1, 1610, 980),
+        row("r2r", 2, 1700, 970),
+    ]
+    result = pool.select(rows)
+    assert result["rxr_boundary"] == rows[0]
+    assert result["rxr_last"] == rows[1]
+    assert result["r2r_peak"] == result["best_r2r"] == rows[2]
+    assert result["final"] == rows[3]
+    assert result["rxr_change_during_r2r"] == pytest.approx(-100 / 3669)
+    assert result["rxr_change_at_r2r_peak"] == pytest.approx(-190 / 3669)
     rows[1]["rxr"]["n"] = 100
     with pytest.raises(ValueError):
         pool.select(rows)
+
+
+@pytest.mark.parametrize("src", ["rxr", "r2r"])
+def test_plateau_restart_on_own_validation_only(modules, src):
+    pool, _ = modules
+    other = "r2r" if src == "rxr" else "rxr"
+    rows = [row(src, i, **{other: 500 + i}) for i in range(1, 8)]
+    assert not pool.phase_status(rows, src)["stop"]
+    rows.append(row(src, 8))
+    assert pool.phase_status(rows, src)["stop"]
+    rows[-1][src]["spl"] += 0.001
+    assert pool.phase_status(rows, src)["best"] == f"{src}-08"
+    assert not pool.phase_status(rows, src)["stop"]
+    for i in range(9, 13):
+        rows.append(row(src, i))
+        assert not pool.phase_status(rows, src)["stop"]
+    rows.append(row(src, 13))
+    assert pool.phase_status(rows, src)["stop"]
+    rows[-1][src]["spl"] = rows[7][src]["spl"]
+    rows[-1][src]["ndtw"] += 0.001
+    assert pool.phase_status(rows, src)["stale"] == 0
+
+
+def test_continues_beyond_decay_window_and_resets_at_switch(modules):
+    pool, _ = modules
+    rows = [row("rxr", i, rxr=1000 + i) for i in range(1, 30)]
+    assert not pool.phase_status(rows, "rxr")["stop"]
+    rows.extend(row("rxr", i) for i in range(30, 35))
+    # These rows improve once more (1150 > 1029) so only four stale epochs.
+    assert not pool.phase_status(rows, "rxr")["stop"]
+    rows.append(row("rxr", 35))
+    assert pool.phase_status(rows, "rxr")["stop"]
+    assert pool.phase_status(rows, "r2r")["epochs"] == 0
+    rows.append(row("r2r", 1))
+    assert pool.phase_status(rows, "r2r")["stale"] == 0
+    with pytest.raises(ValueError):
+        pool.phase_status(rows + [row("r2r", 3)], "r2r")

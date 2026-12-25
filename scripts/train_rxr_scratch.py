@@ -1,9 +1,9 @@
 """Fresh English RxR training followed by R2R, with two separate unseen evaluations."""
 
+import argparse
 import json
 import math
 import subprocess
-import sys
 import time
 from collections import Counter
 from pathlib import Path
@@ -15,7 +15,15 @@ from c8_generalization import stage
 from c8_joint_rollout import Evaluation, navigate
 from c8_route_supervision import ROUTE_WEIGHT
 from c8_rxr_validation import validate
-from rxr_fit_pool import SEED, read, select
+from rxr_fit_pool import (
+    MIN_EPOCHS,
+    PATIENCE,
+    SEED,
+    phase_rank,
+    phase_status,
+    read,
+    select,
+)
 from rxr_scratch_batches import (
     BATCH,
     TEMPERATURE,
@@ -36,8 +44,8 @@ from cognitive_vln.static_map.common import load, save
 
 # Reset Adam moments at the dataset switch, retain the same learned parameters.
 PHASES = {
-    "rxr": {"epochs": 6, "policy_lr": 0.00015, "map_lr": 0.00006},
-    "r2r": {"epochs": 5, "policy_lr": 0.00005, "map_lr": 0.00002},
+    "rxr": {"decay_epochs": 6, "policy_lr": 0.00015, "map_lr": 0.00006},
+    "r2r": {"decay_epochs": 5, "policy_lr": 0.00005, "map_lr": 0.00002},
 }
 FOLDER = Path("runs/v3_research/rxr-scratch-checks/en")
 
@@ -62,7 +70,7 @@ def fresh(c, info):
     return net, maps
 
 
-def optimizer(net, maps, hp, steps):
+def optimizer(net, maps, hp, steps, completed=0):
     opt = torch.optim.AdamW(
         [
             {"params": net.parameters(), "lr": hp["policy_lr"]},
@@ -77,6 +85,8 @@ def optimizer(net, maps, hp, steps):
     warmup = max(1, int(steps * 0.05))
 
     def factor(i):
+        # The original cosine determines the decay window, never a stop or restart.
+        i = min(steps, i + completed)
         if i < warmup:
             return (i + 1) / warmup
         return 0.55 + 0.45 * math.cos(math.pi * (i - warmup) / max(steps - warmup, 1))
@@ -188,7 +198,171 @@ def probes(c, net, maps, pools, dest):
     return read(dest / "result.json")
 
 
-def run(out):
+def restore(folder, tag, net, maps):
+    state = load(folder / tag / "weights.pt")
+    if state["tag"] != tag:
+        raise ValueError("Wrong transfer checkpoint")
+    net.load_state_dict(state["policy"], strict=True)
+    maps.load_state_dict(state["map"], strict=True)
+    net.eval()
+    maps.eval()
+
+
+def transfer_prefix(out, root, c, info):
+    """Keep the validated history and the last fitted epoch of this scratch run."""
+    origin = read(root / "data/config.json")
+    initial = read(root / "initialization.json")
+    if (
+        origin["name"] != c["name"]
+        or Path(origin["run"]).resolve() != root
+        or any(origin[k] != c[k] for k in c if k not in {"training", "run"})
+        or any(
+            origin["training"][k] != c["training"][k]
+            for k in (
+                "seed",
+                "batch",
+                "route_weight",
+                "contrastive_weight",
+                "temperature",
+                "freeze_text_backbone",
+                "precision",
+                "initialization",
+            )
+        )
+        or initial["inherited_checkpoints"]
+        or initial["neobert"] != read(FOLDER / "data/words/metadata.json")["weights"]
+        or read(root / "english.json") != info
+        or any(root.glob("r2r-[0-9]*"))
+    ):
+        raise ValueError(
+            "Expected an uncontaminated prefix of this English scratch experiment"
+        )
+    rows = [
+        json.loads(line) for line in (root / "epochs.jsonl").read_text().splitlines()
+    ]
+    if (
+        not rows
+        or any(r["phase"] != "rxr" for r in rows)
+        or phase_status(rows, "rxr")["stop"]
+    ):
+        raise ValueError("Unexpected RxR prefix")
+    for row in rows:
+        tag = row["tag"]
+        loc = root / tag
+        if (
+            any(
+                read(root / f"{s}-{tag}.exit") != 0
+                for s in ("fit", "rxr", "r2r", "probes")
+            )
+            or read(loc / "fit.json") != row["training"]
+            or read(loc / "rxr/result.json")["all"] != row["rxr"]
+            or read(loc / "r2r/rollout.json") != row["r2r"]
+            or read(loc / "train/result.json") != row["train_probe"]
+            or not (loc / "weights.pt").is_file()
+        ):
+            raise ValueError(f"Unverified prefix at {tag}")
+        validation_rank(row["r2r"])
+    tag = f"rxr-{len(rows) + 1:02d}"
+    if read(root / f"fit-{tag}.exit") != 0 or not (root / tag / "weights.pt").is_file():
+        raise ValueError("No complete training checkpoint for handoff")
+    for row in rows:
+        (out / row["tag"]).symlink_to(root / row["tag"])
+        record(out, "epochs.jsonl", row)
+    (out / tag).mkdir()
+    for file in ("weights.pt", "fit.json"):
+        (out / tag / file).symlink_to((root / tag / file).resolve(strict=True))
+    write(out / ("fit-" + tag + ".exit"), 0)
+    return rows, tag
+
+
+def evaluate_epoch(out, c, net, maps, ev, pools, rows, src, tag):
+    dest = out / tag
+    net.eval()
+    maps.eval()
+    with stage(out, "r2r-" + tag):
+        r2r = ev.run(net, maps, len(rows) + 1, dest / "r2r")
+        print("R2R unseen", tag, validation_rank(r2r), flush=True)
+    with stage(out, "rxr-" + tag):
+        rxr = validate(c, net, maps, ev, len(rows) + 1, dest / "rxr")["all"]
+        print("RxR unseen", tag, phase_rank({"rxr": rxr}, "rxr"), flush=True)
+    with stage(out, "probes-" + tag):
+        seen = [pools["rxr"]] if src == "rxr" else list(pools.values())
+        diag = probes(c, net, maps, seen, dest / "train")
+        if set(diag) != ({"rxr"} if src == "rxr" else set(pools)):
+            raise ValueError("Incomplete training probes")
+        row = {
+            "tag": tag,
+            "phase": src,
+            "training": read(dest / "fit.json"),
+            "train_probe": diag,
+            "r2r": r2r,
+            "rxr": rxr,
+        }
+        rows.append(row)
+        state = phase_status(rows, src)
+        record(out, "epochs.jsonl", row)
+        write(out / "best.json", max(rows, key=lambda r: validation_rank(r["r2r"])))
+        write(out / f"{src}-status.json", state)
+        print(
+            tag,
+            "unseen R2R",
+            r2r["success"],
+            "RxR",
+            rxr["sr"],
+            "phase",
+            state,
+            flush=True,
+        )
+
+
+def fit_phase(out, c, net, maps, ev, pools, rows, src, pending):
+    pool = pools[src]
+    hp = PHASES[src]
+    if pending is not None:
+        if src != "rxr" or pending != f"rxr-{len(rows) + 1:02d}":
+            raise ValueError("RxR continuation out of order")
+        evaluate_epoch(out, c, net, maps, ev, pools, rows, src, pending)
+    opt = None
+    while True:
+        state = phase_status(rows, src)
+        if state["stop"]:
+            print("Plateau", src, state, flush=True)
+            return state["best"]
+        epoch = state["epochs"] + 1
+        tag = f"{src}-{epoch:02d}"
+        dest = out / tag
+        with stage(out, "fit-" + tag):
+            dest.mkdir()
+            plan = schedule(pool, f"{SEED}/{tag}")
+            if opt is None:
+                opt, lr = optimizer(
+                    net,
+                    maps,
+                    hp,
+                    len(plan) * hp["decay_epochs"],
+                    completed=(epoch - 1) * len(plan),
+                )
+            stats = train(out, net, maps, pool, plan, opt, lr, tag)
+            opt.zero_grad(set_to_none=True)
+            save(
+                dest / "weights.pt",
+                {"tag": tag, "policy": net.state_dict(), "map": maps.state_dict()},
+            )
+            save(
+                out / "optimizer.pt",
+                {
+                    "tag": tag,
+                    "optimizer": opt.state_dict(),
+                    "schedule": lr.state_dict(),
+                    "cpu_rng": torch.get_rng_state(),
+                    "cuda_rng": torch.cuda.get_rng_state(),
+                },
+            )
+            write(dest / "fit.json", stats)
+        evaluate_epoch(out, c, net, maps, ev, pools, rows, src, tag)
+
+
+def run(out, prefix=None):
     with stage(out, "preflight"):
         info = read(FOLDER / "english.json")
         c = configure(
@@ -196,6 +370,9 @@ def run(out):
             {
                 "seed": SEED,
                 "phases": PHASES,
+                "min_epochs": MIN_EPOCHS,
+                "patience": PATIENCE,
+                "selection": "phase validation SR, SPL, nDTW",
                 "batch": BATCH,
                 "route_weight": ROUTE_WEIGHT,
                 "contrastive_weight": TEXT_WEIGHT,
@@ -206,7 +383,11 @@ def run(out):
             },
         )
         write(out / "english.json", info)
+        rows, pending = transfer_prefix(out, prefix, c, info) if prefix else ([], None)
         net, maps = fresh(c, info)
+        if pending:
+            restore(out, pending, net, maps)
+            seed_all(SEED + len(rows) + 1)
         pools = load_training(FOLDER, info)
         ev = Evaluation(c, "cuda", memories=maps.memories)
         init = {
@@ -214,89 +395,56 @@ def run(out):
             "trainable_map": sum(
                 p.numel() for p in maps.parameters() if p.requires_grad
             ),
-            "inherited_checkpoints": [],
+            "inherited_checkpoints": []
+            if not pending
+            else [str((prefix / pending / "weights.pt").resolve())],
+            "optimizer_reset_at_handoff": bool(pending),
             "neobert": read(FOLDER / "data/words/metadata.json")["weights"],
         }
         write(out / "initialization.json", init)
-        print("random initialization", init, flush=True)
-    rows = []
-    for src, hp in PHASES.items():
-        pool = pools[src]
-        print("phase", src, hp, flush=True)
-        for epoch in range(1, hp["epochs"] + 1):
-            tag = f"{src}-{epoch:02d}"
-            dest = out / tag
-            with stage(out, "fit-" + tag):
-                dest.mkdir()
-                plan = schedule(pool, f"{SEED}/{tag}")
-                if epoch == 1:
-                    opt, lr = optimizer(net, maps, hp, len(plan) * hp["epochs"])
-                stats = train(out, net, maps, pool, plan, opt, lr, tag)
-                opt.zero_grad(set_to_none=True)
-                net.eval()
-                maps.eval()
-                save(
-                    dest / "weights.pt",
-                    {"tag": tag, "policy": net.state_dict(), "map": maps.state_dict()},
-                )
-                write(dest / "fit.json", stats)
-            with stage(out, "r2r-" + tag):
-                r2r = ev.run(net, maps, len(rows) + 1, dest / "r2r")
-                print("R2R unseen", tag, validation_rank(r2r), flush=True)
-            with stage(out, "rxr-" + tag):
-                rxr = validate(c, net, maps, ev, len(rows) + 1, dest / "rxr")["all"]
-                if rxr["n"] != 3669 or rxr["sr"] != rxr["counts"]["success"] / 3669:
-                    raise ValueError("Incomplete RxR score")
-            with stage(out, "probes-" + tag):
-                seen = [pools["rxr"]] if src == "rxr" else list(pools.values())
-                diag = probes(c, net, maps, seen, dest / "train")
-                if set(diag) != ({"rxr"} if src == "rxr" else set(pools)):
-                    raise ValueError("Incomplete training probes")
-                row = {
-                    "tag": tag,
-                    "phase": src,
-                    "training": stats,
-                    "train_probe": diag,
-                    "r2r": r2r,
-                    "rxr": rxr,
-                }
-                rows.append(row)
-                record(out, "epochs.jsonl", row)
-                best = max(rows, key=lambda r: validation_rank(r["r2r"]))
-                write(out / "best.json", best)
-                print(
-                    tag,
-                    "unseen R2R",
-                    r2r["success"],
-                    "RxR",
-                    rxr["sr"],
-                    "best",
-                    best["tag"],
-                    flush=True,
-                )
+        print("initialization", init, flush=True)
+    with stage(out, "rxr"):
+        tag = fit_phase(out, c, net, maps, ev, pools, rows, "rxr", pending)
+        restore(out, tag, net, maps)
+        (out / "rxr_boundary.pt").symlink_to(Path(tag) / "weights.pt")
+        write(
+            out / "transfer.json",
+            {"rxr": tag, "loaded_before": "r2r-01", "new_optimizer": True},
+        )
+        print("Starting R2R from best RxR", tag, flush=True)
+    with stage(out, "r2r"):
+        fit_phase(out, c, net, maps, ev, pools, rows, "r2r", None)
     with stage(out, "verify"):
         result = select(rows)
-        for key in ("rxr_boundary", "final", "best_r2r"):
-            tag = result[key]["tag"]
-            (out / (key + ".pt")).symlink_to(Path(tag) / "weights.pt")
-        # Only our own newly trained checkpoint is loaded for this replay.
-        winner = load(out / "best_r2r.pt")
-        if winner["tag"] != result["best_r2r"]["tag"]:
-            raise ValueError("Wrong checkpoint")
-        net.load_state_dict(winner["policy"], strict=True)
-        maps.load_state_dict(winner["map"], strict=True)
+        if result["rxr_boundary"]["tag"] != tag:
+            raise ValueError("Incorrect phase transfer")
+        for key in ("rxr_last", "final", "best_r2r", "r2r_peak"):
+            (out / (key + ".pt")).symlink_to(Path(result[key]["tag"]) / "weights.pt")
+        winner = result["best_r2r"]["tag"]
+        restore(out, winner, net, maps)
         ev.run(net, maps, len(rows) + 1, out / "replay")
-        if outcomes(out / "replay") != outcomes(out / winner["tag"] / "r2r"):
+        if outcomes(out / "replay") != outcomes(out / winner / "r2r"):
             raise ValueError("Best R2R replay differs")
+        restore(out, tag, net, maps)
+        validate(c, net, maps, ev, len(rows) + 2, out / "rxr-replay")
+        if read(out / "rxr-replay/metrics.json") != read(
+            out / tag / "rxr/metrics.json"
+        ):
+            raise ValueError("Best RxR replay differs")
         write(out / "summary.json", result)
         print(
             "Verified",
-            winner["tag"],
-            "RxR delta",
-            result["rxr_change_during_r2r"],
+            tag,
+            winner,
+            "RxR delta at R2R peak",
+            result["rxr_change_at_r2r_peak"],
             flush=True,
         )
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]).resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--rxr-prefix", type=Path)
+    args = parser.parse_args()
+    run(args.out.resolve(), args.rxr_prefix.resolve() if args.rxr_prefix else None)
