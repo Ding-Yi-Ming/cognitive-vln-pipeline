@@ -33,8 +33,8 @@ printf '%s\n' "$$" > wake.pid
 exec "$HOME/.local/share/research-tools/codex_wake_on_result.py" \
   --thread "$(cat codex-thread.txt)" --directory "$PWD" --progress-interval 3600 \
   --stage "runner.exit:$(cat trainer.pid)" --stage preflight.exit --stage r2r.exit \
-  --stage verify.exit --stage rxr-replay.exit \
-  --description "全图自主关键点导航，R2R 与英文 RxR 联合训练。先读 runs/v3_research/PLAN.md 顶部当前安排。定时查一次进度，终态核验最佳回放、训练抽样、同楼新路线、未见楼、英文 RxR 及逐例得失，分析瓶颈后继续迭代。两项未见验证目标各 90%。保留原评分、导航方式及新实验每小时与终态回执，不打包。" >>wake.log 2>&1
+  --stage verify.exit \
+  --description "全图自主关键点导航。每次先单独训练 R2R，完整验证有效后再扩数据。先读 runs/v3_research/PLAN.md 顶部。定时检查进度，终态核验回放、训练抽样、近远试走、同楼新路线、未见楼、长途与逐例得失，分析后继续迭代。保留原评分、导航方式及每小时与终态回执，不打包。" >>wake.log 2>&1
 WAKE
   printf -v command '%q ' bash "$root/scripts/train_k4.sh" --worker "$out" "$@"
   pid=$(tmux new-window -dP -F '#{pane_pid}' -t "$session" -c "$root" -n "$tag-fit" "exec $command")
@@ -58,7 +58,7 @@ trap 'rc=$?;printf "%s\n" "$rc" > "$out/runner.exit.tmp";mv "$out/runner.exit.tm
 git rev-parse HEAD > "$out/revision.txt"
 mkdir "$out/code"
 cp "$root/scripts/"*.py "$out/code/"
-git diff HEAD -- scripts tests/test_rxr_scratch_keypoints.py > "$out/source.patch"
+git diff HEAD -- scripts tests/test_rxr_scratch_keypoints.py tests/test_keypoint_learning.py > "$out/source.patch"
 src=$(cat runs/map_point_policy_joint_c8/source.path)
 nav=$(cat runs/static_map_spatial_c9/source.path)
 export CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
@@ -69,8 +69,8 @@ pool="$out/english-pool"
 frozen="$root/runs/v3_research/rxr-scratch-checks/en"
 cd "$src"
 date -u
-# Recheck the raw English split each launch. The frozen tokens are reusable.
-"$root/.sim/bin/python" "$out/code/rxr_fit_pool.py" audit "$pool"
+# Recheck R2R against the raw split, without requiring the RxR corpus.
+"$root/.sim/bin/python" "$out/code/rxr_fit_pool.py" audit-r2r "$pool"
 # Keep the diagnostic manifest isolated from other running processes.
 test -s "$frozen/data/words/metadata.json"
 "$root/.model/bin/python" "$out/code/train_k4.py" "$out" "$@"

@@ -271,7 +271,7 @@ def chunks(segments, points=1):
         yield rows
 
 
-def update(net, maps, pool, batch, opt, check):
+def update(net, maps, pool, batch, opt, check, *, trials=None):
     from keypoint_policy import PATH_FEATURES
 
     ids, groups = batch
@@ -287,7 +287,7 @@ def update(net, maps, pool, batch, opt, check):
     audits = []
     for items in chunks(segments, len(base.rows)):
         x = inputs(items, base)
-        t = targets(items, base, pool.demos)
+        t = targets(items, base, pool.demos, trials)
         m = maps(base)
         if not m.local.requires_grad or not m.topology.requires_grad:
             raise ValueError("Missing gradients for map readout")
@@ -362,7 +362,7 @@ def update(net, maps, pool, batch, opt, check):
                     tuple(u for _, u in s.events[:r["t"] + 1]) != pool.demos[s.eid].route[:r["t"] + 1]
                     for s in items for r in s.samples
                 )
-                or set(x) & {"goal", "length", "options", "legal", "efficient", "route", "cost", "stop_mask"}
+                or set(x) & {"goal", "length", "options", "legal", "efficient", "route", "cost", "stop_mask", "preference"}
             ):
                 raise ValueError("Invalid keypoint sequence, history, point or STOP")
             audits.append({
@@ -377,6 +377,7 @@ def update(net, maps, pool, batch, opt, check):
                 "horizon": t["horizon"].tolist(),
                 "legal": t["legal"].tolist(),
                 "efficient": t["efficient"].tolist(),
+                "preference": t["preference"].tolist(),
                 "expected_first_edge_to": base.rows[desired_branch].tolist(),
                 "predicted_first_edge_to": base.rows[predicted_branch].tolist(),
                 "branch_nll": branch_nll.detach().tolist(),
@@ -418,6 +419,8 @@ def update(net, maps, pool, batch, opt, check):
         )
     )
     if check:
+        gate = net.navigation.update_plan
+        result["plan_update_gradients"] = gate.context.weight.grad.float().norm(dim=1).tolist()
         path_grad = net.navigation.geometry[0].weight.grad[:, -PATH_FEATURES:]
         result["path_gradient_norm"] = path_grad.float().norm().item()
         if not (0 < result["path_gradient_norm"] < math.inf):

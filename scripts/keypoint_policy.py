@@ -1,6 +1,7 @@
 """Plan ordered subgoals over the native semantic map and execute the first one."""
 
 from dataclasses import dataclass
+from itertools import accumulate
 
 import torch
 from torch import nn
@@ -17,6 +18,17 @@ class Encoded:
 
 
 @dataclass
+class PlanMemory:
+    """Predictions indexed by physical point, with one row per live trajectory."""
+
+    goal: torch.Tensor
+    next_point: torch.Tensor
+
+    def select(self, keep):
+        return PlanMemory(self.goal[keep], self.next_point[keep])
+
+
+@dataclass
 class Prediction:
     encoded: Encoded
     points: torch.Tensor
@@ -28,12 +40,69 @@ class Prediction:
     queries: torch.Tensor
     keys: torch.Tensor
     reachable: torch.Tensor
+    memory: PlanMemory = None
 
     def scores(self, origin, horizon):
-        return selected_point_logits(
+        scores = selected_point_logits(
             self.queries, self.keys, self.reachable, self.encoded.memory.rows,
             self.current, origin, horizon,
         )
+        # The plan lattice and the executor must train/use the same first action.
+        return torch.where(horizon[:, None] == 0, self.points[origin], scores)
+
+
+class PlanUpdate(nn.Module):
+    """Decide how much prior evidence to retain for the goal and next move."""
+
+    def __init__(self, d):
+        super().__init__()
+        self.context = nn.Linear(d, 2)
+        self.evidence = nn.Parameter(torch.zeros(2, 3))
+        nn.init.zeros_(self.context.weight)
+        nn.init.zeros_(self.context.bias)
+
+    def blend(self, fresh, previous, valid, context, kind):
+        previous = previous.masked_fill(~valid, 0)
+        mass = previous.sum(1, keepdim=True)
+        prior = previous / mass.clamp_min(1e-12)
+        evidence = torch.stack([
+            fresh.amax(1), prior.amax(1), torch.minimum(fresh, prior).sum(1)
+        ], dim=1)
+        gate = (context[:, kind] + (self.evidence[kind] * evidence).sum(1)).sigmoid()
+        # Lost mass includes a consumed waypoint, an unreachable point, or a
+        # previous plan that probably ended after the first move.
+        return torch.lerp(fresh, prior, gate[:, None] * mass.clamp(max=1))
+
+    def goals(self, fresh, valid, context, sizes, memory):
+        if memory is not None:
+            if sizes is not None or memory.goal.shape != fresh.shape:
+                raise ValueError("Plan memory does not match active trajectories")
+            return self.blend(fresh, memory.goal, valid, context, 0)
+        if sizes is None:
+            return fresh
+        # Full training segments are contiguous by episode. Work in rounds
+        # across episodes so gradients flow through earlier predictions only.
+        offsets = list(accumulate(sizes, initial=0))[:-1]
+        rounds = [[start + t for start, n in zip(offsets, sizes, strict=True) if n > t]
+                  for t in range(1, max(sizes))]
+        indices = torch.tensor([i for group in rounds for i in group], device=fresh.device)
+        result = fresh
+        for idx in indices.split(list(map(len, rounds))):
+            updated = self.blend(fresh[idx], result[idx - 1], valid[idx], context[idx], 0)
+            result = result.index_copy(0, idx, updated)
+        return result
+
+    def moves(self, logits, forecast, episode, context, memory):
+        if memory is None:
+            prior = torch.cat([torch.zeros_like(forecast[:1]), forecast[:-1]])
+            starts = torch.cat([episode.new_ones(1, dtype=torch.bool), episode[1:] != episode[:-1]])
+            prior = prior.masked_fill(starts[:, None], 0)
+        else:
+            prior = memory.next_point
+        valid = logits.isfinite()
+        fresh = logits.masked_fill(~valid.any(1, keepdim=True), 0).softmax(1)
+        revised = self.blend(fresh, prior, valid, context, 1)
+        return revised.clamp_min(1e-38).log().masked_fill(~valid, -torch.inf)
 
 
 def selected_point_logits(queries, keys, reachable, rows, current, origin, horizon):
@@ -176,16 +245,17 @@ class RollingNavigation(nn.Module):
         self.plan = Itinerary(d, h, model["attention_heads"], p, self.budget)
         self.query = nn.Linear(h, h)
         self.stop = mlp(d + h, h, 1, p)
+        self.update_plan = PlanUpdate(d)
 
     def groups(self):
         return {
             "pointer": (self.key, self.query, self.geometry, self.grounding),
             "goal": (self.destination, self.goal_geometry, self.fusion),
-            "plan": (self.plan,),
+            "plan": (self.plan, self.update_plan),
             "stop": (self.stop,),
         }
 
-    def forward(self, encoded, x, task, z, current, history):
+    def forward(self, encoded, x, task, z, current, history, memory=None):
         m = encoded.memory
         xyz = m.xyz[m.rows]
         delta = (xyz[None] - x["position"][:, None]) @ x["rotation"]
@@ -196,7 +266,12 @@ class RollingNavigation(nn.Module):
             keys.size(-1) ** 0.5
         )
         goal = goal.masked_fill(~reachable, -torch.inf)
-        belief = self.belief(goal)
+        gate = self.update_plan.context(F.layer_norm(z, (z.size(-1),))).float()
+        sizes = None
+        if len(z) != len(x["words"]):
+            sizes = torch.bincount(x["episode"], minlength=len(x["words"])).tolist()
+        belief = self.update_plan.goals(self.belief(goal), reachable, gate, sizes, memory)
+        goal = belief.clamp_min(1e-38).log().masked_fill(~reachable, -torch.inf)
         context = belief @ m.local[m.rows]
         distances = x["geodesic"].masked_fill(~reachable, 0)
         geometry = torch.cat([
@@ -215,10 +290,15 @@ class RollingNavigation(nn.Module):
             state, task[1], task[2], keys, reachable, self.budget - x["edges"]
         )
         queries = self.query(steps)
-        points = point_logits(queries[:, :1], keys, reachable, m.rows, current)[:, 0]
+        logits = point_logits(queries[:, :2], keys, reachable, m.rows, current)
+        forecast = torch.zeros_like(goal)
+        if self.budget > 1:
+            # Soft survival, independent of the demonstrated length or next point.
+            forecast = logits[:, 1].softmax(1) * length.softmax(1)[:, 1:].sum(1, keepdim=True)
+        points = self.update_plan.moves(logits[:, 0], forecast, x["episode"], gate, memory)
         stop = self.stop(torch.cat([state, steps[:, 0]], -1)).squeeze(-1).float()
         return Prediction(encoded, points, current, history, goal, length, stop,
-                          queries, keys, reachable)
+                          queries, keys, reachable, PlanMemory(belief, forecast))
 
 
 class KeypointPolicy(nn.Module):
@@ -276,7 +356,7 @@ class KeypointPolicy(nn.Module):
         m, _ = self.semantic(self.maps(m), self.reader.language.adapter)
         return Encoded(m, self.navigation.key(m.local[m.rows]))
 
-    def forward(self, encoded, x, previous=None):
+    def forward(self, encoded, x, previous=None, memory=None):
         m = encoded.memory
         prefix, history = self.history(x, m, previous)
         idx = x["episode"], x["step"]
@@ -286,4 +366,4 @@ class KeypointPolicy(nn.Module):
         )
         # All map nodes participate in every interaction round, including geometry.
         z, _ = self.reader(m, task, x["position"], x["rotation"])
-        return self.navigation(encoded, x, task, z[:, 0], current, history)
+        return self.navigation(encoded, x, task, z[:, 0], current, history, memory)

@@ -36,8 +36,13 @@ def commands(row):
 
 def check_pair(old, new, arm):
     a, b = commands(old), commands(new)
-    if old["scene"] != new["scene"] or a[:1] != b[:1] or old["nodes"][:1] != new["nodes"][:1]:
-        raise ValueError("First action or start changed before memory was available")
+    if old["scene"] != new["scene"] or old["nodes"][:1] != new["nodes"][:1]:
+        raise ValueError("Start or building changed")
+    if arm is None:
+        # Different trained policies may disagree on the very first move.
+        return first_change(a, b)
+    if a[:1] != b[:1]:
+        raise ValueError("First action changed before memory was available")
     if arm == "control":
         if a != b or any(old[k] != new[k] for k in ("nodes", "status", "metrics")):
             raise ValueError("Unmodified rollout differs from the source checkpoint")
@@ -51,6 +56,10 @@ def check_pair(old, new, arm):
             raise ValueError("Unexpected route intervention")
         if d["decision"] == "GO_TO" and d["selected"] != audit["raw_point"] and audit["prior_point"] is None:
             raise ValueError("Pointer changed without a valid prior")
+    return first_change(a, b)
+
+
+def first_change(a, b):
     for j, (x, y) in enumerate(zip(a, b)):
         if x != y:
             if x[0] != y[0]:
@@ -75,7 +84,7 @@ def behavior(row, near):
     )
 
 
-def evaluate(checkpoint, dest, split, n, config, stream):
+def evaluate(checkpoint, dest, split, n, config, stream, *, intervention=True):
     rxr = split == "rxr"
     label = "val_unseen" if split == "r2r" else "val_seen"
     path = (RXR / "val_unseen_guide_en.json.gz" if rxr else
@@ -103,7 +112,7 @@ def evaluate(checkpoint, dest, split, n, config, stream):
         for e in eps:
             i = str(e["episode_id"])
             a, b = old[i], new[i]
-            changed = check_pair(a, b, dest.name)
+            changed = check_pair(a, b, dest.name if intervention else None)
             goal = tuple(e["goals"][0]["position"])
             d = surface.distance(e["start_position"], goal)
             group = ("nonfinite" if not math.isfinite(d) else
@@ -120,7 +129,7 @@ def evaluate(checkpoint, dest, split, n, config, stream):
                 groups.append("long_initial_hit" if prev["first_hit"] else "long_initial_miss")
                 if prev["dropped"]:
                     groups.append("long_control_dropped")
-            if b["decisions"]:
+            if intervention and b["decisions"]:
                 first = b["decisions"][0]["intent"]
                 groups.append("first_goal_hit" if near(first["raw_goal"]) else "first_goal_miss")
             delta = dict(n=1, before=int(before), after=int(after),
@@ -139,12 +148,20 @@ def evaluate(checkpoint, dest, split, n, config, stream):
     return dict(count)
 
 
-def main(checkpoint, dest):
+def main(checkpoint, dest, comparison=None):
     cfg = read(checkpoint.parent / "data/config.json")
-    with gzip.open(dest / "cases.jsonl.gz", "wt") as stream:
-        result = {split: evaluate(checkpoint, dest, split, n, cfg, stream)
-                  for split, n in (("r2r", 1839), ("val_seen", 778), ("rxr", 3669))}
-    write(dest / "paired.json", result)
+    splits = {"r2r": 1839, "val_seen": 778}
+    if comparison is None:
+        splits["rxr"] = 3669
+        out = dest
+    else:
+        out = comparison
+        out.mkdir()
+    with gzip.open(out / "cases.jsonl.gz", "wt") as stream:
+        result = {split: evaluate(checkpoint, dest, split, n, cfg, stream,
+                                  intervention=comparison is None)
+                  for split, n in splits.items()}
+    write(out / "paired.json", result)
 
 
 if __name__ == "__main__":

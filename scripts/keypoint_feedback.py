@@ -62,8 +62,12 @@ def log_policy(stop, points, action):
 
 
 @torch.no_grad()
-def collect(net, maps, demos, stochastic):
+def collect(net, maps, demos, stochastic, *, first_moves=None):
     scene = demos[0].scene
+    if scene not in maps.allowed or any(d.scene != scene for d in demos):
+        raise ValueError("Only training buildings can supply feedback")
+    if first_moves is not None and (stochastic or len(first_moves) != len(demos)):
+        raise ValueError("Expect one paired deterministic intervention per lane")
     graph = maps.graphs[scene]
     memory = net.encode(maps(maps.memories[scene]))
     base = memory.memory
@@ -72,6 +76,7 @@ def collect(net, maps, demos, stochastic):
         state, run = initialize(graph, Start(d.eid, d.route[0], d.samples[0]["initial_rotation"], d.words))
         lanes.append(SimpleNamespace(d=d, state=state, run=run, events=[state.event], rows=[], actions=[], logp=[]))
     active = lanes.copy()
+    plan = None
     while active:
         segments = []
         for lane in active:
@@ -79,7 +84,7 @@ def collect(net, maps, demos, stochastic):
             row = pose(len(lane.events)-1, s.start, s.initial_rotation, s.node, s.position.tolist(), s.rotation)
             lane.rows.append(row)
             segments.append(Segment(scene, lane.d.eid, lane.d.words, lane.events, [row]))
-        y = net(memory, inputs(segments, base))
+        y = net(memory, inputs(segments, base), memory=plan)
         can_move = y.points.isfinite().any(1)
         if not torch.isfinite(y.stop).all() or torch.isnan(y.points).any():
             raise ValueError("Nonfinite rollout policy")
@@ -94,15 +99,67 @@ def collect(net, maps, demos, stochastic):
             values = log_policy(y.stop, y.points, columns.masked_fill(halt | ~can_move, -1))
             for lane, value in zip(active, values.tolist(), strict=True):
                 lane.logp.append(value)
-        for lane, node in zip(active, choices.tolist(), strict=True):
+        moves = choices.tolist() if first_moves is None else first_moves
+        for lane, node in zip(active, moves, strict=True):
             target = None if node < 0 else node
             lane.actions.append(target)
             arrivals, _ = execute(graph, lane.state, lane.run, target, BUDGET)
+            if first_moves is not None:
+                if (not arrivals or len(arrivals) > lane.d.end[0]
+                        or tuple(v for _, v in arrivals) != lane.d.route[1:len(arrivals)+1]):
+                    raise ValueError("Intervention left the physical demonstration")
+                lane.first_m = lane.state.distance
             lane.events.extend(arrivals)
             if target is not None and not arrivals and lane.run["status"] is None:
                 raise ValueError("No progress after executing a keypoint")
-        active = [lane for lane in active if lane.run["status"] is None]
+        first_moves = None
+        keep = [i for i, lane in enumerate(active) if lane.run["status"] is None]
+        plan = y.memory.select(keep) if keep else None
+        active = [active[i] for i in keep]
     return lanes
+
+
+def compare_moves(near, far):
+    """Success first. Only compare decision counts when both runs succeed."""
+    if near["success"] != far["success"]:
+        return "near" if near["success"] else "far"
+    if not near["success"] or near["moves"] == far["moves"]:
+        return None
+    return "near" if near["moves"] < far["moves"] else "far"
+
+
+@torch.no_grad()
+def distance_trials(net, maps, demos, stops):
+    """From identical starts execute two legal prefixes, then let the policy finish."""
+    if any(d.eid.startswith("rxr/") or d.eid not in stops or d.route[-1] not in stops[d.eid]
+           for d in demos):
+        raise ValueError("Expected audited R2R training demonstrations")
+    eligible = [d for d in demos if d.end and d.end[0] > 1]
+    if not eligible:
+        return {}
+    paired = [d for d in eligible for _ in range(2)]
+    moves = [d.route[j] for d in eligible for j in (1, d.end[0])]
+    training = net.training, maps.training
+    net.eval()
+    maps.eval()
+    try:
+        lanes = collect(net, maps, paired, False, first_moves=moves)
+    finally:
+        net.train(training[0])
+        maps.train(training[1])
+
+    def outcome(lane):
+        success = lane.run["status"] == "STOP" and lane.state.node in stops[lane.d.eid]
+        return dict(node=lane.actions[0], meters=lane.first_m, success=success,
+                    moves=sum(v is not None for v in lane.actions), status=lane.run["status"],
+                    final=lane.state.node)
+
+    results = {}
+    for d, a, b in zip(eligible, lanes[::2], lanes[1::2], strict=True):
+        near, far = outcome(a), outcome(b)
+        if far["meters"] > near["meters"]:
+            results[d.eid] = dict(near=near, far=far, prefer=compare_moves(near, far))
+    return results
 
 
 def feedback_rows(lane, graph, base, valid, stochastic):
@@ -179,7 +236,9 @@ def feedback_update(net, maps, pool, ids, opt, stops, stochastic, check, groups=
         net.train()
         maps.train()
     labels, segments, audit = {}, [], []
-    limit = max(1, MAX_STATE_POINTS // len(base.rows))
+    # A sampled action's log probability depends on all preceding plan updates.
+    # Pack complete lanes together but never restart memory midway through one.
+    limit = BUDGET + 1 if stochastic else max(1, MAX_STATE_POINTS // len(base.rows))
     hits = states = 0
     for lane in lanes:
         pairs, success = feedback_rows(lane, graph, base, stops[lane.d.eid], stochastic)

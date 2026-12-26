@@ -44,7 +44,7 @@ def navigate(net, encoded, graph, starts, budget, wait=None, *, intent=None):
     active = [i for i, s in enumerate(states) if s is not None]
     pending = {i: [states[i].event] for i in active}
     histories = {i: [states[i].node] for i in active}
-    previous = None
+    previous = memory = None
     while active:
         if wait is not None:
             wait()
@@ -65,7 +65,7 @@ def navigate(net, encoded, graph, starts, budget, wait=None, *, intent=None):
             )
         x = inputs(segments, m, [histories[i] for i in active])
         timer.mark("transfer")
-        y = net(encoded, x, previous)
+        y = net(encoded, x, previous, memory)
         if intent is not None:
             y = intent.revise(y, active)
         timer.mark("map_read")
@@ -123,6 +123,7 @@ def navigate(net, encoded, graph, starts, budget, wait=None, *, intent=None):
             intent.advance(y, plans, active, keep)
         active = [active[j] for j in keep]
         previous = y.history[:, keep, :].contiguous() if active else None
+        memory = y.memory.select(keep) if active else None
     return runs
 
 

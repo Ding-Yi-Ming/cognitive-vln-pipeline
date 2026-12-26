@@ -37,28 +37,11 @@ def english_guides(raw):
     return english
 
 
-def audit(out):
-    """Reconcile ids, scenes, raw text, languages, validation and action coverage."""
+def rxr_guides(c, seen, unseen):
     from cognitive_vln.map_policy.auxiliary import route_key
-    from cognitive_vln.map_policy.ce_data import corpus
-
-    c = read(C8 / "config.json")
-    data = corpus(c)
     val = read(Path("runs/v3_research/c8-j2-rxr-en/inputs.json"))
-    train = set(data["train"])
-    if (
-        train & set(val)
-        or set(val) != set(data["val_unseen"])
-        or len(val) != 11
-        or sum(map(len, val.values())) != 3669
-        or sum(map(len, data["val_unseen"].values())) != 1839
-    ):
-        raise ValueError("Unseen building split mismatch")
-    seen = {
-        route_key(s, e["start"], e["goal"])
-        for s, eps in data["val_seen"].items()
-        for e in eps
-    }
+    if set(val) != unseen or sum(map(len, val.values())) != 3669:
+        raise ValueError("RxR unseen building split mismatch")
     path = Path(c["training"]["auxiliary"]["rxr_root"]) / "train_guide.json.gz"
     raw = load_gz(path)["episodes"]
     guides = english_guides(raw)
@@ -73,14 +56,41 @@ def audit(out):
         )
         in seen
     }
-    del raw
+    if len(removed) != 9:
+        raise ValueError("Unexpected RxR overlap with held-out routes")
+    return {k: v for k, v in guides.items() if k not in removed}, removed
+
+
+def audit(out, *, r2r_only=False):
+    """Reconcile ids, scenes, raw text, languages, validation and action coverage."""
+    from cognitive_vln.map_policy.auxiliary import route_key
+    from cognitive_vln.map_policy.ce_data import corpus
+
+    c = read(C8 / "config.json")
+    data = corpus(c)
+    train, val = set(data["train"]), set(data["val_unseen"])
+    if (train & val or len(val) != 11 or not set(data["val_seen"]) <= train
+            or sum(map(len, data["val_seen"].values())) != 778
+            or sum(map(len, data["val_unseen"].values())) != 1839):
+        raise ValueError("R2R validation split mismatch")
+    seen = {
+        route_key(s, e["start"], e["goal"])
+        for s, eps in data["val_seen"].items()
+        for e in eps
+    }
     ref = {
         e["id"]: (s, e["trajectory"], "r2r-en", e["text"])
         for s, eps in data["train"].items()
         for e in eps
     }
-    ref.update({k: v for k, v in guides.items() if k not in removed})
     roster = read(POOL / "roster.json")
+    removed = set()
+    if r2r_only:
+        for name in ("dense", "online"):
+            roster[name] = [row for row in roster[name] if row[0] == "r2r"]
+    else:
+        guides, removed = rxr_guides(c, seen, val)
+        ref.update(guides)
     dense = {i: (src, s) for src, s, i in roster["dense"]}
     live = {i: (src, s) for src, s, i in roster["online"]}
     if (
@@ -98,6 +108,8 @@ def audit(out):
     used = set()
     for s in sorted(train):
         for src, e in jobs(s):
+            if r2r_only and src == "rxr":
+                continue
             i = e["id"]
             scene, route, lang, text = ref[i]
             if (
@@ -118,7 +130,7 @@ def audit(out):
                 missing[s].append({"id": i, "text": text})
             if i in live:
                 probes[src].append((s, i))
-    if used != ref.keys() or len(removed) != 9:
+    if used != ref.keys():
         raise ValueError("Incomplete English data coverage")
     result = {
         "languages": counts,
@@ -278,8 +290,8 @@ def select(rows):
 
 if __name__ == "__main__":
     action, path, *extra = sys.argv[1:]
-    if action == "audit":
-        audit(Path(path))
+    if action in {"audit", "audit-r2r"}:
+        audit(Path(path), r2r_only=action == "audit-r2r")
     elif action == "tokens":
         tokens(Path(path))
     elif action == "measure":

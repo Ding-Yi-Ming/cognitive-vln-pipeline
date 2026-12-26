@@ -6,8 +6,10 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 from keypoint_paths import optimal_transitions, shortest_path, teaching_plan
+from torch.nn import functional as F
 
 EMPTY = np.empty((0, 12), dtype=np.float32)
+NO_TRIAL = 2  # Signed preferences use -1 for near, 0 for a tie and +1 for far.
 
 
 def pose(t, start, initial, node, position, rotation):
@@ -151,12 +153,12 @@ def inputs(segments, m, histories=None):
     return data
 
 
-def targets(segments, m, demos):
+def targets(segments, m, demos, trials=None):
     index = m.index
     lengths, goals, origin, horizon = [], [], [], []
     stop_mask = []
     legal, efficient, starts, finals, plan_origin = [], [], [], [], []
-    layers = []
+    layers, preferences = [], []
     state_count = 0
     for s in segments:
         demo = demos[s.eid]
@@ -177,6 +179,13 @@ def targets(segments, m, demos):
                 continue
             legal.append([index.column[u] for u, _ in choices])
             efficient.append([index.column[u] for u, good in choices if good])
+            trial = trials.get(s.eid) if trials and progress == 0 else None
+            if trial is not None:
+                if (trial["near"]["node"], trial["far"]["node"]) != (choices[0][0], choices[-1][0]):
+                    raise ValueError("Distance feedback disagrees with demonstrated prefix")
+                preferences.append({"near": -1, None: 0, "far": 1}[trial["prefer"]])
+            else:
+                preferences.append(NO_TRIAL)
             offset = len(origin)
             origin.extend([t] * length)
             horizon.extend(range(length))
@@ -204,6 +213,7 @@ def targets(segments, m, demos):
         for key, values in {
             "length": lengths, "goal": goals, "origin": origin, "horizon": horizon,
             "legal": padded(legal), "efficient": padded(efficient),
+            "preference": preferences,
             "plan_starts": starts, "plan_finals": finals, "plan_origin": plan_origin,
         }.items()
     }
@@ -247,6 +257,25 @@ def segment_loss(log_probs, indices):
 FUTURE_WEIGHT = 0.5
 COUNT_WEIGHT = 0.25
 BRANCH_WEIGHT = 0.25
+PROGRESS_WEIGHT = 0.25
+
+
+def progress_loss(scores, geodesic, legal, preference):
+    """Compare only points whose entire executed path matches the demonstration."""
+    valid = legal >= 0
+    columns = legal.clamp_min(0)
+    meters = geodesic.gather(1, columns).float().masked_fill(~valid, 0)
+    logits = scores.gather(1, columns).masked_fill(~valid, -torch.inf)
+    far = valid.sum(1, keepdim=True) - 1
+    margin = logits.gather(1, far)[:, 0] - logits[:, 0]
+    # Without paired evidence, maximize expected progress within the prefix.
+    maximum = meters.amax(1, keepdim=True)
+    regret = (maximum - meters) / maximum.clamp_min(1e-8)
+    expected = (logits.softmax(1) * regret).sum(1)
+    # Successful short moves can defeat long ones. Ties and double failures
+    # provide no ranking label, while ordinary imitation remains in force.
+    paired = F.softplus(-margin * preference).masked_fill(preference == 0, 0)
+    return torch.where(preference == NO_TRIAL, expected, paired)
 
 
 def branch_loss(log_probs, departure, legal):
@@ -260,8 +289,6 @@ def branch_loss(log_probs, departure, legal):
 
 
 def loss(output, x, t):
-    from torch.nn import functional as F
-
     length = t["length"]
     stop = F.binary_cross_entropy_with_logits(
         output.stop, (length == 0).float(), reduction="none"
@@ -277,13 +304,22 @@ def loss(output, x, t):
     if t["origin"].numel():
         joint = output.scores(t["origin"], t["horizon"]).log_softmax(-1)
         now = t["horizon"] == 0
-        movement = 0.5 * (
-            segment_loss(joint[now], t["legal"]) + segment_loss(joint[now], t["efficient"])
-        )
-        branch = branch_loss(joint[now], x["departure"][t["origin"][now]], t["legal"])
+        moving = t["origin"][now]
+        legal = segment_loss(joint[now], t["legal"])
+        efficient = segment_loss(joint[now], t["efficient"])
+        progress = progress_loss(joint[now], x["geodesic"][moving], t["legal"], t["preference"])
+        # If following a winning point needs more decisions on the reference,
+        # avoid pushing it away through the minimum-length lattice.
+        far = t["legal"].gather(1, (t["legal"] >= 0).sum(1, keepdim=True) - 1)
+        chosen = torch.where(t["preference"][:, None] == -1, t["legal"][:, :1], far)
+        conflict = (t["preference"].abs() == 1) & ~(t["efficient"] == chosen).any(1)
+        movement = 0.5 * (legal + torch.where(conflict, legal, efficient))
+        branch = branch_loss(joint[now], x["departure"][moving], t["legal"])
         movement = (1 - BRANCH_WEIGHT) * movement + BRANCH_WEIGHT * branch
-        first = first.index_add(0, t["origin"][now], movement)
-        future = joint_plan_loss(joint, t)
+        first = first.index_add(0, moving, movement + PROGRESS_WEIGHT * progress)
+        inconsistent = torch.zeros_like(length, dtype=torch.bool).index_copy(0, moving, conflict)
+        future = joint_plan_loss(joint, t).masked_fill(inconsistent, 0)
+        count = count.masked_fill(inconsistent, 0)
 
     def per_instruction(values):
         counts = torch.bincount(x["episode"], minlength=len(x["words"]))

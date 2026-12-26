@@ -405,7 +405,7 @@ def test_epoch_records_exact_closed_loop_training_count(kp, monkeypatch, tmp_pat
     rows = []
     seen = {"episodes": 778, "split": "val_seen", "counts": {"success":300}}
     seen_ev = SimpleNamespace(run=lambda *args: seen)
-    train_k4.evaluate_epoch(tmp_path, {}, model, model, ev, seen_ev, {}, rows, "r2r-01")
+    train_k4.evaluate_epoch(tmp_path, {}, model, model, ev, seen_ev, {"r2r": None, "rxr": None}, rows, "r2r-01")
     assert rows[0]["val_seen"] == seen
     assert rows[0]["rxr"] == rxr
     assert rows[0]["train_probe"]["rxr"]["success_count"] == 321
@@ -718,11 +718,13 @@ def test_policy_called_only_at_keypoints(kp, monkeypatch):
     class Net:
         training = False
 
-        def __call__(self, enc, x, previous):
+        def __call__(self, enc, x, previous, memory):
             calls.append(x["anchors"][0].tolist())
             assert (previous is None) == (len(calls) == 1)
+            assert (memory is None) == (len(calls) == 1)
             return SimpleNamespace(
                 stop=torch.tensor([-2.0 if len(calls) == 1 else 2.0]),
+                memory=SimpleNamespace(select=lambda keep: keep),
                 history=torch.ones(2, 1, 3),
             )
 
@@ -836,6 +838,7 @@ def test_navigation_uses_only_map_points_and_causal_state(kp):
     )
     x = {
         "position": torch.zeros(1, 3),
+        "episode": torch.tensor([0]), "words": torch.ones(1, 3, 16),
         "rotation": torch.eye(3)[None],
         "edges": torch.tensor([1]),
         "visits": torch.tensor([[1, 0, 0, 0]]),
@@ -864,7 +867,7 @@ def test_navigation_uses_only_map_points_and_causal_state(kp):
                 p.grad is not None and p.grad.abs().sum() > 0
                 for p in layer.parameters()
             )
-            for layer in parts
+            for layer in parts if layer is not nav.update_plan  # single initial decision
         )
 
 
@@ -929,7 +932,7 @@ def test_selected_readout_matches_full_logits_and_gradients(kp):
     assert selected_point_logits(queries, keys, valid, rows, current, empty, empty).shape == (0, 19)
 
 
-@pytest.mark.parametrize("problem", [None, "architecture", "source", "split", "tag", "weights"])
+@pytest.mark.parametrize("problem", [None, "architecture", "source", "mixed", "split", "tag", "weights"])
 def test_warm_start_strictly_checks_weights_and_training_splits(kp, monkeypatch, tmp_path, problem):
     import json
     import train_k4
@@ -949,6 +952,9 @@ def test_warm_start_strictly_checks_weights_and_training_splits(kp, monkeypatch,
         original["model"] = {"hidden": 99}
     elif problem == "source":
         original["training"]["sources"] = ["rxr"]
+    elif problem == "mixed":
+        original["training"]["sources"] = ["r2r", "rxr"]
+        info["diagnostic"]["rxr"] = [("a", "rxr/2")]
     elif problem == "split":
         manifest["train"] = ["v"]
     elif problem == "tag":
@@ -1024,7 +1030,8 @@ def test_joint_epoch_counts_and_audits_both_sources(kp, monkeypatch, tmp_path):
     plan = joint_schedule(pools, "test")
     log = []
 
-    def update(net, maps, pool, batch, opt, check):
+    def update(net, maps, pool, batch, opt, check, *, trials):
+        assert not trials
         n = float(len(batch[0]))
         return dict(decisions=3*n, go_labels=2*n, branch_hits=n, point_hits=n,
                     length_hits=n, forecast_labels=3*n, ignored_early_stops=0.)
