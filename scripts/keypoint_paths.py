@@ -86,6 +86,29 @@ def teaching_plan(graph, route):
     return route, end, cost
 
 
+def optimal_transitions(demo, start):
+    layers = []
+    active = {start}
+    for remaining in range(demo.cost[start], 0, -1):
+        edges = [
+            (i, j, demo.route[j])
+            for i in sorted(active)
+            for j in range(i + 1, demo.end[i] + 1)
+            if demo.cost[j] + 1 == remaining
+        ]
+        if not edges:
+            raise ValueError("Incomplete optimal suffix")
+        for i in active:
+            nodes = [node for src, _, node in edges if src == i]
+            if len(nodes) != len(set(nodes)):
+                raise ValueError("Duplicate physical transition in one suffix state")
+        layers.append(edges)
+        active = {j for _, j, _ in edges}
+    if active != {len(demo.route) - 1}:
+        raise ValueError("Optimal suffix did not terminate")
+    return layers
+
+
 class PointIndex:
     """All physical points, in node order. Only directed reachability restricts GO."""
 
@@ -127,6 +150,23 @@ class PointIndex:
             return seen[labels]
 
         self.reachable = reachable
+        from scipy.sparse.csgraph import dijkstra
+
+        weighted = csr_matrix((
+            [graph.links[self.rows[u]][self.rows[v]].length for u, v in zip(src, dst, strict=True)],
+            (src, dst),
+        ), shape=(len(row), len(row)))
+
+        @lru_cache(maxsize=64)
+        def distances(node):
+            return dijkstra(weighted, directed=True, indices=row[node]).astype(np.float32)
+
+        self.distances = distances
+
+    def geodesic(self, nodes):
+        import numpy as np
+
+        return np.stack([self.distances(u) for u in nodes])
 
     def accessible(self, nodes):
         import numpy as np

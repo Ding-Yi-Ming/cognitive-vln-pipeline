@@ -36,7 +36,7 @@ def execute(graph, state, run, target, budget):
 
 
 @torch.inference_mode()
-def navigate(net, encoded, graph, starts, budget):
+def navigate(net, encoded, graph, starts, budget, wait=None):
     m = encoded.memory
     if net.training or graph.ids != m.ids:
         raise ValueError("Invalid deployment policy or map")
@@ -46,7 +46,9 @@ def navigate(net, encoded, graph, starts, budget):
     histories = {i: [states[i].node] for i in active}
     previous = None
     while active:
-        timer = Timer(m.xyz.device, True, len(active) == 1)
+        if wait is not None:
+            wait()
+        timer = Timer(m.xyz.device, len(active) == 1, len(active) == 1)
         segments = []
         for i in active:
             state = states[i]

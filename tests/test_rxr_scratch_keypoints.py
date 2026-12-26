@@ -30,6 +30,377 @@ def graph(n, edges):
     )
 
 
+def test_expanded_training_sample_preserves_originals_and_building_split(kp):
+    from keypoint_train_probes import expanded_manifest
+
+    info = {
+        "train": ["a", "b", "c"],
+        "unseen": ["v"],
+        "diagnostic": {"rxr": [["a", "rxr/0"]], "r2r": [["a", "0"]]},
+    }
+    roster = {
+        "online": [
+            [source, scene, f"{prefix}{i}"]
+            for source, prefix in (("rxr", "rxr/"), ("r2r", ""))
+            for i, scene in enumerate(("a", "a", "b", "b", "c", "c", "v"))
+        ]
+    }
+    result = expanded_manifest(info, roster, 5)
+    assert result == expanded_manifest(info, roster, 5)
+    assert info["diagnostic"]["rxr"] == [["a", "rxr/0"]]
+    for source, samples in result["diagnostic"].items():
+        assert len(samples) == len(set(map(tuple, samples))) == 5
+        assert samples[0] == ("a", "rxr/0" if source == "rxr" else "0")
+        assert {scene for scene, _ in samples} == {"a", "b", "c"}
+    with pytest.raises(ValueError, match="available pool"):
+        expanded_manifest(info, roster, 7)
+    with pytest.raises(ValueError, match="cover buildings"):
+        expanded_manifest(info, roster, 1)
+
+
+@pytest.mark.parametrize("reuse_r2r", [False, True])
+@pytest.mark.parametrize("reuse_partial", [False, True])
+def test_training_probes_reuse_originals_and_infer_only_missing(kp, monkeypatch, tmp_path, reuse_r2r, reuse_partial):
+    import json
+    import train_k4
+
+    g = graph(1, [])
+    memory = SimpleNamespace(ids=g.ids)
+    calls = []
+    waits = []
+    sources = {
+        src: [SimpleNamespace(eid=f"{prefix}{i}", node=0) for i in range(1024)]
+        for src, prefix in (("rxr", "rxr/"), ("r2r", ""))
+    }
+    pools = [SimpleNamespace(starts={"a": rows}) for rows in sources.values()]
+
+    def row(eid):
+        return {"scene": "a", "episode": eid, "nodes": ["0"], "path": [[0, 0, 0]], "status": "STOP", "length_m": 0.0}
+
+    reference = tmp_path / "original.jsonl"
+    original = sources["rxr"][:256] + (sources["r2r"][:256] if reuse_r2r else [])
+    reference.write_text("".join(json.dumps(row(s.eid)) + "\n" for s in original))
+    reuse_paths = [reference]
+    retained = {s.eid for s in original}
+    if reuse_partial:
+        partial = tmp_path / "partial.jsonl"
+        saved = sources["rxr"][:300] + sources["r2r"][:128]
+        partial.write_text("".join(json.dumps(row(s.eid)) + "\n" for s in saved))
+        reuse_paths.append(partial)
+        retained.update(s.eid for s in saved)
+
+    class Maps:
+        memories = {"a": memory}
+
+        def __call__(self, base):
+            return base
+
+    def navigate(net, encoded, graph, starts, budget, wait=None):
+        assert budget == 117
+        if wait is not None:
+            wait()
+        calls.extend(s.eid for s in starts)
+        return [row(s.eid) for s in starts]
+
+    def measure(command, check):
+        assert check and command[2] == "measure"
+        dest = Path(command[3])
+        rows = [json.loads(s) for s in (dest / "paths.jsonl").read_text().splitlines()]
+        assert len(rows) == len({(r["scene"], r["episode"]) for r in rows}) == 2048
+        result = {src: {"n": sum(r["episode"].startswith("rxr/") == (src == "rxr") for r in rows), "success": 0.5} for src in sources}
+        (dest / "result.json").write_text(json.dumps(result))
+
+    monkeypatch.setattr(train_k4.GeometryGraph, "load", lambda *args: g)
+    monkeypatch.setattr(train_k4, "navigate", navigate)
+    monkeypatch.setattr(train_k4.subprocess, "run", measure)
+    net = SimpleNamespace(encode=lambda m: SimpleNamespace(memory=m))
+    dest = tmp_path / "merged"
+    result = train_k4.probes({"data": {"simulator": "python"}, "run": str(tmp_path)}, net, Maps(), pools, dest, reuse_paths=reuse_paths, wait=lambda: waits.append(True))
+    assert {src: r["n"] for src, r in result.items()} == {"rxr": 1024, "r2r": 1024}
+    assert not set(calls).intersection(retained)
+    assert len(calls) == 2048 - len(retained)
+    counts = json.loads((dest / "evaluation-counts.json").read_text())
+    rxr_reused = 300 if reuse_partial else 256
+    r2r_reused = 256 if reuse_r2r else (128 if reuse_partial else 0)
+    assert counts["rxr"] == {"reused": rxr_reused, "inferred": 1024 - rxr_reused}
+    assert counts["r2r"] == {"reused": r2r_reused, "inferred": 1024 - r2r_reused}
+    assert waits
+
+
+@pytest.mark.parametrize("problem", ["duplicate", "unknown", "wrong_start"])
+def test_training_probes_reject_invalid_reused_paths(kp, tmp_path, problem):
+    import json
+    import train_k4
+
+    row = {"scene": "a", "episode": "rxr/0", "nodes": ["0"]}
+    if problem == "unknown":
+        row["episode"] = "rxr/9"
+    if problem == "wrong_start":
+        row["nodes"] = ["1"]
+    path = tmp_path / "paths.jsonl"
+    path.write_text(json.dumps(row) + "\n" + (json.dumps(row) + "\n" if problem == "duplicate" else ""))
+    maps = SimpleNamespace(memories={"a": SimpleNamespace(ids=["0"])})
+    pools = [SimpleNamespace(starts={"a": [SimpleNamespace(eid="rxr/0", node=0)]})]
+    with pytest.raises(ValueError, match="reused|Reused"):
+        train_k4.probes({}, None, maps, pools, tmp_path / "output", reuse_paths=[path])
+
+
+def test_training_window_waits_until_fit_finishes(kp, monkeypatch, tmp_path):
+    import keypoint_train_probes as probes
+
+    (tmp_path / "rxr-01").mkdir()
+    checks = []
+
+    def finish(delay):
+        checks.append(delay)
+        (tmp_path / "fit-rxr-01.exit").write_text("0")
+
+    monkeypatch.setattr(probes.time, "sleep", finish)
+    assert probes.wait_for_training_window(tmp_path) >= 0
+    assert checks == [1]
+    assert probes.wait_for_training_window(tmp_path) == 0
+    (tmp_path / "rxr-02").mkdir()
+    (tmp_path / "fit-rxr-02.exit").write_text("1")
+    with pytest.raises(RuntimeError, match="stage rxr-02 failed"):
+        probes.wait_for_training_window(tmp_path)
+
+
+def test_training_window_respects_pause_and_terminal_failure(kp, monkeypatch, tmp_path):
+    import keypoint_train_probes as probes
+
+    pause = tmp_path / "user-paused.json"
+    pause.write_text("{}")
+    checks = []
+
+    def resume(delay):
+        checks.append(delay)
+        pause.unlink()
+
+    monkeypatch.setattr(probes.time, "sleep", resume)
+    probes.wait_for_training_window(tmp_path)
+    assert checks == [1]
+    (tmp_path / "runner.exit").write_text("0")
+    assert probes.wait_for_training_window(tmp_path) == 0
+    (tmp_path / "runner.exit").write_text("143")
+    with pytest.raises(RuntimeError, match="runner failed with 143"):
+        probes.wait_for_training_window(tmp_path)
+
+
+def test_completed_probes_resume_and_recover_saved_result(kp, tmp_path):
+    import json
+    from keypoint_train_probes import completed_tags
+
+    run = tmp_path / "run"
+    dest = tmp_path / "probes"
+    run.mkdir()
+    dest.mkdir()
+    result = {src: {"n": 1024, "success": 0.5} for src in ("rxr", "r2r")}
+    for tag in ("rxr-01", "rxr-02"):
+        (run / tag).mkdir()
+        (dest / tag).mkdir()
+        (dest / f"{tag}.exit").write_text("0")
+        (dest / tag / "result.json").write_text(json.dumps(result))
+    (dest / "epochs.jsonl").write_text(json.dumps({"tag": "rxr-01", "training_probe": result}) + "\n")
+    assert completed_tags(run, dest, 1024) == {"rxr-01", "rxr-02"}
+    before = (dest / "epochs.jsonl").read_text()
+    assert completed_tags(run, dest, 1024) == {"rxr-01", "rxr-02"}
+    assert (dest / "epochs.jsonl").read_text() == before
+
+
+@pytest.mark.parametrize("last_probe_code", [None, 0, 1])
+def test_probe_queue_drains_epochs_created_during_assessment(kp, monkeypatch, tmp_path, last_probe_code):
+    import json
+    import keypoint_train_probes as probes
+
+    run = tmp_path / "run"
+    dest = tmp_path / "probes"
+    features = tmp_path / "features"
+    run.mkdir()
+    (features / "data").mkdir(parents=True)
+    (run / "english.json").write_text(json.dumps({"diagnostic": {"rxr": [], "r2r": []}}))
+    (run / "rxr-01").mkdir()
+    (run / "fit-rxr-01.exit").write_text("0")
+    (run / "probes-rxr-01.exit").write_text("0")
+    result = {src: {"n": 1024, "success": 0.5} for src in ("rxr", "r2r")}
+    counts = {src: {"reused": 256, "inferred": 768} for src in result}
+    calls = []
+
+    def read(path):
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def assess(c, net, maps, pools, output, reuse_paths, wait):
+        wait()
+        calls.append(output.name)
+        output.mkdir()
+        (output / "evaluation-counts.json").write_text(json.dumps(counts))
+        if output.name == "rxr-01":
+            (run / "rxr-02").mkdir()
+            (run / "fit-rxr-02.exit").write_text("0")
+            if last_probe_code is not None:
+                (run / "probes-rxr-02.exit").write_text(str(last_probe_code))
+            (run / "runner.exit").write_text("0")
+        return result
+
+    model = SimpleNamespace(eval=lambda: None)
+    monkeypatch.setattr(probes, "read", read)
+    monkeypatch.setattr(probes, "expanded_manifest", lambda info, roster, samples: info)
+    monkeypatch.setattr(probes, "original_paths", lambda *args: tmp_path / "original.jsonl")
+    monkeypatch.setattr(probes, "load_training", lambda *args: {})
+    monkeypatch.setattr(probes.train_k4, "FOLDER", features)
+    monkeypatch.setattr(probes.train_k4, "seed_all", lambda *args: None)
+    monkeypatch.setattr(probes.train_k4, "initialize", lambda *args: (model, model, {}))
+    monkeypatch.setattr(probes.train_k4, "restore", lambda *args: None)
+    monkeypatch.setattr(probes.train_k4, "probes", assess)
+    monkeypatch.setattr(probes.time, "sleep", lambda *args: None)
+    if last_probe_code != 0:
+        with pytest.raises(RuntimeError, match="original assessments"):
+            probes.run(run, dest, 1024)
+        assert calls == ["rxr-01"]
+    else:
+        probes.run(run, dest, 1024)
+        assert calls == ["rxr-01", "rxr-02"]
+        records = [json.loads(line) for line in (dest / "epochs.jsonl").read_text().splitlines()]
+        assert [row["tag"] for row in records] == calls
+        assert all((dest / f"{tag}.exit").read_text().strip() == "0" for tag in calls)
+
+
+def test_partial_probe_paths_are_preserved_and_salvaged(kp, tmp_path):
+    import json
+    from keypoint_train_probes import preserve_partial
+
+    path = tmp_path / "rxr-04"
+    path.mkdir()
+    text = json.dumps({"scene": "a", "episode": "rxr/1"}) + '\n{"scene":'
+    (path / "paths.jsonl").write_text(text)
+    (path / "other.json").write_text("{}")
+    (valid,) = preserve_partial(tmp_path, "rxr-04")
+    assert not path.exists()
+    assert (valid.parent / "paths.jsonl").read_text() == text
+    assert (valid.parent / "other.json").read_text() == "{}"
+    assert json.loads(valid.read_text()) == {"scene": "a", "episode": "rxr/1"}
+
+
+def test_r2r_only_manifest_and_expanded_result(kp, tmp_path):
+    import json
+    from keypoint_train_probes import expanded_manifest, original_paths, validate_result, assessment_row, completed_tags
+
+    info = {"train": ["a", "b"], "unseen": ["v"], "diagnostic": {"r2r": [["a", "0"]]}}
+    roster = {"online": [["r2r", "a", "0"], ["r2r", "a", "1"], ["r2r", "b", "2"], ["rxr", "b", "rxr/0"]]}
+    expanded = expanded_manifest(info, roster, 3)
+    assert set(expanded["diagnostic"]) == {"r2r"}
+    assert {scene for scene, _ in expanded["diagnostic"]["r2r"]} == {"a", "b"}
+    run = tmp_path / "run"
+    dest = tmp_path / "expanded"
+    original = run / "r2r-01/train"
+    original.mkdir(parents=True)
+    (original / "paths.jsonl").write_text(json.dumps({"scene": "a", "episode": "0"}) + "\n")
+    assert original_paths(run, "r2r-01", info) == original / "paths.jsonl"
+    result = {"r2r": {"n": 1024, "success": 0.5}}
+    validate_result(result, 1024, ("r2r",))
+    with pytest.raises(ValueError, match="Incomplete"):
+        validate_result({**result, "rxr": result["r2r"]}, 1024, ("r2r",))
+    row = assessment_row(run, "r2r-01", result, 1, 0, None, ("r2r",))
+    assert row["training_sources"] == ["r2r"]
+    assert row["training_probe"]["r2r"]["success_count"] == 512
+    (dest / "r2r-01").mkdir(parents=True)
+    (dest / "r2r-01.exit").write_text("0")
+    (dest / "r2r-01/result.json").write_text(json.dumps(result))
+    assert completed_tags(run, dest, 1024, ("r2r",)) == {"r2r-01"}
+
+
+def test_r2r_only_training_pool_excludes_rxr(kp, monkeypatch, tmp_path):
+    import rxr_scratch_batches as batches
+
+    def segment(eid):
+        return SimpleNamespace(eid=eid, scene="a", words=torch.zeros(2, 768), events=[(None, 0)], samples=[{"t": 0, "label": {"stop": True}}])
+
+    segments = {eid: segment(eid) for eid in ("0", "1", "rxr/0")}
+    monkeypatch.setattr(batches, "scene_records", lambda *args: [
+        (seg, {"nodes":[0], "first_stop":0}, eid=="0") for eid,seg in segments.items()
+    ])
+    monkeypatch.setattr(batches, "jobs", lambda scene: [(src, {"id": eid, "scene": "a", "trajectory": 5}) for src, eid in (("r2r", "0"), ("rxr", "rxr/0"), ("r2r", "1"))])
+    monkeypatch.setattr(batches, "read", lambda *args: {"counts": {"r2r": {"demos": 2, "steps": 2}}})
+    monkeypatch.setattr(batches, "prepare", lambda seg, graph, cache, nodes: SimpleNamespace(scene=seg.scene, eid=seg.eid, words=seg.words, samples=seg.samples, cost=[0], terminal_start=0, route=nodes))
+    from cognitive_vln.map_policy.geometry_graph import GeometryGraph
+    monkeypatch.setattr(GeometryGraph, "load", lambda *args: object())
+    monkeypatch.setattr(batches, "POOL", tmp_path)
+    segments["0"].samples[0]["start"] = 0
+    manifest = {"train": ["a"], "diagnostic": {"r2r": [["a", "0"]]}, "languages": {"r2r-en": {"instructions": 2}, "rxr-en": {"instructions": 1}}}
+    original_jobs = batches.jobs
+    monkeypatch.setattr(batches, "jobs", lambda scene: [(src, dict(e, rotation=[0, 0, 0, 1], goal=[0,0,0])) for src, e in original_jobs(scene)])
+    pools = batches.load_training(tmp_path, manifest, {})
+    assert set(pools) == {"r2r"}
+    assert set(pools["r2r"].demos) == set(pools["r2r"].texts) == {"0", "1"}
+
+
+def test_stage_wait_handles_success_failure_pause_and_missing_exit(kp, monkeypatch, tmp_path):
+    import keypoint_wait
+
+    marker = tmp_path / "runner.exit"
+    marker.write_text("0")
+    pause = tmp_path / "user-paused.json"
+    pause.write_text("{}")
+    slept = []
+    monkeypatch.setattr(keypoint_wait.time, "sleep", lambda seconds: (slept.append(seconds), pause.unlink()))
+    keypoint_wait.wait(tmp_path, ["runner.exit"], [999999999])
+    assert slept == [1]
+    marker.write_text("1")
+    with pytest.raises(RuntimeError, match="failed with 1"):
+        keypoint_wait.wait(tmp_path, ["runner.exit"], [999999999])
+    marker.unlink()
+    with pytest.raises(RuntimeError, match="exited without"):
+        keypoint_wait.wait(tmp_path, ["runner.exit"], [999999999])
+    with pytest.raises(ValueError, match="filenames"):
+        keypoint_wait.wait(tmp_path, ["../runner.exit"], [1])
+
+
+def test_r2r_only_selection_requires_complete_validation(kp):
+    from train_k4 import select_r2r
+
+    def row(epoch, count):
+        return {"tag": f"r2r-{epoch:02d}", "phase": "r2r", "val_seen": {"episodes":778, "success":1-count/1839}, "r2r": {"split": "val_unseen", "episodes": 1839, "counts": {"success": count}, "success": count / 1839, "spl": 0.1, "ndtw": 0.2}}
+
+    rows = [row(1, 735), row(2, 552)]
+    result = select_r2r(rows)
+    assert result["best_r2r"] is rows[0] and result["final"] is rows[1]
+    assert set(result) == {"best_r2r", "final"}
+    rows[1]["val_seen"]["episodes"] = 777
+    with pytest.raises(ValueError, match="complete"):
+        select_r2r(rows)
+    rows[1]["val_seen"]["episodes"] = 778
+    rows[1]["r2r"]["episodes"] = 1
+    with pytest.raises(ValueError, match="complete"):
+        select_r2r(rows)
+
+
+def test_epoch_records_exact_closed_loop_training_count(kp, monkeypatch, tmp_path):
+    import json
+    import train_k4
+
+    dest = tmp_path / "r2r-01"
+    dest.mkdir()
+    (dest / "fit.json").write_text("{}")
+    r2r = {"split": "val_unseen", "episodes": 1839, "counts": {"success": 900}, "success": 900 / 1839, "spl": 0.1, "ndtw": 0.2}
+    ev = SimpleNamespace(run=lambda *args: r2r)
+    monkeypatch.setattr(train_k4, "plan_statistics", lambda *args: {"episodes": 1839})
+
+    def probes(c, net, maps, pools, output):
+        output.mkdir()
+        (output / "metrics.json").write_text(json.dumps({"r2r": {str(i): {"success": i < 512} for i in range(1024)}}))
+        return {"r2r": {"n": 1024, "success": 0.5}}
+
+    monkeypatch.setattr(train_k4, "probes", probes)
+    model = SimpleNamespace(eval=lambda: None)
+    rows = []
+    seen = {"episodes": 778, "split": "val_seen", "counts": {"success":300}}
+    seen_ev = SimpleNamespace(run=lambda *args: seen)
+    train_k4.evaluate_epoch(tmp_path, {}, model, model, ev, seen_ev, {}, rows, "r2r-01")
+    assert rows[0]["val_seen"] == seen
+    assert rows[0]["train_probe"]["r2r"] == {"n": 1024, "success": 0.5, "success_count": 512}
+    assert json.loads((tmp_path / "best.json").read_text())["r2r"]["counts"]["success"] == 900
+    assert (tmp_path / "probes-r2r-01.exit").read_text().strip() == "0"
+
+
 def test_long_hallway_and_required_turn(kp):
     g = graph(13, [(i, i + 1, 1.0) for i in range(12)] + [(0, 9, 2.0)])
     route = tuple(range(13))
@@ -112,7 +483,8 @@ def test_full_map_point_scoring_and_gradients(kp):
             encoded=SimpleNamespace(memory=SimpleNamespace(rows=rows)),
             length=torch.tensor([[0.0, 1.0]]),
             stop=torch.tensor([-0.5]),
-            points=y,
+            points=y[:, 0],
+            scores=lambda origin, horizon: y[origin, horizon],
         )
     )
     assert plan.nodes == [n - 1, 0] and plan.scored == n - 1
@@ -143,6 +515,7 @@ def test_boundary_labels_cover_points_and_only_causal_history(kp):
         route,
         end,
         cost,
+        len(route)-1,
     )
     seg = decisions(d, g)
     index = kp.PointIndex(g)
@@ -153,7 +526,7 @@ def test_boundary_labels_cover_points_and_only_causal_history(kp):
         xyz=torch.tensor(g.xyz),
     )
     batch = inputs([seg], memory)
-    t = targets([seg], memory)
+    t = targets([seg], memory, {d.eid: d})
     assert batch["step"].tolist() == [0, 3]
     assert batch["visits"].tolist() == [[1, 0, 0, 0], [1, 1, 1, 1]]
     assert batch["accessible"].tolist() == [[True] * 4, [False, False, False, True]]
@@ -208,7 +581,8 @@ def test_ties_unreachable_and_binary_stop(kp):
     )
     y = SimpleNamespace(
         encoded=SimpleNamespace(memory=SimpleNamespace(rows=rows)),
-        points=logits,
+        points=logits[:, 0],
+        scores=lambda origin, horizon: logits[origin, horizon],
         length=torch.zeros(4, 1),
         stop=torch.tensor([-1.0, -1.0, 0.0, -1.0]),
     )
@@ -224,7 +598,9 @@ def test_stop_only_loss_is_finite(kp):
 
     index = kp.PointIndex(graph(1, []))
     m = SimpleNamespace(index=index, xyz=torch.zeros(1, 3))
-    t = targets([SimpleNamespace(samples=[{"node": 0, "options": []}])], m)
+    demo = SimpleNamespace(scene="a", route=(0,), cost=[0], end=[], terminal_start=0)
+    segment = SimpleNamespace(eid="x", scene="a", samples=[{"node": 0, "t": 0, "options": []}])
+    t = targets([segment], m, {"x": demo})
     y = SimpleNamespace(
         stop=torch.zeros(1, requires_grad=True),
         goal=torch.zeros(1, 1),
@@ -263,11 +639,12 @@ def test_suffix_supervision_has_no_future_inputs(kp):
     s = Segment(
         "a", "x", torch.ones(1, 768), [(np.zeros(13), i) for i in range(4)], rows
     )
-    t = targets([s], m)
+    demo = SimpleNamespace(scene="a", route=(0, 1, 2, 3), cost=[3, 2, 1, 0], end=[1, 2, 3], terminal_start=3)
+    t = targets([s], m, {"x": demo})
     assert t["length"].tolist() == [3, 2, 1, 0]
     assert t["origin"].tolist() == [0, 0, 0, 1, 1, 2]
     assert t["horizon"].tolist() == [0, 1, 2, 0, 1, 0]
-    assert t["legal"].flatten().tolist() == [1, 2, 3, 2, 3, 3]
+    assert t["legal"].flatten().tolist() == [1, 2, 3]
     x = inputs([s], m)
     assert x["visits"].tolist()[1] == [1, 1, 0, 0]
     assert "options" not in x and "goal" not in x and "horizon" not in x
@@ -350,6 +727,14 @@ def test_policy_called_only_at_keypoints(kp, monkeypatch):
     assert searches == [(0, 11)]
     assert run["decisions"][0]["plan"] == ["11", "10", "11"]
     assert run["decisions"][0]["raw_plan"] == ["11", "11", "10", "11"]
+    calls.clear()
+    searches.clear()
+    waits = []
+    (repeated,) = keypoint_rollout.navigate(
+        Net(), encoded, g, [start], 117, wait=lambda: waits.append(True)
+    )
+    assert waits == [True, True]
+    assert repeated["nodes"] == run["nodes"] and repeated["status"] == run["status"]
 
 
 def test_trajectory_audit(kp, tmp_path):
@@ -442,17 +827,19 @@ def test_navigation_uses_only_map_points_and_causal_state(kp):
         "edges": torch.tensor([1]),
         "visits": torch.tensor([[1, 0, 0, 0]]),
         "accessible": torch.tensor([[True, True, False, True]]),
+        "geodesic": torch.tensor([[0.0, 3.0, float("inf"), 8.0]]),
     }
     z = torch.randn(1, 16, requires_grad=True)
     encoded = Encoded(m, nav.key(m.local[m.rows]))
     task = (None, torch.randn(1, 3, 16), torch.ones(1, 3, dtype=torch.bool))
     y = nav(encoded, x, task, z, torch.tensor([0]), None)
-    assert y.points.shape == (1, 5, 4)
-    assert y.points[0, 0].isfinite().tolist() == [False, True, False, True]
+    assert y.points.shape == (1, 4) and y.queries.shape == (1, 5, 8)
+    assert y.points[0].isfinite().tolist() == [False, True, False, True]
     assert torch.equal(y.goal.isfinite(), x["accessible"])
-    assert y.points[0, 1:, 0].isfinite().all() and y.points[0, :, 2].isneginf().all()
+    future = y.scores(torch.zeros(4, dtype=torch.long), torch.arange(1, 5))
+    assert future[:, 0].isfinite().all() and future[:, 2].isneginf().all()
     assert y.length[0, 4].isneginf()
-    (-y.points[0, 0].log_softmax(0)[3] + y.stop.square().sum()).backward()
+    (-y.points[0].log_softmax(0)[3] + y.stop.square().sum()).backward()
     assert z.grad.abs().sum() > 0 and m.local.grad[6].abs().sum() > 0
     assert m.local.grad[5].abs().sum() == 0
     for parts in nav.groups().values():
@@ -463,3 +850,246 @@ def test_navigation_uses_only_map_points_and_causal_state(kp):
             )
             for layer in parts
         )
+
+
+@pytest.mark.parametrize("revisit", [False, True])
+def test_joint_suffix_probability_and_gradients_match_enumeration(kp, revisit):
+    from keypoint_supervision import joint_plan_loss, targets
+
+    if revisit:
+        route = (0, 1, 0, 2)
+        demo = SimpleNamespace(scene="a", route=route, cost=[3, 2, 1, 0], end=[1, 2, 3], terminal_start=3)
+        progress, accepted = 0, [(1, 0, 2)]
+        options = [(1, True)]
+        n = 3
+    else:
+        route = tuple(range(13))
+        cost = [4] * 4 + [3, 2, 2, 1, 1, 1, 1, 1, 0]
+        demo = SimpleNamespace(scene="a", route=route, cost=cost, end=[1, 2, 3, 4, 6, 8, 9, 12, 12, 12, 12, 12], terminal_start=12)
+        progress = 4
+        accepted = [(5, 7, 12), (5, 8, 12), (6, 7, 12), (6, 8, 12), (6, 9, 12)]
+        options = [(5, True), (6, True)]
+        n = 13
+    index = kp.PointIndex(graph(n, [(i, (i + 1) % n, 1.0) for i in range(n)]))
+    m = SimpleNamespace(index=index, xyz=torch.zeros(n, 3))
+    s = SimpleNamespace(scene="a", eid="x", samples=[{"t": progress, "node": route[progress], "options": options}])
+    t = targets([s], m, {"x": demo})
+    torch.manual_seed(173)
+    scores = torch.randn(3, n, dtype=torch.double, requires_grad=True)
+    log_probs = scores.log_softmax(1)
+    actual = joint_plan_loss(log_probs, t).sum()
+    paths = torch.stack([sum(log_probs[h, node] for h, node in enumerate(path)) for path in accepted])
+    expected = -paths.logsumexp(0) / 3
+    assert actual.item() == pytest.approx(expected.item(), abs=1e-12)
+    actual_grad = torch.autograd.grad(actual, scores, retain_graph=True)[0]
+    expected_grad = torch.autograd.grad(expected, scores)[0]
+    torch.testing.assert_close(actual_grad, expected_grad, atol=1e-12, rtol=1e-12)
+    assert actual >= 0 and actual_grad.isfinite().all()
+    if not revisit:
+        union = sum(log_probs[h, list(sorted({p[h] for p in accepted}))].logsumexp(0) for h in range(3))
+        assert union > paths.logsumexp(0)
+        assert (5, 9, 12) not in accepted
+
+
+def test_selected_readout_matches_full_logits_and_gradients(kp):
+    from keypoint_policy import point_logits, selected_point_logits
+
+    torch.manual_seed(173)
+    queries = torch.randn(5, 117, 8, requires_grad=True)
+    keys = torch.randn(5, 19, 8, requires_grad=True)
+    rows = torch.arange(19) * 2
+    current = rows[:5]
+    valid = torch.rand(5, 19) > 0.2
+    origin = torch.tensor([4, 1, 0, 3, 0, 4, 1])
+    horizon = torch.tensor([0, 2, 116, 51, 0, 1, 0])
+    full = point_logits(queries, keys, valid, rows, current)[origin, horizon]
+    selected = selected_point_logits(queries, keys, valid, rows, current, origin, horizon)
+    torch.testing.assert_close(selected, full)
+    a = torch.autograd.grad(selected.masked_fill(~selected.isfinite(), 0).square().sum(), (queries, keys), retain_graph=True)
+    b = torch.autograd.grad(full.masked_fill(~full.isfinite(), 0).square().sum(), (queries, keys))
+    for x, y in zip(a, b, strict=True):
+        torch.testing.assert_close(x, y)
+    empty = torch.empty(0, dtype=torch.long)
+    assert selected_point_logits(queries, keys, valid, rows, current, empty, empty).shape == (0, 19)
+
+
+@pytest.mark.parametrize("problem", [None, "architecture", "source", "split", "tag", "weights"])
+def test_warm_start_strictly_checks_weights_and_training_splits(kp, monkeypatch, tmp_path, problem):
+    import json
+    import train_k4
+
+    source = tmp_path / "source"
+    (source / "r2r-11").mkdir(parents=True)
+    (source / "data").mkdir()
+    checkpoint = source / "r2r-11/weights.pt"
+    checkpoint.write_bytes(b"test")
+    c = {k: {} for k in ("model", "history", "candidates", "policy", "map_architecture")}
+    original = {**c, "training": {"sources": ["r2r"]}}
+    info = {"train": ["a"], "unseen": ["v"], "diagnostic": {"r2r": [("a", "x")]}}
+    manifest = dict(info)
+    net, maps = torch.nn.Linear(2, 3), torch.nn.Linear(3, 2)
+    state = {"tag": "r2r-11", "policy": net.state_dict(), "map": maps.state_dict()}
+    if problem == "architecture":
+        original["model"] = {"hidden": 99}
+    elif problem == "source":
+        original["training"]["sources"] = ["rxr"]
+    elif problem == "split":
+        manifest["train"] = ["v"]
+    elif problem == "tag":
+        state["tag"] = "r2r-12"
+    elif problem == "weights":
+        state["policy"] = {}
+    (source / "data/config.json").write_text(json.dumps(original))
+    (source / "english.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(train_k4, "load", lambda _: state)
+    if problem is not None:
+        with pytest.raises((ValueError, RuntimeError)):
+            train_k4.warm_start(checkpoint, c, info, net, maps)
+    else:
+        result = train_k4.warm_start(checkpoint, c, info, net, maps)
+        assert result["strict"] and not result["optimizer_restored"]
+
+
+def test_point_grounding_is_identity_then_trains_all_parts(kp):
+    from keypoint_policy import PointGrounding
+
+    torch.manual_seed(173)
+    module = PointGrounding(16, 8, 2, 0.0)
+    keys = torch.randn(2, 37, 8)
+    words = torch.randn(2, 5, 16)
+    mask = torch.tensor([[True, True, True, False, False], [True] * 5])
+    assert torch.equal(module(keys, words, mask), keys)
+    opt = torch.optim.SGD(module.parameters(), lr=0.1)
+    target = torch.randn_like(keys)
+    for _ in range(3):
+        opt.zero_grad(set_to_none=True)
+        (module(keys, words, mask) - target).square().mean().backward()
+        opt.step()
+    for layer in (module.norm, module.words, module.fuse):
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in layer.parameters())
+    padded = words.clone()
+    padded[0, 3:] = 1000
+    assert torch.equal(module(keys, words, mask), module(keys, padded, mask))
+    changed = words.clone()
+    changed[0, :3] *= -1
+    original, altered = module(keys, words, mask), module(keys, changed, mask)
+    assert not torch.equal(original[0, -1], altered[0, -1])
+    assert torch.equal(original[1], altered[1])
+
+
+@pytest.mark.parametrize("problem", [None, "partial_new", "old_missing", "extra", "shape"])
+def test_warm_start_initializes_only_complete_new_grounding(kp, monkeypatch, tmp_path, problem):
+    import json
+    import train_k4
+    from keypoint_policy import PointGrounding
+
+    source = tmp_path / "source"
+    (source / "r2r-04").mkdir(parents=True)
+    (source / "data").mkdir()
+    checkpoint = source / "r2r-04/weights.pt"
+    checkpoint.write_bytes(b"test")
+    c = {k: {} for k in ("model", "history", "candidates", "policy", "map_architecture")}
+    info = {"train": ["a"], "unseen": ["v"], "diagnostic": {"r2r": [("a", "x")]}}
+    (source / "data/config.json").write_text(json.dumps({**c, "training": {"sources": ["r2r"]}}))
+    (source / "english.json").write_text(json.dumps(info))
+    net = torch.nn.Module()
+    net.navigation = torch.nn.Module()
+    net.navigation.grounding = PointGrounding(16, 8, 2, 0.0)
+    net.navigation.head = torch.nn.Linear(2, 3)
+    maps = torch.nn.Linear(3, 2)
+    fresh = {k: v.clone() for k, v in net.state_dict().items() if k.startswith("navigation.grounding.")}
+    inherited = {k: torch.ones_like(v) for k, v in net.state_dict().items() if k not in fresh}
+    state = {"tag": "r2r-04", "policy": inherited, "map": maps.state_dict()}
+    if problem == "partial_new":
+        state["policy"][next(iter(fresh))] = next(iter(fresh.values()))
+    elif problem == "old_missing":
+        del state["policy"]["navigation.head.bias"]
+    elif problem == "extra":
+        state["policy"]["unknown.weight"] = torch.ones(1)
+    elif problem == "shape":
+        state["policy"]["navigation.head.weight"] = torch.ones(1)
+    monkeypatch.setattr(train_k4, "load", lambda _: state)
+    if problem:
+        with pytest.raises((ValueError, RuntimeError)):
+            train_k4.warm_start(checkpoint, c, info, net, maps)
+    else:
+        result = train_k4.warm_start(checkpoint, c, info, net, maps)
+        assert result["inherited_policy_and_map_strict"]
+        assert set(result["new_grounding_tensors"]) == set(fresh)
+        assert not result["all_policy_and_map_weights_restored"]
+        for key, value in net.state_dict().items():
+            assert torch.equal(value, fresh[key] if key in fresh else inherited[key])
+        state["policy"] = net.state_dict()
+        result = train_k4.warm_start(checkpoint, c, info, net, maps)
+        assert result["all_policy_and_map_weights_restored"] and not result["new_grounding_tensors"]
+
+
+def test_directed_geodesic_matches_executor_including_zero_edges(kp):
+    g = graph(5, [(0, 1, 0.0), (1, 2, 2.5), (2, 0, 1.0), (2, 3, 4.0)])
+    index = kp.PointIndex(g)
+    distances = index.geodesic(range(5))
+    for u in range(5):
+        for v in range(5):
+            if u == v:
+                assert distances[u, v] == 0
+            elif index.accessible([u])[0, v]:
+                assert distances[u, v] == pytest.approx(kp.shortest_path(g, u, v)[1])
+            else:
+                assert np.isinf(distances[u, v])
+
+
+def test_full_destination_differs_from_early_stop_and_mask_has_no_stop_gradient(kp):
+    from cognitive_vln.map_policy.candidates import RouteState
+    from cognitive_vln.map_policy.dataset import Segment
+    from keypoint_supervision import decisions, inputs, loss, pose, prepare, targets
+
+    # Visiting node 1 twice distinguishes causal progress from node membership.
+    g = graph(5, [(0,1,1), (1,2,1), (2,1,1), (1,3,1), (3,4,1), (1,4,1)])
+    q = [0.,0.,0.,1.]
+    state = RouteState(g, 0, q)
+    raw = (0, 1, 2, 1, 3, 4)
+    events, samples = [], []
+    for i, node in enumerate(raw[:4]):
+        if i:
+            state.advance(node)
+        events.append(state.event)
+        samples.append(dict(pose(i, 0, q, node, state.position.tolist(), state.rotation),
+                            label={"route":[1,2,3,4]}))
+    prefix = Segment("a","x",torch.ones(1,768),events,samples)
+    demo = prepare(prefix, g, {}, raw)
+    assert demo.route==raw and demo.terminal_start==3 and demo.route[-1]==4
+    assert len(demo.events)==6 and len(prefix.events)==4
+    seg = decisions(demo,g)
+    m = SimpleNamespace(index=kp.PointIndex(g), xyz=torch.tensor(g.xyz),
+                        rows=torch.arange(5), ids=g.ids)
+    x = inputs([seg],m)
+    assert not {"stop_mask","goal","terminal_start","length"} & set(x)
+    t = targets([seg],m,{"x":demo})
+    assert t["goal"].tolist()==[4]*len(seg.samples)
+    assert t["stop_mask"].tolist()==[r["t"]<3 or r["t"]==5 for r in seg.samples]
+    assert not t["stop_mask"].all()
+    n=len(seg.samples)
+    y=SimpleNamespace(stop=torch.zeros(n,requires_grad=True),goal=torch.zeros(n,5),
+                      length=torch.zeros(n,117),scores=lambda origin,horizon: torch.zeros(len(origin),5))
+    action, *_=loss(y,x,t)
+    action.sum().backward()
+    assert y.stop.grad[0]>0 and y.stop.grad[-1]<0
+    assert (y.stop.grad[~t["stop_mask"]]==0).all()
+    with pytest.raises(ValueError,match="Mismatched"):
+        prepare(prefix,g,{},raw[:-1])
+
+
+def test_noncanonical_edge_preserves_terminal_index(kp):
+    from cognitive_vln.map_policy.dataset import Segment
+    from keypoint_supervision import prepare
+    g = graph(4, [(0,2,3), (0,1,1), (1,2,1), (2,3,1)])
+    prefix=Segment("a","x",torch.ones(1,768),[(None,0),(None,2)],
+                   [dict(node=u,start=0,initial_rotation=[0.,0.,0.,1.],
+                         label={"route":[1,2,3]}) for u in (0,2)])
+    demo=prepare(prefix,g,{},[0,2,3])
+    assert demo.route==(0,1,2,3) and demo.terminal_start==2
+
+
+def test_validation_goals_are_90_percent_rounded_up(kp):
+    from train_k4 import R2R_TARGET, RXR_TARGET
+    assert (R2R_TARGET,RXR_TARGET)==(1656,3303)

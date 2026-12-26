@@ -25,6 +25,26 @@ class Prediction:
     goal: torch.Tensor
     length: torch.Tensor
     stop: torch.Tensor
+    queries: torch.Tensor
+    keys: torch.Tensor
+    reachable: torch.Tensor
+
+    def scores(self, origin, horizon):
+        return selected_point_logits(
+            self.queries, self.keys, self.reachable, self.encoded.memory.rows,
+            self.current, origin, horizon,
+        )
+
+
+def selected_point_logits(queries, keys, reachable, rows, current, origin, horizon):
+    if not origin.numel():
+        return queries.new_empty((0, keys.size(1))).float()
+    width = int(horizon.max()) + 1
+    logits = (queries[:, :width] @ keys.transpose(1, 2))[origin, horizon].float() / (keys.size(-1) ** 0.5)
+    valid = reachable[origin] & (
+        (horizon[:, None] != 0) | (rows[None] != current[origin, None])
+    )
+    return logits.masked_fill(~valid, -torch.inf)
 
 
 def point_logits(queries, keys, reachable, rows, current):
@@ -102,6 +122,24 @@ class Itinerary(nn.Module):
         return result, length
 
 
+class PointGrounding(nn.Module):
+    def __init__(self, d, h, heads, p):
+        super().__init__()
+        self.norm = nn.LayerNorm(h)
+        self.words = nn.MultiheadAttention(
+            h, heads, kdim=d, vdim=d, batch_first=True, dropout=p
+        )
+        self.fuse = nn.Sequential(nn.LayerNorm(3 * h), mlp(3 * h, h, h, p))
+        nn.init.zeros_(self.fuse[-1][-1].weight)
+        nn.init.zeros_(self.fuse[-1][-1].bias)
+
+    def forward(self, keys, words, mask):
+        aligned, _ = self.words(
+            self.norm(keys), words, words, key_padding_mask=~mask, need_weights=False
+        )
+        return keys + self.fuse(torch.cat([keys, aligned, keys * aligned], -1))
+
+
 class RollingNavigation(nn.Module):
     """Fresh navigation decoder; its only map inputs come from the shared encoder."""
 
@@ -111,16 +149,18 @@ class RollingNavigation(nn.Module):
         self.budget = budget
         self.key = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, h))
         self.geometry = mlp(9, h, h, 0.0)
+        self.grounding = PointGrounding(d, h, model["attention_heads"], p)
         self.destination = nn.Linear(d, h)
-        self.fusion = nn.Sequential(nn.LayerNorm(3 * d), mlp(3 * d, d, d, p))
+        self.goal_geometry = mlp(7, d, d, p)
+        self.fusion = nn.Sequential(nn.LayerNorm(4 * d), mlp(4 * d, d, d, p))
         self.plan = Itinerary(d, h, model["attention_heads"], p, self.budget)
         self.query = nn.Linear(h, h)
         self.stop = mlp(d + h, h, 1, p)
 
     def groups(self):
         return {
-            "pointer": (self.key, self.query, self.geometry),
-            "goal": (self.destination, self.fusion),
+            "pointer": (self.key, self.query, self.geometry, self.grounding),
+            "goal": (self.destination, self.goal_geometry, self.fusion),
             "plan": (self.plan,),
             "stop": (self.stop,),
         }
@@ -129,19 +169,35 @@ class RollingNavigation(nn.Module):
         m = encoded.memory
         delta = (m.xyz[m.rows][None] - x["position"][:, None]) @ x["rotation"]
         keys = encoded.points[None] + self.geometry(spatial(delta, x["visits"]))
+        keys = self.grounding(keys, task[1], task[2])
         reachable = x["accessible"]
         goal = (self.destination(z)[:, None] * keys).sum(-1).float() / (
             keys.size(-1) ** 0.5
         )
         goal = goal.masked_fill(~reachable, -torch.inf)
-        context = goal.softmax(1) @ m.local[m.rows]
-        state = z + self.fusion(torch.cat([z, m.local[current], context], -1))
+        belief = goal.softmax(1)
+        context = belief @ m.local[m.rows]
+        distances = x["geodesic"].masked_fill(~reachable, 0)
+        geometry = torch.cat([
+            (belief[:, :, None] * delta).sum(1),
+            (belief * delta.norm(dim=-1)).sum(1, keepdim=True),
+            (belief * distances).sum(1, keepdim=True),
+            belief.gather(1, torch.searchsorted(m.rows, current)[:, None]),
+            -(belief * belief.clamp_min(1e-12).log()).sum(1, keepdim=True),
+        ], -1)
+        geometry = torch.cat([geometry[:, :3] / (1 + geometry[:, 3:4]),
+                              geometry[:, 3:5].log1p(), geometry[:, 5:]], -1)
+        state = z + self.fusion(torch.cat([
+            z, m.local[current], context, self.goal_geometry(geometry),
+        ], -1))
         steps, length = self.plan(
             state, task[1], task[2], keys, reachable, self.budget - x["edges"]
         )
-        points = point_logits(self.query(steps), keys, reachable, m.rows, current)
+        queries = self.query(steps)
+        points = point_logits(queries[:, :1], keys, reachable, m.rows, current)[:, 0]
         stop = self.stop(torch.cat([state, steps[:, 0]], -1)).squeeze(-1).float()
-        return Prediction(encoded, points, current, history, goal, length, stop)
+        return Prediction(encoded, points, current, history, goal, length, stop,
+                          queries, keys, reachable)
 
 
 class KeypointPolicy(nn.Module):

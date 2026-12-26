@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
-from keypoint_paths import shortest_path, teaching_plan
+from keypoint_paths import optimal_transitions, shortest_path, teaching_plan
 
 EMPTY = np.empty((0, 12), dtype=np.float32)
 
@@ -33,39 +33,49 @@ class Demo:
     route: tuple
     end: list
     cost: list
+    terminal_start: int
 
 
-def prepare(seg, graph, cache):
-    """Drop all dense local actions. Only verified arrivals and poses survive."""
+def prepare(seg, graph, cache, full_route):
+    """Recover the reference tail discarded by the dense local-action loader.
+
+    terminal_start indexes the first acceptable arrival in the final suffix.
+    Only the full reference endpoint is a positive destination and final STOP.
+    """
     from cognitive_vln.map_policy.candidates import RouteState
 
-    raw = tuple(int(x["node"]) for x in seg.samples)
-    if raw != tuple(int(u) for _, u in seg.events) or raw[0] != seg.samples[0]["start"]:
-        raise ValueError("Mismatched history and reference poses")
+    prefix = tuple(int(x["node"]) for x in seg.samples)
+    raw = tuple(map(int, full_route))
+    if (
+        not prefix
+        or prefix != tuple(int(u) for _, u in seg.events)
+        or prefix[0] != seg.samples[0]["start"]
+        or raw[:len(prefix)] != prefix
+        or seg.samples[0]["label"]["route"][-1] != raw[-1]
+    ):
+        raise ValueError("Mismatched history, endpoint or full reference")
     if raw not in cache:
         cache[raw] = teaching_plan(graph, raw)
     route, end, cost = cache[raw]
     if len(route) > 118:
         raise ValueError("Training trajectory exceeds evaluation budget")
-    start = route[0]
+    # Executing a noncanonical edge can insert extra arrivals. Locate the
+    # original terminal boundary by progress, even on routes with revisits.
+    terminal_start = len(prefix) - 1
+    if route != raw:
+        physical_prefix = teaching_plan(graph, prefix)[0]
+        if route[:len(physical_prefix)] != physical_prefix:
+            raise ValueError("Physical prefix differs from full demonstration")
+        terminal_start = len(physical_prefix) - 1
     initial = seg.samples[0]["initial_rotation"]
-    if route == raw:
-        events = seg.events
-        samples = [
-            pose(i, start, initial, u, x["position"], x["rotation"])
-            for i, (u, x) in enumerate(zip(raw, seg.samples, strict=True))
-        ]
-    else:
-        state = RouteState(graph, start, initial)
-        events, samples = [], []
-        for i, u in enumerate(route):
-            if i:
-                state.advance(u)
-            events.append(state.event)
-            samples.append(
-                pose(i, start, initial, u, state.position.tolist(), state.rotation)
-            )
-    return Demo(seg.scene, seg.eid, seg.words, events, samples, route, end, cost)
+    state = RouteState(graph, route[0], initial)
+    events, samples = [], []
+    for i, u in enumerate(route):
+        if i:
+            state.advance(u)
+        events.append(state.event)
+        samples.append(pose(i, route[0], initial, u, state.position.tolist(), state.rotation))
+    return Demo(seg.scene, seg.eid, seg.words, events, samples, route, end, cost, terminal_start)
 
 
 def decisions(demo, verify_graph=None):
@@ -122,6 +132,7 @@ def inputs(segments, m, histories=None):
             visits[i, m.index.column[u]] += 1
     for k, values in {
         "accessible": m.index.accessible(rows),
+        "geodesic": m.index.geodesic(rows),
         "visits": visits,
         "edges": [len(h) - 1 for h in histories],
     }.items():
@@ -129,48 +140,87 @@ def inputs(segments, m, histories=None):
     return data
 
 
-def targets(segments, m):
-    """Predict the whole ordered suffix at each real decision. No future poses enter x."""
+def targets(segments, m, demos):
     index = m.index
-    lengths, goals = [], []
-    origin, horizon, legal, efficient = [], [], [], []
+    lengths, goals, origin, horizon = [], [], [], []
+    stop_mask = []
+    legal, efficient, starts, finals, plan_origin = [], [], [], [], []
+    layers = []
+    state_count = 0
     for s in segments:
-        goal = index.column[s.samples[-1]["node"]]
-        for i, current in enumerate(s.samples):
+        demo = demos[s.eid]
+        if demo.scene != s.scene:
+            raise ValueError("Demonstration building mismatch")
+        goal = index.column[demo.route[-1]]
+        for current in s.samples:
             t = len(lengths)
-            length = len(s.samples) - 1 - i
-            if bool(current["options"]) != bool(length):
-                raise ValueError("Only the last decision can be STOP")
+            progress = current["t"]
+            length = demo.cost[progress]
+            if demo.route[progress] != current["node"] or bool(current["options"]) != bool(length):
+                raise ValueError("Physical progress or STOP target mismatch")
+            stop_mask.append(progress < demo.terminal_start or length == 0)
             lengths.append(length)
             goals.append(goal)
-            for ahead in range(length):
-                origin.append(t)
-                horizon.append(ahead)
-                # Preserve equivalence for the first action. Later labels follow
-                # the selected coherent, minimum-decision demonstration.
-                choices = (
-                    current["options"]
-                    if ahead == 0
-                    else [(s.samples[i + ahead + 1]["node"], True)]
+            choices = current["options"]
+            if not length:
+                continue
+            legal.append([index.column[u] for u, _ in choices])
+            efficient.append([index.column[u] for u, good in choices if good])
+            offset = len(origin)
+            origin.extend([t] * length)
+            horizon.extend(range(length))
+            transitions = optimal_transitions(demo, progress)
+            positions = sorted({progress} | {j for edges in transitions for _, j, _ in edges})
+            state = {p: state_count + i for i, p in enumerate(positions)}
+            state_count += len(positions)
+            starts.append(state[progress])
+            finals.append(state[len(demo.route) - 1])
+            plan_origin.append(t)
+            for ahead, edges in enumerate(transitions):
+                if ahead == len(layers):
+                    layers.append([])
+                layers[ahead].extend(
+                    (state[i], state[j], offset + ahead, index.column[node])
+                    for i, j, node in edges
                 )
-                legal.append([index.column[u] for u, _ in choices])
-                efficient.append([index.column[u] for u, good in choices if good])
 
     def padded(rows):
         width = max(map(len, rows), default=0)
         return [row + [-1] * (width - len(row)) for row in rows]
 
-    return {
+    result = {
         key: torch.tensor(values, device=m.xyz.device, dtype=torch.long)
         for key, values in {
-            "length": lengths,
-            "goal": goals,
-            "origin": origin,
-            "horizon": horizon,
-            "legal": padded(legal),
-            "efficient": padded(efficient),
+            "length": lengths, "goal": goals, "origin": origin, "horizon": horizon,
+            "legal": padded(legal), "efficient": padded(efficient),
+            "plan_starts": starts, "plan_finals": finals, "plan_origin": plan_origin,
         }.items()
     }
+    result["stop_mask"] = torch.tensor(stop_mask, device=m.xyz.device, dtype=torch.bool)
+    result["plan_states"] = state_count
+    result["plan_layers"] = [
+        torch.tensor(edges, device=m.xyz.device, dtype=torch.long).T.contiguous()
+        for edges in layers
+    ]
+    return result
+
+
+def joint_plan_loss(log_probs, t):
+    alpha = log_probs.new_full((t["plan_states"],), -torch.inf)
+    alpha = alpha.index_fill(0, t["plan_starts"], 0)
+    for source, target, slot, point in t["plan_layers"]:
+        values = alpha[source] + log_probs[slot, point]
+        unique, group = torch.unique(target, sorted=True, return_inverse=True)
+        maxima = values.new_full((len(unique),), -torch.inf).scatter_reduce(
+            0, group, values, reduce="amax", include_self=True,
+        ).detach()
+        sums = values.new_zeros(len(unique)).scatter_add(
+            0, group, (values - maxima[group]).exp(),
+        )
+        alpha = alpha.index_copy(0, unique, maxima + sums.log())
+    result = log_probs.new_zeros(len(t["length"]))
+    values = -alpha[t["plan_finals"]] / t["length"][t["plan_origin"]]
+    return result.index_add(0, t["plan_origin"], values)
 
 
 def segment_loss(log_probs, indices):
@@ -191,23 +241,22 @@ def loss(output, x, t):
     stop = F.binary_cross_entropy_with_logits(
         output.stop, (length == 0).float(), reduction="none"
     )
+    # A valid earlier stop is neither required nor a negative. The GO loss
+    # still teaches how to finish the route conditional on continuing.
+    stop = stop.masked_fill(~t["stop_mask"], 0)
     goal = F.cross_entropy(output.goal, t["goal"], reduction="none")
     count = F.cross_entropy(
         output.length, length - 1, ignore_index=-1, reduction="none"
     )
     first, future = torch.zeros_like(stop), torch.zeros_like(stop)
     if t["origin"].numel():
-        # Only moving decisions have a distribution. All valid points, including
-        # those absent from the demonstration, contribute to its denominator.
-        joint = output.points[t["origin"], t["horizon"]].log_softmax(-1)
-        movement = 0.5 * (
-            segment_loss(joint, t["legal"]) + segment_loss(joint, t["efficient"])
-        )
+        joint = output.scores(t["origin"], t["horizon"]).log_softmax(-1)
         now = t["horizon"] == 0
-        first = first.index_add(0, t["origin"], movement * now)
-        future = future.index_add(0, t["origin"], movement * (~now)) / (
-            length - 1
-        ).clamp_min(1)
+        movement = 0.5 * (
+            segment_loss(joint[now], t["legal"]) + segment_loss(joint[now], t["efficient"])
+        )
+        first = first.index_add(0, t["origin"][now], movement)
+        future = joint_plan_loss(joint, t)
 
     def per_instruction(values):
         counts = torch.bincount(x["episode"], minlength=len(x["words"]))

@@ -6,7 +6,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 import torch
-from c8_dual_batches import load_scene
+from c8_dual_batches import scene_records
 from keypoint_supervision import (
     COUNT_WEIGHT,
     FUTURE_WEIGHT,
@@ -39,21 +39,37 @@ def load_training(folder, manifest, c):
     from cognitive_vln.map_policy.geometry_graph import GeometryGraph
     from cognitive_vln.map_policy.rollout import Start
 
-    result = {name: Pool({}, {}, defaultdict(list), {}) for name in ("rxr", "r2r")}
+    sources = set(manifest["diagnostic"])
+    if not sources or not sources <= {"rxr", "r2r"}:
+        raise ValueError("Unknown training sources")
+    result = {name: Pool({}, {}, defaultdict(list), {}) for name in sorted(sources)}
     coverage = read(POOL / "coverage.json")
     selected = {k: set(map(tuple, v)) for k, v in manifest["diagnostic"].items()}
     raw_counts = defaultdict(int)
+    goal_nodes = {}
     for number, scene in enumerate(manifest["train"], 1):
         graph = GeometryGraph.load(c, scene)
         cache = {}
-        segments, live = load_scene(POOL, scene)
+        segments = {}
+        for seg, trace, live in scene_records(POOL, scene):
+            if ("rxr" if seg.eid.startswith("rxr/") else "r2r") not in sources:
+                continue
+            if trace["first_stop"] + 1 != len(seg.samples):
+                raise ValueError("Mismatched terminal boundary")
+            segments[seg.eid] = seg, trace["nodes"], live
         f = folder / "data/words" / f"train-{scene}.pt"
         extra = (
             torch.load(f, map_location="cpu", mmap=True, weights_only=True)
             if f.exists()
             else {}
         )
+        extra = {
+            i: value for i, value in extra.items()
+            if ("rxr" if i.startswith("rxr/") else "r2r") in sources
+        }
         for src, e in jobs(scene):
+            if src not in sources:
+                continue
             i = e["id"]
             p = result[src]
             if (
@@ -64,7 +80,7 @@ def load_training(folder, manifest, c):
             ):
                 raise ValueError("Overlapping batches, sources or roles")
             if i in segments:
-                seg = segments.pop(i)
+                seg, full_route, eligible = segments.pop(i)
                 if len(seg.events) != len(seg.samples) or any(
                     r["t"] != j
                     or bool(r["label"]["stop"]) != (j == len(seg.samples) - 1)
@@ -72,10 +88,14 @@ def load_training(folder, manifest, c):
                 ):
                     raise ValueError("Incomplete prefix or repeated STOP")
                 raw_counts[src] += len(seg.samples)
-                p.demos[i] = prepare(seg, graph, cache)
+                p.demos[i] = prepare(seg, graph, cache, full_route)
+                end = p.demos[i].route[-1]
+                key = (src, scene, tuple(e["goal"]))
+                if goal_nodes.setdefault(key, end) != end:
+                    raise ValueError("Inconsistent map endpoint for a shared destination")
                 words = seg.words
                 if (scene, i) in selected[src]:
-                    if i not in live:
+                    if not eligible:
                         raise ValueError(
                             "Training diagnostic requires an executable start"
                         )
@@ -111,7 +131,13 @@ def load_training(folder, manifest, c):
             )
             or len(p.demos) != count["demos"]
             or raw_counts[src] != count["steps"]
-            or sum(map(len, p.starts.values())) != 256
+            or {
+                (scene, start.eid)
+                for scene, starts in p.starts.items()
+                for start in starts
+            }
+            != selected[src]
+            or sum(map(len, p.starts.values())) != len(manifest["diagnostic"][src])
             or any(len(ids) < 2 for ids in p.routes.values())
         ):
             raise ValueError("Incomplete training or diagnostic coverage")
@@ -121,6 +147,8 @@ def load_training(folder, manifest, c):
             len(p.texts),
             len(p.demos),
             len(p.routes),
+            "tails restored",
+            sum(d.terminal_start < len(d.route)-1 for d in p.demos.values()),
             "arrivals",
             sum(len(d.samples) for d in p.demos.values()),
             "decisions",
@@ -186,18 +214,15 @@ def update(net, maps, pool, batch, opt, check):
     if any(pool.demos[i].scene != scene for i in ids) or scene not in maps.allowed:
         raise ValueError("Invalid training building")
     base = maps.memories[scene]
-    graph = None
-    if check:
-        from cognitive_vln.map_policy.geometry_graph import GeometryGraph
-
-        graph = GeometryGraph.load(maps.config, scene)
+    graph = maps.graphs[scene] if check else None
     segments = [decisions(pool.demos[i], graph) for i in ids]
     device = base.xyz.device
     opt.zero_grad(set_to_none=True)
-    stats = torch.zeros(10, device=device)
+    stats = torch.zeros(11, device=device)
+    audits = []
     for items in chunks(segments):
         x = inputs(items, base)
-        t = targets(items, base)
+        t = targets(items, base, pool.demos)
         m = maps(base)
         if not m.local.requires_grad or not m.topology.requires_grad:
             raise ValueError("Missing gradients for map readout")
@@ -214,13 +239,14 @@ def update(net, maps, pool, batch, opt, check):
             ) / len(ids)
             length = t["length"]
             now = t["horizon"] == 0
-            best = y.points[:, 0].argmax(1)
-            hits = (best[t["origin"][now], None] == t["legal"][now]).any(1)
+            best = y.points.argmax(1)
+            hits = (best[t["origin"][now], None] == t["legal"]).any(1)
             stats[4] += hits.sum()
             stats[5] += (length > 0).sum()
             stats[6] += len(length)
             stats[7] += (y.length.argmax(1) + 1 == length).sum()
             stats[8] += len(t["origin"])
+            stats[10] += (~t["stop_mask"]).sum()
         if check:
             expected = [
                 len(s.samples) - 1 - j for s in items for j in range(len(s.samples))
@@ -230,20 +256,52 @@ def update(net, maps, pool, batch, opt, check):
                 != [row["node"] for item in items for row in item.samples]
                 or length.tolist() != expected
                 or not torch.isfinite(total).all()
+                or not x["geodesic"][x["accessible"]].isfinite().all()
                 or not torch.equal(y.goal.isfinite(), x["accessible"])
                 or not torch.equal(
-                    y.points[:, 0].isfinite(),
+                    y.points.isfinite(),
                     x["accessible"] & (base.rows[None] != y.current[:, None]),
                 )
                 or not torch.equal(
-                    y.points[:, 1:].isfinite(),
-                    x["accessible"][:, None].expand_as(y.points[:, 1:]),
+                    y.scores(t["origin"], t["horizon"]).isfinite(),
+                    x["accessible"][t["origin"]] & (
+                        (t["horizon"][:, None] != 0)
+                        | (base.rows[None] != y.current[t["origin"], None])
+                    ),
                 )
                 or base.rows[t["goal"]].tolist()
                 != [s.samples[-1]["node"] for s in items for _ in s.samples]
                 or len(t["origin"]) != sum(expected)
+                or not y.goal.gather(1, t["goal"][:, None]).isfinite().all()
+                or t["stop_mask"].tolist() != [
+                    r["t"] < pool.demos[s.eid].terminal_start or not r["options"]
+                    for s in items for r in s.samples
+                ]
+                or any(
+                    tuple(u for _, u in s.events[:r["t"] + 1]) != pool.demos[s.eid].route[:r["t"] + 1]
+                    for s in items for r in s.samples
+                )
+                or set(x) & {"goal", "length", "options", "legal", "efficient", "route", "cost", "stop_mask"}
             ):
                 raise ValueError("Invalid keypoint sequence, history, point or STOP")
+            audits.append({
+                "ids": [s.eid for s in items],
+                "terminal_start": [pool.demos[s.eid].terminal_start for s in items],
+                "stop_mask": t["stop_mask"].tolist(),
+                "current": y.current.tolist(),
+                "progress": [r["t"] for s in items for r in s.samples],
+                "goal": base.rows[t["goal"]].tolist(),
+                "remaining": length.tolist(),
+                "origin": t["origin"].tolist(),
+                "horizon": t["horizon"].tolist(),
+                "legal": t["legal"].tolist(),
+                "efficient": t["efficient"].tolist(),
+                "joint_states": t["plan_states"],
+                "joint_edges": [layer.size(1) for layer in t["plan_layers"]],
+                "point_counts": x["accessible"].sum(1).tolist(),
+                "history": [[u for _, u in s.events[:r["t"] + 1]] for s in items for r in s.samples],
+                "input_fields": sorted(x),
+            })
         del y, m, x, t
     rows = [(k, pool.texts[i]) for k, g in enumerate(groups) for i in g]
     labels = torch.tensor([k for k, _ in rows], device=device)
@@ -274,6 +332,7 @@ def update(net, maps, pool, batch, opt, check):
                 "length_hits",
                 "forecast_labels",
                 "text",
+                "ignored_early_stops",
                 "policy_norm",
                 "map_norm",
             ),
@@ -282,6 +341,11 @@ def update(net, maps, pool, batch, opt, check):
         )
     )
     if check:
+        grounding = net.navigation.grounding
+        result["grounding_gradients"] = {
+            name: sum(p.grad.float().square().sum().item() for p in layer.parameters() if p.grad is not None) ** 0.5
+            for name, layer in (("attention", grounding.words), ("fusion", grounding.fuse), ("normalization", grounding.norm))
+        }
         groups = {
             **net.groups(),
             "map_encoder": (maps.model,),
@@ -307,5 +371,6 @@ def update(net, maps, pool, batch, opt, check):
             ids=ids,
             changed=list(before),
             sampled_steps=[[x["t"] for x in s.samples] for s in segments],
+            supervision=audits,
         )
     return result

@@ -239,7 +239,8 @@ def backward_demonstrations(
     return dict(totals)
 
 
-def load_scene(data, scene):
+def scene_records(data, scene):
+    """Read each verified instruction once, retaining the uncut aligned route."""
     import torch
 
     from cognitive_vln.map_policy.dataset import Segment
@@ -253,23 +254,30 @@ def load_scene(data, scene):
     )
     with (folder / "traces" / (scene + ".pkl")).open("rb") as f:
         records = pickle.load(f)
-    segments = {}
-    online = set()
+    seen = set()
     for source, eid, text, trace, eligible in records:
         original, feat = words[eid]
         if (
             (source == "rxr") != eid.startswith("rxr/")
-            or eid in segments
+            or eid in seen
             or original != text
             or feat.requires_grad
             or not len(feat)
         ):
             raise ValueError("Mismatched text or episode")
-        segments[eid] = Segment(scene, eid, feat, trace["events"], trace["samples"])
-        if eligible:
-            online.add(eid)
-    if segments.keys() != words.keys():
+        seen.add(eid)
+        yield Segment(scene, eid, feat, trace["events"], trace["samples"]), trace, eligible
+    if seen != words.keys():
         raise ValueError("Incomplete encoding")
+
+
+def load_scene(data, scene):
+    segments = {}
+    online = set()
+    for segment, _, eligible in scene_records(data, scene):
+        segments[segment.eid] = segment
+        if eligible:
+            online.add(segment.eid)
     return segments, online
 
 

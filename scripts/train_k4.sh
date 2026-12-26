@@ -1,10 +1,50 @@
 #!/usr/bin/env bash
-# Start in tmux. The environment provides the joint C8/Nav2 architecture
-# and the Habitat simulator. Only J2 map and reader weights are transferred.
 set -euo pipefail
 umask 077
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+# Always attach training to its own persistent windows and the originating dialog.
+if [[ ${1:-} != --worker ]]; then
+  out=$(realpath -m "${1:?provide a new run directory}")
+  shift
+  session=navigation-research
+  tag=$(basename "$out")
+  tag="r2r-${tag#map_point_policy_r2r_iteration_}"
+  [[ "$tag" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "Invalid tmux window name" >&2; exit 1; }
+  wake="$HOME/.local/share/research-tools/codex_wake_on_result.py"
+  "$wake" --thread "${CODEX_THREAD_ID:?missing originating conversation}" --probe
+  tmux has-session -t "=$session" 2>/dev/null || tmux new-session -d -s "$session" -n work -c "$root"
+  windows=$(tmux list-windows -t "$session" -F '#W')
+  for name in "$tag-fit" "$tag-wake"; do
+    if grep -Fxq "$name" <<<"$windows"; then
+      echo "Window $name already exists" >&2
+      exit 1
+    fi
+  done
+  mkdir -p "$(dirname "$out")"
+  mkdir "$out"
+  printf "%s\n" "$CODEX_THREAD_ID" >"$out/codex-thread.txt"
+  cat >"$out/wake.sh" <<'WAKE'
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+printf '%s\n' "$$" > wake.pid
+exec "$HOME/.local/share/research-tools/codex_wake_on_result.py" \
+  --thread "$(cat codex-thread.txt)" --directory "$PWD" --progress-interval 3600 \
+  --stage "runner.exit:$(cat trainer.pid)" --stage preflight.exit --stage r2r.exit \
+  --stage verify.exit --stage rxr-transfer.exit \
+  --description "全图自主关键点导航。先读 runs/v3_research/PLAN.md 顶部当前安排。定时查一次进度，终态核验最佳回放、训练抽样、同楼新路线、未见楼、英文 RxR 及逐例得失，分析瓶颈后继续迭代。两项未见验证目标各 90%。保留原评分、导航方式及新实验每小时与终态回执，不打包。" >>wake.log 2>&1
+WAKE
+  printf -v command '%q ' bash "$root/scripts/train_k4.sh" --worker "$out" "$@"
+  pid=$(tmux new-window -dP -F '#{pane_pid}' -t "$session" -c "$root" -n "$tag-fit" "exec $command")
+  printf '%s\n' "$pid" >"$out/trainer.pid"
+  printf -v command '%q ' bash "$out/wake.sh"
+  tmux new-window -d -t "$session" -c "$out" -n "$tag-wake" "exec $command"
+  echo "$session:$tag-fit PID $pid, $session:$tag-wake, $out"
+  exit 0
+fi
+shift
 out=$(realpath -m "${1:?provide a new run directory}")
 shift
 mkdir -p "$out"
@@ -16,18 +56,22 @@ printf '%s\n' "$$" > "$out/runner.pid"
 exec >>"$out/train.log" 2>&1
 trap 'rc=$?;printf "%s\n" "$rc" > "$out/runner.exit.tmp";mv "$out/runner.exit.tmp" "$out/runner.exit"' EXIT
 git rev-parse HEAD > "$out/revision.txt"
+mkdir "$out/code"
+cp "$root/scripts/"*.py "$out/code/"
+git diff HEAD -- scripts tests/test_rxr_scratch_keypoints.py > "$out/source.patch"
 src=$(cat runs/map_point_policy_joint_c8/source.path)
 nav=$(cat runs/static_map_spatial_c9/source.path)
 export CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export PYTHONUNBUFFERED=1 MAGNUM_LOG=quiet HABITAT_SIM_LOG=quiet HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false MKL_THREADING_LAYER=SEQUENTIAL
-export PYTHONPATH="$nav:$root/scripts:$root/artifacts/static-map-20261218/deps"
-pool="$root/runs/v3_research/rxr-scratch-checks/en"
+export PYTHONPATH="$nav:$out/code:$root/scripts:$root/artifacts/static-map-20261218/deps"
+pool="$out/english-pool"
+frozen="$root/runs/v3_research/rxr-scratch-checks/en"
 cd "$src"
 date -u
 # Recheck the raw English split each launch. The frozen tokens are reusable.
-"$root/.sim/bin/python" "$root/scripts/rxr_fit_pool.py" audit "$pool"
-if [[ ! -s "$pool/data/words/metadata.json" ]];then
-  HF_MODULES_CACHE="$pool/hf_modules" "$root/artifacts/reconverted-export-20261220/training/text-env/bin/python" "$root/scripts/rxr_fit_pool.py" tokens "$pool"
-fi
-"$root/.model/bin/python" "$root/scripts/train_k4.py" "$out" "$@"
+"$root/.sim/bin/python" "$out/code/rxr_fit_pool.py" audit "$pool"
+# Keep the diagnostic manifest isolated from other running processes.
+test -s "$frozen/data/words/metadata.json"
+"$root/.model/bin/python" "$out/code/train_k4.py" "$out" "$@"
 date -u

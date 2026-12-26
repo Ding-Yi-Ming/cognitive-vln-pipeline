@@ -1,10 +1,10 @@
-"""K4 uses J2's learned map and reader, followed by a new full-map decoder."""
+"""Train a full-map keypoint policy with independently pretrained static maps."""
 
 from dataclasses import dataclass
 from pathlib import Path
 
 import torch
-from c8_actions import C8, NAV2, SOURCE, Nav2
+from c8_actions import C8, NAV2, Nav2
 from keypoint_paths import PointIndex
 from keypoint_policy import KeypointPolicy
 
@@ -14,21 +14,19 @@ from cognitive_vln.map_policy.memory_adapter import MemoryAdapter, graph_evidenc
 from cognitive_vln.static_map.common import file_info
 
 J2 = Path("runs/map_point_policy_c8_j2")
-BEST = J2 / "mixed" / "best.pt"
 
 
 def configure(out, training):
     c = read(J2 / "data/config.json")
     model = c["model"]
     model.pop("route_centers")
-    # J2 shared the old action width with its semantic graph. Preserve that
-    # checkpoint's graph layers while matching the new decoder to the reader.
+    # Keep the semantic graph width independent of the 512-dimensional decoder.
     model["semantic_dim"] = model["action_dim"]
     model["action_dim"] = model["hidden_dim"]
     c["history"].update(mode="physical_edge_events", execution_events=True)
     c.update(
         run=str(out),
-        name=f"K4-{model['action_dim']}-J2-reader-global-keypoints",
+        name=f"R2R-{model['action_dim']}-rolling-global-keypoints",
         candidates={
             "mode": "all_reachable_geometry",
             "normalization": "single_global_softmax",
@@ -36,8 +34,9 @@ def configure(out, training):
         },
         labels={
             "move": "all_order_preserving_shortest_segments",
-            "stop": "first_demonstrated_stop",
-            "goal": "final_geometry_point",
+            "plan": "all_complete_minimum_decision_legal_suffixes",
+            "stop": "positive_at_full_end_ignore_earlier_valid_terminal_suffix",
+            "goal": "last_node_of_full_aligned_reference",
         },
         policy={
             "actions": "predict_remaining_keypoints_execute_first",
@@ -51,6 +50,7 @@ def configure(out, training):
     root.mkdir(parents=True)
     for path in (
         J2 / "data/budget.json",
+        C8 / "data/val_seen-episodes.json",
         J2 / "data/val_unseen-episodes.json",
         J2 / "data/words",
         *(J2 / "data").glob("*.graph"),
@@ -121,6 +121,7 @@ class KeypointMaps(Nav2):
         ):
             raise ValueError("Map and navigation splits disagree")
         self.memories = {}
+        self.graphs = {}
         for split, scenes in (("train", self.allowed), ("val_unseen", self.unseen)):
             for scene in sorted(scenes):
                 adapter = GraphInputs(c, scene)
@@ -134,6 +135,7 @@ class KeypointMaps(Nav2):
                     )
                 ):
                     raise ValueError(f"Stale action graph in {scene}")
+                self.graphs[scene] = graph
                 self.memories[scene] = adapter.memory(graph, self.device)
             print("maps ready", split, len(scenes), flush=True)
 
@@ -146,36 +148,13 @@ class KeypointMaps(Nav2):
 
 
 def initialize(c, info, device):
-    """Load the selected mixed checkpoint once. Never construct its old decoder."""
-    setup = read(J2 / "setup.json")
-    best = read(J2 / "mixed/best.json")
-    state = torch.load(BEST, map_location="cpu", weights_only=True, mmap=True)
-    if (
-        setup["snapshot"] != SOURCE
-        or state["format"] != setup["format"]
-        or state["arm"] != "mixed"
-        or state["epoch"] != best["epoch"]
-        or best["split"] != "val_unseen"
-        or best["episodes"] != 1839
-        or read(J2 / "mixed_verify.exit") != 0
-    ):
-        raise ValueError("Expected the verified J2 mixed winner")
     net = KeypointPolicy(c)
-    front = net.initialize_front(state["policy"])
     maps = KeypointMaps(c, info, device)
-    maps.load_state_dict(state["maps"], strict=True)
-    imported = sum(front.values())
-    fresh = sum(p.numel() for p in net.navigation.parameters())
-    if imported + fresh != net.parameter_counts()["total"]:
-        raise ValueError("Unexpected weights outside the reader and new decoder")
     provenance = {
-        "source": file_info(BEST),
-        "epoch": state["epoch"],
-        "inherited_front": front,
-        "inherited_map": sum(
-            p.numel() for p in maps.model.parameters() if p.requires_grad
-        ),
-        "inherited_projection": sum(p.numel() for p in maps.projection.parameters()),
-        "new_navigation": fresh,
+        "map_source": file_info(NAV2 / "encoder_only.pt"),
+        "projection_source": file_info(NAV2.parent.parent / "train_alignment.pt"),
+        "random_policy": net.parameter_counts()["total"],
+        "trainable_map": sum(p.numel() for p in maps.parameters() if p.requires_grad),
+        "navigation_initialization": "random; no deleted K5 or old navigation weights",
     }
     return net.to(device), maps, provenance
