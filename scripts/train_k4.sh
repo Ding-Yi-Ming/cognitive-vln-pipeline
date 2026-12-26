@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-root=$(cd "$(dirname "$0")/.." && pwd)
-cd "$root"
 # Always attach training to its own persistent windows and the originating dialog.
 if [[ ${1:-} != --worker ]]; then
+  root=$(cd "$(dirname "$0")/.." && pwd)
+  cd "$root"
   out=$(realpath -m "${1:?provide a new run directory}")
   shift
   session=navigation-research
@@ -23,6 +23,11 @@ if [[ ${1:-} != --worker ]]; then
   done
   mkdir -p "$(dirname "$out")"
   mkdir "$out"
+  # Snapshot the worker shell as well as Python before handing off to tmux.
+  mkdir "$out/code"
+  cp scripts/*.py scripts/train_k4.sh "$out/code/"
+  git rev-parse HEAD > "$out/revision.txt"
+  git diff HEAD -- scripts tests/test_rxr_scratch_keypoints.py tests/test_keypoint_learning.py > "$out/source.patch"
   printf "%s\n" "$CODEX_THREAD_ID" >"$out/codex-thread.txt"
   cat >"$out/wake.sh" <<'WAKE'
 #!/usr/bin/env bash
@@ -36,7 +41,7 @@ exec "$HOME/.local/share/research-tools/codex_wake_on_result.py" \
   --stage verify.exit \
   --description "全图自主关键点导航。每次先单独训练 R2R，完整验证有效后再扩数据。先读 runs/v3_research/PLAN.md 顶部。定时检查进度，终态核验回放、训练抽样、近远试走、同楼新路线、未见楼、长途与逐例得失，分析后继续迭代。保留原评分、导航方式及每小时与终态回执，不打包。" >>wake.log 2>&1
 WAKE
-  printf -v command '%q ' bash "$root/scripts/train_k4.sh" --worker "$out" "$@"
+  printf -v command '%q ' bash "$out/code/train_k4.sh" --worker "$root" "$out" "$@"
   pid=$(tmux new-window -dP -F '#{pane_pid}' -t "$session" -c "$root" -n "$tag-fit" "exec $command")
   printf '%s\n' "$pid" >"$out/trainer.pid"
   printf -v command '%q ' bash "$out/wake.sh"
@@ -44,10 +49,9 @@ WAKE
   echo "$session:$tag-fit PID $pid, $session:$tag-wake, $out"
   exit 0
 fi
-shift
-out=$(realpath -m "${1:?provide a new run directory}")
-shift
-mkdir -p "$out"
+root=$2
+out=$3
+shift 3
 if [[ -e "$out/runner.pid" || -e "$out/data" ]];then
   echo "Use a fresh directory" >&2
   exit 1
@@ -55,16 +59,13 @@ fi
 printf '%s\n' "$$" > "$out/runner.pid"
 exec >>"$out/train.log" 2>&1
 trap 'rc=$?;printf "%s\n" "$rc" > "$out/runner.exit.tmp";mv "$out/runner.exit.tmp" "$out/runner.exit"' EXIT
-git rev-parse HEAD > "$out/revision.txt"
-mkdir "$out/code"
-cp "$root/scripts/"*.py "$out/code/"
-git diff HEAD -- scripts tests/test_rxr_scratch_keypoints.py tests/test_keypoint_learning.py > "$out/source.patch"
+cd "$root"
 src=$(cat runs/map_point_policy_joint_c8/source.path)
 nav=$(cat runs/static_map_spatial_c9/source.path)
 export CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export PYTHONUNBUFFERED=1 MAGNUM_LOG=quiet HABITAT_SIM_LOG=quiet HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false MKL_THREADING_LAYER=SEQUENTIAL
-export PYTHONPATH="$nav:$out/code:$root/scripts:$root/artifacts/static-map-20261218/deps"
+export PYTHONPATH="$nav:$out/code:$root/artifacts/static-map-20261218/deps:$src"
 pool="$out/english-pool"
 frozen="$root/runs/v3_research/rxr-scratch-checks/en"
 cd "$src"

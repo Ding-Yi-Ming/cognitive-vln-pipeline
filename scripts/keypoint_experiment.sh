@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-root=$(cd "$(dirname "$0")/.." && pwd)
-cd "$root"
 if [[ $1 != --worker ]]; then
+  root=$(cd "$(dirname "$0")/.." && pwd)
+  cd "$root"
   tag=$1
   kind=$2
   data=$(realpath -e "$3")
@@ -29,7 +29,8 @@ if [[ $1 != --worker ]]; then
   cp scripts/*.py scripts/keypoint_experiment.sh "$out/code"
   git rev-parse HEAD > "$out/revision.txt"
   echo "$CODEX_THREAD_ID" > "$out/codex-thread.txt"
-  printf -v command '%q ' bash "$root/scripts/keypoint_experiment.sh" --worker "$out" "$kind" "${data[@]}"
+  # Bash reads more of its script after the child exits, potentially hours later.
+  printf -v command '%q ' bash "$out/code/keypoint_experiment.sh" --worker "$root" "$out" "$kind" "${data[@]}"
   pid=$(tmux new-window -dP -F '#{pane_pid}' -t "$session" -c "$root" -n "$tag" "exec $command")
   echo "$pid" >"$out/trainer.pid"
   phase=diagnostics
@@ -44,14 +45,16 @@ if [[ $1 != --worker ]]; then
   echo "$session:$tag PID $pid, $session:$tag-wake, $out"
   exit 0
 fi
-out=$2
-kind=$3
-data=$4
+root=$2
+out=$3
+kind=$4
+shift 4
+data=$1
 exec >> "$out/run.log" 2>&1
 trap 'rc=$?;echo "$rc" > "$out/runner.tmp";mv "$out/runner.tmp" "$out/runner.exit"' EXIT
 echo $$ > "$out/runner.pid"
+cd "$root"
 if [[ "$kind" == review ]]; then
-  shift 3
   echo 0 > "$out/preflight.exit"
   python3 -u "$out/code/keypoint_joint_review.py" "$out" "$@"
   exit 0
