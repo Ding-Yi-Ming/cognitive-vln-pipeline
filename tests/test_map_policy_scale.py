@@ -1,3 +1,4 @@
+import json
 from collections import Counter
 from types import SimpleNamespace
 
@@ -31,6 +32,37 @@ def test_scale_respects_training_split_and_building_identity():
     ):
         with pytest.raises(ValueError):
             check_scale_scenes(names, split)
+
+
+def test_replay_all_source_rows_preserves_long_paths_and_rewordings(tmp_path, monkeypatch):
+    from cognitive_vln.map_policy import scale_navigation as scale
+
+    source = tmp_path / "episodes.jsonl"
+    path = [str(i) for i in range(18)]
+    rows = [[path, 0., f"Walk to chair {i}."] for i in range(605)]
+    rows += [rows[0], [path, 1., rows[0][2]], [["0", "missing"], 0., "Bad edge."]]
+    source.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    graph = SimpleNamespace(
+        xyz=np.array([[0., 0., -i] for i in range(len(path))]),
+        waypoints=lambda u: None,
+        edge=lambda i, j: SimpleNamespace(path=[[0, 0, -i], [0, 0, -j]]),
+    )
+    c = {"navigation": {"success_m": 3., "recovery_factor": 1.5}}
+    index = {n: i for i, n in enumerate(path)}
+    paths = {(i, i + 1): [i, i + 1] for i in range(17)}
+    surface = SimpleNamespace(distance=lambda a, b: np.linalg.norm(a - b))
+    monkeypatch.setattr(scale, "landmark_index", lambda *a: None)
+    monkeypatch.setattr(scale, "review", lambda *a: "")
+    monkeypatch.setattr(scale, "trace_route", lambda *a, **kw: {"invalid": ""})
+    monkeypatch.setattr(scale, "check_trace", lambda *a: None)
+    records, proof, skipped = scale.replay_routes(
+        c, source, "scene", graph, index, paths, surface, {}
+    )
+    assert len(records) == len(proof) == 606
+    assert len({r[0] for r in records}) == len(records)
+    assert proof[-1] == ("scale/scene/606", path, 1., "walk to chair 0.")
+    assert skipped == {"duplicate": 1, "off_graph": 1}
+    assert len(records) + sum(skipped.values()) == len(rows)
 
 
 def test_scale_semantics_respect_levels_and_doors():

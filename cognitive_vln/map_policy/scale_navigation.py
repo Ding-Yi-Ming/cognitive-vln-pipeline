@@ -2,7 +2,6 @@
 
 import json
 import math
-import random
 import re
 from collections import Counter, defaultdict
 from functools import cache, lru_cache
@@ -358,11 +357,19 @@ class Witness:
         return self.nodes, self.indices, choices, ""
 
 
-def sample_routes(c, source, scene, graph, index, paths, surface, layout, cap):
+def source_routes(source, scene):
+    """Keep a stable link to the source row across filtering and sharding."""
+    with source.open() as rows:
+        for i, line in enumerate(rows):
+            path, h, raw_text = json.loads(line)
+            if len(path) < 2 or not math.isfinite(h) or not raw_text.strip():
+                raise ValueError(f"Invalid ScaleVLN row {scene}/{i}")
+            yield f"scale/{scene}/{i}", path, h, " ".join(raw_text.lower().split())
+
+
+def replay_routes(c, source, scene, graph, index, paths, surface, layout):
     near = landmark_index(graph, layout)
-    rows = [json.loads(line) for line in source.open()]
-    random.Random(f"{c['seed']}/{scene}").shuffle(rows)
-    taken, commands, starts, goals = set(), set(), Counter(), Counter()
+    seen = set()
     audit = Counter()
     records = []
     proof = []
@@ -379,30 +386,34 @@ def sample_routes(c, source, scene, graph, index, paths, surface, layout, cap):
         )
 
     graph.waypoints = lru_cache(maxsize=2048)(graph.waypoints)
-    for path, h, raw_text in rows:
-        if len(records) >= cap:
-            break
-        text = " ".join(raw_text.lower().split())
-        if text in commands or starts[path[0]] >= 10 or goals[path[-1]] >= 10:
-            audit["duplicate_or_quota"] += 1
+    budget = action_budget(c)
+    for key, path, h, text in source_routes(source, scene):
+        identity = tuple(path), h, text
+        if identity in seen:
+            audit["duplicate"] += 1
             continue
+        seen.add(identity)
         original = [index.get(n) for n in path]
         parts = [paths.get((a, b)) for a, b in zip(original, original[1:])]
-        if None in parts or len(set(original)) != len(path):
+        if None in original or None in parts:
             audit["off_graph"] += 1
+            continue
+        if len(set(original)) != len(path):
+            audit["repeated_view"] += 1
             continue
         nodes = [original[0]]
         indices = [0]
         for part in parts:
             nodes.extend(part[1:])
             indices.append(len(nodes) - 1)
-        if (
-            (nodes[0], nodes[-1]) in taken
-            or len(nodes) < 4
-            or len(nodes) > 16
-            or nodes[0] in hits(nodes[-1])
-        ):
-            audit["length_or_pair"] += 1
+        if len(nodes) < 3:
+            audit["short"] += 1
+            continue
+        if len(nodes) - 1 > budget:
+            audit["over_budget"] += 1
+            continue
+        if nodes[0] in hits(nodes[-1]):
+            audit["already_at_goal"] += 1
             continue
         reason = review(text, h, nodes, graph, near)
         if reason:
@@ -420,24 +431,18 @@ def sample_routes(c, source, scene, graph, index, paths, surface, layout, cap):
         trace = trace_route(
             graph, Witness(surface, graph, nodes, indices), e, c, training=True
         )
-        if trace["invalid"] or len(trace["samples"]) < 4 or trace["first_stop"] < 2:
-            audit[trace["invalid"] or "short"] += 1
+        if trace["invalid"]:
+            audit[trace["invalid"]] += 1
             continue
         goals_hit = hits(nodes[-1])
-        check_trace(graph, trace, goals_hit, action_budget(c))
-        key = f"scale/{scene}/{path[0]}/{path[-1]}"
+        check_trace(graph, trace, goals_hit, budget)
         records.append((key, text, trace, goals_hit))
         proof.append((key, path, h, text))
-        commands.add(text)
-        taken.add((nodes[0], nodes[-1]))
-        starts[path[0]] += 1
-        goals[path[-1]] += 1
-    audit["remaining"] = len(rows) - len(records) - sum(audit.values())
     return records, proof, dict(audit)
 
 
 def process(job):
-    c, root, scene, cap = job
+    c, root, scene = job
     src = root / scene
     raw = read(src / "map.json")
     if raw["scene"] != scene or Path(raw["mesh"]).parent.name != scene:
@@ -457,8 +462,8 @@ def process(job):
     dest.mkdir(exist_ok=True, parents=True)
     dump(out / (scene + ".graph"), graph)
     write(dest / "layout.json", layout)
-    records, proof, skipped = sample_routes(
-        c, src / "episodes.jsonl", scene, graph, index, paths, surface, layout, cap
+    records, proof, skipped = replay_routes(
+        c, src / "episodes.jsonl", scene, graph, index, paths, surface, layout
     )
     dump(dest / "traces.pkl", records)
     write(dest / "proof.json", proof)

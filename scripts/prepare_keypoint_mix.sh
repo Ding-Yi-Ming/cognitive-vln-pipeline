@@ -46,7 +46,7 @@ PY
   --official "$v/official" --graphs "$v/graphs" --out "$v/boxes.json"
 .sim/bin/python scripts/index_scale_routes.py --config "$v/config.json" --out "$v/source" \
   --archive "$a" --labels "$v/official" --boxes "$v/boxes.json" --meshes "$m"
-.sim/bin/python scripts/replay_scale_routes.py "$v/config.json" --cap 600 --workers 5
+.sim/bin/python scripts/replay_scale_routes.py "$v/config.json" --workers 5
 .sim/bin/python scripts/keypoint_scale_graphs.py "$v" "$a" "$m"
 for stage in vocabulary prepare geometry; do
   .model/bin/python scripts/build_scale_memory.py "$v/config.json" "$stage"

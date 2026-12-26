@@ -146,7 +146,7 @@ def expansion(folder, core, maps, stops, *, sample=None):
                         or i.split("/")[1] != scene or (scene in geometry and kind != "geometry")):
                     raise ValueError("Semantic claim on an unlabelled map")
                 if kind == "scale" and not ordered_turns(row, maps.graphs[scene]):
-                    continue
+                    raise ValueError("ScaleVLN turn order changed after command review")
                 tasks[i] = scale_demo(scene, row, words, maps.graphs[scene], cache)
                 stops[i] = set(row["stops"])
             else:

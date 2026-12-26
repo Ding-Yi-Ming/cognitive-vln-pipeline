@@ -12,7 +12,7 @@ import numpy as np
 
 from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.map_policy.geometry_graph import GeometryGraph
-from cognitive_vln.map_policy.scale_navigation import LANDMARKS, MENTIONS, ROOMS, canonical
+from cognitive_vln.map_policy.scale_navigation import LANDMARKS, MENTIONS, ROOMS, canonical, source_routes
 from keypoint_paths import teaching_plan
 from rxr_fit_pool import POOL, jobs
 
@@ -244,6 +244,8 @@ def landmark_command(graph, nodes, names, heading, rng):
 
 
 def scale(job):
+    from keypoint_mixed_data import ordered_turns
+
     folder, scene, labelled = job
     c = read(folder / "config.json")
     g = GeometryGraph.load(c, scene)
@@ -252,41 +254,82 @@ def scale(job):
         raise ValueError(f"No map for {scene}")
     rng = random.Random("commands/" + scene)
     out = []
+    rejected = Counter()
     if labelled:
         names = evidence(g, read(path / "layout.json"))
         with (path / "traces.pkl").open("rb") as f:
             traces = pickle.load(f)
+        origin = folder / "source" / scene / "episodes.jsonl"
+        originals = {k: (p, h, t) for k, p, h, t in source_routes(origin, scene)}
         source = []
-        for (key, text, trace, hit), (key2, proof, h, expected) in zip(traces, read(path / "proof.json")):
+        for (key, text, trace, hit), (key2, proof, h, expected) in zip(
+                traces, read(path / "proof.json"), strict=True):
             nodes = trace["nodes"]
-            if (key != key2 or text != expected or
+            if (key != key2 or text != expected or originals.pop(key, None) != (proof, h, text) or
                     [g.ids[u][5:] for u in nodes if g.ids[u].startswith("view/")] != proof):
                 raise ValueError("Incorrect ScaleVLN path or text")
-            source.append((nodes, sorted(hit), text, h))
-        if len(source) != len(traces):
-            raise ValueError("Missing ScaleVLN trace")
+            source.append((key, nodes, sorted(hit), text, h))
     else:
-        source = [(nodes, hit, "", 0) for nodes, hit in read(path / "geometry.json")]
-    for i, (nodes, hit, text, h) in enumerate(source):
+        source = [(f"geometry/{scene}/{i}", nodes, hit, "", 0)
+                  for i, (nodes, hit) in enumerate(read(path / "geometry.json"))]
+    for key, nodes, hit, text, h in source:
         if nodes[0] in hit or nodes[-1] not in hit or any(u not in g.links for u in hit):
             raise ValueError("Invalid terminal set")
         actual = teaching_plan(g, tuple(nodes))[0]
         if list(actual) != nodes:
+            rejected["changed_path"] += 1
             continue
         heading = random.Random(f"{scene}/{nodes[0]}").randrange(360)
         row = dict(nodes=nodes, stops=hit, heading=heading)
-        key = f"/{scene}/{i}"
         if labelled:
-            if raw_ok(text, nodes, names):
-                out.append(dict(row, source="scale", id="scale"+key, text=text, heading=math.degrees(h)))
+            original = dict(row, source="scale", id=key, text=text, heading=math.degrees(h))
+            if not raw_ok(text, nodes, names):
+                rejected["landmarks_or_wording"] += 1
+            elif not ordered_turns(original, g):
+                rejected["turn_order"] += 1
+            else:
+                out.append(original)
             command = landmark_command(g, nodes, names, heading, rng)
             if command:
-                out.append(dict(row, source="landmarks", id="landmarks"+key, text=command[0], evidence=command[1]))
-        if not labelled or not out:
+                out.append(dict(row, source="landmarks", id=key.replace("scale/", "landmarks/", 1),
+                                text=command[0], evidence=command[1]))
+        else:
             legs = geometry(g, nodes, heading)
             if legs:
-                out.append(dict(row, source="geometry", id="geometry"+key, text=instruction(legs, rng.randrange(2)), legs=legs))
-    return scene, out
+                out.append(dict(row, source="geometry", id=key, text=instruction(legs, rng.randrange(2)), legs=legs))
+            else:
+                rejected["geometry_replay"] += 1
+    return scene, out, len(source), rejected
+
+
+def select_commands(rows, known, synthetic_count, rejected):
+    """Compare inputs within one building. Synthetic templates have a separate budget."""
+    originals, templates = defaultdict(list), defaultdict(list)
+    for row in rows:
+        cmd = normalized(row["text"])
+        if cmd in known:
+            rejected["reserved_text"] += 1
+            continue
+        if row["source"] == "scale":
+            originals[cmd, row["nodes"][0], row["heading"] % 360].append(row)
+        else:
+            templates[cmd].append(row)
+    selected = []
+    for group in originals.values():
+        if len({tuple(r["nodes"]) for r in group}) > 1:
+            rejected["conflicting_routes"] += len(group)
+            continue
+        selected.append(group[0])
+        rejected["duplicate_input"] += len(group) - 1
+    raw_texts = {cmd for cmd, _, _ in originals}
+    for cmd, group in templates.items():
+        if cmd not in raw_texts and synthetic_count[cmd] < 3:
+            selected.append(group[0])
+            synthetic_count[cmd] += 1
+            rejected["template_limit"] += len(group) - 1
+        else:
+            rejected["template_limit"] += len(group)
+    return selected
 
 
 def generate(folder):
@@ -296,30 +339,24 @@ def generate(folder):
              for row in read(meta / (name + ".json"))["scenes"] if row["routes"]]
     if set(groups) & {s for _, s, _ in tasks} or len(set(s for _, s, _ in tasks)) != len(tasks):
         raise ValueError("Repeated training building")
-    count = Counter()
+    count, audits = Counter(), {}
     with ProcessPoolExecutor(4) as pool:
-        for j, (scene, rows) in enumerate(pool.map(scale, tasks)):
-            if not rows:
-                print("Excluded, no grounded commands", scene)
-                continue
-            candidates = defaultdict(list)
-            for row in rows:
-                candidates[normalized(row["text"])].append(row)
-            selected = []
-            for cmd, alts in candidates.items():
-                # No two conflicting paths from the same pose get identical text.
-                if cmd in known or count[cmd] >= 3:
-                    continue
-                selected.append(alts[0])
-                count[cmd] += 1
+        for j, (scene, rows, routes, rejected) in enumerate(pool.map(scale, tasks)):
+            selected = select_commands(rows, known, count, rejected)
+            generated = sum(r["source"] == "landmarks" for r in rows)
+            if routes + generated != sum(rejected.values()) + len(selected):
+                raise ValueError(f"Lost ScaleVLN commands in {scene}")
+            audits[scene] = dict(routes=routes, generated=generated, rejected=rejected,
+                                 kept=Counter(r["source"] for r in selected))
             if selected:
                 groups[scene] = selected
             if j % 50 == 0:
                 print("checked commands", j, scene, len(selected))
     result = Counter(r["source"] for rows in groups.values() for r in rows)
     write(folder / "commands.json", groups)
-    stats = dict(total=dict(result), scenes=len(groups), scale=len(groups) - 61,
-                 training_tasks=len(tasks), checked=len(count))
+    write(folder / "command-audit.json", audits)
+    stats = dict(total=dict(result), scenes=len(groups), scale=len(groups.keys() & audits.keys()),
+                 training_tasks=len(tasks), templates=len(count))
     write(folder / "commands-summary.json", stats)
     print(stats)
 

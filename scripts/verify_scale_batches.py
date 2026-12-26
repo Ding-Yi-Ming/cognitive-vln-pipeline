@@ -1,7 +1,6 @@
 """Check provenance, graph alignment and actual shuffled policy targets before training."""
 
 import argparse
-import json
 import math
 import pickle
 import random
@@ -18,6 +17,7 @@ from cognitive_vln.map_policy.candidates import RouteState
 from cognitive_vln.map_policy.config import config, directory, read, write
 from cognitive_vln.map_policy.dataset import collate
 from cognitive_vln.map_policy.geometry_graph import GeometryGraph
+from cognitive_vln.map_policy.scale_navigation import source_routes
 from cognitive_vln.map_policy.teacher_data import (
     check_scale_scenes,
     demonstration_segments,
@@ -92,10 +92,8 @@ def verify_scene(job):
     ):
         raise ValueError("Scene coordinates or node order changed")
     proof = {k: (p, h, t) for k, p, h, t in read(root / "proof.json")}
-    with (Path(c["run"]) / "source" / s / "episodes.jsonl").open() as f:
-        original = {
-            (tuple(p), h, " ".join(t.lower().split())) for p, h, t in map(json.loads, f)
-        }
+    source = Path(c["run"]) / "source" / s / "episodes.jsonl"
+    original = {k: (p, h, t) for k, p, h, t in source_routes(source, s)}
     with (root / "traces.pkl").open("rb") as f:
         all_rows = pickle.load(f)
     if (
@@ -113,11 +111,7 @@ def verify_scene(job):
     random.shuffle(rows)
     for key, text, trace, hits in rows:
         p, h, t = proof[key]
-        if (
-            (tuple(p), h, t) not in original
-            or text != t
-            or key != f"scale/{s}/{p[0]}/{p[-1]}"
-        ):
+        if original.get(key) != (p, h, t) or text != t:
             raise ValueError("Unmatched ScaleVLN instruction")
         check_route(graph, trace, p, h, hits)
     parts = []

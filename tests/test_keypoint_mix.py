@@ -26,6 +26,22 @@ def test_replay_geometry_with_right_and_left_turn():
     assert geometry(g, [0,1,2,3], 0) is None
 
 
+def test_select_originals_by_actual_input_and_exclude_conflicting_supervision():
+    from keypoint_augment import select_commands
+
+    def row(i, start, end, h=0., text="Go to the chair.", source="scale"):
+        return dict(id=i, source=source, nodes=[start, 1, end], heading=h, text=text)
+
+    rows = [row(i, i, 9) for i in range(6)] + [
+        row(6, 0, 9, 360.), row(7, 0, 8, 90.), row(8, 1, 8),
+        row(9, 2, 7, text="Reserved."), row(10, 2, 7, source="landmarks"),
+    ]
+    rejected = Counter()
+    selected = select_commands(rows, {"reserved"}, Counter({"go to the chair": 3}), rejected)
+    assert [r["id"] for r in selected] == [0, 2, 3, 4, 5, 7]
+    assert rejected == dict(duplicate_input=1, conflicting_routes=2, reserved_text=1, template_limit=1)
+
+
 def test_scale_demo_stop_only_at_final_suffix():
     from keypoint_mixed_data import scale_demo
     from cognitive_vln.map_policy.geometry_graph import Edge, GeometryGraph
