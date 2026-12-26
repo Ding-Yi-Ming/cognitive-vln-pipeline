@@ -65,6 +65,8 @@ fi""")
     args = [out, "--initialize-from", data] if kind == "train" else [out.name, kind, data]
     if kind == "expanded":
         args = [out, "--expanded", data]
+        if exit_code == 0:
+            args.extend(["--max-epochs", "12", "--resume-from", data / "joint-02"])
     env = dict(os.environ, HOME=str(root), PATH=str(root / "bin") + os.pathsep + os.environ["PATH"],
                CODEX_THREAD_ID="test-thread")
     subprocess.run(["bash", launcher, *args], env=env, check=True, cwd=tmp_path)
@@ -75,7 +77,7 @@ fi""")
         path.write_text("exit 99\n")
     result = subprocess.run(["bash", "-c", worker], cwd=tmp_path, env=env)
     assert result.returncode == int((out / "runner.exit").read_text()) == exit_code
-    extra = {"train": [out, "--initialize-from", data], "expanded": [out, data], "review": [out, *dependencies],
+    extra = {"train": [out, "--initialize-from", data], "expanded": [out, data, *args[3:]], "review": [out, *dependencies],
              "diagnosis": [dependencies[0], data, out]}.get(kind, [data, out])
     assert json.loads((root / "called").read_text()) == [
         str(out / "code" / (program + ".py")), *map(str, extra)

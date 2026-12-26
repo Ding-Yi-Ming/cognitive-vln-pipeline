@@ -1,6 +1,7 @@
 """One joint run from scratch, no weakly labelled pretraining or transfer."""
 import argparse
 import math
+import random
 from collections import Counter
 from pathlib import Path
 
@@ -62,6 +63,8 @@ def setup(out, folder, max_epochs):
         freeze_text_backbone=True, learning_rates=RATES, data=str(folder),
         budget="all English originals + 1/4 of alternative wordings + 1/8 per ScaleVLN building",
         selection="R2R val_unseen success, SPL, nDTW", train_probe_samples=1024,
+        evaluation=dict(each_epoch=["r2r_val_unseen"],
+                        best_only=["val_seen", "rxr_en", "train_probes", "paired_wording"]),
         feedback=dict(start_epoch=4, sources=["r2r"], interval=k.FEEDBACK_INTERVAL,
                       trial_interval=k.TRIAL_INTERVAL),
         weights=dict(goal=k.GOAL_WEIGHT, future=k.FUTURE_WEIGHT, count=k.COUNT_WEIGHT,
@@ -104,13 +107,45 @@ def setup(out, folder, max_epochs):
     return c, net, maps, core, variants, tasks, held, stops, ev, seen_ev
 
 
-def run(out, folder, max_epochs):
+def final_evaluation(out, c, net, maps, ev, seen_ev, core, held, rows):
+    """All reported validation splits and paired probes use one selected checkpoint."""
+    best = max(rows, key=lambda row: k.validation_rank(row["r2r"]))
+    tag = best["tag"]
+    k.restore(out, tag, net, maps)
+    epoch = int(tag.removeprefix("joint-"))
+    dest = out / "best-eval"
+    dest.mkdir()
+    write(dest / "checkpoint.json", dict(tag=tag, selection="R2R val_unseen"))
+    with k.stage(out, "replay-best"):
+        replay = ev.run(net, maps, epoch, dest / "r2r")
+        if (k.validation_rank(replay) != k.validation_rank(best["r2r"])
+                or k.outcomes(dest / "r2r") != k.outcomes(out / tag / "r2r")):
+            raise ValueError("Best full replay changed")
+    extra = k.evaluate_auxiliary(out, c, net, maps, seen_ev, ev, core, dest, "best", epoch)
+    with k.stage(out, "wording-best"):
+        wording_probe(out, c, net, maps, held, dest)
+    full = dict(best, **extra, evaluation_dir=dest.name, wording=read(dest / "paired.json"))
+    for key, candidate in (("best_r2r", best), ("final", rows[-1])):
+        (out / (key + ".pt")).symlink_to(Path(candidate["tag"]) / "weights.pt")
+    write(out / "best.json", full)
+    write(out / "summary.json", dict(best_r2r=full, final=rows[-1], replay_verified=True,
+          wording=full["wording"], target_met=k.meets_target(full)
+          and full["rxr"]["counts"]["success"] >= k.RXR_TARGET))
+    print("Verified joint evaluation", tag, full["r2r"]["success"], full["rxr"]["sr"], flush=True)
+
+
+def run(out, folder, max_epochs, resume_from=None):
     k.exit_if_paused(out)
     with k.stage(out, "preflight"):
         c, net, maps, core, variants, tasks, held, stops, ev, seen_ev = setup(out, folder, max_epochs)
-    rows, opt = [], None
+        rows, opt = [], None
+        if resume_from is not None:
+            from keypoint_joint_resume import resume
+            rows, opt, lr = resume(out, resume_from, net, maps, core, variants, tasks, RATES, max_epochs)
     with k.stage(out, "joint"):
-        for epoch in range(1, max_epochs+1):
+        for epoch in range(len(rows) + 1, max_epochs+1):
+            if k.phase_status(rows, "joint")["stop"]:
+                break
             k.exit_if_paused(out)
             tag = f"joint-{epoch:02d}"
             dest = out / tag
@@ -137,25 +172,12 @@ def run(out, folder, max_epochs):
                 opt.zero_grad(set_to_none=True)
                 save(dest / "weights.pt", dict(tag=tag, policy=net.state_dict(), map=maps.state_dict()))
                 save(out / "optimizer.pt", dict(tag=tag, optimizer=opt.state_dict(), schedule=lr.state_dict(),
+                                                python_rng=random.getstate(),
                                                 cpu_rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state()))
                 write(dest / "fit.json", stats)
             k.evaluate_epoch(out, c, net, maps, ev, seen_ev, core, rows, tag, phase="joint")
-            with k.stage(out, "wording-" + tag):
-                wording_probe(out, c, net, maps, held, dest)
-            if k.phase_status(rows, "joint")["stop"]:
-                break
     with k.stage(out, "verify"):
-        best = max(rows, key=lambda r: k.validation_rank(r["r2r"]))
-        rxr = max(rows, key=lambda r: k.phase_rank(r, "rxr"))
-        for key, candidate in (("best_r2r", best), ("best_rxr", rxr), ("final", rows[-1])):
-            (out / (key + ".pt")).symlink_to(Path(candidate["tag"]) / "weights.pt")
-        k.restore(out, best["tag"], net, maps)
-        ev.run(net, maps, len(rows)+1, out / "replay")
-        if k.outcomes(out / "replay") != k.outcomes(out / best["tag"] / "r2r"):
-            raise ValueError("Best full replay changed")
-        write(out / "summary.json", dict(best_r2r=best, best_rxr=rxr, final=rows[-1],
-              replay_verified=True, wording=read(out / best["tag"] / "paired.json"),
-              target_met=k.meets_target(best) and best["rxr"]["counts"]["success"] >= k.RXR_TARGET))
+        final_evaluation(out, c, net, maps, ev, seen_ev, core, held, rows)
 
 
 if __name__ == "__main__":
@@ -163,5 +185,7 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--max-epochs", type=int, default=12)
+    parser.add_argument("--resume-from", type=Path, help="Resume after this joint-NN finishes R2R validation")
     args = parser.parse_args()
-    run(args.out.resolve(), args.folder.resolve(), args.max_epochs)
+    run(args.out.resolve(), args.folder.resolve(), args.max_epochs,
+        args.resume_from.resolve(strict=True) if args.resume_from else None)

@@ -341,28 +341,21 @@ def select_r2r(rows):
     }
 
 
-def evaluate_epoch(out, c, net, maps, ev, seen_ev, pools, rows, tag, *, phase="r2r"):
+def evaluate_auxiliary(out, c, net, maps, seen_ev, ev, pools, dest, tag, epoch):
+    """Evaluate non-selection splits on exactly the model in memory."""
     exit_if_paused(out)
-    dest = out / tag
     net.eval()
     maps.eval()
-    with stage(out, "r2r-" + tag):
-        r2r = ev.run(net, maps, len(rows) + 1, dest / "r2r")
-        r2r_plan = plan_statistics([dest / "r2r/trajectories.jsonl.gz"])
-        if r2r["episodes"] != 1839 or r2r_plan["episodes"] != 1839:
-            raise ValueError("Incomplete R2R validation or plan audit")
-        print("R2R unseen", tag, validation_rank(r2r), r2r_plan, flush=True)
     with stage(out, "seen-" + tag):
-        seen = seen_ev.run(net, maps, len(rows) + 1, dest / "val_seen")
+        seen = seen_ev.run(net, maps, epoch, dest / "val_seen")
         if seen["episodes"] != 778 or seen["split"] != "val_seen":
             raise ValueError("Incomplete held-out routes in training buildings")
         print("R2R seen", tag, seen["counts"], flush=True)
-    # The separate multi-source controls share this evaluator.
     transfer = {}
     if "rxr" in pools:
         with stage(out, "rxr-" + tag):
             transfer["rxr"] = c8_rxr_validation.validate(
-                c, net, maps, ev, len(rows) + 1, dest / "rxr-en"
+                c, net, maps, ev, epoch, dest / "rxr-en"
             )["all"]
             phase_rank(transfer, "rxr")
     with stage(out, "probes-" + tag):
@@ -377,24 +370,42 @@ def evaluate_epoch(out, c, net, maps, ev, seen_ev, pools, rows, tag, *, phase="r
             if not math.isclose(diag[src]["success"], diag[src]["success_count"] / 1024):
                 raise ValueError("Training success count mismatch")
         write(dest / "train/result.json", diag)
-        row = {
-            "tag": tag,
-            "phase": phase,
-            "training": read(dest / "fit.json"),
-            "train_probe": diag,
-            "r2r": r2r,
-            **transfer,
-            "val_seen": seen,
-            "plan": {"r2r": r2r_plan},
-        }
-        rows.append(row)
-        state = phase_status(rows, phase)
-        record(out, "epochs.jsonl", row)
-        best = (select_r2r(rows)["best_r2r"] if phase == "r2r"
-                else max(rows, key=lambda item: validation_rank(item["r2r"])))
-        write(out / "best.json", best)
-        write(out / "r2r-status.json", state)
-        print(tag, "unseen R2R", r2r["success"], "phase", state, flush=True)
+    return {"train_probe": diag, "val_seen": seen, **transfer}
+
+
+def selection_row(dest, tag, phase, r2r):
+    r2r_plan = plan_statistics([dest / "r2r/trajectories.jsonl.gz"])
+    if r2r["episodes"] != 1839 or r2r_plan["episodes"] != 1839:
+        raise ValueError("Incomplete R2R validation or plan audit")
+    print("R2R unseen", tag, validation_rank(r2r), r2r_plan, flush=True)
+    return dict(tag=tag, phase=phase, training=read(dest / "fit.json"),
+                r2r=r2r, plan={"r2r": r2r_plan})
+
+
+def record_epoch(out, rows, row):
+    phase = row["phase"]
+    rows.append(row)
+    state = phase_status(rows, phase)
+    record(out, "epochs.jsonl", row)
+    best = (select_r2r(rows)["best_r2r"] if phase == "r2r"
+            else max(rows, key=lambda item: validation_rank(item["r2r"])))
+    write(out / "best.json", best)
+    write(out / "r2r-status.json", state)
+    print(row["tag"], "unseen R2R", row["r2r"]["success"], "phase", state, flush=True)
+
+
+def evaluate_epoch(out, c, net, maps, ev, seen_ev, pools, rows, tag, *, phase="r2r"):
+    exit_if_paused(out)
+    dest = out / tag
+    net.eval()
+    maps.eval()
+    epoch = len(rows) + 1
+    with stage(out, "r2r-" + tag):
+        r2r = ev.run(net, maps, epoch, dest / "r2r")
+        row = selection_row(dest, tag, phase, r2r)
+    if phase != "joint":
+        row.update(evaluate_auxiliary(out, c, net, maps, seen_ev, ev, pools, dest, tag, epoch))
+    record_epoch(out, rows, row)
 
 
 def fit_phase(out, c, net, maps, ev, seen_ev, pools, rows, max_epochs, stops):

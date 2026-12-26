@@ -48,7 +48,7 @@ phase=r2r
 detail="每次先单独训练 R2R，完整验证有效后再扩数据。"
 if [[ -e expanded.path ]]; then
   phase=joint
-  detail="用户明确要求混合从零联合训练。检查全部来源、512 对同路线改写、同楼新路线、R2R 与英语 RxR 完整验证。"
+  detail="混合训练每轮只评完整 R2R 未见楼。训练结束选出同一最佳权重，再统一检查同楼新路线、英语 RxR、训练抽样和 512 对改写。"
 fi
 exec "$HOME/.local/share/research-tools/codex_wake_on_result.py" \
   --thread "$(cat codex-thread.txt)" --directory "$PWD" --progress-interval 3600 \

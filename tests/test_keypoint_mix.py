@@ -94,3 +94,129 @@ def test_steering_order_cannot_be_explained_by_a_landmark_side():
     assert ordered_turns(row, g)
     assert not ordered_turns(dict(row, text="Turn left and turn right."), g)
     assert not ordered_turns(dict(row, text="Turn around."), g)
+
+
+def unseen_rollout(success):
+    return dict(split="val_unseen", episodes=1839, success=success / 1839,
+                counts={"success": success}, spl=0.4, ndtw=0.5)
+
+
+def test_joint_intermediate_only_validates_complete_unseen(tmp_path, monkeypatch):
+    import train_k4 as k
+
+    model = SimpleNamespace(eval=lambda: None)
+    rows = []
+    monkeypatch.setattr(k, "evaluate_auxiliary", lambda *a: pytest.fail("early diagnostics"))
+    monkeypatch.setattr(k, "plan_statistics", lambda files: dict(episodes=1839))
+    for epoch, score in enumerate([900, 800, 700], 1):
+        tag = f"joint-{epoch:02d}"
+        dest = tmp_path / tag
+        dest.mkdir()
+        k.write(dest / "fit.json", {"steps": 15})
+        result = unseen_rollout(score)
+        ev = SimpleNamespace(run=lambda *args: result)
+        if epoch == 3:
+            result["episodes"] -= 1
+            with pytest.raises(ValueError, match="Incomplete"):
+                k.evaluate_epoch(tmp_path, {}, model, model, ev, None, {}, rows, tag, phase="joint")
+            assert k.read(tmp_path / f"r2r-{tag}.exit") != 0
+        else:
+            k.evaluate_epoch(tmp_path, {}, model, model, ev, None, {}, rows, tag, phase="joint")
+    assert len(rows) == 2 and all("rxr" not in row and "train_probe" not in row for row in rows)
+    assert k.read(tmp_path / "best.json")["tag"] == "joint-01"
+    assert k.read(tmp_path / "r2r-status.json")["stale"] == 1
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_joint_final_evaluates_one_winner(tmp_path, monkeypatch, changed):
+    import train_keypoint_mix as mix
+
+    k = mix.k
+    calls = []
+    rows = [dict(tag=f"joint-{i:02d}", phase="joint", r2r=unseen_rollout(n))
+            for i, n in enumerate((900, 1000, 800), 1)]
+    for row in rows:
+        (tmp_path / row["tag"]).mkdir()
+        (tmp_path / row["tag"] / "weights.pt").touch()
+
+    def replay(net, maps, epoch, dest):
+        calls.append(("replay", epoch))
+        return rows[1]["r2r"]
+
+    def extra(out, c, net, maps, seen, ev, pools, dest, tag, epoch):
+        calls.append(("extra", epoch))
+        assert dest == tmp_path / "best-eval" and tag == "best"
+        return dict(rxr={"sr": 0.5}, val_seen={}, train_probe={})
+
+    def wording(out, c, net, maps, held, dest):
+        calls.append(("wording", held))
+        k.write(dest / "paired.json", {"n": 512})
+
+    monkeypatch.setattr(k, "restore", lambda out, tag, *a: calls.append(("restore", tag)))
+    monkeypatch.setattr(k, "outcomes", lambda p: changed and p.parent.name == "best-eval")
+    monkeypatch.setattr(k, "evaluate_auxiliary", extra)
+    monkeypatch.setattr(mix, "wording_probe", wording)
+    args = (tmp_path, {}, None, None, SimpleNamespace(run=replay), None, {}, "held", rows)
+    if changed:
+        with pytest.raises(ValueError, match="replay changed"):
+            mix.final_evaluation(*args)
+        assert calls == [("restore", "joint-02"), ("replay", 2)]
+        assert not (tmp_path / "summary.json").exists()
+        return
+    mix.final_evaluation(*args)
+    assert calls == [("restore", "joint-02"), ("replay", 2), ("extra", 2), ("wording", "held")]
+    summary = k.read(tmp_path / "summary.json")
+    assert summary["best_r2r"]["tag"] == "joint-02" and summary["wording"]["n"] == 512
+    assert "best_rxr" not in summary and "rxr" not in summary["final"]
+    assert (tmp_path / "best_r2r.pt").resolve().parent.name == "joint-02"
+    assert (tmp_path / "final.pt").resolve().parent.name == "joint-03"
+
+
+def test_joint_optimizer_keeps_step_and_current_rate(monkeypatch):
+    import torch
+    from keypoint_joint_resume import restore_optimizer
+
+    def fresh():
+        p = torch.nn.Parameter(torch.ones(2))
+        opt = torch.optim.AdamW([p], lr=0.01)
+        return p, opt, torch.optim.lr_scheduler.StepLR(opt, step_size=1)
+
+    p, opt, lr = fresh()
+    p.sum().backward()
+    opt.step()
+    lr.step()
+    checkpoint = dict(optimizer=opt.state_dict(), schedule=lr.state_dict(),
+                      cpu_rng=torch.get_rng_state(), cuda_rng="cuda")
+    restored = []
+    monkeypatch.setattr(torch.cuda, "set_rng_state", restored.append)
+    other, new_opt, new_lr = fresh()
+    restore_optimizer(new_opt, new_lr, checkpoint, 1)
+    assert restored == ["cuda"] and new_lr.get_last_lr() == lr.get_last_lr()
+    assert torch.equal(new_opt.state[other]["exp_avg"], opt.state[p]["exp_avg"])
+    with pytest.raises(ValueError, match="completed updates"):
+        restore_optimizer(new_opt, new_lr, checkpoint, 2)
+
+
+def test_joint_resume_rejects_training_changes_and_failed_validation(tmp_path, monkeypatch):
+    import os
+    import keypoint_joint_resume as jr
+
+    src, out = tmp_path / "source", tmp_path / "next"
+    for root in (src, out):
+        (root / "data").mkdir(parents=True)
+        (root / "paired").mkdir()
+        for name in ("english.json", "paired/english.json", "initialization.json"):
+            jr.write(root / name, {})
+    jr.write(src / "data/config.json", dict(run=str(src), training=dict(seed=173)))
+    cfg = dict(run=str(out), training=dict(seed=173, evaluation={"each_epoch": ["r2r_val_unseen"]}))
+    jr.write(out / "data/config.json", cfg)
+    jr.write(src / "runner.pid", os.getpid())
+    jr.write(src / "fit-joint-02.exit", 0)
+    jr.write(src / "r2r-joint-02.exit", 1)
+    monkeypatch.setattr(jr, "load", lambda _: pytest.fail("read checkpoint before validation"))
+    with pytest.raises(RuntimeError, match="r2r-joint-02.exit failed"):
+        jr.resume(out, src / "joint-02", None, None, {}, {}, {}, {}, 12)
+    cfg["training"]["seed"] += 1
+    jr.write(out / "data/config.json", cfg)
+    with pytest.raises(ValueError, match="configuration changed"):
+        jr.check_inputs(src, out)
