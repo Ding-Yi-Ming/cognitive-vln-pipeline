@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 
-def prepare_update(out, after, reason):
+def prepare_update(out, after, reason, *, long_routes=None):
     """Publish a complete, committed snapshot. The active worker never reads a checkout."""
     if not re.fullmatch(r"(joint|r2r)-[0-9]{2,}", after) or not reason.strip():
         raise ValueError("Specify the current epoch and a reason")
@@ -36,6 +36,18 @@ def prepare_update(out, after, reason):
     updates = out / "epoch-updates"
     updates.mkdir(exist_ok=True)
     dest = updates / after
+    # Keep the approved supplement on subsequent code-only updates.
+    for applied in sorted(updates.glob("joint-*/resumed.json"), reverse=True):
+        if long_routes is None and (applied.parent / "long-routes.path").is_file():
+            long_routes = Path((applied.parent / "long-routes.path").read_text().strip())
+            break
+    if long_routes is not None:
+        long_routes = long_routes.resolve(strict=True)
+        coverage = json.loads((long_routes / "coverage.json").read_text())
+        words = json.loads((long_routes / "data/words/metadata.json").read_text())
+        if (phase != "joint" or coverage["split"] != "train"
+                or words["count"] != sum(coverage["counts"].values())):
+            raise ValueError("Expected audited training-only long routes")
     with tempfile.TemporaryDirectory(dir=updates) as tmp:
         staging = Path(tmp) / "ready"
         code = staging / "code"
@@ -46,6 +58,8 @@ def prepare_update(out, after, reason):
                 compile(source, name, "exec")
                 (code / name).write_bytes(source)
         (staging / "revision.txt").write_text(revision + "\n")
+        if long_routes is not None:
+            (staging / "long-routes.path").write_text(str(long_routes) + "\n")
         (staging / "change.json").write_text(json.dumps(
             dict(after=after, revision=revision, reason=reason), ensure_ascii=False, indent=2))
         active()
@@ -158,5 +172,7 @@ if __name__ == "__main__":
     parser.add_argument("run", type=Path)
     parser.add_argument("--after", required=True)
     parser.add_argument("--reason", required=True)
+    parser.add_argument("--long-routes", type=Path, help="Additional verified training directory")
     args = parser.parse_args()
-    print(prepare_update(args.run.resolve(strict=True), args.after, args.reason))
+    print(prepare_update(args.run.resolve(strict=True), args.after, args.reason,
+                         long_routes=args.long_routes))

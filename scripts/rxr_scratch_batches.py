@@ -315,7 +315,7 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
         raise ValueError("Invalid training building")
     base = maps.memories[scene]
     graph = maps.graphs[scene] if check else None
-    segments = [training_decisions(pool.demos[i], graph) for i in ids]
+    segments = [training_decisions(pool.demos[i], graph, trial=(trials or {}).get(i)) for i in ids]
     device = base.xyz.device
     opt.zero_grad(set_to_none=True)
     extra = {"replan_states": sum(len(s.samples) - 1 - pool.demos[s.eid].cost[0]

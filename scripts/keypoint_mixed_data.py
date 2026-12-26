@@ -13,10 +13,13 @@ from cognitive_vln.map_policy.geometry_graph import GeometryGraph
 from cognitive_vln.map_policy.rollout import Start
 from cognitive_vln.static_map.common import load
 from keypoint_alignment import align_events, match_batches
+from keypoint_long_routes import first_entry_cost, motion_filter
 from keypoint_model import KeypointMap, KeypointMaps
 from keypoint_paths import PointIndex
 from keypoint_supervision import prepare
-from rxr_scratch_batches import Pool, schedule
+from rxr_scratch_batches import BATCH, Pool, schedule
+
+LONG_SOURCES = {"composed", "envdrop_geometry"}
 
 
 class ExpandedMaps(KeypointMaps):
@@ -160,12 +163,60 @@ def expansion(folder, core, maps, stops, *, sample=None):
     return variants, tasks, Pool({}, {}, {}, dict(held)), counts
 
 
-def epoch_pools(core, variants, tasks, epoch):
+def load_long_routes(root, core, maps, stops, weights):
+    """Add supervised routes to existing training maps without adding any map."""
+    metadata = read(root / "data/words/metadata.json")
+    coverage = read(root / "coverage.json")
+    if (metadata["weights"] != weights or coverage["split"] != "train"
+            or set(coverage["counts"]) != LONG_SOURCES):
+        raise ValueError("Long-route manifest or language model mismatch")
+    original = {i: d for p in core.values() for i, d in p.demos.items()}
+    result = defaultdict(dict)
+    for scene, rows in read(root / "commands.json").items():
+        if scene not in maps.allowed or scene in maps.unseen or scene in maps.auxiliary:
+            raise ValueError("Long routes require an existing MP3D training map")
+        graph = maps.graphs[scene]
+        cache = {}
+        for row, words in training_words(root, scene, rows):
+            i, kind = row["id"], row["source"]
+            if (kind not in LONG_SOURCES or not i.startswith(f"{kind}/{scene}/")
+                    or i in stops or not math.isfinite(row["geodesic"]) or row["geodesic"] < 12):
+                raise ValueError("Unexpected long-route identity, split or distance")
+            demo = scale_demo(scene, row, words, graph, cache)
+            valid = set(row["stops"])
+            required = first_entry_cost(demo.route, demo.end, valid)
+            if (required < 2 or required != row["entry_cost"] or row["cost"] != demo.cost[0]
+                    or math.dist(demo.samples[0]["initial_rotation"], row["rotation"]) > 1.e-5):
+                raise ValueError("Long-route actions or starting pose changed")
+            if kind == "composed":
+                a, b = original[row["a"]], original[row["b"]]
+                # Verify the true arrival bearing. No teleportation or pose
+                # reset at the join, and no intermediate STOP supervision.
+                qa, qb = a.samples[-1]["rotation"], b.samples[0]["rotation"]
+                if (a.scene != scene or b.scene != scene or a.route[-1] != b.route[0]
+                        or a.route + b.route[1:] != demo.route or demo.cost[0] < 4
+                        or abs(abs(sum(x*y for x, y in zip(qa, qb, strict=True))) - 1) > 1.e-6
+                        or math.dist(a.samples[0]["initial_rotation"], row["rotation"]) > 1.e-5
+                        or valid != stops[b.eid] or not valid.isdisjoint(a.route)):
+                    raise ValueError("Inconsistent English route join")
+            elif motion_filter(row, graph, maps.memories[scene].index):
+                raise ValueError("Motion no longer requires a verified detour")
+            stops[i] = valid
+            result[kind][i] = demo
+    counts = {kind: len(rows) for kind, rows in result.items()}
+    if counts != coverage["counts"] or sum(counts.values()) != metadata["count"]:
+        raise ValueError("Long-route count mismatch")
+    return dict(result)
+
+
+def epoch_pools(core, variants, tasks, epoch, *, focus=frozenset(), long_routes=None):
     result = {}
     for source, pool in core.items():
-        # In addition to every natural instruction, add the same physical labels
-        # for one quarter of the distinct rewrites, rotating without replacement.
-        extra = {i: variants[i] for i in shards(variants.keys() & pool.demos.keys(), 4, source)[(epoch-1) % 4]}
+        # Preserve every original and its existing rotation. Long, multi-move
+        # instructions also appear halfway through the four-epoch cycle.
+        parts = shards(variants.keys() & pool.demos.keys(), 4, source)
+        ids = parts[(epoch-1) % 4] + [i for i in parts[(epoch+1) % 4] if i in focus]
+        extra = {i: variants[i] for i in ids}
         demos = {**pool.demos, **{d.eid: d for d in extra.values()}}
         texts = {**pool.texts, **{d.eid: d.words for d in extra.values()}}
         routes = {key: ids + [extra[i].eid for i in ids if i in extra] for key, ids in pool.routes.items()}
@@ -180,6 +231,10 @@ def epoch_pools(core, variants, tasks, epoch):
         name = "geometry" if all(i.startswith("geometry/") for i in ids) else "semantics"
         for i in shards(ids, 8, scene)[(epoch-1) % 8]:
             selected[name][i] = tasks[i]
+    for name, demos in (long_routes or {}).items():
+        if name not in LONG_SOURCES or not demos:
+            raise ValueError("Unknown or empty long-route source")
+        selected[name] = demos
     for name, demos in selected.items():
         result[name] = Pool(demos, {i: d.words for i, d in demos.items()}, {}, {})
     return result
@@ -200,9 +255,8 @@ def make_plan(pools, seed):
                 by_scene[d.scene].append(i)
             raw = []
             for ids in by_scene.values():
-                # Additional, mostly one-move commands share the same map.
-                # Keep all natural language updates at their original cadence.
-                n = math.ceil(len(ids) / SCALE_BATCH)
+                # Use the natural batch size for multi-decision commands.
+                n = math.ceil(len(ids) / (BATCH if src in LONG_SOURCES else SCALE_BATCH))
                 raw.extend((ids[j::n], []) for j in range(n))
             random.Random(key).shuffle(raw)
         batches = match_batches(pool, [(src, b) for b in raw], key + "/poses", source=src)

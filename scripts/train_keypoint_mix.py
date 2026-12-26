@@ -12,7 +12,10 @@ import train_k4 as k
 import keypoint_epoch
 from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.static_map.common import save
-from keypoint_mixed_data import ExpandedMaps, SCALE_BATCH, epoch_pools, expansion, make_plan
+from keypoint_long_routes import distant_variants
+from keypoint_mixed_data import (
+    ExpandedMaps, LONG_SOURCES, SCALE_BATCH, epoch_pools, expansion, load_long_routes, make_plan,
+)
 from keypoint_policy import KeypointPolicy
 
 RATES = dict(navigation_lr=1e-4, front_lr=1e-4, map_lr=6e-5)
@@ -48,7 +51,7 @@ def source_counts(pools):
         return i.split("/")[0] if "/" in i else name
 
     counts = Counter(source(s, i) for s, p in pools.items() for i in p.demos)
-    if set(counts) != set(SOURCES):
+    if set(counts) != set(SOURCES) | (LONG_SOURCES & pools.keys()):
         raise ValueError("Missing training source")
     return dict(counts)
 
@@ -74,7 +77,7 @@ def load_selected(checkpoint, c, info, net, maps):
                 strict=True, prior_score=summary["best_r2r"]["r2r"]["counts"]["success"])
 
 
-def setup(out, folder, max_epochs, initialize_from=None):
+def setup(out, folder, max_epochs, initialize_from=None, *, long_routes=None):
     info = read(out / "english-pool/english.json")
     if info != read(k.FOLDER / "english.json") or info != read(folder / "english-pool/english.json"):
         raise ValueError("English split or training roles changed")
@@ -88,6 +91,7 @@ def setup(out, folder, max_epochs, initialize_from=None):
         freeze_text_backbone=True, learning_rates=CONTINUATION_RATES if initialize_from else RATES,
         scale_batch=SCALE_BATCH, data=str(folder),
         budget="all English originals + 1/4 of alternative wordings + 1/8 per ScaleVLN building",
+        replanning="extra first arrival only on paired near failure and far success",
         selection="R2R val_unseen success, SPL, nDTW", train_probe_samples=1024,
         evaluation=dict(each_epoch=["r2r_val_unseen"],
                         best_only=["val_seen", "rxr_en", "train_probes", "paired_wording"]),
@@ -97,6 +101,12 @@ def setup(out, folder, max_epochs, initialize_from=None):
                      progress=k.PROGRESS_WEIGHT, branch=k.BRANCH_WEIGHT, paraphrase=k.TEXT_WEIGHT,
                      matched=k.ALIGN_WEIGHT, paired_histories=k.ALIGN_WEIGHT, fork=k.FORK_WEIGHT),
     )
+    if long_routes is not None:
+        settings["long_routes"] = dict(
+            directory=str(long_routes), coverage=read(long_routes / "coverage.json"),
+            commands=k.file_info(long_routes / "commands.json"),
+            exposure="all verified supplements plus a second rotation of distant English rewrites",
+        )
     c = k.configure(out, settings)
     write(out / "english-original.json", info)
     k.seed_all(k.SEED)
@@ -163,12 +173,27 @@ def final_evaluation(out, c, net, maps, ev, seen_ev, core, held, rows):
     print("Verified joint evaluation", tag, full["r2r"]["success"], full["rxr"]["sr"], flush=True)
 
 
-def run(out, folder, max_epochs, resume_from=None, initialize_from=None):
+def supplement(manifests, root, core, variants, maps, stops):
+    if root is None:
+        return {}, set()
+    weights = read(manifests / "initialization.json")["neobert"]
+    extra = load_long_routes(root, core, maps, stops, weights)
+    focus = distant_variants(core, variants, maps, stops)
+    write(manifests / "distant-rewrites.json", sorted(focus))
+    print("Long-route supplements", {s: len(rows) for s, rows in extra.items()},
+          "eligible rewordings", len(focus), flush=True)
+    return extra, focus
+
+
+def run(out, folder, max_epochs, resume_from=None, initialize_from=None, long_routes=None):
     k.exit_if_paused(out)
     manifests = keypoint_epoch.setup_root(out)
+    if (manifests / "long-routes.path").is_file():
+        long_routes = Path((manifests / "long-routes.path").read_text().strip())
     with k.stage(manifests, "preflight"):
         c, net, maps, core, variants, tasks, held, stops, ev, seen_ev = setup(
-            manifests, folder, max_epochs, initialize_from)
+            manifests, folder, max_epochs, initialize_from, long_routes=long_routes)
+        extra, focus = supplement(manifests, long_routes, core, variants, maps, stops)
         rates = c["training"]["learning_rates"]
         feedback = c["training"]["feedback"]
         rows, opt = [], None
@@ -188,7 +213,7 @@ def run(out, folder, max_epochs, resume_from=None, initialize_from=None):
             dest = out / tag
             with k.stage(out, "fit-" + tag):
                 dest.mkdir()
-                pools = epoch_pools(core, variants, tasks, epoch)
+                pools = epoch_pools(core, variants, tasks, epoch, focus=focus, long_routes=extra)
                 plan = make_plan(pools, f"{k.SEED}/{tag}")
                 if opt is None:
                     opt, lr = k.optimizer(net, maps, rates, len(plan) * max_epochs)
@@ -198,6 +223,11 @@ def run(out, folder, max_epochs, resume_from=None, initialize_from=None):
                     raise ValueError("Training building coverage incomplete")
                 exposure = dict(counts=counts, steps=len(plan), total=sum(counts.values()),
                                 buildings={s: len(b) for s, b in manifest.items()})
+                if extra:
+                    exposure["distant_rewrites"] = {
+                        s: sum("rewrite/" + i in pools[s].demos for i in focus & p.demos.keys())
+                        for s, p in core.items()
+                    }
                 print("epoch budget", tag, exposure, flush=True)
                 write(dest / "exposure.json", exposure)
                 write(dest / "schedule.json", [(s, ids) for s, (ids, _) in plan])
@@ -223,10 +253,12 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--max-epochs", type=int, default=12)
+    parser.add_argument("--long-routes", type=Path)
     start = parser.add_mutually_exclusive_group()
     start.add_argument("--resume-from", type=Path, help="Resume an identical schedule after validation")
     start.add_argument("--initialize-from", type=Path, help="Use verified mixed weights with a fresh optimizer")
     args = parser.parse_args()
     run(args.out.resolve(), args.folder.resolve(), args.max_epochs,
         args.resume_from.resolve(strict=True) if args.resume_from else None,
-        args.initialize_from.resolve(strict=True) if args.initialize_from else None)
+        args.initialize_from.resolve(strict=True) if args.initialize_from else None,
+        args.long_routes.resolve(strict=True) if args.long_routes else None)

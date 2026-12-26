@@ -154,14 +154,11 @@ def decisions(demo, verify_graph=None, *, replan=False):
         i = positions[-1]
         j = random.choice([k for k in range(i + 1, demo.end[i] + 1)
                            if demo.cost[k] + 1 == demo.cost[i]])
-        if replan and not inserted:
-            # The nearest such point mimics the common short first move.
-            # Check the second leg too, including Dijkstra tie breaks.
-            for k in range(i + 1, j):
-                if demo.cost[k] == demo.cost[i] and j <= demo.end[k]:
-                    positions.append(k)
-                    inserted = True
-                    break
+        if replan and i == 0 and j > 1 and demo.cost[1] == demo.cost[0] and j <= demo.end[1]:
+            # The paired trial actually visited route[1]. Never create a
+            # different short arrival farther along the demonstration.
+            positions.append(1)
+            inserted = True
         positions.append(j)
     if len(positions) != demo.cost[0] + 1 + inserted or positions[-1] != len(demo.events) - 1:
         raise ValueError("Wrong STOP or incomplete segmentation")
@@ -190,9 +187,15 @@ def decisions(demo, verify_graph=None, *, replan=False):
     return Segment(demo.scene, demo.eid, demo.words, demo.events, samples)
 
 
-def training_decisions(demo, verify_graph=None):
-    """Balance uninterrupted demonstrations with short-action replanning."""
-    return decisions(demo, verify_graph, replan=bool(random.getrandbits(1)))
+def training_decisions(demo, verify_graph=None, *, trial=None):
+    """Revisit a failed short move only when the matched long move succeeded."""
+    if trial is None:
+        return decisions(demo, verify_graph)
+    near, far = trial["near"], trial["far"]
+    if (demo.end[0] <= 1 or near["node"] != demo.route[1]
+            or far["node"] != demo.route[demo.end[0]]):
+        raise ValueError("Distance trial and demonstration disagree")
+    return decisions(demo, verify_graph, replan=not near["success"] and far["success"])
 
 
 def inputs(segments, m, histories=None):
