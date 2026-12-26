@@ -10,7 +10,7 @@ from pathlib import Path
 from c8_equal_routes import C8, load_gz, read, save_json
 
 POOL = Path("runs/v3_research/c8-equal-data")
-REFERENCES = POOL.parent / "keypoint-references.json"
+REFERENCES = POOL.parent / "keypoint-anchor-routes.json"
 ENGLISH = {"en-US", "en-IN"}
 SEED = 173
 

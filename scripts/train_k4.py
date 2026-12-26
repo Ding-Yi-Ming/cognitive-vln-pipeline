@@ -45,7 +45,7 @@ from cognitive_vln.map_policy.series import validation_rank
 from cognitive_vln.map_policy.train import seed_all
 from cognitive_vln.static_map.common import file_info, load, save
 
-EXPERIMENT = "r2r_replanning_and_arrival_14"
+EXPERIMENT = "r2r_ordered_anchor_routes_15"
 FEEDBACK_INTERVAL = 8
 TRIAL_INTERVAL = 32
 R2R_TARGET = math.ceil(0.90 * 1839)
@@ -508,6 +508,7 @@ def run(out, max_epochs, initialize_from, train_stops):
                 "patience": PATIENCE,
                 "selection": "complete R2R validation SR, SPL, nDTW",
                 "experiment": EXPERIMENT,
+                "training_references": file_info(rxr_fit_pool.REFERENCES),
                 "batch": BATCH,
                 "goal_weight": GOAL_WEIGHT,
                 "goal_target": "half exact endpoint, half train success-set likelihood",
@@ -546,6 +547,7 @@ def run(out, max_epochs, initialize_from, train_stops):
         pools = load_training(FOLDER, info, c)
         if set(pools) != {"r2r"}:
             raise ValueError("Expected R2R-only training pool")
+        write(out / "anchor-routes.json", {s: p.normalized for s, p in pools.items()})
         stops = success_sets(read(train_stops), pools["r2r"])
         info = training_probes(info, read(rxr_fit_pool.POOL / "roster.json"), pools, 1024)
         write(out / "english.json", info)

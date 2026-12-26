@@ -58,6 +58,7 @@ def setup(out, folder, max_epochs):
         raise ValueError("One complete ScaleVLN rotation needs eight epochs")
     settings = dict(
         experiment="joint_replanning_and_arrival", sources=SOURCES, seed=k.SEED, max_epochs=max_epochs,
+        training_references=k.file_info(k.rxr_fit_pool.REFERENCES),
         min_epochs=k.MIN_EPOCHS, patience=k.PATIENCE, batch=k.BATCH, precision="bf16",
         initialization="random policy, map encoder and projections; no optimizer state",
         freeze_text_backbone=True, learning_rates=RATES, data=str(folder),
@@ -75,6 +76,7 @@ def setup(out, folder, max_epochs):
     write(out / "english-original.json", info)
     k.seed_all(k.SEED)
     core = k.load_training(k.FOLDER, info, c)
+    write(out / "anchor-routes.json", {s: p.normalized for s, p in core.items()})
     labels = read(folder / "stops.json")
     stops = {i: s for name, pool in core.items() for i, s in k.success_sets(labels[name], pool).items()}
     info = k.training_probes(info, read(k.rxr_fit_pool.POOL / "roster.json"), core, 1024)

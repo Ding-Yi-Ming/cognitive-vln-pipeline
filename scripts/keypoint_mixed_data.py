@@ -12,50 +12,11 @@ from cognitive_vln.map_policy.config import read
 from cognitive_vln.map_policy.geometry_graph import GeometryGraph
 from cognitive_vln.map_policy.rollout import Start
 from cognitive_vln.static_map.common import load
-from keypoint_alignment import match_batches
+from keypoint_alignment import align_events, match_batches
 from keypoint_model import KeypointMap, KeypointMaps
 from keypoint_paths import PointIndex
 from keypoint_supervision import prepare
 from rxr_scratch_batches import BATCH, Pool, schedule
-
-
-TURN = re.compile(r"\b(?:turn|take|go|walk|head)(?: to)?(?: a| the| your)? (left|right|around)\b", re.I)
-
-
-def align_events(row, graph, landmarks):
-    """Find one chronological witness for the spoken turns and landmark mentions.
-
-    Landmarks are pairs of text offsets and possible route positions. The earliest
-    feasible match leaves the largest suffix for later events. A landmark can
-    coincide with a turn, but two spoken turns consume different departures.
-    """
-    turns = {"left": [], "right": [], "around": []}
-    prev = row["heading"]
-    for t, (a, b) in enumerate(zip(row["nodes"], row["nodes"][1:])):
-        dx, _, dz = graph.xyz[b] - graph.xyz[a]
-        angle = math.degrees(math.atan2(dx, -dz))
-        turn = (angle - prev + 180) % 360 - 180
-        prev = angle
-        if -160 <= turn <= -28:
-            turns["left"].append(t)
-        if 28 <= turn <= 160:
-            turns["right"].append(t)
-        if abs(turn) >= 125:
-            turns["around"].append(t)
-    events = [(m.start(), True, turns[m[1].lower()]) for m in TURN.finditer(row["text"])]
-    events.extend((offset, False, choices) for offset, choices in landmarks)
-    progress, last_turn = 0, -1
-    matches = []
-    for offset, steering, choices in sorted(events):
-        earliest = max(progress, last_turn + 1) if steering else progress
-        progress = min((j for j in choices if earliest <= j < len(row["nodes"])), default=None)
-        if progress is None or not 0 <= offset < len(row["text"]):
-            return None
-        if steering:
-            last_turn = progress
-        else:
-            matches.append([offset, progress])
-    return matches
 
 
 class ExpandedMaps(KeypointMaps):

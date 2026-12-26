@@ -103,7 +103,7 @@ def test_wording_probe_is_paired():
 
 
 def test_steering_order_cannot_be_explained_by_a_landmark_side():
-    from keypoint_mixed_data import align_events
+    from keypoint_alignment import align_events
 
     g = SimpleNamespace(xyz=np.array([[0.,0.,0.], [0.,0.,-1.], [1.,0.,-1.], [1.,0.,-2.]]))
     row = dict(nodes=[0,1,2,3], heading=0, text="Door on the left. Turn right. Turn left.")

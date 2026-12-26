@@ -46,7 +46,7 @@ class OverBudget(ValueError):
         self.edges = edges
 
 
-def prepare(seg, graph, cache, full_route, *, reference=None):
+def prepare(seg, graph, cache, full_route, *, reference=None, alternative=None):
     """Recover the reference tail discarded by the dense local-action loader.
 
     A verified physical route may replace the dense trace between the same
@@ -68,6 +68,8 @@ def prepare(seg, graph, cache, full_route, *, reference=None):
     if raw not in cache:
         cache[raw] = teaching_plan(graph, raw)
     route, end, cost = cache[raw]
+    if alternative is not None and reference is None:
+        raise ValueError("An alternative needs a certified training reference")
     if reference is not None:
         if tuple(reference["raw"]) != raw:
             raise ValueError("Verified route refers to another training trace")
@@ -85,6 +87,24 @@ def prepare(seg, graph, cache, full_route, *, reference=None):
             route, end, cost = cache[verified]
             if route != verified:
                 raise ValueError("Executor no longer reproduces the verified route")
+            if alternative is not None:
+                candidate = tuple(alternative["nodes"])
+                old, new = alternative["original_visits"], alternative["visits"]
+                terminal = alternative["terminal"]
+                if (alternative != reference["alternative"] or not 0 < terminal < len(candidate) <= 118
+                        or candidate[:2] != route[:2] or candidate[-1] != route[-1]
+                        or old != sorted(old) or new != sorted(new) or not old or not new
+                        or old[0] != 0 or old[-1] != len(route) - 1
+                        or new[0] != 0 or new[-1] != len(candidate) - 1
+                        or [route[t] for t in old] != [candidate[t] for t in new]):
+                    raise ValueError("Anchor route changed a required visit or departure")
+                if candidate not in cache:
+                    cache[candidate] = teaching_plan(graph, candidate)
+                initial_cost = cost[0]
+                route, end, cost = cache[candidate]
+                if (route != candidate or cost[0] >= initial_cost
+                        or initial_cost - cost[0] != alternative["saved"]):
+                    raise ValueError("Anchor route must be executable with fewer decisions")
             raw = route
             prefix = route[:terminal + 1]
     if len(route) > 118:

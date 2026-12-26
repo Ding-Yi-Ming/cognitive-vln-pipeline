@@ -245,7 +245,7 @@ def landmark_command(graph, nodes, names, heading, rng):
 
 def grounded_steps(row, graph, names):
     """Use the same room and distance evidence for order as for presence."""
-    from keypoint_mixed_data import align_events
+    from keypoint_alignment import align_events
 
     mentions = []
     for m in MENTIONS.finditer(row["text"].lower()):

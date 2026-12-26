@@ -321,9 +321,11 @@ def test_r2r_only_training_pool_excludes_rxr(kp, monkeypatch, tmp_path):
     ref = tmp_path / "references.json"
     ref.touch()
     monkeypatch.setattr(batches, "REFERENCES", ref)
-    monkeypatch.setattr(batches, "read", lambda p: {"a": segments} if p == ref else
+    proof = {i: {"nodes": [0], "alternative": None} for i in segments}
+    monkeypatch.setattr(batches, "route_regions", lambda *args: [()])
+    monkeypatch.setattr(batches, "read", lambda p: {"a": proof} if p == ref else
                         {"counts": {"r2r": {"demos": 2, "steps": 2}}})
-    monkeypatch.setattr(batches, "prepare", lambda seg, graph, cache, nodes, reference: SimpleNamespace(scene=seg.scene, eid=seg.eid, words=seg.words, samples=seg.samples, cost=[0], terminal_start=0, route=nodes))
+    monkeypatch.setattr(batches, "prepare", lambda seg, graph, cache, nodes, reference, alternative: SimpleNamespace(scene=seg.scene, eid=seg.eid, words=seg.words, samples=seg.samples, cost=[0], terminal_start=0, route=nodes))
     from cognitive_vln.map_policy.geometry_graph import GeometryGraph
     monkeypatch.setattr(GeometryGraph, "load", lambda *args: object())
     monkeypatch.setattr(batches, "POOL", tmp_path)
@@ -1334,6 +1336,70 @@ def test_full_reference_audit_rechecks_join_and_anchor_after_repair(kp):
     aligner.demonstration = lambda *args: (raw, [], [], "OFF_ROUTE")
     with pytest.raises(ValueError, match="original goal"):
         certify(g, surface, aligner, episode, raw, 10, .75)
+
+
+def test_anchor_candidate_requires_all_visits_and_rebuilds_decisions(kp):
+    from cognitive_vln.map_policy.dataset import Segment
+    from keypoint_supervision import prepare
+    from prepare_keypoint_references import anchor_candidate
+
+    g = graph(5, [(0,1,1), (1,2,1), (2,3,1), (1,3,1.9), (3,4,1)])
+    raw = (0,1,2,3,4)
+    visits = [0,1,3,4]
+    episode = dict(goal=g.xyz[4], locations=g.xyz, anchors=g.xyz[visits])
+    surface = SimpleNamespace(distance=lambda a,b: float(np.linalg.norm(a-b)))
+    labels = dict(corridor_m=1., anchor_attachment_m=.85)
+    ref = dict(raw=raw, nodes=raw, terminal=4, repaired=False)
+    option = anchor_candidate(g, surface, labels, episode, ref, visits, 117, .75)
+    assert option == dict(nodes=(0,1,3,4), original_visits=visits, visits=[0,1,2,3],
+                          saved=1, terminal=3)
+    assert anchor_candidate(g, surface, labels, dict(episode, anchors=g.xyz),
+                            ref, list(raw), 117, .75) is None
+    seg = Segment("a", "x", torch.ones(1,768), [(None,u) for u in raw],
+                  [dict(node=u, start=0, initial_rotation=[0.,0.,0.,1.],
+                        label={"route":raw[1:]}) for u in raw])
+    ref["alternative"] = option
+    assert prepare(seg,g,{},raw,reference=ref).cost[0] == 2
+    d = prepare(seg,g,{},raw,reference=ref,alternative=option)
+    assert d.route == (0,1,3,4) and d.cost[0] == 1 and d.terminal_start == 3
+    assert [u for _,u in d.events] == [0,1,3,4]
+    for invalid in (dict(original_visits=[0,1,2,4]), dict(nodes=[0,2,3,4]), dict(saved=2)):
+        bad = dict(option, **invalid)
+        with pytest.raises(ValueError, match="Anchor route"):
+            prepare(seg,g,{},raw,reference=dict(ref, alternative=bad),alternative=bad)
+
+
+def test_anchor_indices_include_extra_arrivals_after_float_tie(kp):
+    from prepare_keypoint_references import anchor_candidate
+
+    g = graph(8, [(0,1,1), (1,2,4), (2,3,1), (3,5,1),
+                  (2,5,.8372163820472289), (2,4,.4), (4,5,.4372163820472288),
+                  (5,6,1), (6,7,1), (5,7,1.9)])
+    assert kp.shortest_path(g,1,5)[0] == [2,5]
+    assert kp.shortest_path(g,2,5)[0] == [4,5]
+    route = (0,1,2,3,5,6,7)
+    ref = dict(raw=route, nodes=route, terminal=6, repaired=False)
+    surface = SimpleNamespace(distance=lambda a,b: float(np.linalg.norm(a-b)))
+    labels = dict(corridor_m=1., anchor_attachment_m=.85)
+    episode = dict(goal=g.xyz[7], locations=g.xyz, anchors=g.xyz[[0,1,5,7]])
+    option = anchor_candidate(g, surface, labels, episode, ref, [0,1,4,6], 117, .75)
+    assert option["nodes"] == (0,1,2,4,5,7)
+    assert option["visits"] == [0,1,4,5] and option["saved"] == 1
+
+
+def test_anchor_routes_respect_room_sequence_and_every_paraphrase(kp):
+    from keypoint_alignment import select_anchor_routes
+
+    g = graph(5, [])
+    alternative = dict(nodes=[0,1,3,4])
+    proof = {i: dict(nodes=[0,1,2,3,4], alternative=alternative) for i in ("x","y")}
+    group = [("r2r",dict(id=i, trajectory="a", rotation=[0,0,0,1],text=text))
+             for i,text in (("x","turn right"),("y","walk forward"))]
+    rooms = [(1,), (1,), (1,), (2,), (2,)]
+    assert select_anchor_routes(g, rooms, proof, group) == {"x":alternative, "y":alternative}
+    assert not select_anchor_routes(g, [(1,), (1,), (3,), (2,), (2,)], proof, group)
+    group[1][1]["text"] = "turn left"
+    assert not select_anchor_routes(g, rooms, proof, group)
 
 
 def test_validation_goals_are_90_percent_rounded_up(kp):

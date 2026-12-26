@@ -4,10 +4,13 @@ import math
 import random
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import torch
 from c8_dual_batches import scene_records
-from keypoint_alignment import ALIGN_WEIGHT, FORK_WEIGHT, decision_alignment, fork_loss, fork_prefix
+from keypoint_alignment import (
+    ALIGN_WEIGHT, FORK_WEIGHT, decision_alignment, fork_loss, fork_prefix, select_anchor_routes,
+)
 from keypoint_supervision import (
     COUNT_WEIGHT,
     FUTURE_WEIGHT,
@@ -40,6 +43,17 @@ class Pool:
     starts: dict
     over_budget: dict = field(default_factory=dict)
     forks: dict = field(default_factory=dict)
+    normalized: dict = field(default_factory=dict)
+
+
+def route_regions(c, scene, graph):
+    path = Path(c["data"]["memory_root"]) / (scene + ".pt")
+    data = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
+    ptr, rows = data["node_region_ptr"].tolist(), data["node_region_rows"].tolist()
+    if (data["node_ids"] != graph.ids or len(ptr) != len(graph.ids) + 1
+            or ptr[0] != 0 or ptr[-1] != len(rows)):
+        raise ValueError("Training route and region index disagree")
+    return [tuple(sorted(rows[a:b])) for a, b in zip(ptr, ptr[1:])]
 
 
 def load_training(folder, manifest, c):
@@ -73,6 +87,8 @@ def load_training(folder, manifest, c):
                     if ("rxr" if i.startswith("rxr/") else "r2r") in sources}
         if verified.keys() != segments.keys():
             raise ValueError("Verified routes and training examples disagree")
+        episodes = [(src, e) for src, e in jobs(scene) if src in sources]
+        chosen = select_anchor_routes(graph, route_regions(c, scene, graph), verified, episodes)
         f = folder / "data/words" / f"train-{scene}.pt"
         extra = (
             torch.load(f, map_location="cpu", mmap=True, weights_only=True)
@@ -83,9 +99,7 @@ def load_training(folder, manifest, c):
             i: value for i, value in extra.items()
             if ("rxr" if i.startswith("rxr/") else "r2r") in sources
         }
-        for src, e in jobs(scene):
-            if src not in sources:
-                continue
+        for src, e in episodes:
             i = e["id"]
             p = result[src]
             if (
@@ -105,7 +119,11 @@ def load_training(folder, manifest, c):
                     raise ValueError("Incomplete prefix or repeated STOP")
                 raw_counts[src] += len(seg.samples)
                 try:
-                    p.demos[i] = prepare(seg, graph, cache, full_route, reference=verified[i])
+                    ref = verified[i]
+                    p.demos[i] = prepare(seg, graph, cache, full_route, reference=ref,
+                                         alternative=chosen.get(i))
+                    if i in chosen:
+                        p.normalized[i] = chosen[i]["saved"]
                 except OverBudget as exc:
                     # Keep its text in the paraphrase group. Never truncate the
                     # demonstration or teach STOP at the last affordable point.
@@ -142,6 +160,8 @@ def load_training(folder, manifest, c):
                 flush=True,
             )
     for src, p in result.items():
+        print("anchor routes", src, len(p.normalized), "decisions saved",
+              sum(p.normalized.values()), flush=True)
         count = coverage["counts"][src]
         if (
             len(p.texts)
