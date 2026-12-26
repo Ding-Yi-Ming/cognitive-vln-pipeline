@@ -332,7 +332,7 @@ def test_r2r_only_training_pool_excludes_rxr(kp, monkeypatch, tmp_path):
     segments["0"].samples[0]["start"] = 0
     manifest = {"train": ["a"], "diagnostic": {"r2r": [["a", "0"]]}, "languages": {"r2r-en": {"instructions": 2}, "rxr-en": {"instructions": 1}}}
     original_jobs = batches.jobs
-    monkeypatch.setattr(batches, "jobs", lambda scene: [(src, dict(e, rotation=[0, 0, 0, 1], goal=[0,0,0])) for src, e in original_jobs(scene)])
+    monkeypatch.setattr(batches, "jobs", lambda scene: [(src, dict(e, rotation=[0, 0, 0, 1], start=[0,0,0], goal=[0,0,0])) for src, e in original_jobs(scene)])
     pools = batches.load_training(tmp_path, manifest, {})
     assert set(pools) == {"r2r"}
     assert set(pools["r2r"].demos) == set(pools["r2r"].texts) == {"0", "1"}

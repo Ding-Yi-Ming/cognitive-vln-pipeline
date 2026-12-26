@@ -13,6 +13,60 @@ def scripts(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
 
 
+def test_alternate_history_loses_original_labels_and_rejects_ambiguous_pairs():
+    from keypoint_alignment import history_pairs
+    from cognitive_vln.map_policy.dataset import Segment
+
+    def make(eid, end):
+        route = (0, 1, end)
+        poses = [dict(t=t, node=u, initial_rotation=[0.,0.,0.,1.]) for t,u in enumerate(route)]
+        d = SimpleNamespace(scene="a", eid=eid, route=route, samples=poses)
+        seg = Segment("a", eid, torch.full((2,768), end), [(None,u) for u in route],
+                      [dict(row, options=["private"]) for row in poses])
+        return d, seg
+
+    a, first = make("x", 2)
+    b, second = make("y", 3)
+    pool = SimpleNamespace(demos={"x":a,"y":b},raw_starts={"x":(0,0,0),"y":(0,0,0)})
+    index = SimpleNamespace(column={2:0,3:1},tree=lambda u: ([1.,1.],),path=lambda u,v:[v])
+
+    def build(limit=3, x=(2,), y=(3,)):
+        return history_pairs([first, second], [(0,1),(0,1)], pool,
+                             {"x":set(x),"y":set(y)}, index, limit)
+
+    pair, reverse = build()
+    assert pair.original == 0 and reverse.original == 1
+    assert pair.after == 2 and pair.return_edges == 1
+    assert pair.alternate.words is second.words and pair.alternate.eid == "y"
+    assert pair.alternate.events == first.events and pair.alternate.samples == a.samples
+    assert all("options" not in row for row in pair.alternate.samples)
+    assert not build(limit=2) and not build(y=(2,3))
+    assert [p.original for p in build(y=(1,3))] == [1]  # Already crossed the other success set.
+    index.tree = lambda u: ([1., float("inf")],)
+    assert [p.original for p in build()] == [1]
+    pool.raw_starts["y"] = (.1,0,0)
+    assert not build()
+
+
+def test_paired_stop_and_goal_gradients_respect_split_and_original_pose():
+    from keypoint_alignment import HistoryPair, history_loss
+
+    items = [SimpleNamespace(eid="a", samples=[0,1,2]), SimpleNamespace(eid="b",samples=[0,1])]
+    pairs = [HistoryPair(0, SimpleNamespace(eid="b",samples=[0,1,2]),1,2),
+             HistoryPair(1, SimpleNamespace(eid="a",samples=[0,1]),1,2)]
+    baseline = torch.zeros(5,requires_grad=True)
+    y = SimpleNamespace(stop=torch.zeros(5,requires_grad=True), goal=torch.zeros(5,4,requires_grad=True))
+    base = SimpleNamespace(rows=torch.tensor([2,4,5,8]),index=SimpleNamespace(column={2:0,4:1,5:2,8:3}))
+    halt, area = history_loss(baseline, y, pairs, items, base, {"a":{2},"b":{4,8}})
+    assert torch.allclose(area, torch.tensor([2.,4.]).log())
+    (halt + area).sum().backward()
+    assert torch.equal(baseline.grad, -y.stop.grad)
+    assert baseline.grad.tolist() == [0,0,-.25,0,-.25]
+    assert (y.goal.grad[[0,3]] == 0).all()
+    assert (y.goal.grad[1:3, [1,3]] < 0).all() and (y.goal.grad[1:3,0] > 0).all()
+    assert y.goal.grad[4,0] < 0 and y.goal.grad[4,1] > 0
+
+
 def test_full_segment_matches_live_compaction_and_trains_both_gates():
     from keypoint_policy import Encoded, RollingNavigation
 

@@ -4,13 +4,98 @@ import math
 import random
 import re
 from collections import defaultdict
-from itertools import combinations, groupby, zip_longest
+from dataclasses import dataclass
+from itertools import accumulate, combinations, groupby, zip_longest
+from typing import TYPE_CHECKING
 
 import torch
 from torch.nn import functional as F
 
+if TYPE_CHECKING:
+    from cognitive_vln.map_policy.dataset import Segment
+
 ALIGN_WEIGHT = 0.15
 FORK_WEIGHT = 0.25
+
+
+@dataclass
+class HistoryPair:
+    original: int
+    alternate: "Segment"
+    after: int
+    return_edges: int
+
+
+def history_pairs(items, different, pool, stops, index, budget):
+    """Replay an executed prefix with a different command from that exact pose.
+
+    Limit each history and each command to one extra use per batch. The final
+    location must be wrong for the alternate command, and an executable path
+    back to its original destination must still fit the physical edge budget.
+    """
+    from cognitive_vln.map_policy.dataset import Segment
+
+    pairs, histories, commands = [], set(), set()
+    for left, right in different:
+        for i, j in ((left, right), (right, left)):
+            if i in histories or j in commands:
+                continue
+            a, b = items[i], items[j]
+            if a.eid not in pool.raw_starts or b.eid not in pool.raw_starts:
+                continue
+            da, db = pool.demos[a.eid], pool.demos[b.eid]
+            if (start_pose(da) != start_pose(db)
+                    or pool.raw_starts[a.eid] != pool.raw_starts[b.eid]
+                    or not stops[a.eid].isdisjoint(stops[b.eid])
+                    or not stops[b.eid].isdisjoint(da.route)
+                    or torch.equal(a.words, b.words)):
+                continue
+            node, goal = da.route[-1], db.route[-1]
+            if node not in stops[a.eid] or goal not in stops[b.eid]:
+                raise ValueError("History pairing requires verified training destinations")
+            if not math.isfinite(index.tree(node)[0][index.column[goal]]):
+                continue
+            edges = len(index.path(node, goal))
+            if len(da.route) - 1 + edges > budget:
+                continue
+            split = next((k for k, (u, v) in enumerate(zip(da.route, db.route)) if u != v),
+                         min(len(da.route), len(db.route)))
+            # Preserve every intervening action for the recurrent state. Only
+            # poses are borrowed, never GO labels or the original target.
+            poses = [da.samples[r["t"]] for r in a.samples]
+            after = next((k for k, r in enumerate(poses) if r["t"] >= split), len(poses)-1)
+            if after < 1 or poses[-1]["node"] != node:
+                raise ValueError("Invalid alternate history boundary")
+            alt = Segment(a.scene, b.eid, b.words, a.events, poses)
+            pairs.append(HistoryPair(i, alt, after, edges))
+            histories.add(i)
+            commands.add(j)
+    return pairs
+
+
+def history_loss(original_stop, alternate, pairs, items, base, stops):
+    """Learn which instruction is complete at the very same terminal pose."""
+    from keypoint_supervision import destination_columns, destination_loss
+
+    segments = [p.alternate for p in pairs]
+    columns = destination_columns(segments, base, stops)
+    src, dst, selected, owner, counts = [], [], [], [], []
+    ends = list(accumulate(len(s.samples) for s in items))
+    cursor = 0
+    for k, p in enumerate(pairs):
+        n = len(p.alternate.samples)
+        src.append(ends[p.original] - 1)
+        dst.append(cursor + n - 1)
+        selected.extend(range(cursor + p.after, cursor + n))
+        owner.extend([k] * (n - p.after))
+        counts.append(n - p.after)
+        cursor += n
+    # Both arms carry a stop label at the same pose, with opposite outcomes.
+    # No waypoint target is imputed for an off-route instruction.
+    binary = 0.5 * (F.softplus(-original_stop[src].float()) + F.softplus(alternate.stop[dst].float()))
+    group = torch.tensor(owner, device=columns.device)
+    area = destination_loss(alternate.goal[selected], columns[group])
+    return binary, area.new_zeros(len(pairs)).index_add(0, group, area) / area.new_tensor(counts)
 
 
 TURN = re.compile(r"\b(?:turn|take|go|walk|head)(?: to)?(?: a| the| your)? (left|right|around)\b", re.I)

@@ -169,7 +169,7 @@ def epoch_pools(core, variants, tasks, epoch):
         demos = {**pool.demos, **{d.eid: d for d in extra.values()}}
         texts = {**pool.texts, **{d.eid: d.words for d in extra.values()}}
         routes = {key: ids + [extra[i].eid for i in ids if i in extra] for key, ids in pool.routes.items()}
-        result[source] = Pool(demos, texts, routes, pool.starts)
+        result[source] = Pool(demos, texts, routes, pool.starts, raw_starts=pool.raw_starts)
     by_scene = defaultdict(list)
     for i, d in tasks.items():
         by_scene[d.scene].append(i)

@@ -45,7 +45,7 @@ from cognitive_vln.map_policy.series import validation_rank
 from cognitive_vln.map_policy.train import seed_all
 from cognitive_vln.static_map.common import file_info, load, save
 
-EXPERIMENT = "r2r_ordered_anchor_routes_15"
+EXPERIMENT = "r2r_paired_histories_16"
 FEEDBACK_INTERVAL = 8
 TRIAL_INTERVAL = 32
 R2R_TARGET = math.ceil(0.90 * 1839)
@@ -157,6 +157,8 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
             worst_replay = max(worst_replay, result["replay_error"])
             record(out, "feedback.jsonl", dict(tag=tag, step=step, scene=pool.demos[ids[0]].scene,
                                               ids=ids, **result))
+        if stops is not None:
+            totals[src].update(history_pairs=stats["history_pairs"], history_states=stats["history_states"])
         totals[src].update(steps=1, demos=len(ids), instructions=len(texts), replans=extra,
                            decisions=int(stats["decisions"]), go=int(stats["go_labels"]),
                            efficient_hits=int(stats["efficient_hits"]),
@@ -529,6 +531,8 @@ def run(out, max_epochs, initialize_from, train_stops):
                 "progress_weight": PROGRESS_WEIGHT,
                 "matched_starts": {"weight": ALIGN_WEIGHT, "positive": "same pose and path",
                                    "negative": "same pose with disjoint valid stop sets"},
+                "paired_histories": {"weight": ALIGN_WEIGHT, "scope": "same raw start and rotation",
+                                     "supervision": "recoverable alternative goal and balanced STOP"},
                 "paired_feedback": {"interval": FEEDBACK_INTERVAL, "include_audits": True,
                                     "failed_goal_weight_in_recovery": GOAL_WEIGHT,
                                     "attempts": 2, "outcome_weight": OUTCOME_WEIGHT,

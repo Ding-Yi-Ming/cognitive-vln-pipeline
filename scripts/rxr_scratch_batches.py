@@ -9,7 +9,8 @@ from pathlib import Path
 import torch
 from c8_dual_batches import scene_records
 from keypoint_alignment import (
-    ALIGN_WEIGHT, FORK_WEIGHT, decision_alignment, fork_loss, fork_prefix, select_anchor_routes,
+    ALIGN_WEIGHT, FORK_WEIGHT, decision_alignment, fork_loss, fork_prefix, history_loss,
+    history_pairs, select_anchor_routes,
 )
 from keypoint_supervision import (
     COUNT_WEIGHT,
@@ -44,6 +45,7 @@ class Pool:
     over_budget: dict = field(default_factory=dict)
     forks: dict = field(default_factory=dict)
     normalized: dict = field(default_factory=dict)
+    raw_starts: dict = field(default_factory=dict)
 
 
 def route_regions(c, scene, graph):
@@ -122,6 +124,7 @@ def load_training(folder, manifest, c):
                     ref = verified[i]
                     p.demos[i] = prepare(seg, graph, cache, full_route, reference=ref,
                                          alternative=chosen.get(i))
+                    p.raw_starts[i] = tuple(e["start"])
                     if i in chosen:
                         p.normalized[i] = chosen[i]["saved"]
                 except OverBudget as exc:
@@ -322,6 +325,8 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
         extra["feedback"] = paired_feedback(net, maps, pool, ids, stops, check)
     stats = torch.zeros(14, device=device)
     same_count = distinct_count = 0
+    pair_count = paired_states = 0
+    history_stats = stats.new_zeros(2)
     audits = []
     for items in chunks(segments, len(base.rows)):
         x = inputs(items, base)
@@ -332,13 +337,15 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
         if not m.local.requires_grad or not m.topology.requires_grad:
             raise ValueError("Missing gradients for map readout")
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            y = net(net.encode(m), x)
+            encoded = net.encode(m)
+            y = net(encoded, x)
             nll, route, future, count = loss(y, x, t)
         total = (
             nll + GOAL_WEIGHT * route + FUTURE_WEIGHT * future + COUNT_WEIGHT * count
         )
         objective = total.sum() / len(ids)
         same, different = [], []
+        pair_audit = []
         if stops is not None:
             matched, same, different = decision_alignment(y, x, base, items, pool, stops)
             fraction = len(items) / len(ids)
@@ -347,8 +354,29 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
             distinct_count += len(different)
             objective = objective + ALIGN_WEIGHT * fraction * matched
             del matched
+            pairs = history_pairs(items, different, pool, stops, base.index, net.navigation.budget)
+            if pairs:
+                # Read the very same map encoding for both instructions.
+                swapped = inputs([p.alternate for p in pairs], base)
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    alt = net(encoded, swapped)
+                binary, area = history_loss(y.stop, alt, pairs, items, base, stops)
+                costs = torch.stack((binary.sum(), area.sum())) / len(ids)
+                objective = objective + ALIGN_WEIGHT * costs.sum()
+                history_stats += costs.detach()
+                pair_count += len(pairs)
+                paired_states += sum(len(p.alternate.samples) - p.after for p in pairs)
+                if check:
+                    for p, halt, goal in zip(pairs, binary.tolist(), area.tolist(), strict=True):
+                        pair_audit.append(dict(
+                            history=items[p.original].eid, instruction=p.alternate.eid,
+                            after=p.after, return_edges=p.return_edges, stop_nll=halt, goal_nll=goal,
+                            steps=[s["t"] for s in p.alternate.samples],
+                            nodes=[int(u) for _, u in p.alternate.events],
+                        ))
+                del swapped, alt, binary, area, costs
         objective.backward()
-        del objective
+        del objective, encoded
         with torch.no_grad():
             stats[:4] += torch.stack(
                 [v.sum() for v in (nll, route, future, count)]
@@ -429,6 +457,7 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
                 "ids": [s.eid for s in items],
                 "matched": same,
                 "contrasted": different,
+                "history_pairs": pair_audit,
                 "terminal_start": t["terminal_start"],
                 "anchor_end": [pool.demos[s.eid].terminal_start for s in items],
                 "stop_mask": t["stop_mask"].tolist(),
@@ -509,6 +538,9 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
         )
     )
     result.update(extra, same_pairs=same_count, different_pairs=distinct_count)
+    result["history_pairs"] = pair_count
+    result["history_states"] = paired_states
+    result["history_stop_loss"], result["history_goal_loss"] = history_stats.tolist()
     result["fork_count"] = len(prefixes)
     result["fork_area_loss"], result["fork_exit_loss"] = fork_stats.tolist()
     if check:
