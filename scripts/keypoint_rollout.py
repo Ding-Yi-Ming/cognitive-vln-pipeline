@@ -36,7 +36,7 @@ def execute(graph, state, run, target, budget):
 
 
 @torch.inference_mode()
-def navigate(net, encoded, graph, starts, budget, wait=None):
+def navigate(net, encoded, graph, starts, budget, wait=None, *, intent=None):
     m = encoded.memory
     if net.training or graph.ids != m.ids:
         raise ValueError("Invalid deployment policy or map")
@@ -66,6 +66,8 @@ def navigate(net, encoded, graph, starts, budget, wait=None):
         x = inputs(segments, m, [histories[i] for i in active])
         timer.mark("transfer")
         y = net(encoded, x, previous)
+        if intent is not None:
+            y = intent.revise(y, active)
         timer.mark("map_read")
         plans = search(y)
         stops = y.stop.tolist()
@@ -117,6 +119,8 @@ def navigate(net, encoded, graph, starts, budget, wait=None):
             )
             if run["status"] is None:
                 keep.append(j)
+        if intent is not None:
+            intent.advance(y, plans, active, keep)
         active = [active[j] for j in keep]
         previous = y.history[:, keep, :].contiguous() if active else None
     return runs
