@@ -602,6 +602,37 @@ def test_boundary_labels_cover_points_and_only_causal_history(kp):
     assert scores.grad[0, 3] < scores.grad[0, 1] < scores.grad[0, 4]
 
 
+def test_early_arrival_preserves_optimal_goals_horizon_and_causal_inputs(kp):
+    from keypoint_supervision import Demo, decisions, inputs, pose, targets, loss
+    g = graph(5, [(0, 1, 1), (1, 2, 1), (2, 3, 1), (3, 4, 1)])
+    route, end, cost = kp.teaching_plan(g, tuple(range(5)))
+    q = [0., 0., 0., 1.]
+    d = Demo("a", "x", torch.randn(2, 768), [(np.zeros(13), u) for u in route],
+             [pose(i, 0, q, i, g.xyz[i].tolist(), q) for i in route],
+             route, end, cost, 3)
+    m = SimpleNamespace(index=kp.PointIndex(g), xyz=torch.tensor(g.xyz), rows=torch.arange(5))
+    clean = decisions(d, g)
+    seg = decisions(d, g, replan=True)
+    assert [r["t"] for r in clean.samples] == [0, 4]
+    assert [r["t"] for r in seg.samples] == [0, 1, 4]
+    assert seg.samples[0]["options"] == clean.samples[0]["options"]
+    x = inputs([seg], m)
+    assert x["visits"][1].tolist() == [1, 1, 0, 0, 0]
+    t = targets([seg], m, {"x":d}, stops={"x":{1, 2, 3, 4}})
+    assert t["length"].tolist() == [1, 1, 0]
+    assert t["efficient"].tolist() == [[4], [4]]
+    assert t["terminal_start"] == [1] and d.terminal_start == 3
+    assert t["stop_mask"].tolist() == [True, False, True]
+    assert not {"goal", "length", "terminal_start", "stop_mask"} & x.keys()
+    logits = torch.zeros(2, 5, requires_grad=True)
+    y = SimpleNamespace(stop=torch.zeros(3, requires_grad=True), goal=torch.zeros(3, 5),
+                        length=torch.zeros(3, 117), scores=lambda origin,horizon: logits)
+    action, _, forecast, _ = loss(y, x, t)
+    (action + forecast).sum().backward()
+    assert y.stop.grad[0] > 0 and y.stop.grad[1] == 0 and y.stop.grad[2] < 0
+    assert (logits.grad[:, 4] < 0).all() and torch.isfinite(logits.grad).all()
+
+
 def test_low_level_traversal_and_budget(kp):
     from keypoint_rollout import execute
 
@@ -1089,6 +1120,7 @@ def test_joint_epoch_counts_and_audits_both_sources(kp, monkeypatch, tmp_path):
         assert not trials and not online and stops is None
         n = float(len(batch[0]))
         return dict(decisions=3*n, go_labels=2*n, branch_hits=n, point_hits=n, same_pairs=0, different_pairs=0,
+                    replan_states=0, efficient_hits=n,
                     length_hits=n, forecast_labels=3*n, ignored_early_stops=0.)
 
     monkeypatch.setattr(train_k4, "update", update)

@@ -45,7 +45,7 @@ from cognitive_vln.map_policy.series import validation_rank
 from cognitive_vln.map_policy.train import seed_all
 from cognitive_vln.static_map.common import file_info, load, save
 
-EXPERIMENT = "r2r_goal_evidence_and_shared_forks_12"
+EXPERIMENT = "r2r_replanning_and_arrival_14"
 FEEDBACK_INTERVAL = 8
 TRIAL_INTERVAL = 32
 R2R_TARGET = math.ceil(0.90 * 1839)
@@ -108,7 +108,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
     seen = {src: set() for src in pools}
     text = {src: set() for src in pools}
     totals = {src: Counter() for src in pools}
-    states = 0
+    states = replans = 0
     torch.cuda.reset_peak_memory_stats()
     checks = set()
     fork_count = 0
@@ -130,7 +130,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
             raise ValueError("Repeated training instruction")
         seen[src].update(ids)
         text[src].update(texts)
-        states += sum(1 + pool.demos[i].cost[0] for i in ids)
+        minimum = sum(1 + pool.demos[i].cost[0] for i in ids)
         check = step in checks
         trials = {}
         feedback_enabled = stops is not None and (feedback_sources is None or src in feedback_sources)
@@ -143,6 +143,11 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
             record(out, "distance-trials.jsonl", dict(tag=tag, step=step, trials=trials))
         online = feedback_enabled and (check or step % FEEDBACK_INTERVAL == 0)
         stats = update(net, maps, pool, batch, opt, check, trials=trials, stops=stops, online=online)
+        extra = stats["replan_states"]
+        if not 0 <= extra <= len(ids) or stats["decisions"] != minimum + extra:
+            raise ValueError("Incomplete demonstration or extra replan states")
+        states += minimum + extra
+        replans += extra
         if stops is not None:
             fork_count += stats["fork_count"]
         feedback.update(same_pairs=stats["same_pairs"], different_pairs=stats["different_pairs"])
@@ -152,8 +157,9 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
             worst_replay = max(worst_replay, result["replay_error"])
             record(out, "feedback.jsonl", dict(tag=tag, step=step, scene=pool.demos[ids[0]].scene,
                                               ids=ids, **result))
-        totals[src].update(steps=1, demos=len(ids), instructions=len(texts),
+        totals[src].update(steps=1, demos=len(ids), instructions=len(texts), replans=extra,
                            decisions=int(stats["decisions"]), go=int(stats["go_labels"]),
+                           efficient_hits=int(stats["efficient_hits"]),
                            point_hits=int(stats["point_hits"]), branch_hits=int(stats["branch_hits"]))
         record(
             out,
@@ -211,7 +217,10 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
         feedback=dict(feedback, max_replay_error=worst_replay),
         ignored_early_stops=int(sums.pop("ignored_early_stops")),
         steps=len(plan),
+        replan_states=replans,
         point_top1_coverage=sums["point_hits"] / sums["go_labels"],
+        efficient_top1=sums["efficient_hits"] / sums["go_labels"],
+        efficient_hits=int(sums.pop("efficient_hits")),
         branch_top1=sums["branch_hits"] / sums["go_labels"],
         branch_hits=int(sums.pop("branch_hits")),
         length_accuracy=sums["length_hits"] / sums["go_labels"],

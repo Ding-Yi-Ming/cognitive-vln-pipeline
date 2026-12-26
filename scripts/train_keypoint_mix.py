@@ -57,7 +57,7 @@ def setup(out, folder, max_epochs):
     if max_epochs < 8:
         raise ValueError("One complete ScaleVLN rotation needs eight epochs")
     settings = dict(
-        experiment="joint_keypoints_13", sources=SOURCES, seed=k.SEED, max_epochs=max_epochs,
+        experiment="joint_replanning_and_arrival", sources=SOURCES, seed=k.SEED, max_epochs=max_epochs,
         min_epochs=k.MIN_EPOCHS, patience=k.PATIENCE, batch=k.BATCH, precision="bf16",
         initialization="random policy, map encoder and projections; no optimizer state",
         freeze_text_backbone=True, learning_rates=RATES, data=str(folder),

@@ -9,7 +9,7 @@ from torch.nn import functional as F
 from keypoint_paths import teaching_plan
 from keypoint_rollout import execute
 from keypoint_supervision import (
-    COUNT_WEIGHT, FUTURE_WEIGHT, destination_columns, destination_loss, inputs, loss,
+    COUNT_WEIGHT, FUTURE_WEIGHT, destination_columns, destination_loss, final_approach, inputs, loss,
     pose, targets,
 )
 from rxr_scratch_batches import GOAL_WEIGHT, MAX_STATE_POINTS, TEXT_WEIGHT, chunks, text_alignment
@@ -342,18 +342,24 @@ def advantages(success):
 def recovery_labels(lane, graph, index, valid):
     """Correct failed decisions from their actual histories, never from a reset pose."""
     d = lane.d
+    boundary = final_approach(d.route, valid)
     cursor = offset = 0
+    on_demo = True
     result = []
     for row in lane.rows:
         u, t = row["node"], row["t"]
         if lane.events[t][1] != u or t < offset:
             raise ValueError("Out-of-order recovery state")
-        cursor = advance_cursor(d.route, cursor, lane.events[offset:t+1])
+        arrivals = lane.events[offset:t+1]
+        on_demo = on_demo and tuple(v for _, v in arrivals) == d.route[offset:t+1]
+        cursor = advance_cursor(d.route, cursor, arrivals)
         offset = t + 1
         # A missed legal STOP is the correction. Never teach a contradictory
         # movement, and never replace the genuine goal with the current pose.
         if u in valid:
-            result.append([])
+            # A demonstrated pass-through can leave the goal and return
+            # later. Do not contradict its GO target with an early STOP.
+            result.append(None if on_demo and t < boundary else [])
             continue
         label = correction(graph, index, d.route, cursor, u, BUDGET - t)
         if label is None:

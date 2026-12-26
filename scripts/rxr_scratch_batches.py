@@ -13,12 +13,12 @@ from keypoint_supervision import (
     FUTURE_WEIGHT,
     OverBudget,
     branch_loss,
-    decisions,
     destination_columns,
     inputs,
     loss,
     prepare,
     targets,
+    training_decisions,
 )
 from rxr_fit_pool import POOL, jobs, read
 from torch.nn import functional as F
@@ -283,19 +283,20 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
         raise ValueError("Invalid training building")
     base = maps.memories[scene]
     graph = maps.graphs[scene] if check else None
-    segments = [decisions(pool.demos[i], graph) for i in ids]
+    segments = [training_decisions(pool.demos[i], graph) for i in ids]
     device = base.xyz.device
     opt.zero_grad(set_to_none=True)
-    extra = {}
+    extra = {"replan_states": sum(len(s.samples) - 1 - pool.demos[s.eid].cost[0]
+                                   for s in segments)}
     if online:
         from keypoint_feedback import paired_feedback
         extra["feedback"] = paired_feedback(net, maps, pool, ids, stops, check)
-    stats = torch.zeros(13, device=device)
+    stats = torch.zeros(14, device=device)
     same_count = distinct_count = 0
     audits = []
     for items in chunks(segments, len(base.rows)):
         x = inputs(items, base)
-        t = targets(items, base, pool.demos, trials)
+        t = targets(items, base, pool.demos, trials, stops=stops)
         if stops is not None:
             t["destinations"] = destination_columns(items, base, stops)
         m = maps(base)
@@ -336,10 +337,20 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
             stats[8] += len(t["origin"])
             stats[10] += (~t["stop_mask"]).sum()
             stats[11] += (predicted_branch == desired_branch).sum()
+            stats[13] += (best[moving, None] == t["efficient"]).any(1).sum()
         if check:
-            expected = [
-                len(s.samples) - 1 - j for s in items for j in range(len(s.samples))
-            ]
+            expected = []
+            for s, boundary in zip(items, t["terminal_start"], strict=True):
+                demo = pool.demos[s.eid]
+                if stops is not None:
+                    outside = [i for i, u in enumerate(demo.route) if u not in stops[s.eid]]
+                    if boundary != max(outside, default=-1) + 1:
+                        raise ValueError("STOP boundary disagrees with the final approach")
+                positions = [r["t"] for r in s.samples]
+                if (positions[0] != 0 or positions[-1] != len(demo.route) - 1
+                        or any(not i < j <= demo.end[i] for i, j in zip(positions, positions[1:]))):
+                    raise ValueError("Unexecutable sampled keypoint history")
+                expected.extend(demo.cost[i] for i in positions)
             legal = t["legal"]
             departures = x["departure"][moving]
             if (
@@ -375,8 +386,8 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
                 or len(t["origin"]) != sum(expected)
                 or not y.goal.gather(1, t["goal"][:, None]).isfinite().all()
                 or t["stop_mask"].tolist() != [
-                    r["t"] < pool.demos[s.eid].terminal_start or not r["options"]
-                    for s in items for r in s.samples
+                    r["t"] < boundary or not r["options"]
+                    for s, boundary in zip(items, t["terminal_start"], strict=True) for r in s.samples
                 ]
                 or any(
                     tuple(u for _, u in s.events[:r["t"] + 1]) != pool.demos[s.eid].route[:r["t"] + 1]
@@ -389,7 +400,8 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
                 "ids": [s.eid for s in items],
                 "matched": same,
                 "contrasted": different,
-                "terminal_start": [pool.demos[s.eid].terminal_start for s in items],
+                "terminal_start": t["terminal_start"],
+                "anchor_end": [pool.demos[s.eid].terminal_start for s in items],
                 "stop_mask": t["stop_mask"].tolist(),
                 "current": y.current.tolist(),
                 "progress": [r["t"] for s in items for r in s.samples],
@@ -459,6 +471,7 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
                 "ignored_early_stops",
                 "branch_hits",
                 "alignment",
+                "efficient_hits",
                 "policy_norm",
                 "map_norm",
             ),

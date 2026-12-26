@@ -164,6 +164,9 @@ def test_forks_use_only_ambiguous_starts_and_deduplicate_paraphrases():
           _demo(2, [0, 1, 2, 3, 6]), _demo(3, [0, 1, 2, 3]), _demo(4, [0, 7]),
           _demo(5, [0, 1, 8]), _demo(6, [0, 1, 9], yaw=1)]
     stops = {0: {5}, 1: {6}, 2: {6}, 3: {3}, 4: {7}, 5: {3, 5, 6, 7}, 6: {9}}
+    for d in ds:
+        d.samples.extend(dict(t=i, rotation=d.samples[0]["initial_rotation"])
+                         for i in range(1, len(d.route)))
     assert shared_forks({d.eid: d for d in ds}, stops) == {0: [3], 1: [3], 2: [3]}
     for d in ds[:2]:
         d.events = [(None, u) for u in d.route]
@@ -175,6 +178,29 @@ def test_forks_use_only_ambiguous_starts_and_deduplicate_paraphrases():
         assert prefix.events == [(None, u) for u in range(4)]
         with pytest.raises(ValueError):
             fork_prefix(d, len(d.route)-1)
+
+
+def test_distinct_headings_share_only_clear_forks_after_actual_arrival():
+    from keypoint_alignment import fork_prefix, matches, shared_forks
+
+    a, b = _demo(0, [0, 1, 2, 3]), _demo(1, [0, 1, 4, 5], yaw=1)
+    demos, stops = {0:a, 1:b}, {0:{3}, 1:{5}}
+    for d in (a, b):
+        d.samples.append(dict(t=1, rotation=[0, 0, 0, 1]))
+        d.words, d.end = torch.ones(1, 8), [3, 3, 3]
+        d.events = [(d.eid, u) for u in d.route]
+    assert matches([a, b], stops) == ([], [])
+    assert shared_forks(demos, stops) == {0:[1], 1:[1]}
+    for d in (a, b):
+        prefix = fork_prefix(d, 1)
+        assert prefix.events == [(d.eid, 0), (d.eid, 1)]
+        assert prefix.samples[0]["initial_rotation"] == [0, d.eid, 0, 1]
+    assert shared_forks(demos, {0:{1, 3}, 1:{5}}) == {}
+    b.route = (0, 1, 4, 2, 5)
+    assert shared_forks(demos, stops) == {}
+    b.route = (0, 1, 4, 5)
+    b.samples[1]["rotation"] = [0, 1, 0, 1]
+    assert shared_forks(demos, stops) == {}
 
 
 def test_shared_fork_supervises_only_final_decision_and_equivalent_exits():
@@ -288,6 +314,21 @@ def test_recovery_uses_real_deviation_and_teaches_only_stop_inside_success_regio
     lane.rows[-1]["node"] = 1
     with pytest.raises(ValueError, match="recovery state"):
         recovery_labels(lane, graph, index, {2,3})
+
+
+def test_recovery_does_not_reward_stopping_on_a_demonstrated_pass_through():
+    from keypoint_feedback import recovery_labels
+    from keypoint_supervision import final_approach
+
+    d = _demo(1, [0, 1, 2, 1, 3])
+    valid = {1, 3}
+    assert final_approach(d.route, valid) == 3
+    assert final_approach((1, 3), valid) == 0
+    with pytest.raises(ValueError, match="acceptable stop"):
+        final_approach(d.route, {1})
+    lane = SimpleNamespace(d=d, events=[(0, u) for u in d.route],
+                           rows=[dict(t=t, node=1) for t in (1, 3)])
+    assert recovery_labels(lane, None, None, valid) == [None, []]
 
 
 def test_pair_credit_only_for_mixed_outcomes_and_rejects_stale_logp():

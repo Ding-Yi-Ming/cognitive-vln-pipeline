@@ -35,7 +35,8 @@ def configure(out, training):
         labels={
             "move": "executor_first_edge_mass_and_order_preserving_shortest_segments",
             "plan": "all_complete_minimum_decision_legal_suffixes",
-            "stop": "positive_at_full_end_ignore_earlier_valid_terminal_suffix",
+            "stop": "positive_at_full_end_ignore_continuous_final_success_suffix",
+            "history": "equal_chance_of_one_early_legal_arrival_keep_optimal_suffix_targets",
             "goal": "aligned_endpoint_and_train_success_set",
         },
         policy={

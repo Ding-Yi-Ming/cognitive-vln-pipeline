@@ -49,7 +49,7 @@ class OverBudget(ValueError):
 def prepare(seg, graph, cache, full_route):
     """Recover the reference tail discarded by the dense local-action loader.
 
-    terminal_start indexes the first acceptable arrival in the final suffix.
+    terminal_start records the end of the original local-action demonstration.
     The full reference endpoint anchors the goal and is the final STOP.
     """
     from cognitive_vln.map_policy.candidates import RouteState
@@ -88,17 +88,46 @@ def prepare(seg, graph, cache, full_route):
     return Demo(seg.scene, seg.eid, seg.words, events, samples, route, end, cost, terminal_start)
 
 
-def decisions(demo, verify_graph=None):
-    """Resample tied optimal segmentations each pass, keeping the full GRU prefix."""
+def final_approach(route, valid):
+    """First arrival after which the entire physical suffix stays in the goal."""
+    if not route or route[-1] not in valid:
+        raise ValueError("Demonstration must end at an acceptable stop")
+    t = len(route) - 1
+    while t and route[t - 1] in valid:
+        t -= 1
+    return t
+
+
+def decisions(demo, verify_graph=None, *, replan=False):
+    """Sample an optimal segmentation, optionally observing one earlier arrival.
+
+    A short executed action changes what the planner sees next, not what the
+    expert wanted at the previous state. Keep both halves executable and keep
+    every original decision. Each label is optimal from its own arrival.
+    """
     from cognitive_vln.map_policy.dataset import Segment
 
-    samples = []
-    i = 0
     route = demo.route
-    while i < len(route) - 1:
+    positions = [0]
+    inserted = False
+    while positions[-1] < len(route) - 1:
+        i = positions[-1]
+        j = random.choice([k for k in range(i + 1, demo.end[i] + 1)
+                           if demo.cost[k] + 1 == demo.cost[i]])
+        if replan and not inserted:
+            # The nearest such point mimics the common short first move.
+            # Check the second leg too, including Dijkstra tie breaks.
+            for k in range(i + 1, j):
+                if demo.cost[k] == demo.cost[i] and j <= demo.end[k]:
+                    positions.append(k)
+                    inserted = True
+                    break
+        positions.append(j)
+    if len(positions) != demo.cost[0] + 1 + inserted or positions[-1] != len(demo.events) - 1:
+        raise ValueError("Wrong STOP or incomplete segmentation")
+    samples = []
+    for i in positions[:-1]:
         candidates = range(i + 1, demo.end[i] + 1)
-        efficient = [j for j in candidates if demo.cost[j] + 1 == demo.cost[i]]
-        j = random.choice(efficient)
         if verify_graph is not None:
             for k in candidates:
                 if shortest_path(verify_graph, route[i], route[k])[0] != list(
@@ -114,14 +143,16 @@ def decisions(demo, verify_graph=None):
         samples.append(
             dict(
                 demo.samples[i],
-                options=[(route[k], k in efficient) for k in candidates],
+                options=[(route[k], demo.cost[k] + 1 == demo.cost[i]) for k in candidates],
             )
         )
-        i = j
-    samples.append(dict(demo.samples[i], options=[]))
-    if len(samples) != demo.cost[0] + 1 or samples[-1]["t"] != len(demo.events) - 1:
-        raise ValueError("Wrong STOP or incomplete segmentation")
+    samples.append(dict(demo.samples[positions[-1]], options=[]))
     return Segment(demo.scene, demo.eid, demo.words, demo.events, samples)
+
+
+def training_decisions(demo, verify_graph=None):
+    """Balance uninterrupted demonstrations with short-action replanning."""
+    return decisions(demo, verify_graph, replan=bool(random.getrandbits(1)))
 
 
 def inputs(segments, m, histories=None):
@@ -156,10 +187,10 @@ def inputs(segments, m, histories=None):
     return data
 
 
-def targets(segments, m, demos, trials=None):
+def targets(segments, m, demos, trials=None, *, stops=None):
     index = m.index
     lengths, goals, origin, horizon = [], [], [], []
-    stop_mask = []
+    stop_mask, boundaries = [], []
     legal, efficient, starts, finals, plan_origin = [], [], [], [], []
     layers, preferences, first_slots = [], [], []
     state_count = 0
@@ -167,6 +198,11 @@ def targets(segments, m, demos, trials=None):
         demo = demos[s.eid]
         if demo.scene != s.scene:
             raise ValueError("Demonstration building mismatch")
+        # The local loader may have waited for an annotation anchor after
+        # arrival. Check every physical edge, not just the sampled decisions.
+        boundary = (final_approach(demo.route, stops[s.eid])
+                    if stops is not None else demo.terminal_start)
+        boundaries.append(boundary)
         goal = index.column[demo.route[-1]]
         for current in s.samples:
             t = len(lengths)
@@ -174,7 +210,7 @@ def targets(segments, m, demos, trials=None):
             length = demo.cost[progress]
             if demo.route[progress] != current["node"] or bool(current["options"]) != bool(length):
                 raise ValueError("Physical progress or STOP target mismatch")
-            stop_mask.append(progress < demo.terminal_start or length == 0)
+            stop_mask.append(progress < boundary or length == 0)
             lengths.append(length)
             goals.append(goal)
             choices = current["options"]
@@ -225,6 +261,7 @@ def targets(segments, m, demos, trials=None):
         for name in ("legal", "efficient"):
             result[name] = result[name].reshape(0, 1)
     result["stop_mask"] = torch.tensor(stop_mask, dtype=torch.bool).to(m.xyz.device, non_blocking=True)
+    result["terminal_start"] = boundaries
     result["plan_states"] = state_count
     result["plan_layers"] = []
     result["plan_groups"] = []

@@ -60,27 +60,36 @@ def matches(demos, stops):
 
 
 def shared_forks(demos, stops):
-    """Find the last identical pose before two disjoint goals diverge.
+    """Find decisions at a shared arrival before disjoint goals diverge.
 
-    Group across the full training pool so minibatch and memory boundaries
-    cannot drop either side. Paraphrases never multiply a decision's weight.
+    Initial headings need not match after actually traversing a common path.
+    Keep the start comparison strict and query each fork with its own events.
+    Deduplicate across paraphrases and minibatch boundaries.
     """
     groups = defaultdict(list)
     for d in demos.values():
-        groups[start_pose(d)].append(d)
+        if len(d.route) > 2:
+            groups[d.scene, d.route[0], d.route[1]].append(d)
     forks = defaultdict(set)
     for group in groups.values():
-        _, pairs = matches(group, stops)
-        for i, j in pairs:
-            a, b = group[i], group[j]
+        for a, b in combinations(group, 2):
+            if not stops[a.eid].isdisjoint(stops[b.eid]):
+                continue
             split = next((k for k, (u, v) in enumerate(zip(a.route, b.route))
                           if u != v), None)
-            # Starts already have matched supervision. A strict prefix has
-            # no pair of outgoing actions at the shorter route's endpoint.
-            if split is None or split <= 1:
+            if split is None:  # A strict prefix has no second outgoing action.
                 continue
+            t = split - 1
+            if tuple(a.samples[t]["rotation"]) != tuple(b.samples[t]["rotation"]):
+                continue
+            if start_pose(a) != start_pose(b):
+                # With distinct starting views, only mine clear separations.
+                # A detour that rejoins the other route is weak evidence.
+                if (a.route[t] in stops[a.eid] or a.route[t] in stops[b.eid]
+                        or not set(a.route[split:]).isdisjoint(b.route[split:])):
+                    continue
             for d in (a, b):
-                forks[d.eid].add(split - 1)
+                forks[d.eid].add(t)
     return {i: sorted(times) for i, times in forks.items()}
 
 
@@ -101,7 +110,7 @@ def fork_prefix(demo, t):
 
 
 def fork_loss(y, x, items, base, demos, stops):
-    """At equal histories teach each instruction's endpoint and outgoing edge.
+    """At a shared pose teach each instruction's own endpoint and outgoing edge.
 
     GO is conditional: do not impose a step size, a STOP label, or a waypoint
     on the main rollout. All other reachable exits compete in the denominator.

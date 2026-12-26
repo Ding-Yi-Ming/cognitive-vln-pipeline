@@ -9,7 +9,7 @@ import train_k4 as k
 from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.static_map.common import load
 from keypoint_mixed_data import epoch_pools, make_plan
-from keypoint_supervision import decisions
+from keypoint_supervision import training_decisions
 from keypoint_wait import exit_if_paused, wait
 
 
@@ -46,7 +46,7 @@ def recover_choices(source, history, core, variants, tasks):
             raise ValueError("Continuation changed the order of training batches")
         observed = set()
         for step, (s, (ids, _)) in enumerate(schedule, 1):
-            segments = [decisions(pools[s].demos[i]) for i in ids]
+            segments = [training_decisions(pools[s].demos[i]) for i in ids]
             audit = samples.get((tag, step))
             if audit:
                 times = [[x["t"] for x in seg.samples] for seg in segments]
