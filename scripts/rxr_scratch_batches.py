@@ -7,13 +7,14 @@ from dataclasses import dataclass, field
 
 import torch
 from c8_dual_batches import scene_records
-from keypoint_alignment import ALIGN_WEIGHT, decision_alignment
+from keypoint_alignment import ALIGN_WEIGHT, FORK_WEIGHT, decision_alignment, fork_loss, fork_prefix
 from keypoint_supervision import (
     COUNT_WEIGHT,
     FUTURE_WEIGHT,
     OverBudget,
     branch_loss,
     decisions,
+    destination_columns,
     inputs,
     loss,
     prepare,
@@ -38,6 +39,7 @@ class Pool:
     routes: dict
     starts: dict
     over_budget: dict = field(default_factory=dict)
+    forks: dict = field(default_factory=dict)
 
 
 def load_training(folder, manifest, c):
@@ -294,6 +296,8 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
     for items in chunks(segments, len(base.rows)):
         x = inputs(items, base)
         t = targets(items, base, pool.demos, trials)
+        if stops is not None:
+            t["destinations"] = destination_columns(items, base, stops)
         m = maps(base)
         if not m.local.requires_grad or not m.topology.requires_grad:
             raise ValueError("Missing gradients for map readout")
@@ -390,6 +394,8 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
                 "current": y.current.tolist(),
                 "progress": [r["t"] for s in items for r in s.samples],
                 "goal": base.rows[t["goal"]].tolist(),
+                "valid_goals": ([base.rows[cols[cols >= 0]].tolist()
+                                  for cols in t["destinations"]] if stops is not None else []),
                 "remaining": length.tolist(),
                 "origin": t["origin"].tolist(),
                 "horizon": t["horizon"].tolist(),
@@ -406,6 +412,29 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
                 "input_fields": sorted(x),
             })
         del y, m, x, t
+    # Extra training-only queries share the optimizer step. They never split
+    # a demonstrated GO, change the STOP target or dictate execution distance.
+    prefixes = [fork_prefix(pool.demos[i], t) for i in ids for t in pool.forks.get(i, ())]
+    fork_stats = stats.new_zeros(2)
+    fork_checks = []
+    for part in chunks(prefixes, len(base.rows)):
+        x = inputs(part, base)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            y = net(net.encode(maps(base)), x)
+        area, exit_nll = fork_loss(y, x, part, base, pool.demos, stops)
+        costs = torch.stack((area.sum(), exit_nll.sum())) / len(ids)
+        (FORK_WEIGHT * costs.sum()).backward()
+        fork_stats += costs.detach()
+        if check:
+            for item, goal_nll, edge_nll in zip(part, area.tolist(), exit_nll.tolist(), strict=True):
+                end = item.samples[-1]["t"]
+                fork_checks.append(dict(
+                    eid=item.eid, decisions=[s["t"] for s in item.samples],
+                    history=[int(node) for _, node in item.events],
+                    exit=int(pool.demos[item.eid].route[end+1]),
+                    goal_nll=goal_nll, edge_nll=edge_nll,
+                ))
+        del x, y, costs, area, exit_nll
     if groups:
         alignment = text_alignment(net, pool, groups, device)
         (TEXT_WEIGHT * alignment).backward()
@@ -438,7 +467,15 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
         )
     )
     result.update(extra, same_pairs=same_count, different_pairs=distinct_count)
+    result["fork_count"] = len(prefixes)
+    result["fork_area_loss"], result["fork_exit_loss"] = fork_stats.tolist()
     if check:
+        result["fork_checks"] = fork_checks
+        evidence = net.navigation.evidence.project.weight
+        result["evidence_gradient"] = evidence.grad.float().norm().item()
+        if not (0 < result["evidence_gradient"] < math.inf):
+            raise ValueError("Invalid gradient for destination evidence")
+        before_evidence = evidence.detach().clone()
         gate = net.navigation.update_plan
         result["plan_update_gradients"] = gate.context.weight.grad.float().norm(dim=1).tolist()
         path_grad = net.navigation.geometry[0].weight.grad[:, -PATH_FEATURES:]
@@ -465,6 +502,8 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
             before[name] = [(p, p.detach().clone()) for p in grad]
     opt.step()
     if check:
+        if torch.equal(before_evidence, evidence):
+            raise ValueError("Destination evidence was not updated")
         for name, params in before.items():
             if not torch.stack(
                 [p.isfinite().all() for p, _ in params]

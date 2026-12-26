@@ -50,7 +50,7 @@ def prepare(seg, graph, cache, full_route):
     """Recover the reference tail discarded by the dense local-action loader.
 
     terminal_start indexes the first acceptable arrival in the final suffix.
-    Only the full reference endpoint is a positive destination and final STOP.
+    The full reference endpoint anchors the goal and is the final STOP.
     """
     from cognitive_vln.map_policy.candidates import RouteState
 
@@ -264,6 +264,21 @@ def segment_loss(log_probs, indices):
     return -selected.logsumexp(1)
 
 
+def destination_columns(items, base, stops):
+    """Training targets only. Graph IDs and compact action columns differ."""
+    rows = [[base.index.column[u] for u in sorted(stops[s.eid])] for s in items]
+    if not all(rows):
+        raise ValueError("Empty training destination")
+    width = max(map(len, rows))
+    return torch.tensor([r + [-1] * (width - len(r)) for r in rows],
+                        device=base.rows.device, dtype=torch.long)
+
+
+def destination_loss(scores, columns):
+    """Marginal likelihood of all valid sites, once per decision."""
+    return segment_loss(scores.float().log_softmax(1), columns)
+
+
 FUTURE_WEIGHT = 0.5
 COUNT_WEIGHT = 0.25
 BRANCH_WEIGHT = 0.25
@@ -307,6 +322,10 @@ def loss(output, x, t):
     # still teaches how to finish the route conditional on continuing.
     stop = stop.masked_fill(~t["stop_mask"], 0)
     goal = F.cross_entropy(output.goal, t["goal"], reduction="none")
+    if "destinations" in t:
+        # Preserve precise endpoint grounding inside the acceptable set.
+        area = destination_loss(output.goal, t["destinations"][x["episode"]])
+        goal = 0.5 * (goal + area)
     count = F.cross_entropy(
         output.length, length - 1, ignore_index=-1, reduction="none"
     )

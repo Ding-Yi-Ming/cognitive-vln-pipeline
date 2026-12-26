@@ -228,6 +228,37 @@ class PointGrounding(nn.Module):
         return keys + self.fuse(torch.cat([keys, aligned, keys * aligned], -1))
 
 
+class DestinationEvidence(nn.Module):
+    """Keep destination hypotheses separate at exits of the physical graph.
+
+    Each waypoint sees evidence at that point and the total evidence behind
+    its first edge. The full plan can still take a detour or revisit a point.
+    """
+
+    def __init__(self, h, heads):
+        super().__init__()
+        width = h // heads
+        self.value = nn.Linear(h, width, bias=False)
+        self.project = nn.Linear(2 * (width + 1), h, bias=False)
+        nn.init.zeros_(self.project.weight)
+
+    def forward(self, keys, belief, departure):
+        value = self.value(keys)
+        # Accumulate in fp32. Unreachable points have exactly zero mass.
+        mass = belief.float().unsqueeze(-1)
+        point = torch.cat((mass, mass * value.float()), dim=-1)
+        # Floating-point atomic sums varied across identical CUDA replays.
+        # Histogram integers, then sum each exit in physical point order.
+        sizes = torch.zeros_like(departure).scatter_add_(1, departure, torch.ones_like(departure))
+        order = departure.argsort(dim=1, stable=True)
+        grouped = point.gather(1, order.unsqueeze(-1).expand_as(point))
+        # The histogram partitions every row by construction.
+        by_exit = torch.segment_reduce(grouped, "sum", lengths=sizes, axis=1, unsafe=True)
+        edge = by_exit.gather(1, departure.unsqueeze(-1).expand_as(point))
+        evidence = torch.cat((point, edge), dim=-1)
+        return keys + self.project(evidence).to(keys.dtype)
+
+
 class RollingNavigation(nn.Module):
     """Fresh navigation decoder; its only map inputs come from the shared encoder."""
 
@@ -246,11 +277,12 @@ class RollingNavigation(nn.Module):
         self.query = nn.Linear(h, h)
         self.stop = mlp(d + h, h, 1, p)
         self.update_plan = PlanUpdate(d)
+        self.evidence = DestinationEvidence(h, model["attention_heads"])
 
     def groups(self):
         return {
             "pointer": (self.key, self.query, self.geometry, self.grounding),
-            "goal": (self.destination, self.goal_geometry, self.fusion),
+            "goal": (self.destination, self.goal_geometry, self.fusion, self.evidence),
             "plan": (self.plan, self.update_plan),
             "stop": (self.stop,),
         }
@@ -286,6 +318,7 @@ class RollingNavigation(nn.Module):
         state = z + self.fusion(torch.cat([
             z, m.local[current], context, self.goal_geometry(geometry),
         ], -1))
+        keys = self.evidence(keys, belief, x["departure"])
         steps, length = self.plan(
             state, task[1], task[2], keys, reachable, self.budget - x["edges"]
         )

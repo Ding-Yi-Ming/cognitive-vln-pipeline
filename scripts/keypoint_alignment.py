@@ -8,6 +8,7 @@ import torch
 from torch.nn import functional as F
 
 ALIGN_WEIGHT = 0.15
+FORK_WEIGHT = 0.25
 
 
 def start_pose(demo):
@@ -56,6 +57,66 @@ def matches(demos, stops):
         elif stops[a.eid].isdisjoint(stops[b.eid]):
             different.append((i, j))
     return same, different
+
+
+def shared_forks(demos, stops):
+    """Find the last identical pose before two disjoint goals diverge.
+
+    Group across the full training pool so minibatch and memory boundaries
+    cannot drop either side. Paraphrases never multiply a decision's weight.
+    """
+    groups = defaultdict(list)
+    for d in demos.values():
+        groups[start_pose(d)].append(d)
+    forks = defaultdict(set)
+    for group in groups.values():
+        _, pairs = matches(group, stops)
+        for i, j in pairs:
+            a, b = group[i], group[j]
+            split = next((k for k, (u, v) in enumerate(zip(a.route, b.route))
+                          if u != v), None)
+            # Starts already have matched supervision. A strict prefix has
+            # no pair of outgoing actions at the shorter route's endpoint.
+            if split is None or split <= 1:
+                continue
+            for d in (a, b):
+                forks[d.eid].add(split - 1)
+    return {i: sorted(times) for i, times in forks.items()}
+
+
+def fork_prefix(demo, t):
+    """Run the causal planner up to a fork, including actual prior decisions."""
+    from cognitive_vln.map_policy.dataset import Segment
+
+    if not 0 < t < len(demo.route) - 1:
+        raise ValueError("Expected an interior fork")
+    positions = [0]
+    while positions[-1] != t:
+        end = min(t, demo.end[positions[-1]])
+        if end <= positions[-1]:
+            raise ValueError("Unexecutable shared prefix")
+        positions.append(end)
+    return Segment(demo.scene, demo.eid, demo.words, demo.events[:t + 1],
+                   [demo.samples[k] for k in positions])
+
+
+def fork_loss(y, x, items, base, demos, stops):
+    """At equal histories teach each instruction's endpoint and outgoing edge.
+
+    GO is conditional: do not impose a step size, a STOP label, or a waypoint
+    on the main rollout. All other reachable exits compete in the denominator.
+    """
+    from keypoint_supervision import branch_loss, destination_columns, destination_loss
+
+    last = torch.as_tensor(x["episode_sizes"], device=y.goal.device).cumsum(0) - 1
+    columns = destination_columns(items, base, stops)
+    goals = destination_loss(y.goal[last], columns)
+    next_nodes = [demos[s.eid].route[s.samples[-1]["t"] + 1] for s in items]
+    departure = torch.tensor([base.index.column[u] for u in next_nodes],
+                             device=y.goal.device)[:, None]
+    branches = branch_loss(y.points[last].float().log_softmax(1),
+                           x["departure"][last], departure)
+    return goals, branches
 
 
 def divergence(p, q):

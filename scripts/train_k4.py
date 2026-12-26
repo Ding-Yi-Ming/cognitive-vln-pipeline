@@ -14,7 +14,7 @@ import c8_rxr_validation
 import rxr_fit_pool
 import torch
 from c8_generalization import stage
-from keypoint_alignment import ALIGN_WEIGHT, match_batches
+from keypoint_alignment import ALIGN_WEIGHT, FORK_WEIGHT, match_batches, shared_forks
 from keypoint_feedback import OUTCOME_WEIGHT, RECOVERY_WEIGHT, distance_trials, success_sets
 from keypoint_model import configure, initialize
 from keypoint_wait import exit_if_paused
@@ -45,7 +45,7 @@ from cognitive_vln.map_policy.series import validation_rank
 from cognitive_vln.map_policy.train import seed_all
 from cognitive_vln.static_map.common import file_info, load, save
 
-EXPERIMENT = "r2r_matched_instructions_and_paired_feedback_11"
+EXPERIMENT = "r2r_goal_evidence_and_shared_forks_12"
 FEEDBACK_INTERVAL = 8
 TRIAL_INTERVAL = 32
 R2R_TARGET = math.ceil(0.90 * 1839)
@@ -111,7 +111,10 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None):
     states = 0
     torch.cuda.reset_peak_memory_stats()
     checks = set()
+    fork_count = 0
     for src in pools:
+        if stops is not None:
+            pools[src].forks = shared_forks(pools[src].demos, stops)
         indices = [i for i, (name, _) in enumerate(plan, 1) if src == name]
         spot = random.Random(f"{SEED}/{tag}/{src}/audit").choice(indices)
         checks.update((indices[0], spot, indices[len(indices) // 2], indices[-1]))
@@ -137,6 +140,8 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None):
             record(out, "distance-trials.jsonl", dict(tag=tag, step=step, trials=trials))
         online = stops is not None and (check or step % FEEDBACK_INTERVAL == 0)
         stats = update(net, maps, pool, batch, opt, check, trials=trials, stops=stops, online=online)
+        if stops is not None:
+            fork_count += stats["fork_count"]
         feedback.update(same_pairs=stats["same_pairs"], different_pairs=stats["different_pairs"])
         if online:
             result = stats["feedback"]
@@ -192,7 +197,12 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None):
             raise ValueError("Expected one STOP per demonstration")
     if sums["decisions"] != states:
         raise ValueError("Wrong number of physical decision labels")
+    if stops is not None and fork_count != sum(
+        len(times) for pool in pools.values() for times in pool.forks.values()
+    ):
+        raise ValueError("Incomplete shared fork supervision")
     return dict(
+        fork_count=fork_count,
         by_source=totals,
         paired_starts=paired,
         feedback=dict(feedback, max_replay_error=worst_replay),
@@ -437,12 +447,14 @@ def warm_start(checkpoint, c, info, net, maps):
     state = load(checkpoint)
     if state["tag"] != checkpoint.parent.name or not state["tag"].startswith("r2r-"):
         raise ValueError("Expected own R2R checkpoint")
-    # Transfer all learned tensors. Only a wholly new plan update may start
-    # from its neutral initialization. A partial checkpoint is always invalid.
-    update = {k: v for k, v in net.state_dict().items() if k.startswith("navigation.update_plan.")}
-    new = {} if "plan_memory" in original["training"] else update
+    # Only whole, newly introduced modules may start from initialization.
+    introduced = {"plan_memory": "navigation.update_plan.",
+                  "destination_evidence": "navigation.evidence."}
+    new = {k: v for k, v in net.state_dict().items()
+           if any(k.startswith(prefix) and marker not in original["training"]
+                  for marker, prefix in introduced.items())}
     if new.keys() & state["policy"].keys():
-        raise ValueError("Checkpoint has unreported plan memory parameters")
+        raise ValueError("Checkpoint has unreported navigation parameters")
     net.load_state_dict({**new, **state["policy"]}, strict=True)
     maps.load_state_dict(state["map"], strict=True)
     return {"checkpoint": file_info(checkpoint), "tag": state["tag"], "strict": True,
@@ -473,6 +485,10 @@ def run(out, max_epochs, initialize_from, train_stops):
                 "experiment": EXPERIMENT,
                 "batch": BATCH,
                 "goal_weight": GOAL_WEIGHT,
+                "goal_target": "half exact endpoint, half train success-set likelihood",
+                "destination_evidence": "per point and per first edge, all reachable points",
+                "shared_forks": {"weight": FORK_WEIGHT, "scope": "distinct train goals",
+                                 "targets": "destination set and outgoing edge given GO"},
                 "future_weight": FUTURE_WEIGHT,
                 "count_weight": COUNT_WEIGHT,
                 "contrastive_weight": TEXT_WEIGHT,
@@ -488,6 +504,7 @@ def run(out, max_epochs, initialize_from, train_stops):
                 "matched_starts": {"weight": ALIGN_WEIGHT, "positive": "same pose and path",
                                    "negative": "same pose with disjoint valid stop sets"},
                 "paired_feedback": {"interval": FEEDBACK_INTERVAL, "include_audits": True,
+                                    "failed_goal_weight_in_recovery": GOAL_WEIGHT,
                                     "attempts": 2, "outcome_weight": OUTCOME_WEIGHT,
                                     "recovery_weight": RECOVERY_WEIGHT, "reward": "train STOP success"},
                 "plan_memory": "learned recurrent goal and survival-weighted next waypoint",

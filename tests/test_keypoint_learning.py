@@ -18,6 +18,8 @@ def test_full_segment_matches_live_compaction_and_trains_both_gates():
 
     torch.manual_seed(173)
     nav = RollingNavigation(dict(hidden_dim=16, action_dim=8, attention_heads=2, dropout=0.), 6)
+    with torch.no_grad():
+        nav.evidence.project.weight.normal_(std=.05)
     m = SimpleNamespace(local=torch.randn(7, 16), rows=torch.tensor([0, 2, 5, 6]),
                         xyz=torch.randn(7, 3))
     encoded = Encoded(m, nav.key(m.local[m.rows]))
@@ -54,6 +56,8 @@ def test_full_segment_matches_live_compaction_and_trains_both_gates():
     (-scores[-1, 1] - full.goal[-1, 1]).backward()
     assert (nav.update_plan.context.weight.grad.norm(dim=1) > 0).all()
     assert (nav.update_plan.evidence.grad.norm(dim=1) > 0).all()
+    assert nav.evidence.project.weight.grad.norm() > 0
+    assert nav.evidence.value.weight.grad.norm() > 0
     assert (z.grad[:2] == 0).all() and (z.grad[2:].norm(dim=1) > 0).all()
 
 
@@ -151,6 +155,76 @@ def test_r2r_epoch_has_no_rxr_dependency(tmp_path, monkeypatch):
 def _demo(i, route, scene="s", yaw=0):
     return SimpleNamespace(eid=i, scene=scene, route=tuple(route),
                            samples=[dict(t=0, initial_rotation=[0, yaw, 0, 1])])
+
+
+def test_forks_use_only_ambiguous_starts_and_deduplicate_paraphrases():
+    from keypoint_alignment import fork_prefix, shared_forks
+
+    ds = [_demo(0, [0, 1, 2, 3, 4, 5]), _demo(1, [0, 1, 2, 3, 6]),
+          _demo(2, [0, 1, 2, 3, 6]), _demo(3, [0, 1, 2, 3]), _demo(4, [0, 7]),
+          _demo(5, [0, 1, 8]), _demo(6, [0, 1, 9], yaw=1)]
+    stops = {0: {5}, 1: {6}, 2: {6}, 3: {3}, 4: {7}, 5: {3, 5, 6, 7}, 6: {9}}
+    assert shared_forks({d.eid: d for d in ds}, stops) == {0: [3], 1: [3], 2: [3]}
+    for d in ds[:2]:
+        d.events = [(None, u) for u in d.route]
+        d.samples = [dict(t=t, node=u) for t, u in enumerate(d.route)]
+        d.end = [2, 3, 4, 4, 5]
+        d.words = torch.ones(2, 8)
+        prefix = fork_prefix(d, 3)
+        assert [s["t"] for s in prefix.samples] == [0, 2, 3]
+        assert prefix.events == [(None, u) for u in range(4)]
+        with pytest.raises(ValueError):
+            fork_prefix(d, len(d.route)-1)
+
+
+def test_shared_fork_supervises_only_final_decision_and_equivalent_exits():
+    from keypoint_alignment import fork_loss
+
+    a, b = _demo(0, [1, 3, 5, 7]), _demo(1, [1, 3, 9])
+    for d in (a, b):
+        d.samples.append(dict(t=1))
+    base = SimpleNamespace(index=SimpleNamespace(column={1:0, 3:1, 5:2, 7:3, 9:4}),
+                           rows=torch.tensor([1, 3, 5, 7, 9]))
+    x = dict(episode_sizes=[2, 2], departure=torch.tensor([[0, 1, 2, 2, 4]]*4))
+    goal = torch.zeros(4, 5, requires_grad=True)
+    move = torch.zeros(4, 5, requires_grad=True)
+    y = SimpleNamespace(goal=goal, points=move)
+    area, edge = fork_loss(y, x, [a, b], base, {0:a, 1:b}, {0:{5, 7}, 1:{9}})
+    torch.testing.assert_close(area.exp(), torch.tensor([2.5, 5.]))
+    torch.testing.assert_close(edge, area)
+    (area + edge).sum().backward()
+    for grad in (goal.grad, move.grad):
+        assert grad[::2].count_nonzero() == 0
+        assert (grad[1, 2:4] < 0).all() and grad[1, 4] > 0
+        assert (grad[3, 2:4] > 0).all() and grad[3, 4] < 0
+
+
+def test_destination_evidence_groups_physical_exits_without_pruning():
+    from keypoint_policy import DestinationEvidence
+
+    mod = DestinationEvidence(4, 2)
+    keys = torch.randn(1, 5, 4)
+    prob = torch.tensor([[.1, .2, .4, .3, 0.]], requires_grad=True)
+    branches = torch.tensor([[0, 1, 1, 3, 0]])
+    assert torch.equal(mod(keys, prob, branches), keys)
+    with torch.no_grad():
+        mod.project.weight[0, 0] = mod.project.weight[1, 3] = 1.
+    residual = mod(keys, prob, branches) - keys
+    torch.testing.assert_close(residual[:, :, 0], prob)
+    torch.testing.assert_close(residual[:, :, 1], torch.tensor([[.1, .6, .6, .3, .1]]))
+    residual[0, 1, 1].backward()
+    torch.testing.assert_close(prob.grad, torch.tensor([[0., 1., 1., 0., 0.]]))
+
+
+def test_success_set_credits_only_mapped_reachable_nodes():
+    from keypoint_supervision import destination_loss
+
+    logits = torch.tensor([[0., 1., -torch.inf, 2.]], requires_grad=True)
+    value = destination_loss(logits, torch.tensor([[1, 2, 3, -1]]))
+    torch.testing.assert_close(value, -logits.softmax(1)[:, 1:].sum(1).log())
+    value.backward()
+    assert torch.isfinite(logits.grad).all() and logits.grad[0, 2] == 0
+    assert logits.grad[0, 0] > 0 and logits.grad[0, 1] < 0 and logits.grad[0, 3] < 0
 
 
 def test_matching_preserves_full_pass_and_excludes_ambiguous_destinations():

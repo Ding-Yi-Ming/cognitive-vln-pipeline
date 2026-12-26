@@ -8,7 +8,10 @@ from torch.nn import functional as F
 
 from keypoint_paths import teaching_plan
 from keypoint_rollout import execute
-from keypoint_supervision import COUNT_WEIGHT, FUTURE_WEIGHT, inputs, loss, pose, targets
+from keypoint_supervision import (
+    COUNT_WEIGHT, FUTURE_WEIGHT, destination_columns, destination_loss, inputs, loss,
+    pose, targets,
+)
 from rxr_scratch_batches import GOAL_WEIGHT, MAX_STATE_POINTS, TEXT_WEIGHT, chunks, text_alignment
 from cognitive_vln.map_policy.dataset import Segment
 from cognitive_vln.map_policy.rollout import Start, initialize
@@ -429,7 +432,8 @@ def paired_feedback(net, maps, pool, ids, stops, audit):
             segments.append(segment)
             labels[id(segment)] = list(zip(actions, lane.logp, [weight]*len(actions),
                                            recovery, [1/max(1,n)]*len(actions), strict=True))
-        pg = recover = max_drift = 0.
+        pg = recover = max_drift = goal_recovery = 0.
+        goal_states = 0
         for group in chunks(segments, len(base.rows)):
             args = list(zip(*(row for s in group for row in labels[id(s)]), strict=True))
             x = inputs(group, base)
@@ -438,6 +442,17 @@ def paired_feedback(net, maps, pool, ids, stops, audit):
             if y.current.tolist() != [r["node"] for s in group for r in s.samples]:
                 raise ValueError("Replay lost the sampled pose")
             policy, repair, drift = paired_loss(y, *args)
+            # Failed lanes keep their actual history. Only states with a
+            # feasible recovery or valid STOP receive destination supervision.
+            labeled = [j for j, label in enumerate(args[3]) if label is not None]
+            if labeled:
+                columns = destination_columns(group, base, stops)
+                area = destination_loss(y.goal[labeled], columns[x["episode"][labeled]])
+                weights = area.new_tensor(args[4])[labeled]
+                goal_cost = (weights * area).sum()
+                repair = repair + GOAL_WEIGHT * goal_cost
+                goal_recovery += goal_cost.detach().item() / len(lanes)
+                goal_states += len(labeled)
             objective = (OUTCOME_WEIGHT * policy + RECOVERY_WEIGHT * repair) / len(lanes)
             if not objective.isfinite():
                 raise ValueError("Nonfinite feedback loss")
@@ -446,7 +461,10 @@ def paired_feedback(net, maps, pool, ids, stops, audit):
             recover += repair.item()/len(lanes)
             max_drift = max(max_drift, drift)
             del y, policy, repair, objective
+        if goal_states != corrected_go + corrected_stop:
+            raise ValueError("Destination and recovery states differ")
         return dict(attempts=len(lanes), successes=sum(won), discordant=adv.count(1.),
+                    goal_states=goal_states, goal_recovery_loss=goal_recovery,
                     correct_moves=corrected_go, correct_stops=corrected_stop,
                     policy_loss=pg, recovery_loss=recover, replay_error=max_drift,
                     **({"traces": traces} if audit else {}))
