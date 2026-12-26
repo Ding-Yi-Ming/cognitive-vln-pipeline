@@ -103,13 +103,31 @@ def test_wording_probe_is_paired():
 
 
 def test_steering_order_cannot_be_explained_by_a_landmark_side():
-    from keypoint_mixed_data import ordered_turns
+    from keypoint_mixed_data import align_events
 
     g = SimpleNamespace(xyz=np.array([[0.,0.,0.], [0.,0.,-1.], [1.,0.,-1.], [1.,0.,-2.]]))
     row = dict(nodes=[0,1,2,3], heading=0, text="Door on the left. Turn right. Turn left.")
-    assert ordered_turns(row, g)
-    assert not ordered_turns(dict(row, text="Turn left and turn right."), g)
-    assert not ordered_turns(dict(row, text="Turn around."), g)
+    assert align_events(row, g, []) == []
+    assert align_events(dict(row, text="Turn left and turn right."), g, []) is None
+    assert align_events(dict(row, text="Turn around."), g, []) is None
+    assert align_events(dict(row, text="Turn right then turn right."), g, []) is None
+
+
+def test_turn_and_room_evidence_require_one_chronological_route():
+    from keypoint_augment import grounded_steps, raw_ok
+
+    graph = SimpleNamespace(xyz=np.array([[0.,0.,0.], [0.,0.,-1.], [1.,0.,-1.], [2.,0.,-1.]]))
+    text = "Pass the couch. Turn right at the door. Stop by the sink."
+    row = dict(nodes=[0,1,2,3], heading=0, text=text)
+    names = [{"sofa": 1.}, {"door": 1.}, {}, {"sink": 1.}]
+    assert grounded_steps(row, graph, names) == [
+        [text.index("couch"), 0], [text.index("door"), 1], [text.index("sink"), 3]]
+    reversed_rooms = [names[1], names[0], {}, names[3]]
+    assert raw_ok(text, row["nodes"], reversed_rooms)
+    assert grounded_steps(row, graph, reversed_rooms) is None
+    # A turn before the first landmark cannot satisfy an instruction to turn later.
+    late = [{}, {}, {"sofa": 1.}, {"door": 1., "sink": 1.}]
+    assert grounded_steps(row, graph, late) is None
 
 
 def unseen_rollout(success):

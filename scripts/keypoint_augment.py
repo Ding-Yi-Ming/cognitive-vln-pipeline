@@ -243,9 +243,19 @@ def landmark_command(graph, nodes, names, heading, rng):
         return (first + " " + text).strip(), [mid, t, end]
 
 
-def scale(job):
-    from keypoint_mixed_data import ordered_turns
+def grounded_steps(row, graph, names):
+    """Use the same room and distance evidence for order as for presence."""
+    from keypoint_mixed_data import align_events
 
+    mentions = []
+    for m in MENTIONS.finditer(row["text"].lower()):
+        name = canonical(m[0])
+        possible = [t for t, u in enumerate(row["nodes"]) if name in names[u]]
+        mentions.append((m.start(), possible))
+    return align_events(row, graph, mentions)
+
+
+def scale(job):
     folder, scene, labelled = job
     c = read(folder / "config.json")
     g = GeometryGraph.load(c, scene)
@@ -285,10 +295,12 @@ def scale(job):
             original = dict(row, source="scale", id=key, text=text, heading=math.degrees(h))
             if not raw_ok(text, nodes, names):
                 rejected["landmarks_or_wording"] += 1
-            elif not ordered_turns(original, g):
-                rejected["turn_order"] += 1
             else:
-                out.append(original)
+                steps = grounded_steps(original, g, names)
+                if steps is None:
+                    rejected["event_order"] += 1
+                else:
+                    out.append(dict(original, landmark_steps=steps))
             command = landmark_command(g, nodes, names, heading, rng)
             if command:
                 out.append(dict(row, source="landmarks", id=key.replace("scale/", "landmarks/", 1),

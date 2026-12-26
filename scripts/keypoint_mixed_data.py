@@ -22,22 +22,40 @@ from rxr_scratch_batches import BATCH, Pool, schedule
 TURN = re.compile(r"\b(?:turn|take|go|walk|head)(?: to)?(?: a| the| your)? (left|right|around)\b", re.I)
 
 
-def ordered_turns(row, graph):
-    """Match explicit steering commands in order, without treating 'on the left' as a turn."""
-    needed = [s.lower() for s in TURN.findall(row["text"])]
+def align_events(row, graph, landmarks):
+    """Find one chronological witness for the spoken turns and landmark mentions.
+
+    Landmarks are pairs of text offsets and possible route positions. The earliest
+    feasible match leaves the largest suffix for later events. A landmark can
+    coincide with a turn, but two spoken turns consume different departures.
+    """
+    turns = {"left": [], "right": [], "around": []}
     prev = row["heading"]
-    for a, b in zip(row["nodes"], row["nodes"][1:]):
-        if not needed:
-            return True
+    for t, (a, b) in enumerate(zip(row["nodes"], row["nodes"][1:])):
         dx, _, dz = graph.xyz[b] - graph.xyz[a]
         angle = math.degrees(math.atan2(dx, -dz))
         turn = (angle - prev + 180) % 360 - 180
         prev = angle
-        if (needed[0] == "left" and -160 <= turn <= -28
-                or needed[0] == "right" and 28 <= turn <= 160
-                or needed[0] == "around" and abs(turn) >= 125):
-            needed.pop(0)
-    return not needed
+        if -160 <= turn <= -28:
+            turns["left"].append(t)
+        if 28 <= turn <= 160:
+            turns["right"].append(t)
+        if abs(turn) >= 125:
+            turns["around"].append(t)
+    events = [(m.start(), True, turns[m[1].lower()]) for m in TURN.finditer(row["text"])]
+    events.extend((offset, False, choices) for offset, choices in landmarks)
+    progress, last_turn = 0, -1
+    matches = []
+    for offset, steering, choices in sorted(events):
+        earliest = max(progress, last_turn + 1) if steering else progress
+        progress = min((j for j in choices if earliest <= j < len(row["nodes"])), default=None)
+        if progress is None or not 0 <= offset < len(row["text"]):
+            return None
+        if steering:
+            last_turn = progress
+        else:
+            matches.append([offset, progress])
+    return matches
 
 
 class ExpandedMaps(KeypointMaps):
@@ -145,8 +163,11 @@ def expansion(folder, core, maps, stops, *, sample=None):
                 if (kind not in {"scale", "geometry", "landmarks"}
                         or i.split("/")[1] != scene or (scene in geometry and kind != "geometry")):
                     raise ValueError("Semantic claim on an unlabelled map")
-                if kind == "scale" and not ordered_turns(row, maps.graphs[scene]):
-                    raise ValueError("ScaleVLN turn order changed after command review")
+                if kind == "scale":
+                    marks = row["landmark_steps"]
+                    fixed = [(offset, [t]) for offset, t in marks]
+                    if len(marks) < 2 or align_events(row, maps.graphs[scene], fixed) != marks:
+                        raise ValueError("ScaleVLN event sequence changed after command review")
                 tasks[i] = scale_demo(scene, row, words, maps.graphs[scene], cache)
                 stops[i] = set(row["stops"])
             else:
