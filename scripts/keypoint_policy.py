@@ -170,6 +170,7 @@ class RollingNavigation(nn.Module):
         self.geometry = mlp(POINT_FEATURES + PATH_FEATURES, h, h, 0.0)
         self.grounding = PointGrounding(d, h, model["attention_heads"], p)
         self.destination = nn.Linear(d, h)
+        self.belief = nn.Softmax(dim=1)
         self.goal_geometry = mlp(7, d, d, p)
         self.fusion = nn.Sequential(nn.LayerNorm(4 * d), mlp(4 * d, d, d, p))
         self.plan = Itinerary(d, h, model["attention_heads"], p, self.budget)
@@ -195,7 +196,7 @@ class RollingNavigation(nn.Module):
             keys.size(-1) ** 0.5
         )
         goal = goal.masked_fill(~reachable, -torch.inf)
-        belief = goal.softmax(1)
+        belief = self.belief(goal)
         context = belief @ m.local[m.rows]
         distances = x["geodesic"].masked_fill(~reachable, 0)
         geometry = torch.cat([

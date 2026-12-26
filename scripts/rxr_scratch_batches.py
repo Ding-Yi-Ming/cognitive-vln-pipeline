@@ -241,6 +241,20 @@ def contrastive(summary, labels):
     ).mean()
 
 
+def text_alignment(net, pool, groups, device):
+    rows = [(k, pool.texts[i]) for k, g in enumerate(groups) for i in g]
+    labels = torch.tensor([k for k, _ in rows], device=device)
+    tokens = pad_sequence([t for _, t in rows], batch_first=True).to(device)
+    mask = (
+        torch.arange(tokens.size(1), device=device)[None, :]
+        < torch.tensor([len(t) for _, t in rows], device=device)[:, None]
+    )
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        _, summary = net.reader.language(tokens, mask)
+    alignment = contrastive(summary, labels)
+    return alignment
+
+
 def chunks(segments, points=1):
     """Bound activation memory, preserving every complete sequence and optimizer batch."""
     rows = []
@@ -373,18 +387,10 @@ def update(net, maps, pool, batch, opt, check):
                 "input_fields": sorted(x),
             })
         del y, m, x, t
-    rows = [(k, pool.texts[i]) for k, g in enumerate(groups) for i in g]
-    labels = torch.tensor([k for k, _ in rows], device=device)
-    tokens = pad_sequence([t for _, t in rows], batch_first=True).to(device)
-    mask = (
-        torch.arange(tokens.size(1), device=device)[None, :]
-        < torch.tensor([len(t) for _, t in rows], device=device)[:, None]
-    )
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        _, summary = net.reader.language(tokens, mask)
-    alignment = contrastive(summary, labels)
-    (TEXT_WEIGHT * alignment).backward()
-    stats[9] = alignment.detach()
+    if groups:
+        alignment = text_alignment(net, pool, groups, device)
+        (TEXT_WEIGHT * alignment).backward()
+        stats[9] = alignment.detach()
     norms = [
         torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0, error_if_nonfinite=True)
         for m in (net, maps)
