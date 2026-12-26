@@ -33,7 +33,7 @@ def configure(out, training):
             "allow_revisit": True,
         },
         labels={
-            "move": "all_order_preserving_shortest_segments",
+            "move": "executor_first_edge_mass_and_order_preserving_shortest_segments",
             "plan": "all_complete_minimum_decision_legal_suffixes",
             "stop": "positive_at_full_end_ignore_earlier_valid_terminal_suffix",
             "goal": "last_node_of_full_aligned_reference",

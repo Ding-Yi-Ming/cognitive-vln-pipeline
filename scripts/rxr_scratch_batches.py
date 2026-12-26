@@ -10,6 +10,7 @@ from c8_dual_batches import scene_records
 from keypoint_supervision import (
     COUNT_WEIGHT,
     FUTURE_WEIGHT,
+    branch_loss,
     decisions,
     inputs,
     loss,
@@ -209,6 +210,8 @@ def chunks(segments):
 
 
 def update(net, maps, pool, batch, opt, check):
+    from keypoint_policy import PATH_FEATURES
+
     ids, groups = batch
     scene = pool.demos[ids[0]].scene
     if any(pool.demos[i].scene != scene for i in ids) or scene not in maps.allowed:
@@ -218,7 +221,7 @@ def update(net, maps, pool, batch, opt, check):
     segments = [decisions(pool.demos[i], graph) for i in ids]
     device = base.xyz.device
     opt.zero_grad(set_to_none=True)
-    stats = torch.zeros(11, device=device)
+    stats = torch.zeros(12, device=device)
     audits = []
     for items in chunks(segments):
         x = inputs(items, base)
@@ -239,18 +242,34 @@ def update(net, maps, pool, batch, opt, check):
             ) / len(ids)
             length = t["length"]
             now = t["horizon"] == 0
+            moving = t["origin"][now]
             best = y.points.argmax(1)
-            hits = (best[t["origin"][now], None] == t["legal"]).any(1)
+            hits = (best[moving, None] == t["legal"]).any(1)
+            predicted_branch = x["departure"][moving, best[moving]]
+            desired_branch = t["legal"][:, 0]
             stats[4] += hits.sum()
             stats[5] += (length > 0).sum()
             stats[6] += len(length)
             stats[7] += (y.length.argmax(1) + 1 == length).sum()
             stats[8] += len(t["origin"])
             stats[10] += (~t["stop_mask"]).sum()
+            stats[11] += (predicted_branch == desired_branch).sum()
         if check:
             expected = [
                 len(s.samples) - 1 - j for s in items for j in range(len(s.samples))
             ]
+            legal = t["legal"]
+            departures = x["departure"][moving]
+            if (
+                base.rows[desired_branch].tolist() != [
+                    pool.demos[s.eid].route[r["t"] + 1]
+                    for s in items for r in s.samples if r["options"]
+                ]
+                or ((departures.gather(1, legal.clamp_min(0)) != desired_branch[:, None])
+                    & (legal >= 0)).any()
+            ):
+                raise ValueError("Branch targets disagree with the physical demonstration")
+            branch_nll = branch_loss(y.points.detach()[moving].log_softmax(1), departures, legal)
             if (
                 y.current.tolist()
                 != [row["node"] for item in items for row in item.samples]
@@ -296,6 +315,9 @@ def update(net, maps, pool, batch, opt, check):
                 "horizon": t["horizon"].tolist(),
                 "legal": t["legal"].tolist(),
                 "efficient": t["efficient"].tolist(),
+                "expected_first_edge_to": base.rows[desired_branch].tolist(),
+                "predicted_first_edge_to": base.rows[predicted_branch].tolist(),
+                "branch_nll": branch_nll.detach().tolist(),
                 "joint_states": t["plan_states"],
                 "joint_edges": [layer.size(1) for layer in t["plan_layers"]],
                 "point_counts": x["accessible"].sum(1).tolist(),
@@ -333,6 +355,7 @@ def update(net, maps, pool, batch, opt, check):
                 "forecast_labels",
                 "text",
                 "ignored_early_stops",
+                "branch_hits",
                 "policy_norm",
                 "map_norm",
             ),
@@ -341,6 +364,10 @@ def update(net, maps, pool, batch, opt, check):
         )
     )
     if check:
+        path_grad = net.navigation.geometry[0].weight.grad[:, -PATH_FEATURES:]
+        result["path_gradient_norm"] = path_grad.float().norm().item()
+        if not (0 < result["path_gradient_norm"] < math.inf):
+            raise ValueError("Path features received no valid gradient")
         grounding = net.navigation.grounding
         result["grounding_gradients"] = {
             name: sum(p.grad.float().square().sum().item() for p in layer.parameters() if p.grad is not None) ** 0.5

@@ -828,6 +828,8 @@ def test_navigation_uses_only_map_points_and_causal_state(kp):
         "visits": torch.tensor([[1, 0, 0, 0]]),
         "accessible": torch.tensor([[True, True, False, True]]),
         "geodesic": torch.tensor([[0.0, 3.0, float("inf"), 8.0]]),
+        "departure": torch.tensor([[0, 1, 0, 1]]),
+        "predecessor": torch.tensor([[0, 0, 0, 1]]),
     }
     z = torch.randn(1, 16, requires_grad=True)
     encoded = Encoded(m, nav.key(m.local[m.rows]))
@@ -840,6 +842,7 @@ def test_navigation_uses_only_map_points_and_causal_state(kp):
     assert future[:, 0].isfinite().all() and future[:, 2].isneginf().all()
     assert y.length[0, 4].isneginf()
     (-y.points[0].log_softmax(0)[3] + y.stop.square().sum()).backward()
+    assert nav.geometry[0].weight.grad[:, 9:].abs().sum() > 0
     assert z.grad.abs().sum() > 0 and m.local.grad[6].abs().sum() > 0
     assert m.local.grad[5].abs().sum() == 0
     for parts in nav.groups().values():
@@ -977,51 +980,51 @@ def test_point_grounding_is_identity_then_trains_all_parts(kp):
     assert torch.equal(original[1], altered[1])
 
 
-@pytest.mark.parametrize("problem", [None, "partial_new", "old_missing", "extra", "shape"])
-def test_warm_start_initializes_only_complete_new_grounding(kp, monkeypatch, tmp_path, problem):
+@pytest.mark.parametrize("problem", [None, "missing", "wrong_width", "extra", "missing_grounding"])
+def test_warm_start_only_extends_geometry_projection(kp, monkeypatch, tmp_path, problem):
     import json
     import train_k4
-    from keypoint_policy import PointGrounding
+    from keypoint_policy import RollingNavigation
 
     source = tmp_path / "source"
-    (source / "r2r-04").mkdir(parents=True)
+    (source / "r2r-02").mkdir(parents=True)
     (source / "data").mkdir()
-    checkpoint = source / "r2r-04/weights.pt"
+    checkpoint = source / "r2r-02/weights.pt"
     checkpoint.write_bytes(b"test")
     c = {k: {} for k in ("model", "history", "candidates", "policy", "map_architecture")}
     info = {"train": ["a"], "unseen": ["v"], "diagnostic": {"r2r": [("a", "x")]}}
-    (source / "data/config.json").write_text(json.dumps({**c, "training": {"sources": ["r2r"]}}))
+    training = {"sources": ["r2r"], "experiment": "r2r_full_reference_iteration_07"}
+    (source / "data/config.json").write_text(json.dumps({**c, "training": training}))
     (source / "english.json").write_text(json.dumps(info))
     net = torch.nn.Module()
-    net.navigation = torch.nn.Module()
-    net.navigation.grounding = PointGrounding(16, 8, 2, 0.0)
-    net.navigation.head = torch.nn.Linear(2, 3)
+    model = {"hidden_dim": 16, "action_dim": 8, "attention_heads": 2, "dropout": 0.0}
+    net.navigation = RollingNavigation(model, budget=5)
     maps = torch.nn.Linear(3, 2)
-    fresh = {k: v.clone() for k, v in net.state_dict().items() if k.startswith("navigation.grounding.")}
-    inherited = {k: torch.ones_like(v) for k, v in net.state_dict().items() if k not in fresh}
-    state = {"tag": "r2r-04", "policy": inherited, "map": maps.state_dict()}
-    if problem == "partial_new":
-        state["policy"][next(iter(fresh))] = next(iter(fresh.values()))
-    elif problem == "old_missing":
-        del state["policy"]["navigation.head.bias"]
+    inherited = {k: torch.randn_like(v) for k, v in net.state_dict().items()}
+    key = "navigation.geometry.0.weight"
+    inherited[key] = torch.randn(8, 9)
+    if problem == "missing":
+        del inherited[key]
+    elif problem == "wrong_width":
+        inherited[key] = torch.randn(8, 8)
     elif problem == "extra":
-        state["policy"]["unknown.weight"] = torch.ones(1)
-    elif problem == "shape":
-        state["policy"]["navigation.head.weight"] = torch.ones(1)
+        inherited["unknown.weight"] = torch.ones(1)
+    elif problem == "missing_grounding":
+        del inherited["navigation.grounding.norm.bias"]
+    state = {"tag": "r2r-02", "policy": inherited, "map": maps.state_dict()}
     monkeypatch.setattr(train_k4, "load", lambda _: state)
     if problem:
         with pytest.raises((ValueError, RuntimeError)):
             train_k4.warm_start(checkpoint, c, info, net, maps)
     else:
         result = train_k4.warm_start(checkpoint, c, info, net, maps)
-        assert result["inherited_policy_and_map_strict"]
-        assert set(result["new_grounding_tensors"]) == set(fresh)
-        assert not result["all_policy_and_map_weights_restored"]
-        for key, value in net.state_dict().items():
-            assert torch.equal(value, fresh[key] if key in fresh else inherited[key])
-        state["policy"] = net.state_dict()
-        result = train_k4.warm_start(checkpoint, c, info, net, maps)
-        assert result["all_policy_and_map_weights_restored"] and not result["new_grounding_tensors"]
+        assert result["zero_initialized_path_columns"] == 8
+        for k, value in net.state_dict().items():
+            if k == key:
+                assert torch.equal(value[:, :9], inherited[k])
+                assert torch.count_nonzero(value[:, 9:]) == 0
+            else:
+                assert torch.equal(value, inherited[k])
 
 
 def test_directed_geodesic_matches_executor_including_zero_edges(kp):
@@ -1036,6 +1039,55 @@ def test_directed_geodesic_matches_executor_including_zero_edges(kp):
                 assert distances[u, v] == pytest.approx(kp.shortest_path(g, u, v)[1])
             else:
                 assert np.isinf(distances[u, v])
+
+
+def test_route_columns_follow_executor_on_ties_with_sparse_ids(kp):
+    # The higher ID is inserted first, but the executor settles 3 before 5.
+    g = graph(10, [(1, 5, 1), (1, 3, 1), (5, 7, 1), (3, 7, 1),
+                   (7, 8, 0), (8, 7, 0), (8, 9, 2)])
+    g.links = {k: v for k, v in g.links.items() if k in {1, 3, 5, 7, 8, 9}}
+    index = kp.PointIndex(g)
+    rows = index.rows.tolist()
+    distances, first, last = index.routes(rows)
+    assert rows[first[0, -1]] == 3 and rows[last[0, -1]] == 8
+    for i, u in enumerate(rows):
+        for j, v in enumerate(rows):
+            if u == v or not np.isfinite(distances[i, j]):
+                assert first[i, j] == last[i, j] == i
+                continue
+            path, meters = kp.shortest_path(g, u, v)
+            assert distances[i, j] == pytest.approx(meters)
+            assert rows[first[i, j]] == path[0]
+            assert rows[last[i, j]] == ([u] + path)[-2]
+
+
+def test_executable_geometry_rotates_with_robot_and_masks_unreachable(kp):
+    from keypoint_policy import spatial
+
+    xyz = torch.tensor([[0., 0., 0.], [1., 0., 0.], [1., 0., 1.], [0., 0., 1.]])
+    x = dict(position=xyz[:1], rotation=torch.tensor([[[0., 0., 1.], [0., 1., 0.], [-1., 0., 0.]]]),
+             departure=torch.tensor([[0, 1, 1, 0]]), predecessor=torch.tensor([[0, 0, 1, 0]]),
+             geodesic=torch.tensor([[0., 1., 2., torch.inf]]),
+             accessible=torch.tensor([[True, True, True, False]]), visits=torch.zeros(1, 4))
+    features = spatial(xyz[None] @ x["rotation"], x, xyz)
+    assert features.shape == (1, 4, 17) and features.isfinite().all()
+    assert features[0, 2, 9:15].tolist() == [0., 0., 1., -1., 0., 0.]
+    assert features[0, 2, 15:].tolist() == pytest.approx([np.log(3), np.log(3 - np.sqrt(2))])
+    assert features[0, [0, 3], 9:].count_nonzero() == 0
+
+
+def test_branch_loss_sums_probability_of_executable_first_edge(kp):
+    from keypoint_supervision import branch_loss
+
+    logits = torch.tensor([[-torch.inf, 0., 0., 0., 0., -torch.inf]], requires_grad=True)
+    departure = torch.tensor([[0, 1, 2, 1, 1, 0]])
+    legal = torch.tensor([[1, 3, -1]])
+    value = branch_loss(logits.log_softmax(1), departure, legal)
+    assert value.item() == pytest.approx(-np.log(0.75))
+    value.sum().backward()
+    # Point 4 leaves the demonstration later but starts with the right edge.
+    assert logits.grad[0, 4] < 0 < logits.grad[0, 2]
+    assert logits.grad[0, [0, 5]].count_nonzero() == 0
 
 
 def test_full_destination_differs_from_early_stop_and_mask_has_no_stop_gradient(kp):

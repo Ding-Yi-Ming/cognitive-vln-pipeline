@@ -130,9 +130,12 @@ def inputs(segments, m, histories=None):
     for i, h in enumerate(histories):
         for u in h:
             visits[i, m.index.column[u]] += 1
+    distance, departure, predecessor = m.index.routes(rows)
     for k, values in {
-        "accessible": m.index.accessible(rows),
-        "geodesic": m.index.geodesic(rows),
+        "accessible": np.isfinite(distance),
+        "geodesic": distance,
+        "departure": departure,
+        "predecessor": predecessor,
         "visits": visits,
         "edges": [len(h) - 1 for h in histories],
     }.items():
@@ -185,7 +188,7 @@ def targets(segments, m, demos):
                 )
 
     def padded(rows):
-        width = max(map(len, rows), default=0)
+        width = max(map(len, rows), default=1)
         return [row + [-1] * (width - len(row)) for row in rows]
 
     result = {
@@ -196,6 +199,9 @@ def targets(segments, m, demos):
             "plan_starts": starts, "plan_finals": finals, "plan_origin": plan_origin,
         }.items()
     }
+    if not legal:
+        for name in ("legal", "efficient"):
+            result[name] = result[name].reshape(0, 1)
     result["stop_mask"] = torch.tensor(stop_mask, device=m.xyz.device, dtype=torch.bool)
     result["plan_states"] = state_count
     result["plan_layers"] = [
@@ -232,6 +238,17 @@ def segment_loss(log_probs, indices):
 
 FUTURE_WEIGHT = 0.5
 COUNT_WEIGHT = 0.25
+BRANCH_WEIGHT = 0.25
+
+
+def branch_loss(log_probs, departure, legal):
+    """Log mass of all destinations that begin with the demonstrated edge.
+
+    Legal endpoints enumerate the executable prefix in order, so column zero
+    is the very next physical node, even when the chosen keypoint is far away.
+    """
+    same = departure == legal[:, :1]
+    return -log_probs.masked_fill(~same, -torch.inf).logsumexp(1)
 
 
 def loss(output, x, t):
@@ -255,6 +272,8 @@ def loss(output, x, t):
         movement = 0.5 * (
             segment_loss(joint[now], t["legal"]) + segment_loss(joint[now], t["efficient"])
         )
+        branch = branch_loss(joint[now], x["departure"][t["origin"][now]], t["legal"])
+        movement = (1 - BRANCH_WEIGHT) * movement + BRANCH_WEIGHT * branch
         first = first.index_add(0, t["origin"][now], movement)
         future = joint_plan_loss(joint, t)
 

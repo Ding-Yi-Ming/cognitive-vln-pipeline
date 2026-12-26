@@ -55,16 +55,35 @@ def point_logits(queries, keys, reachable, rows, current):
     return logits
 
 
-def spatial(delta, visits):
+POINT_FEATURES = 9
+PATH_FEATURES = 8
+
+
+def spatial(delta, x, xyz):
+    """Describe each point and how the robot could reach it from here.
+
+    All slots share the current pose. No predicted or demonstrated future pose
+    participates in the map read. Subtract in world coordinates before
+    rotating so short edges between distant points keep their direction.
+    """
     delta = delta.float()
     dist = delta.norm(dim=-1, keepdim=True)
+    first = xyz[x["departure"]] - x["position"][:, None]
+    last = xyz[None] - xyz[x["predecessor"]]
+    directions = torch.cat([first, last], dim=1) @ x["rotation"]
+    outward, inward = F.normalize(directions.float(), dim=-1).chunk(2, dim=1)
+    distance = x["geodesic"].masked_fill(~x["accessible"], 0)[..., None]
+    travel = torch.cat([
+        outward, inward, distance.log1p(), (distance - dist).clamp_min(0).log1p()
+    ], -1).masked_fill(~x["accessible"][..., None], 0)
     return torch.cat(
         [
             delta / (1 + dist),
             F.normalize(delta, dim=-1),
             dist.log1p(),
             (-dist).exp(),
-            visits[..., None].float().log1p(),
+            x["visits"][..., None].float().log1p(),
+            travel,
         ],
         -1,
     )
@@ -148,7 +167,7 @@ class RollingNavigation(nn.Module):
         d, h, p = model["hidden_dim"], model["action_dim"], model["dropout"]
         self.budget = budget
         self.key = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, h))
-        self.geometry = mlp(9, h, h, 0.0)
+        self.geometry = mlp(POINT_FEATURES + PATH_FEATURES, h, h, 0.0)
         self.grounding = PointGrounding(d, h, model["attention_heads"], p)
         self.destination = nn.Linear(d, h)
         self.goal_geometry = mlp(7, d, d, p)
@@ -167,8 +186,9 @@ class RollingNavigation(nn.Module):
 
     def forward(self, encoded, x, task, z, current, history):
         m = encoded.memory
-        delta = (m.xyz[m.rows][None] - x["position"][:, None]) @ x["rotation"]
-        keys = encoded.points[None] + self.geometry(spatial(delta, x["visits"]))
+        xyz = m.xyz[m.rows]
+        delta = (xyz[None] - x["position"][:, None]) @ x["rotation"]
+        keys = encoded.points[None] + self.geometry(spatial(delta, x, xyz))
         keys = self.grounding(keys, task[1], task[2])
         reachable = x["accessible"]
         goal = (self.destination(z)[:, None] * keys).sum(-1).float() / (

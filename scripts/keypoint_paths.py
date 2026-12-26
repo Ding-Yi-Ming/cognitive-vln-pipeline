@@ -116,59 +116,46 @@ class PointIndex:
         from functools import lru_cache
 
         import numpy as np
-        from scipy.sparse import csr_matrix
-        from scipy.sparse.csgraph import connected_components
 
         if not graph.links:
             raise ValueError("Missing geometry")
         self.rows = np.asarray(sorted(graph.links), dtype=np.int64)
         self.column = {u: i for i, u in enumerate(self.rows)}
-        row = self.column
-        src, dst = [], []
-        for u, links in graph.links.items():
-            for v in links:
-                src.append(row[u])
-                dst.append(row[v])
-        edges = csr_matrix((np.ones(len(src)), (src, dst)), shape=(len(row), len(row)))
-        count, labels = connected_components(edges, directed=True, connection="strong")
-        self.components = {u: int(labels[i]) for u, i in row.items()}
-        dag = [set() for _ in range(count)]
-        for u, v in zip(src, dst, strict=True):
-            if labels[u] != labels[v]:
-                dag[labels[u]].add(labels[v])
+        column = self.column
 
-        @lru_cache(maxsize=32)
-        def reachable(root):
-            seen = np.zeros(count, dtype=bool)
-            seen[root] = True
-            stack = [root]
-            while stack:
-                for v in dag[stack.pop()]:
-                    if not seen[v]:
-                        seen[v] = True
-                        stack.append(v)
-            return seen[labels]
+        @lru_cache(maxsize=256)
+        def tree(node):
+            # One tree per current position, with the executor's exact tie break.
+            # Entries use point columns, which need not be raw graph node IDs.
+            start = column[node]
+            n = len(column)
+            distance = [float("inf")] * n
+            departure = [start] * n
+            predecessor = [start] * n
+            for u, parent, cost in _settled(graph, node):
+                j = column[u]
+                distance[j] = cost
+                if u != node:
+                    p = column[parent[u]]
+                    predecessor[j] = p
+                    departure[j] = j if p == start else departure[p]
+            return (np.asarray(distance, dtype=np.float32),
+                    np.asarray(departure, dtype=np.int64),
+                    np.asarray(predecessor, dtype=np.int64))
 
-        self.reachable = reachable
-        from scipy.sparse.csgraph import dijkstra
+        self.tree = tree
 
-        weighted = csr_matrix((
-            [graph.links[self.rows[u]][self.rows[v]].length for u, v in zip(src, dst, strict=True)],
-            (src, dst),
-        ), shape=(len(row), len(row)))
+    def routes(self, nodes):
+        import numpy as np
 
-        @lru_cache(maxsize=64)
-        def distances(node):
-            return dijkstra(weighted, directed=True, indices=row[node]).astype(np.float32)
-
-        self.distances = distances
+        return tuple(np.stack(values) for values in zip(*(self.tree(u) for u in nodes)))
 
     def geodesic(self, nodes):
         import numpy as np
 
-        return np.stack([self.distances(u) for u in nodes])
+        return np.stack([self.tree(u)[0] for u in nodes])
 
     def accessible(self, nodes):
         import numpy as np
 
-        return np.stack([self.reachable(self.components[u]) for u in nodes])
+        return np.isfinite(self.geodesic(nodes))

@@ -15,8 +15,9 @@ import rxr_fit_pool
 import torch
 from c8_generalization import stage
 from keypoint_model import configure, initialize
+from keypoint_policy import PATH_FEATURES, POINT_FEATURES
 from keypoint_rollout import Evaluation, navigate, plan_statistics
-from keypoint_supervision import COUNT_WEIGHT, FUTURE_WEIGHT
+from keypoint_supervision import BRANCH_WEIGHT, COUNT_WEIGHT, FUTURE_WEIGHT
 from rxr_fit_pool import (
     MIN_EPOCHS,
     PATIENCE,
@@ -41,7 +42,7 @@ from cognitive_vln.map_policy.series import validation_rank
 from cognitive_vln.map_policy.train import seed_all
 from cognitive_vln.static_map.common import file_info, load, save
 
-EXPERIMENT = "r2r_full_reference_iteration_07"
+EXPERIMENT = "r2r_executable_branches_iteration_08"
 R2R_TARGET = math.ceil(0.90 * 1839)
 RXR_TARGET = math.ceil(0.90 * c8_rxr_validation.SIZE)
 PHASES = {
@@ -140,6 +141,8 @@ def train(out, net, maps, pool, plan, opt, lr, tag):
         ignored_early_stops=int(sums.pop("ignored_early_stops")),
         steps=len(plan),
         point_top1_coverage=sums["point_hits"] / sums["go_labels"],
+        branch_top1=sums["branch_hits"] / sums["go_labels"],
+        branch_hits=int(sums.pop("branch_hits")),
         length_accuracy=sums["length_hits"] / sums["go_labels"],
         forecast_labels=int(sums.pop("forecast_labels")),
         length_hits=int(sums.pop("length_hits")),
@@ -355,18 +358,22 @@ def warm_start(checkpoint, c, info, net, maps):
     state = load(checkpoint)
     if state["tag"] != checkpoint.parent.name or not state["tag"].startswith("r2r-"):
         raise ValueError("Expected own R2R checkpoint")
-    policy = net.state_dict()
-    added = {key for key in policy if key.startswith("navigation.grounding.")}
-    missing = policy.keys() - state["policy"].keys()
-    if (missing and missing != added) or state["policy"].keys() - policy.keys():
-        raise ValueError("Warm-start policy tensors differ outside the new grounding module")
-    policy.update(state["policy"])
+    policy = dict(state["policy"])
+    # Only the training initializer expands the input layer. Inference always
+    # loads a complete checkpoint with the full geometry input.
+    extra = 0
+    if original["training"].get("experiment") == "r2r_full_reference_iteration_07":
+        key = "navigation.geometry.0.weight"
+        weight = policy.get(key)
+        if weight is None or weight.ndim != 2 or weight.size(1) != POINT_FEATURES:
+            raise ValueError("Expected the trained point geometry projection")
+        extra = PATH_FEATURES
+        policy[key] = torch.nn.functional.pad(weight, (0, extra))
     net.load_state_dict(policy, strict=True)
     maps.load_state_dict(state["map"], strict=True)
     return {"checkpoint": file_info(checkpoint), "tag": state["tag"], "strict": True,
-            "optimizer_restored": False, "all_policy_and_map_weights_restored": not missing,
-            "inherited_policy_and_map_strict": True,
-            "new_grounding_tensors": sorted(missing)}
+            "optimizer_restored": False, "all_policy_and_map_weights_restored": True,
+            "zero_initialized_path_columns": extra}
 
 
 def run(out, max_epochs, initialize_from):
@@ -399,9 +406,12 @@ def run(out, max_epochs, initialize_from):
                 "contrastive_weight": TEXT_WEIGHT,
                 "temperature": TEMPERATURE,
                 "freeze_text_backbone": True,
-                "point_grounding": {"scope": "all physical points", "attention": "point-to-instruction tokens", "residual_output_initialization": "zero", "uses_goals_or_future_for_inputs": False},
+                "point_grounding": {"scope": "all physical points", "attention": "point-to-instruction tokens", "uses_goals_or_future_for_inputs": False},
+                "path_features": ["egocentric_departure_xyz", "egocentric_arrival_xyz",
+                                  "log1p_distance", "log1p_detour"],
+                "branch_weight_within_movement": BRANCH_WEIGHT,
                 "initialization": str(initialize_from.resolve(strict=True)),
-                "budget": "matched early epochs from iteration 05, no artificial zero-loss detours",
+                "budget": "R2R full passes with a fresh AdamW schedule",
                 "validation": {"train_probe": 1024, "val_seen": 778, "val_unseen": 1839,
                                "best_checkpoint_rxr_en": c8_rxr_validation.SIZE},
                 "train_probe_samples": 1024,
@@ -417,8 +427,7 @@ def run(out, max_epochs, initialize_from):
         transferred = warm_start(initialize_from, c, info, net, maps)
         provenance.pop("random_policy")
         provenance.update(
-            navigation_initialization=("strict R2R checkpoint" if transferred["all_policy_and_map_weights_restored"]
-                                       else "R2R checkpoint plus fresh point grounding"),
+            navigation_initialization="R2R weights with strict transfer of learned parameters",
             warm_start=transferred,
         )
         pools = load_training(FOLDER, info, c)
