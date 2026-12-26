@@ -1,10 +1,14 @@
 """Immutable graph indexing for repeated Nav2 reads during navigation training.
 
 The encoder checkpoint is loaded from the pinned static-map implementation.
-Keep its parameter names, operation order, dropout, and reduction algorithms.
+Reuse its parameters, edge order, dropout and message normalization.
 Only cache results determined by the input graph, never model activations.
 """
+import math
+
 import torch
+from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from cognitive_vln.static_map.data import KINDS
 from cognitive_vln.static_map.directory import memberships
@@ -15,6 +19,67 @@ from cognitive_vln.static_map.spatial import write_positions
 from cognitive_vln.static_map.views import check
 
 
+class GraphMessages:
+    """Row reductions for the static map's edge-aware TransformerConv blocks.
+
+    Only the reduction indices are shared across channel dimensions. The
+    projections, attention and messages are recomputed with live parameters.
+    """
+
+    def __init__(self, edge):
+        self.edge = edge
+        self.source, self.target = edge
+        # The deterministic CUDA scatter kernel uses a different reduction
+        # order for destinations with a whole warp or more of incident edges.
+        self.rowwise = edge.is_cuda and self.short_rows(self.target)
+
+    @staticmethod
+    def short_rows(target):
+        # This is checked once per immutable relation graph, outside the step.
+        return bool(target.numel()) and int(target.cpu().bincount().max()) < 32
+
+    def sum(self, values, n):
+        # Keep FP32 accumulation even when the message features are BF16.
+        out = values.new_zeros((n, *values.shape[1:]), dtype=torch.float32)
+        return out.index_add_(0, self.target, values.float()).to(values.dtype)
+
+    def block(self, layer, h, features):
+        if not self.rowwise:
+            return layer(h, self.edge, features)
+        attn = layer.attention
+        if not attn.concat or attn.root_weight or attn.lin_edge is None or attn.aggr != "add":
+            raise ValueError("Unexpected static map attention configuration")
+        n, heads, width = len(h), attn.heads, attn.out_channels
+        x = layer.norm(h)
+        dst, src = self.target, self.source
+        query = attn.lin_query(x).view(n, heads, width).index_select(0, dst)
+        key = attn.lin_key(x).view(n, heads, width).index_select(0, src)
+        value = attn.lin_value(x).view(n, heads, width).index_select(0, src)
+        edge = attn.lin_edge(features).view(-1, heads, width)
+        score = (query * (key + edge)).sum(-1) / math.sqrt(width)
+        peak = score.new_zeros(n, heads).scatter_reduce_(
+            0, dst[:, None].expand_as(score), score.detach(), reduce="amax", include_self=False
+        )
+        weights = (score - peak.index_select(0, dst)).exp()
+        denom = self.sum(weights, n) + 1e-16
+        weights = F.dropout(weights / denom.index_select(0, dst), attn.dropout, attn.training)
+        messages = self.sum((value + edge) * weights[..., None], n)
+        h = h + layer.project(messages.flatten(1))
+        return h + layer.ffn(h)
+
+    def local(self, encoder, h, attr):
+        if not self.rowwise:
+            return encoder(h, self.edge, attr)
+        # Match the pinned encoder's checkpoint boundaries. Changing them
+        # changes cuDNN GRU dropout in subsequent chunks of the same update.
+        for block in encoder.blocks:
+            if encoder.training and self.edge.size(1) > 24000:
+                h = checkpoint(self.block, block, h, attr, use_reentrant=False)
+            else:
+                h = self.block(block, h, attr)
+        return h
+
+
 class SceneLayout:
     @torch.no_grad()
     def __init__(self, view, index, steps):
@@ -22,7 +87,7 @@ class SceneLayout:
         routes = check(view, index)
         self.rooms = routes.region_rows
         self.local = routes.local_message_index
-        self.edges = view.edge_index[:, self.local]
+        self.edges = GraphMessages(view.edge_index[:, self.local])
 
         def remap(rows, edges):
             col = torch.full_like(view.kind, -1)
@@ -30,11 +95,11 @@ class SceneLayout:
             return col[edges]
 
         self.anchors = view.decision_flags.any(1).nonzero().flatten()
-        self.anchor_edges = remap(self.anchors, view.decision_edges)
+        self.anchor_edges = GraphMessages(remap(self.anchors, view.decision_edges))
         self.portals = (view.kind == KINDS.index("portal")).nonzero().flatten()
         high = torch.cat([self.rooms, self.portals])
         self.high = routes.topology_message_index
-        self.high_edges = remap(high, view.edge_index[:, self.high])
+        self.high_edges = GraphMessages(remap(high, view.edge_index[:, self.high]))
 
         nodes, owners = memberships(index)
         kind = view.kind[nodes]
@@ -62,7 +127,7 @@ class SceneLayout:
         features = model.edge(self.view.decision_features)
         state = h[rows] + model.role(self.view.decision_flags[rows].float())
         for layer in model.layers:
-            state = layer(state, self.anchor_edges, features)
+            state = self.anchor_edges.block(layer, state, features)
         updated = h[rows] + model.gate(h[rows]) * (state - h[rows])
         return h.index_copy(0, rows, updated.to(h.dtype))
 
@@ -82,7 +147,7 @@ class SceneLayout:
             return c.clone()
         x = torch.cat([c, h[self.portals]])
         for block in model.region_topology_encoder.blocks:
-            x = block(x, self.high_edges, attr[self.high])
+            x = self.high_edges.block(block, x, attr[self.high])
         state = x[:len(self.rooms)]
         passage = model.passage
         nodes = passage.state(state) + passage.structure(self.walk)
@@ -99,14 +164,14 @@ class SceneLayout:
         h0 = model.node_features(v)
         attr = model.relation(v.edge_relation) + model.edge(v.edge_features)
         local_attr = attr[self.local]
-        h = model.local_encoder(h0, self.edges, local_attr)
+        h = self.edges.local(model.local_encoder, h0, local_attr)
         h = self.decisions(model.decision_encoder, h)
         evidence, semantic, spatial = model.inventory(v, index, h)
         c, valid = self.content(model.region_content_encoder, h, h0[self.rooms])
         c = c + evidence
         t = self.topology(model, c, h, attr)
         u = model.region_to_local(h, c, t, index)
-        local = model.local_output(model.local_refine(u, self.edges, local_attr)).float()
+        local = model.local_output(self.edges.local(model.local_refine, u, local_attr)).float()
         context = model.content_output(c).float()
         with torch.autocast(c.device.type, enabled=False):
             base = model.content_mix(.45 * context) + 3 * semantic

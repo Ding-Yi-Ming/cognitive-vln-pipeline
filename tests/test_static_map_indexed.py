@@ -230,6 +230,68 @@ def test_navigation_layout_preserves_trainable_encoder(monkeypatch, with_portal)
             model.local_output[1].bias.add_(0.25)
 
 
+def test_graph_message_layout_guards_reduction_order(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from keypoint_layout import GraphMessages
+
+    assert not GraphMessages.short_rows(torch.empty(0, dtype=torch.long))
+    assert GraphMessages.short_rows(torch.arange(62) % 2)
+    assert not GraphMessages.short_rows(torch.arange(63) % 2)
+
+
+@pytest.mark.parametrize("count, training, calls", [(24000, True, 0), (24001, True, 1), (24001, False, 0)])
+def test_row_messages_preserve_encoder_checkpoint_boundaries(monkeypatch, count, training, calls):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import keypoint_layout as layout
+
+    messages = layout.GraphMessages(torch.arange(count).repeat(2, 1))
+    messages.rowwise = True
+    encoder = SimpleNamespace(training=training, blocks=[object()])
+    checkpoints = []
+
+    def record(function, *args, use_reentrant):
+        assert not use_reentrant
+        checkpoints.append(args[0])
+        return function(*args)
+
+    monkeypatch.setattr(layout, "checkpoint", record)
+    monkeypatch.setattr(messages, "block", lambda block, h, attr: h + attr)
+    assert messages.local(encoder, 2, 3) == 5
+    assert len(checkpoints) == calls
+
+
+@pytest.mark.parametrize("train", [False, True])
+def test_row_message_attention_matches_pinned_block(monkeypatch, train):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from keypoint_layout import GraphMessages
+
+    _, _, _, model, _ = setup()
+    layer = model.local_encoder.blocks[0].train(train)
+    # Repeated unsorted destinations, an isolated node and asymmetric links.
+    edges = torch.tensor([[1, 0, 2, 0, 3, 1, 2], [3, 1, 1, 3, 0, 0, 3]])
+    graph = GraphMessages(edges)
+    graph.rowwise = True  # Also exercise the optimized math in CPU-only CI.
+    h = torch.randn(5, layer.norm.normalized_shape[0], requires_grad=True)
+    f = torch.randn(edges.size(1), layer.attention.lin_edge.in_channels, requires_grad=True)
+    params = [p for p in layer.parameters() if p.requires_grad]
+
+    def run(forward):
+        torch.manual_seed(137)
+        y = forward()
+        grads = torch.autograd.grad(y.square().sum(), (h, f, *params))
+        return y, grads, torch.get_rng_state()
+
+    ref = run(lambda: layer(h, edges, f))
+    actual = run(lambda: graph.block(layer, h, f))
+    torch.testing.assert_close(actual, ref, atol=0, rtol=0)
+
+
 def test_empty_groups_and_roomless():
     data = example_scene(False)
     for empty in [False, True]:
