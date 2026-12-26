@@ -318,8 +318,12 @@ def test_r2r_only_training_pool_excludes_rxr(kp, monkeypatch, tmp_path):
         (seg, {"nodes":[0], "first_stop":0}, eid=="0") for eid,seg in segments.items()
     ])
     monkeypatch.setattr(batches, "jobs", lambda scene: [(src, {"id": eid, "scene": "a", "trajectory": 5}) for src, eid in (("r2r", "0"), ("rxr", "rxr/0"), ("r2r", "1"))])
-    monkeypatch.setattr(batches, "read", lambda *args: {"counts": {"r2r": {"demos": 2, "steps": 2}}})
-    monkeypatch.setattr(batches, "prepare", lambda seg, graph, cache, nodes: SimpleNamespace(scene=seg.scene, eid=seg.eid, words=seg.words, samples=seg.samples, cost=[0], terminal_start=0, route=nodes))
+    ref = tmp_path / "references.json"
+    ref.touch()
+    monkeypatch.setattr(batches, "REFERENCES", ref)
+    monkeypatch.setattr(batches, "read", lambda p: {"a": segments} if p == ref else
+                        {"counts": {"r2r": {"demos": 2, "steps": 2}}})
+    monkeypatch.setattr(batches, "prepare", lambda seg, graph, cache, nodes, reference: SimpleNamespace(scene=seg.scene, eid=seg.eid, words=seg.words, samples=seg.samples, cost=[0], terminal_start=0, route=nodes))
     from cognitive_vln.map_policy.geometry_graph import GeometryGraph
     monkeypatch.setattr(GeometryGraph, "load", lambda *args: object())
     monkeypatch.setattr(batches, "POOL", tmp_path)
@@ -1288,6 +1292,48 @@ def test_noncanonical_edge_preserves_terminal_index(kp):
                          label={"route":[1,2,3]}) for u in (0,2)])
     demo=prepare(prefix,g,{},[0,2,3])
     assert demo.route==(0,1,2,3) and demo.terminal_start==2
+
+
+def test_verified_routes_rebuild_history_and_reject_wrong_source_or_goal(kp):
+    from cognitive_vln.map_policy.dataset import Segment
+    from keypoint_supervision import prepare
+
+    g = graph(4, [(0,1,1), (1,2,1), (2,3,1), (1,3,1)])
+    seg = Segment("a", "x", torch.ones(1,768), [(None,0), (None,1), (None,2)],
+                  [dict(node=u, start=0, initial_rotation=[0.,0.,0.,1.],
+                        label={"route":[1,2,3]}) for u in (0,1,2)])
+    raw = [0,1,2,3]
+    proof = dict(raw=raw, nodes=[0,1,3], terminal=1, repaired=True)
+    d = prepare(seg, g, {}, raw, reference=proof)
+    assert d.route == (0,1,3) and d.terminal_start == 1
+    assert [u for _,u in d.events] == [0,1,3]
+    assert [s["node"] for s in d.samples] == [0,1,3]
+    assert [u for _,u in seg.events] == [0,1,2]
+    for invalid in (dict(raw=[0,1,3]), dict(nodes=[0,1,2]), dict(repaired=False),
+                    dict(terminal=3), dict(over_budget=3)):
+        with pytest.raises(ValueError):
+            prepare(seg, g, {}, raw, reference={**proof, **invalid})
+
+
+def test_full_reference_audit_rechecks_join_and_anchor_after_repair(kp):
+    from prepare_keypoint_references import certify
+
+    g = graph(5, [(0,1,1), (1,4,3), (4,2,2), (1,2,1)])
+    surface = SimpleNamespace(distance=lambda a,b: float(np.linalg.norm(a-b)))
+    episode = dict(id="x", start=g.xyz[0], goal=g.xyz[2],
+                   locations=g.xyz[:3], anchors=g.xyz[:3])
+    aligner = SimpleNamespace(
+        attach=lambda p: 0, labels={"corridor_m": .15, "anchor_attachment_m": .2},
+        demonstration=lambda *args: ([0,1,2], [], [], "OFF_ROUTE"))
+    raw = (0,1,4,2)
+    assert certify(g, surface, aligner, episode, raw, 10, .75) == dict(
+        raw=raw, nodes=(0,1,2), repaired=True, terminal=2)
+    assert certify(g, surface, aligner, episode, raw, 2, .75)["over_budget"] == 3
+    with pytest.raises(ValueError, match="anchor"):
+        certify(g, surface, aligner, dict(episode, anchors=g.xyz[[0,4,2]]), raw, 10, .75)
+    aligner.demonstration = lambda *args: (raw, [], [], "OFF_ROUTE")
+    with pytest.raises(ValueError, match="original goal"):
+        certify(g, surface, aligner, episode, raw, 10, .75)
 
 
 def test_validation_goals_are_90_percent_rounded_up(kp):

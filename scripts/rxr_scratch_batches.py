@@ -20,7 +20,7 @@ from keypoint_supervision import (
     targets,
     training_decisions,
 )
-from rxr_fit_pool import POOL, jobs, read
+from rxr_fit_pool import POOL, REFERENCES, jobs, read
 from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 
@@ -51,6 +51,11 @@ def load_training(folder, manifest, c):
         raise ValueError("Unknown training sources")
     result = {name: Pool({}, {}, defaultdict(list), {}) for name in sorted(sources)}
     coverage = read(POOL / "coverage.json")
+    if not REFERENCES.is_file():
+        raise FileNotFoundError("Run scripts/prepare_keypoint_references.py under Habitat first")
+    references = read(REFERENCES)
+    if set(references) != set(manifest["train"]):
+        raise ValueError("Verified route building split changed")
     selected = {k: set(map(tuple, v)) for k, v in manifest["diagnostic"].items()}
     raw_counts = defaultdict(int)
     goal_nodes = {}
@@ -64,6 +69,10 @@ def load_training(folder, manifest, c):
             if trace["first_stop"] + 1 != len(seg.samples):
                 raise ValueError("Mismatched terminal boundary")
             segments[seg.eid] = seg, trace["nodes"], live
+        verified = {i: r for i, r in references[scene].items()
+                    if ("rxr" if i.startswith("rxr/") else "r2r") in sources}
+        if verified.keys() != segments.keys():
+            raise ValueError("Verified routes and training examples disagree")
         f = folder / "data/words" / f"train-{scene}.pt"
         extra = (
             torch.load(f, map_location="cpu", mmap=True, weights_only=True)
@@ -96,7 +105,7 @@ def load_training(folder, manifest, c):
                     raise ValueError("Incomplete prefix or repeated STOP")
                 raw_counts[src] += len(seg.samples)
                 try:
-                    p.demos[i] = prepare(seg, graph, cache, full_route)
+                    p.demos[i] = prepare(seg, graph, cache, full_route, reference=verified[i])
                 except OverBudget as exc:
                     # Keep its text in the paraphrase group. Never truncate the
                     # demonstration or teach STOP at the last affordable point.

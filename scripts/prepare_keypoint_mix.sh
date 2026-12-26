@@ -52,6 +52,7 @@ for stage in vocabulary prepare geometry; do
   .model/bin/python scripts/build_scale_memory.py "$v/config.json" "$stage"
 done
 .sim/bin/python scripts/rxr_fit_pool.py audit "$v/english-pool"
+.sim/bin/python scripts/prepare_keypoint_references.py
 .sim/bin/python scripts/keypoint_english_stops.py runs/map_point_policy_c8_j2/data/config.json \
   "$v/english-pool/english.json" "$v/stops.json"
 .model/bin/python scripts/keypoint_augment.py generate "$v"

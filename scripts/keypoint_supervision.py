@@ -46,10 +46,11 @@ class OverBudget(ValueError):
         self.edges = edges
 
 
-def prepare(seg, graph, cache, full_route):
+def prepare(seg, graph, cache, full_route, *, reference=None):
     """Recover the reference tail discarded by the dense local-action loader.
 
-    terminal_start records the end of the original local-action demonstration.
+    A verified physical route may replace the dense trace between the same
+    endpoints. Rebuild all history from its actual edges, including the joins.
     The full reference endpoint anchors the goal and is the final STOP.
     """
     from cognitive_vln.map_policy.candidates import RouteState
@@ -67,6 +68,25 @@ def prepare(seg, graph, cache, full_route):
     if raw not in cache:
         cache[raw] = teaching_plan(graph, raw)
     route, end, cost = cache[raw]
+    if reference is not None:
+        if tuple(reference["raw"]) != raw:
+            raise ValueError("Verified route refers to another training trace")
+        if "over_budget" in reference:
+            if reference["over_budget"] != len(route) - 1 or len(route) <= 118:
+                raise ValueError("Stale route budget")
+        else:
+            verified = tuple(reference["nodes"])
+            terminal = reference["terminal"]
+            if (not 0 < terminal < len(verified) <= 118 or verified[0] != raw[0]
+                    or verified[-1] != raw[-1] or (verified != route) != reference["repaired"]):
+                raise ValueError("Verified route changed the endpoints or repair status")
+            if verified not in cache:
+                cache[verified] = teaching_plan(graph, verified)
+            route, end, cost = cache[verified]
+            if route != verified:
+                raise ValueError("Executor no longer reproduces the verified route")
+            raw = route
+            prefix = route[:terminal + 1]
     if len(route) > 118:
         raise OverBudget(len(route) - 1)
     # Executing a noncanonical edge can insert extra arrivals. Locate the
