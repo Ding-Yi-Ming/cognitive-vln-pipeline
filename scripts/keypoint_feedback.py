@@ -21,7 +21,7 @@ BUDGET = 117
 
 def success_sets(data, pool):
     if data["split"] != "train" or set(data["records"]) != set(pool.texts):
-        raise ValueError("Require precisely the R2R training split")
+        raise ValueError("Require precisely the source's training split")
     stops = {}
     for eid, demo in pool.demos.items():
         scene, ids = data["records"][eid]
@@ -31,7 +31,7 @@ def success_sets(data, pool):
     return stops
 
 
-def correction(graph, index, route, cursor, node, remaining):
+def recovery_suffix(index, route, cursor, node, remaining):
     """Rejoin the closest remaining demonstration, preserving its ordered suffix."""
     distances = index.tree(node)[0]
     j = min(range(cursor, len(route)), key=lambda i: (distances[index.column[route[i]]], i))
@@ -45,7 +45,35 @@ def correction(graph, index, route, cursor, node, remaining):
         if len(path) > remaining:
             return None
         suffix = (node, *path)
-    return teaching_plan(graph, suffix)
+    return suffix
+
+
+def correction(graph, index, route, cursor, node, remaining):
+    suffix = recovery_suffix(index, route, cursor, node, remaining)
+    return None if suffix is None else teaching_plan(graph, suffix)
+
+
+def recovery_columns(index, route, cursor, node, remaining):
+    """Return only the executable first segment, using the executor's tree."""
+    suffix = recovery_suffix(index, route, cursor, node, remaining)
+    if suffix is None:
+        return None
+    if len(suffix) < 2 or suffix[-1] != route[-1]:
+        raise ValueError("Recovery does not reach the demonstrated goal")
+    # Both the approach and the prepared demonstration have already been
+    # expanded into executable edges. Stop at the first predecessor mismatch.
+    parent = index.tree(node)[2]
+    previous = index.column[node]
+    result = []
+    for v in suffix[1:]:
+        col = index.column[v]
+        if v == node or parent[col] != previous:
+            break
+        result.append(col)
+        previous = col
+    if not result:
+        raise ValueError("Expected a prepared, executable first recovery edge")
+    return result
 
 
 def return_weight(success, initial, final):
@@ -131,12 +159,22 @@ def compare_moves(near, far):
     return "near" if near["moves"] < far["moves"] else "far"
 
 
+def feedback_source(eid):
+    """Accept original and reworded English routes with verified training goals."""
+    key = eid.removeprefix("rewrite/")
+    if key.isdecimal():
+        return "r2r"
+    if key.startswith("rxr/") and key[4:].isdecimal():
+        return "rxr"
+    raise ValueError("Online feedback requires an English navigation demonstration")
+
+
 @torch.no_grad()
 def distance_trials(net, maps, demos, stops):
     """From identical starts execute two legal prefixes, then let the policy finish."""
-    if any(d.eid.startswith("rxr/") or d.eid not in stops or d.route[-1] not in stops[d.eid]
-           for d in demos):
-        raise ValueError("Expected audited R2R training demonstrations")
+    if (len({feedback_source(d.eid) for d in demos}) != 1
+            or any(d.eid not in stops or d.route[-1] not in stops[d.eid] for d in demos)):
+        raise ValueError("Expected audited demonstrations from one training source")
     eligible = [d for d in demos if d.end and d.end[0] > 1]
     if not eligible:
         return {}
@@ -361,14 +399,7 @@ def recovery_labels(lane, graph, index, valid):
             # later. Do not contradict its GO target with an early STOP.
             result.append(None if on_demo and t < boundary else [])
             continue
-        label = correction(graph, index, d.route, cursor, u, BUDGET - t)
-        if label is None:
-            result.append(None)  # No executable suffix fits the remaining budget.
-            continue
-        path, end, _ = label
-        if not end or path[0] != u or path[-1] != d.route[-1]:
-            raise ValueError("Recovery does not reach the demonstrated goal")
-        result.append([index.column[v] for v in path[1:end[0]+1]])
+        result.append(recovery_columns(index, d.route, cursor, u, BUDGET - t))
     return result
 
 
@@ -403,7 +434,8 @@ def paired_feedback(net, maps, pool, ids, stops, audit):
     demos = [pool.demos[i] for i in ids]
     scene = demos[0].scene
     if (stops is None or scene not in maps.allowed or len(set(ids)) != len(ids)
-            or any(d.scene != scene or d.eid.startswith("rxr/") or d.route[-1] not in stops[d.eid]
+            or len({feedback_source(i) for i in ids}) != 1
+            or any(d.scene != scene or d.eid not in stops or d.route[-1] not in stops[d.eid]
                    for d in demos)):
         raise ValueError("Unexpected paired feedback data")
     base, graph = maps.memories[scene], maps.graphs[scene]

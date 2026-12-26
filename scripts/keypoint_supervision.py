@@ -408,7 +408,8 @@ def loss(output, x, t):
     )
     first, future = torch.zeros_like(stop), torch.zeros_like(stop)
     if t["origin"].numel():
-        joint = output.scores(t["origin"], t["horizon"]).log_softmax(-1)
+        # The CPU plan already supplies the exact maximum horizon.
+        joint = output.scores(t["origin"], t["horizon"], width=len(t["plan_layers"])).log_softmax(-1)
         now = t["first_slots"]
         moving = t["plan_origin"]
         legal = segment_loss(joint[now], t["legal"])

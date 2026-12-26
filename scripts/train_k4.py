@@ -1,4 +1,4 @@
-"""Validate each navigation iteration on R2R before expanding training data."""
+"""Train the global keypoint policy and validate each epoch on unseen R2R."""
 
 import argparse
 import gzip
@@ -17,6 +17,7 @@ from c8_generalization import stage
 from keypoint_alignment import ALIGN_WEIGHT, FORK_WEIGHT, match_batches, shared_forks
 from keypoint_feedback import OUTCOME_WEIGHT, RECOVERY_WEIGHT, distance_trials, success_sets
 from keypoint_model import configure, initialize
+import keypoint_epoch
 from keypoint_wait import exit_if_paused
 from keypoint_rollout import Evaluation, navigate, plan_statistics
 from keypoint_supervision import BRANCH_WEIGHT, COUNT_WEIGHT, FUTURE_WEIGHT, PROGRESS_WEIGHT
@@ -134,14 +135,15 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
         check = step in checks
         trials = {}
         feedback_enabled = stops is not None and (feedback_sources is None or src in feedback_sources)
-        if feedback_enabled and (check or step % TRIAL_INTERVAL == 0):
+        source_step = totals[src]["steps"] + 1
+        if feedback_enabled and (check or source_step % TRIAL_INTERVAL == 0):
             trials = distance_trials(net, maps, [pool.demos[i] for i in ids], stops)
             for trial in trials.values():
                 paired[trial["prefer"] or "tie"] += 1
                 paired["near_success"] += int(trial["near"]["success"])
                 paired["far_success"] += int(trial["far"]["success"])
-            record(out, "distance-trials.jsonl", dict(tag=tag, step=step, trials=trials))
-        online = feedback_enabled and (check or step % FEEDBACK_INTERVAL == 0)
+            record(out, "distance-trials.jsonl", dict(tag=tag, step=step, source=src, trials=trials))
+        online = feedback_enabled and (check or source_step % FEEDBACK_INTERVAL == 0)
         stats = update(net, maps, pool, batch, opt, check, trials=trials, stops=stops, online=online)
         extra = stats["replan_states"]
         if not 0 <= extra <= len(ids) or stats["decisions"] != minimum + extra:
@@ -155,8 +157,10 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
             result = stats["feedback"]
             feedback.update(batches=1, **{k: v for k, v in result.items() if isinstance(v, int)})
             worst_replay = max(worst_replay, result["replay_error"])
-            record(out, "feedback.jsonl", dict(tag=tag, step=step, scene=pool.demos[ids[0]].scene,
+            record(out, "feedback.jsonl", dict(tag=tag, step=step, source=src, scene=pool.demos[ids[0]].scene,
                                               ids=ids, **result))
+            totals[src].update(online_attempts=result["attempts"], online_successes=result["successes"],
+                               recovery_moves=result["correct_moves"], recovery_stops=result["correct_stops"])
         if stops is not None:
             totals[src].update(history_pairs=stats["history_pairs"], history_states=stats["history_states"])
         totals[src].update(steps=1, demos=len(ids), instructions=len(texts), replans=extra,
@@ -414,6 +418,9 @@ def evaluate_epoch(out, c, net, maps, ev, seen_ev, pools, rows, tag, *, phase="r
     with stage(out, "r2r-" + tag):
         r2r = ev.run(net, maps, epoch, dest / "r2r")
         row = selection_row(dest, tag, phase, r2r)
+        revision = Path(c.get("run", out)) / "revision.txt"
+        if revision.exists():
+            row["revision"] = revision.read_text().strip()
     if phase != "joint":
         row.update(evaluate_auxiliary(out, c, net, maps, seen_ev, ev, pools, dest, tag, epoch))
     record_epoch(out, rows, row)
@@ -422,11 +429,17 @@ def evaluate_epoch(out, c, net, maps, ev, seen_ev, pools, rows, tag, *, phase="r
 def fit_phase(out, c, net, maps, ev, seen_ev, pools, rows, max_epochs, stops):
     hp = PHASES["r2r"]
     opt = None
+    folder = Path(c["run"])
+    if folder != out:
+        history, opt, lr = keypoint_epoch.resume_epoch(out, folder, net, maps, hp, hp["decay_epochs"])
+        rows.extend(history)
     while True:
         state = phase_status(rows, "r2r")
         if state["stop"] or state["epochs"] >= max_epochs or any(map(meets_target, rows)):
             print("Finished R2R training", state, "budget", max_epochs, flush=True)
             return state["best"]
+        if rows:
+            keypoint_epoch.apply_if_ready(out, rows[-1]["tag"], net, maps, opt)
         epoch = state["epochs"] + 1
         tag = f"r2r-{epoch:02d}"
         dest = out / tag
@@ -448,6 +461,7 @@ def fit_phase(out, c, net, maps, ev, seen_ev, pools, rows, max_epochs, stops):
                     "tag": tag,
                     "optimizer": opt.state_dict(),
                     "schedule": lr.state_dict(),
+                    "python_rng": random.getstate(),
                     "cpu_rng": torch.get_rng_state(),
                     "cuda_rng": torch.cuda.get_rng_state(),
                 },
@@ -494,13 +508,14 @@ def run(out, max_epochs, initialize_from, train_stops):
     exit_if_paused(out)
     if max_epochs < 1:
         raise ValueError("Epoch budget must be positive")
-    with stage(out, "preflight"):
-        info = r2r_manifest(read(out / "english-pool/english.json"))
+    folder = keypoint_epoch.setup_root(out)
+    with stage(folder, "preflight"):
+        info = r2r_manifest(read(folder / "english-pool/english.json"))
         if info != r2r_manifest(read(FOLDER / "english.json")):
             raise ValueError("R2R split or fixed probe IDs changed")
-        write(out / "english-original.json", info)
+        write(folder / "english-original.json", info)
         c = configure(
-            out,
+            folder,
             {
                 "seed": SEED,
                 "sources": ["r2r"],
@@ -551,10 +566,10 @@ def run(out, max_epochs, initialize_from, train_stops):
         pools = load_training(FOLDER, info, c)
         if set(pools) != {"r2r"}:
             raise ValueError("Expected R2R-only training pool")
-        write(out / "anchor-routes.json", {s: p.normalized for s, p in pools.items()})
+        write(folder / "anchor-routes.json", {s: p.normalized for s, p in pools.items()})
         stops = success_sets(read(train_stops), pools["r2r"])
         info = training_probes(info, read(rxr_fit_pool.POOL / "roster.json"), pools, 1024)
-        write(out / "english.json", info)
+        write(folder / "english.json", info)
         net, maps, provenance = initialize(c, info, "cuda")
         transferred = warm_start(initialize_from, c, info, net, maps)
         provenance.pop("random_policy")
@@ -584,7 +599,7 @@ def run(out, max_epochs, initialize_from, train_stops):
             **provenance,
             "neobert": read(FOLDER / "data/words/metadata.json")["weights"],
         }
-        write(out / "initialization.json", init)
+        write(folder / "initialization.json", init)
         print("initialization", init, flush=True)
     with stage(out, "r2r"):
         fit_phase(out, c, net, maps, ev, seen_ev, pools, rows, max_epochs, stops)

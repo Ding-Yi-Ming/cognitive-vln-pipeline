@@ -632,7 +632,7 @@ def test_early_arrival_preserves_optimal_goals_horizon_and_causal_inputs(kp):
     assert not {"goal", "length", "terminal_start", "stop_mask"} & x.keys()
     logits = torch.zeros(2, 5, requires_grad=True)
     y = SimpleNamespace(stop=torch.zeros(3, requires_grad=True), goal=torch.zeros(3, 5),
-                        length=torch.zeros(3, 117), scores=lambda origin,horizon: logits)
+                        length=torch.zeros(3, 117), scores=lambda origin,horizon,*,width: logits)
     action, _, forecast, _ = loss(y, x, t)
     (action + forecast).sum().backward()
     assert y.stop.grad[0] > 0 and y.stop.grad[1] == 0 and y.stop.grad[2] < 0
@@ -1276,7 +1276,7 @@ def test_full_destination_differs_from_early_stop_and_mask_has_no_stop_gradient(
     assert not t["stop_mask"].all()
     n=len(seg.samples)
     y=SimpleNamespace(stop=torch.zeros(n,requires_grad=True),goal=torch.zeros(n,5),
-                      length=torch.zeros(n,117),scores=lambda origin,horizon: torch.zeros(len(origin),5))
+                      length=torch.zeros(n,117),scores=lambda origin,horizon,*,width: torch.zeros(len(origin),5))
     action, *_=loss(y,x,t)
     action.sum().backward()
     assert y.stop.grad[0]>0 and y.stop.grad[-1]<0

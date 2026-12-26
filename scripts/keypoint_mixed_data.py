@@ -16,7 +16,7 @@ from keypoint_alignment import align_events, match_batches
 from keypoint_model import KeypointMap, KeypointMaps
 from keypoint_paths import PointIndex
 from keypoint_supervision import prepare
-from rxr_scratch_batches import BATCH, Pool, schedule
+from rxr_scratch_batches import Pool, schedule
 
 
 class ExpandedMaps(KeypointMaps):
@@ -185,6 +185,9 @@ def epoch_pools(core, variants, tasks, epoch):
     return result
 
 
+SCALE_BATCH = 16
+
+
 def make_plan(pools, seed):
     ordered = []
     for src, pool in pools.items():
@@ -197,7 +200,9 @@ def make_plan(pools, seed):
                 by_scene[d.scene].append(i)
             raw = []
             for ids in by_scene.values():
-                n = math.ceil(len(ids) / BATCH)
+                # Additional, mostly one-move commands share the same map.
+                # Keep all natural language updates at their original cadence.
+                n = math.ceil(len(ids) / SCALE_BATCH)
                 raw.extend((ids[j::n], []) for j in range(n))
             random.Random(key).shuffle(raw)
         batches = match_batches(pool, [(src, b) for b in raw], key + "/poses", source=src)

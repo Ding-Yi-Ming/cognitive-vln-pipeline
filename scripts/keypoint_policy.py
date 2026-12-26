@@ -42,10 +42,10 @@ class Prediction:
     reachable: torch.Tensor
     memory: PlanMemory = None
 
-    def scores(self, origin, horizon):
+    def scores(self, origin, horizon, *, width=None):
         scores = selected_point_logits(
             self.queries, self.keys, self.reachable, self.encoded.memory.rows,
-            self.current, origin, horizon,
+            self.current, origin, horizon, width=width,
         )
         # The plan lattice and the executor must train/use the same first action.
         return torch.where(horizon[:, None] == 0, self.points[origin], scores)
@@ -105,10 +105,11 @@ class PlanUpdate(nn.Module):
         return revised.clamp_min(1e-38).log().masked_fill(~valid, -torch.inf)
 
 
-def selected_point_logits(queries, keys, reachable, rows, current, origin, horizon):
+def selected_point_logits(queries, keys, reachable, rows, current, origin, horizon, *, width=None):
     if not origin.numel():
         return queries.new_empty((0, keys.size(1))).float()
-    width = int(horizon.max()) + 1
+    if width is None:
+        width = int(horizon.max()) + 1
     logits = (queries[:, :width] @ keys.transpose(1, 2))[origin, horizon].float() / (keys.size(-1) ** 0.5)
     valid = reachable[origin] & (
         (horizon[:, None] != 0) | (rows[None] != current[origin, None])

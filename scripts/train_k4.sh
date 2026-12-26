@@ -45,7 +45,7 @@ umask 077
 cd "$(dirname "$0")"
 printf '%s\n' "$$" > wake.pid
 phase=r2r
-detail="每次先单独训练 R2R，完整验证有效后再扩数据。"
+detail="该进程为 R2R 对照，允许直接并行扩量。"
 if [[ -e expanded.path ]]; then
   phase=joint
   detail="混合训练每轮只评完整 R2R 未见楼。训练结束选出同一最佳权重，再统一检查同楼新路线、英语 RxR、训练抽样和 512 对改写。"
@@ -54,7 +54,7 @@ exec "$HOME/.local/share/research-tools/codex_wake_on_result.py" \
   --thread "$(cat codex-thread.txt)" --directory "$PWD" --progress-interval 3600 \
   --stage "runner.exit:$(cat trainer.pid)" --stage preflight.exit --stage "$phase.exit" \
   --stage verify.exit \
-  --description "全图自主关键点导航。${detail}先读 runs/v3_research/PLAN.md 顶部。运行中检查进度和真实轨迹，有新证据时并行修改、测试下一版，保持当前运行快照不变。故障先修复。完整结束后核验回放、训练抽样、近远试走、同楼新路线、未见楼、长途与逐例得失，完整分析后自主启动下一次正式训练。保留原评分、导航方式及每小时与终态回执，不打包。" >>wake.log 2>&1
+  --description "全图自主关键点导航。${detail}先读 runs/v3_research/PLAN.md 顶部。运行中检查进度和真实轨迹，有依据就修改和测试，兼容更新通过 scripts/keypoint_epoch.py 在下轮生效，无需等整个实验结束。故障先修复。完整结束后并行核验回放、训练抽样、近远试走、同楼新路线、未见楼、长途与逐例得失，持续自主推进。保留原评分、导航方式及每小时与终态回执，不打包。" >>wake.log 2>&1
 WAKE
   printf -v command '%q ' bash "$out/code/train_k4.sh" --worker "$root" "$out" "$@"
   pid=$(tmux new-window -dP -F '#{pane_pid}' -t "$session" -c "$root" -n "$tag-fit" "exec $command")

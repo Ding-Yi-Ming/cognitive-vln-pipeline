@@ -1,5 +1,6 @@
-"""One joint run from scratch, no weakly labelled pretraining or transfer."""
+"""Mixed training on audited routes with updates at validated epoch boundaries."""
 import argparse
+import json
 import math
 import random
 from collections import Counter
@@ -8,12 +9,14 @@ from pathlib import Path
 import torch
 
 import train_k4 as k
+import keypoint_epoch
 from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.static_map.common import save
-from keypoint_mixed_data import ExpandedMaps, epoch_pools, expansion, make_plan
+from keypoint_mixed_data import ExpandedMaps, SCALE_BATCH, epoch_pools, expansion, make_plan
 from keypoint_policy import KeypointPolicy
 
 RATES = dict(navigation_lr=1e-4, front_lr=1e-4, map_lr=6e-5)
+CONTINUATION_RATES = dict(navigation_lr=2e-5, front_lr=2e-5, map_lr=1.2e-5)
 SOURCES = ["r2r", "rxr", "rewrite", "scale", "landmarks", "geometry"]
 
 
@@ -50,27 +53,49 @@ def source_counts(pools):
     return dict(counts)
 
 
-def setup(out, folder, max_epochs):
+def load_selected(checkpoint, c, info, net, maps):
+    """Start a new data schedule from one verified, full mixed checkpoint."""
+    source = checkpoint.parent.parent
+    original = read(source / "data/config.json")
+    summary = read(source / "summary.json")
+    tag = summary["best_r2r"]["tag"]
+    if (not summary["replay_verified"] or checkpoint != source / tag / "weights.pt"
+            or not tag.startswith("joint-") or original["training"]["sources"] != SOURCES):
+        raise ValueError("Expected the replayed winner of mixed training")
+    for key in ("model", "history", "candidates", "policy", "map_architecture"):
+        if original[key] != c[key]:
+            raise ValueError("Incompatible checkpoint: " + key)
+    if (read(source / "english.json") != json.loads(json.dumps(info))
+            or read(source / "initialization.json")["neobert"] !=
+            read(k.FOLDER / "data/words/metadata.json")["weights"]):
+        raise ValueError("English splits, probes or backbone changed")
+    k.restore(source, tag, net, maps)
+    return dict(tag=tag, checkpoint=k.file_info(checkpoint), optimizer_restored=False,
+                strict=True, prior_score=summary["best_r2r"]["r2r"]["counts"]["success"])
+
+
+def setup(out, folder, max_epochs, initialize_from=None):
     info = read(out / "english-pool/english.json")
     if info != read(k.FOLDER / "english.json") or info != read(folder / "english-pool/english.json"):
         raise ValueError("English split or training roles changed")
     if max_epochs < 8:
         raise ValueError("One complete ScaleVLN rotation needs eight epochs")
     settings = dict(
-        experiment="joint_replanning_and_arrival", sources=SOURCES, seed=k.SEED, max_epochs=max_epochs,
+        experiment="mixed_rolling_keypoints", sources=SOURCES, seed=k.SEED, max_epochs=max_epochs,
         training_references=k.file_info(k.rxr_fit_pool.REFERENCES),
         min_epochs=k.MIN_EPOCHS, patience=k.PATIENCE, batch=k.BATCH, precision="bf16",
-        initialization="random policy, map encoder and projections; no optimizer state",
-        freeze_text_backbone=True, learning_rates=RATES, data=str(folder),
+        initialization="verified mixed policy and map" if initialize_from else "random policy and map",
+        freeze_text_backbone=True, learning_rates=CONTINUATION_RATES if initialize_from else RATES,
+        scale_batch=SCALE_BATCH, data=str(folder),
         budget="all English originals + 1/4 of alternative wordings + 1/8 per ScaleVLN building",
         selection="R2R val_unseen success, SPL, nDTW", train_probe_samples=1024,
         evaluation=dict(each_epoch=["r2r_val_unseen"],
                         best_only=["val_seen", "rxr_en", "train_probes", "paired_wording"]),
-        feedback=dict(start_epoch=4, sources=["r2r"], interval=k.FEEDBACK_INTERVAL,
+        feedback=dict(start_epoch=1 if initialize_from else 4, sources=["r2r", "rxr"], interval=k.FEEDBACK_INTERVAL,
                       trial_interval=k.TRIAL_INTERVAL),
         weights=dict(goal=k.GOAL_WEIGHT, future=k.FUTURE_WEIGHT, count=k.COUNT_WEIGHT,
                      progress=k.PROGRESS_WEIGHT, branch=k.BRANCH_WEIGHT, paraphrase=k.TEXT_WEIGHT,
-                     matched=k.ALIGN_WEIGHT, fork=k.FORK_WEIGHT),
+                     matched=k.ALIGN_WEIGHT, paired_histories=k.ALIGN_WEIGHT, fork=k.FORK_WEIGHT),
     )
     c = k.configure(out, settings)
     write(out / "english-original.json", info)
@@ -104,8 +129,10 @@ def setup(out, folder, max_epochs):
                 map_architecture=c["map_architecture"], neobert=meta["weights"], added=dict(added),
                 original={s: dict(instructions=len(p.texts), demos=len(p.demos), text_only=len(p.over_budget))
                           for s, p in core.items()}, buildings=len(maps.allowed))
+    if initialize_from is not None:
+        init["warm_start"] = load_selected(initialize_from, c, info, net, maps)
     write(out / "initialization.json", init)
-    print("random initialization", init, flush=True)
+    print("initialization", init, flush=True)
     return c, net, maps, core, variants, tasks, held, stops, ev, seen_ev
 
 
@@ -136,19 +163,27 @@ def final_evaluation(out, c, net, maps, ev, seen_ev, core, held, rows):
     print("Verified joint evaluation", tag, full["r2r"]["success"], full["rxr"]["sr"], flush=True)
 
 
-def run(out, folder, max_epochs, resume_from=None):
+def run(out, folder, max_epochs, resume_from=None, initialize_from=None):
     k.exit_if_paused(out)
-    with k.stage(out, "preflight"):
-        c, net, maps, core, variants, tasks, held, stops, ev, seen_ev = setup(out, folder, max_epochs)
+    manifests = keypoint_epoch.setup_root(out)
+    with k.stage(manifests, "preflight"):
+        c, net, maps, core, variants, tasks, held, stops, ev, seen_ev = setup(
+            manifests, folder, max_epochs, initialize_from)
+        rates = c["training"]["learning_rates"]
+        feedback = c["training"]["feedback"]
         rows, opt = [], None
-        if resume_from is not None:
+        if manifests != out:
+            rows, opt, lr = keypoint_epoch.resume_epoch(out, manifests, net, maps, rates, max_epochs)
+        elif resume_from is not None:
             from keypoint_joint_resume import resume
-            rows, opt, lr = resume(out, resume_from, net, maps, core, variants, tasks, RATES, max_epochs)
+            rows, opt, lr = resume(out, resume_from, net, maps, core, variants, tasks, rates, max_epochs)
     with k.stage(out, "joint"):
         for epoch in range(len(rows) + 1, max_epochs+1):
             if k.phase_status(rows, "joint")["stop"]:
                 break
             k.exit_if_paused(out)
+            if rows:
+                keypoint_epoch.apply_if_ready(out, rows[-1]["tag"], net, maps, opt)
             tag = f"joint-{epoch:02d}"
             dest = out / tag
             with k.stage(out, "fit-" + tag):
@@ -156,7 +191,7 @@ def run(out, folder, max_epochs, resume_from=None):
                 pools = epoch_pools(core, variants, tasks, epoch)
                 plan = make_plan(pools, f"{k.SEED}/{tag}")
                 if opt is None:
-                    opt, lr = k.optimizer(net, maps, RATES, len(plan) * max_epochs)
+                    opt, lr = k.optimizer(net, maps, rates, len(plan) * max_epochs)
                 counts = source_counts(pools)
                 manifest = {s: {d.scene for d in p.demos.values()} for s, p in pools.items()}
                 if set.union(*manifest.values()) != maps.allowed:
@@ -166,8 +201,9 @@ def run(out, folder, max_epochs, resume_from=None):
                 print("epoch budget", tag, exposure, flush=True)
                 write(dest / "exposure.json", exposure)
                 write(dest / "schedule.json", [(s, ids) for s, (ids, _) in plan])
+                active = set(feedback["sources"]) if epoch >= feedback["start_epoch"] else set()
                 stats = k.train(out, net, maps, pools, plan, opt, lr, tag, stops=stops,
-                                feedback_sources={"r2r"} if epoch >= 4 else set())
+                                feedback_sources=active)
                 if stats["demos"] != exposure["total"] or not math.isfinite(stats["action"]):
                     raise ValueError("Invalid epoch updates")
                 stats["exposure"] = exposure
@@ -187,7 +223,10 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--max-epochs", type=int, default=12)
-    parser.add_argument("--resume-from", type=Path, help="Resume after this joint-NN finishes R2R validation")
+    start = parser.add_mutually_exclusive_group()
+    start.add_argument("--resume-from", type=Path, help="Resume an identical schedule after validation")
+    start.add_argument("--initialize-from", type=Path, help="Use verified mixed weights with a fresh optimizer")
     args = parser.parse_args()
     run(args.out.resolve(), args.folder.resolve(), args.max_epochs,
-        args.resume_from.resolve(strict=True) if args.resume_from else None)
+        args.resume_from.resolve(strict=True) if args.resume_from else None,
+        args.initialize_from.resolve(strict=True) if args.initialize_from else None)
