@@ -1,4 +1,4 @@
-"""Train global keypoints on full R2R demonstrations and test transfer to RxR EN."""
+"""Train global keypoints on complete R2R and English RxR passes."""
 
 import argparse
 import gzip
@@ -15,13 +15,13 @@ import rxr_fit_pool
 import torch
 from c8_generalization import stage
 from keypoint_model import configure, initialize
-from keypoint_policy import PATH_FEATURES, POINT_FEATURES
 from keypoint_rollout import Evaluation, navigate, plan_statistics
 from keypoint_supervision import BRANCH_WEIGHT, COUNT_WEIGHT, FUTURE_WEIGHT
 from rxr_fit_pool import (
     MIN_EPOCHS,
     PATIENCE,
     SEED,
+    phase_rank,
     phase_status,
     read,
 )
@@ -30,8 +30,9 @@ from rxr_scratch_batches import (
     GOAL_WEIGHT,
     TEMPERATURE,
     TEXT_WEIGHT,
+    joint_schedule,
     load_training,
-    schedule,
+    training_probes,
     update,
 )
 from train_c8_joint import outcomes, record
@@ -42,7 +43,8 @@ from cognitive_vln.map_policy.series import validation_rank
 from cognitive_vln.map_policy.train import seed_all
 from cognitive_vln.static_map.common import file_info, load, save
 
-EXPERIMENT = "r2r_executable_branches_iteration_08"
+EXPERIMENT = "r2r_rxr_full_passes_iteration_09"
+SOURCES = ("r2r", "rxr")
 R2R_TARGET = math.ceil(0.90 * 1839)
 RXR_TARGET = math.ceil(0.90 * c8_rxr_validation.SIZE)
 PHASES = {
@@ -79,36 +81,46 @@ def optimizer(net, maps, hp, steps):
     return opt, torch.optim.lr_scheduler.LambdaLR(opt, factor)
 
 
-def train(out, net, maps, pool, plan, opt, lr, tag):
+def train(out, net, maps, pools, plan, opt, lr, tag):
     net.train()
     maps.train()
     tic = time.perf_counter()
     sums = Counter()
-    seen = set()
-    text = set()
+    seen = {src: set() for src in pools}
+    text = {src: set() for src in pools}
+    totals = {src: Counter() for src in pools}
     states = 0
     torch.cuda.reset_peak_memory_stats()
-    spot = random.Random(f"{SEED}/{tag}/audit").randint(1, len(plan))
-    for step, batch in enumerate(plan, 1):
+    checks = set()
+    for src in pools:
+        indices = [i for i, (name, _) in enumerate(plan, 1) if src == name]
+        spot = random.Random(f"{SEED}/{tag}/{src}/audit").choice(indices)
+        checks.update((indices[0], spot, indices[len(indices) // 2], indices[-1]))
+    for step, (src, batch) in enumerate(plan, 1):
+        pool = pools[src]
         ids, groups = batch
         texts = [i for g in groups for i in g]
-        if seen.intersection(ids) or text.intersection(texts):
+        if (seen[src].intersection(ids) or text[src].intersection(texts)
+                or len(set(ids)) != len(ids) or len(set(texts)) != len(texts)):
             raise ValueError("Repeated training instruction")
-        seen.update(ids)
-        text.update(texts)
+        seen[src].update(ids)
+        text[src].update(texts)
         states += sum(1 + pool.demos[i].cost[0] for i in ids)
-        check = step in (1, spot, len(plan) // 2, len(plan))
+        check = step in checks
         stats = update(net, maps, pool, batch, opt, check)
+        totals[src].update(steps=1, demos=len(ids), instructions=len(texts),
+                           decisions=int(stats["decisions"]), go=int(stats["go_labels"]),
+                           point_hits=int(stats["point_hits"]), branch_hits=int(stats["branch_hits"]))
         record(
             out,
             "batches.jsonl",
-            dict(tag=tag, step=step, lr=lr.get_last_lr(), states=states, **stats),
+            dict(tag=tag, source=src, step=step, lr=lr.get_last_lr(), states=states, **stats),
         )
         if check:
             record(
                 out,
                 "audits.jsonl",
-                dict(tag=tag, step=step, paraphrases=groups, **stats),
+                dict(tag=tag, source=src, step=step, paraphrases=groups, **stats),
             )
         lr.step()
         sums.update({k: v for k, v in stats.items() if isinstance(v, float)})
@@ -120,7 +132,7 @@ def train(out, net, maps, pool, plan, opt, lr, tag):
                 "/",
                 len(plan),
                 "instructions",
-                len(seen),
+                sum(map(len, seen.values())),
                 "states",
                 states,
                 "action",
@@ -133,11 +145,15 @@ def train(out, net, maps, pool, plan, opt, lr, tag):
                 round(time.perf_counter() - tic, 1),
                 flush=True,
             )
-    if seen != pool.demos.keys() or text != pool.texts.keys():
-        raise ValueError("Incomplete epoch")
-    if sums["decisions"] != states or sums["go_labels"] != states - len(seen):
-        raise ValueError("Expected one STOP per demonstration")
+    for src, pool in pools.items():
+        if seen[src] != pool.demos.keys() or text[src] != pool.texts.keys():
+            raise ValueError(f"Incomplete epoch for {src}")
+        if totals[src]["decisions"] - totals[src]["go"] != len(pool.demos):
+            raise ValueError("Expected one STOP per demonstration")
+    if sums["decisions"] != states:
+        raise ValueError("Wrong number of physical decision labels")
     return dict(
+        by_source=totals,
         ignored_early_stops=int(sums.pop("ignored_early_stops")),
         steps=len(plan),
         point_top1_coverage=sums["point_hits"] / sums["go_labels"],
@@ -149,8 +165,8 @@ def train(out, net, maps, pool, plan, opt, lr, tag):
         go_labels=int(sums.pop("go_labels")),
         point_hits=int(sums.pop("point_hits")),
         decisions=int(sums.pop("decisions")),
-        demos=len(seen),
-        instructions=len(text),
+        demos=sum(map(len, seen.values())),
+        instructions=sum(map(len, text.values())),
         states=states,
         seconds=time.perf_counter() - tic,
         peak_bytes=torch.cuda.max_memory_allocated(),
@@ -251,12 +267,19 @@ def restore(folder, tag, net, maps):
     maps.eval()
 
 
+def meets_target(row):
+    return (row["r2r"]["counts"]["success"] >= R2R_TARGET
+            and row["rxr"]["counts"]["success"] >= RXR_TARGET)
+
+
 def select_r2r(rows):
     if not rows or any(row["phase"] != "r2r" for row in rows):
-        raise ValueError("Expected R2R-only training history")
+        raise ValueError("Expected training history ranked on R2R")
     if any(row["r2r"]["episodes"] != 1839 or row["val_seen"]["episodes"] != 778 for row in rows):
         raise ValueError("Expected complete R2R seen and unseen validation")
     phase_status(rows, "r2r")
+    for row in rows:
+        phase_rank(row, "rxr")
     return {
         "best_r2r": max(rows, key=lambda row: validation_rank(row["r2r"])),
         "final": rows[-1],
@@ -278,16 +301,22 @@ def evaluate_epoch(out, c, net, maps, ev, seen_ev, pools, rows, tag):
         if seen["episodes"] != 778 or seen["split"] != "val_seen":
             raise ValueError("Incomplete held-out routes in training buildings")
         print("R2R seen", tag, seen["counts"], flush=True)
+    with stage(out, "rxr-" + tag):
+        rxr = c8_rxr_validation.validate(
+            c, net, maps, ev, len(rows) + 1, dest / "rxr-en"
+        )["all"]
+        phase_rank({"rxr": rxr}, "rxr")
     with stage(out, "probes-" + tag):
         diag = probes(c, net, maps, pools.values(), dest / "train")
-        if set(diag) != {"r2r"} or diag["r2r"]["n"] != 1024:
-            raise ValueError("Incomplete R2R training probes")
         metrics = read(dest / "train/metrics.json")
-        if set(metrics) != {"r2r"} or len(metrics["r2r"]) != 1024:
-            raise ValueError("Incomplete per-episode training scores")
-        diag["r2r"]["success_count"] = sum(r["success"] for r in metrics["r2r"].values())
-        if not math.isclose(diag["r2r"]["success"], diag["r2r"]["success_count"] / 1024):
-            raise ValueError("Training success count mismatch")
+        if set(diag) != set(SOURCES) or set(metrics) != set(SOURCES):
+            raise ValueError("Missing training source diagnostics")
+        for src in SOURCES:
+            if diag[src]["n"] != 1024 or len(metrics[src]) != 1024:
+                raise ValueError(f"Incomplete training probes for {src}")
+            diag[src]["success_count"] = sum(r["success"] for r in metrics[src].values())
+            if not math.isclose(diag[src]["success"], diag[src]["success_count"] / 1024):
+                raise ValueError("Training success count mismatch")
         write(dest / "train/result.json", diag)
         row = {
             "tag": tag,
@@ -295,6 +324,7 @@ def evaluate_epoch(out, c, net, maps, ev, seen_ev, pools, rows, tag):
             "training": read(dest / "fit.json"),
             "train_probe": diag,
             "r2r": r2r,
+            "rxr": rxr,
             "val_seen": seen,
             "plan": {"r2r": r2r_plan},
         }
@@ -303,27 +333,26 @@ def evaluate_epoch(out, c, net, maps, ev, seen_ev, pools, rows, tag):
         record(out, "epochs.jsonl", row)
         write(out / "best.json", select_r2r(rows)["best_r2r"])
         write(out / "r2r-status.json", state)
-        print(tag, "unseen R2R", r2r["success"], "phase", state, flush=True)
+        print(tag, "unseen R2R", r2r["success"], "RxR EN", rxr["sr"], "phase", state, flush=True)
 
 
 def fit_phase(out, c, net, maps, ev, seen_ev, pools, rows, max_epochs):
-    pool = pools["r2r"]
     hp = PHASES["r2r"]
     opt = None
     while True:
         state = phase_status(rows, "r2r")
-        if state["stop"] or state["epochs"] >= max_epochs or any(row["r2r"]["counts"]["success"] >= R2R_TARGET for row in rows):
-            print("Finished R2R", state, "budget", max_epochs, flush=True)
+        if state["stop"] or state["epochs"] >= max_epochs or any(map(meets_target, rows)):
+            print("Finished joint training", state, "budget", max_epochs, flush=True)
             return state["best"]
         epoch = state["epochs"] + 1
         tag = f"r2r-{epoch:02d}"
         dest = out / tag
         with stage(out, "fit-" + tag):
             dest.mkdir()
-            plan = schedule(pool, f"{SEED}/{tag}")
+            plan = joint_schedule(pools, f"{SEED}/{tag}")
             if opt is None:
                 opt, lr = optimizer(net, maps, hp, len(plan) * hp["decay_epochs"])
-            stats = train(out, net, maps, pool, plan, opt, lr, tag)
+            stats = train(out, net, maps, pools, plan, opt, lr, tag)
             opt.zero_grad(set_to_none=True)
             save(
                 dest / "weights.pt",
@@ -351,48 +380,36 @@ def warm_start(checkpoint, c, info, net, maps):
     for key in ("model", "history", "candidates", "policy", "map_architecture"):
         if original[key] != c[key]:
             raise ValueError("Warm-start architecture mismatch: " + key)
-    if original["training"]["sources"] != ["r2r"] or any(
-        manifest[key] != json.loads(json.dumps(info[key])) for key in ("train", "unseen", "diagnostic")
-    ):
+    sources = original["training"]["sources"]
+    if (sources not in (["r2r"], list(SOURCES))
+            or set(manifest["diagnostic"]) != set(sources)
+            or any(manifest[key] != info[key] for key in ("train", "unseen"))
+            or any(manifest["diagnostic"][src] != json.loads(json.dumps(info["diagnostic"].get(src)))
+                   for src in sources)):
         raise ValueError("Warm-start training or probe split mismatch")
     state = load(checkpoint)
     if state["tag"] != checkpoint.parent.name or not state["tag"].startswith("r2r-"):
         raise ValueError("Expected own R2R checkpoint")
-    policy = dict(state["policy"])
-    # Only the training initializer expands the input layer. Inference always
-    # loads a complete checkpoint with the full geometry input.
-    extra = 0
-    if original["training"].get("experiment") == "r2r_full_reference_iteration_07":
-        key = "navigation.geometry.0.weight"
-        weight = policy.get(key)
-        if weight is None or weight.ndim != 2 or weight.size(1) != POINT_FEATURES:
-            raise ValueError("Expected the trained point geometry projection")
-        extra = PATH_FEATURES
-        policy[key] = torch.nn.functional.pad(weight, (0, extra))
-    net.load_state_dict(policy, strict=True)
+    net.load_state_dict(state["policy"], strict=True)
     maps.load_state_dict(state["map"], strict=True)
     return {"checkpoint": file_info(checkpoint), "tag": state["tag"], "strict": True,
             "optimizer_restored": False, "all_policy_and_map_weights_restored": True,
-            "zero_initialized_path_columns": extra}
+            "training_sources": sources}
 
 
 def run(out, max_epochs, initialize_from):
     if max_epochs < 1:
         raise ValueError("Epoch budget must be positive")
     with stage(out, "preflight"):
-        from keypoint_train_probes import expanded_manifest
-
         info = read(out / "english-pool/english.json")
         if info != read(FOLDER / "english.json"):
             raise ValueError("English split or fixed probe IDs changed")
-        info["diagnostic"] = {"r2r": info["diagnostic"]["r2r"]}
         write(out / "english-original.json", info)
-        info = expanded_manifest(info, read(rxr_fit_pool.POOL / "roster.json"), 1024)
         c = configure(
             out,
             {
                 "seed": SEED,
-                "sources": ["r2r"],
+                "sources": list(SOURCES),
                 "phases": PHASES,
                 "max_epochs": max_epochs,
                 "min_epochs": MIN_EPOCHS,
@@ -411,18 +428,22 @@ def run(out, max_epochs, initialize_from):
                                   "log1p_distance", "log1p_detour"],
                 "branch_weight_within_movement": BRANCH_WEIGHT,
                 "initialization": str(initialize_from.resolve(strict=True)),
-                "budget": "R2R full passes with a fresh AdamW schedule",
+                "budget": "one complete R2R pass plus one complete English RxR pass per epoch",
                 "validation": {"train_probe": 1024, "val_seen": 778, "val_unseen": 1839,
-                               "best_checkpoint_rxr_en": c8_rxr_validation.SIZE},
+                               "rxr_en_each_epoch": c8_rxr_validation.SIZE},
                 "train_probe_samples": 1024,
                 "target_success_count": R2R_TARGET,
                 "rxr_target_success_count": RXR_TARGET,
                 "precision": "bf16",
             },
         )
-        write(out / "english.json", info)
         rows = []
         seed_all(SEED)
+        pools = load_training(FOLDER, info, c)
+        if set(pools) != set(SOURCES):
+            raise ValueError("Missing training pool")
+        info = training_probes(info, read(rxr_fit_pool.POOL / "roster.json"), pools, 1024)
+        write(out / "english.json", info)
         net, maps, provenance = initialize(c, info, "cuda")
         transferred = warm_start(initialize_from, c, info, net, maps)
         provenance.pop("random_policy")
@@ -430,26 +451,24 @@ def run(out, max_epochs, initialize_from):
             navigation_initialization="R2R weights with strict transfer of learned parameters",
             warm_start=transferred,
         )
-        pools = load_training(FOLDER, info, c)
-        if set(pools) != {"r2r"}:
-            raise ValueError("Expected R2R-only training pool")
         ev = Evaluation(c, "cuda", memories=maps.memories)
         seen_ev = Evaluation(c, "cuda", split="val_seen", memories=maps.memories)
         if (not set(seen_ev.roster.scenes) <= set(info["train"])
                 or set(ev.roster.scenes) != set(info["unseen"])
                 or set(info["train"]) & set(info["unseen"])):
             raise ValueError("Validation buildings inconsistent with training split")
-        pool = pools["r2r"]
-        if (len(pool.demos), len(pool.texts)) != (10176, 10819):
-            raise ValueError("Unexpected R2R coverage")
+        expected = {"r2r": (10176, 10819), "rxr": (17231, 19987)}
+        if any((len(pool.demos), len(pool.texts)) != expected[src] for src, pool in pools.items()):
+            raise ValueError("Unexpected executable English supervision coverage")
         init = {
             "policy": net.parameter_counts(),
-            "full_reference": {
+            "full_reference": {src: {
                 "instructions": len(pool.texts),
                 "demos": len(pool.demos),
+                "over_budget_text_only": pool.over_budget,
                 "restored_tails": sum(t.terminal_start < len(t.route)-1 for t in pool.demos.values()),
                 "decisions": sum(t.cost[0]+1 for t in pool.demos.values()),
-            },
+            } for src, pool in pools.items()},
             "trainable_map": sum(p.numel() for p in maps.parameters() if p.requires_grad),
             **provenance,
             "neobert": read(FOLDER / "data/words/metadata.json")["weights"],
@@ -462,7 +481,7 @@ def run(out, max_epochs, initialize_from):
         result = select_r2r(rows)
         result["experiment"] = EXPERIMENT
         result["stop_reason"] = (
-            "target_candidate" if result["best_r2r"]["r2r"]["counts"]["success"] >= R2R_TARGET
+            "target_candidate" if any(map(meets_target, rows))
             else "plateau" if phase_status(rows, "r2r")["stop"] else "epoch_budget"
         )
         result["initialization"] = read(out / "initialization.json")
@@ -477,17 +496,19 @@ def run(out, max_epochs, initialize_from):
         result["r2r_target_met"] = result["best_r2r"]["r2r"]["counts"]["success"] >= R2R_TARGET
         write(out / "r2r-verified.json", result)
         print("Verified R2R", winner, flush=True)
-    with stage(out, "rxr-transfer"):
-        transfer = c8_rxr_validation.validate(
+    with stage(out, "rxr-replay"):
+        replay = c8_rxr_validation.validate(
             c, net, maps, ev, int(winner.split("-")[-1]), out / "rxr-en"
         )
-        if transfer["all"]["n"] != c8_rxr_validation.SIZE:
-            raise ValueError("Incomplete English RxR unseen transfer")
-        result["rxr_english"] = transfer["all"]
-        result["rxr_target_met"] = transfer["all"]["counts"]["success"] >= RXR_TARGET
+        if (replay["all"] != result["best_r2r"]["rxr"]
+                or read(out / "rxr-en/metrics.json") != read(out / winner / "rxr-en/metrics.json")):
+            raise ValueError("English RxR replay differs")
+        result["rxr_replay_verified"] = True
+        result["rxr_english"] = replay["all"]
+        result["rxr_target_met"] = replay["all"]["counts"]["success"] >= RXR_TARGET
         result["target_met"] = result["r2r_target_met"] and result["rxr_target_met"]
         write(out / "summary.json", result)
-        print("English RxR transfer", winner, transfer["all"], flush=True)
+        print("Verified English RxR", winner, replay["all"], flush=True)
 
 
 if __name__ == "__main__":

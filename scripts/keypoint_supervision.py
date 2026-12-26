@@ -36,6 +36,14 @@ class Demo:
     terminal_start: int
 
 
+class OverBudget(ValueError):
+    """The complete physical demonstration cannot finish within the move limit."""
+
+    def __init__(self, edges):
+        super().__init__(f"Training trajectory exceeds evaluation budget ({edges} edges)")
+        self.edges = edges
+
+
 def prepare(seg, graph, cache, full_route):
     """Recover the reference tail discarded by the dense local-action loader.
 
@@ -58,7 +66,7 @@ def prepare(seg, graph, cache, full_route):
         cache[raw] = teaching_plan(graph, raw)
     route, end, cost = cache[raw]
     if len(route) > 118:
-        raise ValueError("Training trajectory exceeds evaluation budget")
+        raise OverBudget(len(route) - 1)
     # Executing a noncanonical edge can insert extra arrivals. Locate the
     # original terminal boundary by progress, even on routes with revisits.
     terminal_start = len(prefix) - 1

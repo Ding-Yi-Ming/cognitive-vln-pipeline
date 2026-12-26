@@ -3,13 +3,14 @@
 import math
 import random
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 from c8_dual_batches import scene_records
 from keypoint_supervision import (
     COUNT_WEIGHT,
     FUTURE_WEIGHT,
+    OverBudget,
     branch_loss,
     decisions,
     inputs,
@@ -24,6 +25,7 @@ from torch.nn.utils.rnn import pad_sequence
 GOAL_WEIGHT = 0.25
 BATCH = 8
 MAX_STATES = 256
+MAX_STATE_POINTS = 120_000
 TEXT_WEIGHT = 0.1
 TEMPERATURE = 0.1
 
@@ -34,6 +36,7 @@ class Pool:
     texts: dict
     routes: dict
     starts: dict
+    over_budget: dict = field(default_factory=dict)
 
 
 def load_training(folder, manifest, c):
@@ -89,14 +92,19 @@ def load_training(folder, manifest, c):
                 ):
                     raise ValueError("Incomplete prefix or repeated STOP")
                 raw_counts[src] += len(seg.samples)
-                p.demos[i] = prepare(seg, graph, cache, full_route)
-                end = p.demos[i].route[-1]
+                try:
+                    p.demos[i] = prepare(seg, graph, cache, full_route)
+                except OverBudget as exc:
+                    # Keep its text in the paraphrase group. Never truncate the
+                    # demonstration or teach STOP at the last affordable point.
+                    p.over_budget[i] = exc.edges
+                end = full_route[-1]
                 key = (src, scene, tuple(e["goal"]))
                 if goal_nodes.setdefault(key, end) != end:
                     raise ValueError("Inconsistent map endpoint for a shared destination")
                 words = seg.words
                 if (scene, i) in selected[src]:
-                    if not eligible:
+                    if not eligible or i not in p.demos:
                         raise ValueError(
                             "Training diagnostic requires an executable start"
                         )
@@ -130,7 +138,7 @@ def load_training(folder, manifest, c):
                 for k, v in manifest["languages"].items()
                 if (k == "r2r-en") == (src == "r2r")
             )
-            or len(p.demos) != count["demos"]
+            or len(p.demos) + len(p.over_budget) != count["demos"]
             or raw_counts[src] != count["steps"]
             or {
                 (scene, start.eid)
@@ -152,6 +160,8 @@ def load_training(folder, manifest, c):
             sum(d.terminal_start < len(d.route)-1 for d in p.demos.values()),
             "arrivals",
             sum(len(d.samples) for d in p.demos.values()),
+            "over budget (text only)",
+            len(p.over_budget),
             "decisions",
             sum(1 + d.cost[0] for d in p.demos.values()),
         )
@@ -181,6 +191,42 @@ def schedule(pool, seed):
     ]
 
 
+def joint_schedule(pools, seed):
+    """Interleave complete passes, preserving each source's batch order."""
+    if set(pools) != {"r2r", "rxr"}:
+        raise ValueError("Expected both English training sources")
+    r2r = schedule(pools["r2r"], seed)
+    rxr = schedule(pools["rxr"], f"{seed}/rxr")
+    if not r2r or not rxr:
+        raise ValueError("Both sources must contribute updates")
+    combined = []
+    # Merge by fractional progress so neither source has a long tail of updates.
+    for name, batches in (("r2r", r2r), ("rxr", rxr)):
+        combined.extend(((i + 0.5) / len(batches), name, batch)
+                        for i, batch in enumerate(batches))
+    return [(name, batch) for _, name, batch in sorted(combined)]
+
+
+def training_probes(info, roster, pools, count):
+    """Only sample demonstrations that the optimizer actually receives."""
+    from cognitive_vln.map_policy.rollout import Start
+    from keypoint_train_probes import expanded_manifest
+
+    online = [(src, scene, i) for src, scene, i in roster["online"]
+              if src in pools and i in pools[src].demos]
+    result = expanded_manifest(info, {"online": online}, count)
+    for source, pool in pools.items():
+        starts = defaultdict(list)
+        for scene, eid in result["diagnostic"][source]:
+            demo = pool.demos[eid]
+            if demo.scene != scene:
+                raise ValueError("Training probe building mismatch")
+            pose = demo.samples[0]
+            starts[scene].append(Start(eid, demo.route[0], pose["initial_rotation"], demo.words))
+        pool.starts = dict(starts)
+    return result
+
+
 def contrastive(summary, labels):
     """Other English instructions on the same trajectory are the positives."""
     features = F.normalize(summary.float(), dim=-1)
@@ -195,11 +241,13 @@ def contrastive(summary, labels):
     ).mean()
 
 
-def chunks(segments):
+def chunks(segments, points=1):
+    """Bound activation memory, preserving every complete sequence and optimizer batch."""
     rows = []
     size = 0
+    limit = min(MAX_STATES, MAX_STATE_POINTS // points)
     for seg in segments:
-        if rows and size + len(seg.samples) > MAX_STATES:
+        if rows and size + len(seg.samples) > limit:
             yield rows
             rows = []
             size = 0
@@ -223,7 +271,7 @@ def update(net, maps, pool, batch, opt, check):
     opt.zero_grad(set_to_none=True)
     stats = torch.zeros(12, device=device)
     audits = []
-    for items in chunks(segments):
+    for items in chunks(segments, len(base.rows)):
         x = inputs(items, base)
         t = targets(items, base, pool.demos)
         m = maps(base)

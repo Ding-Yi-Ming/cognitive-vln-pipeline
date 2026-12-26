@@ -33,8 +33,8 @@ printf '%s\n' "$$" > wake.pid
 exec "$HOME/.local/share/research-tools/codex_wake_on_result.py" \
   --thread "$(cat codex-thread.txt)" --directory "$PWD" --progress-interval 3600 \
   --stage "runner.exit:$(cat trainer.pid)" --stage preflight.exit --stage r2r.exit \
-  --stage verify.exit --stage rxr-transfer.exit \
-  --description "全图自主关键点导航。先读 runs/v3_research/PLAN.md 顶部当前安排。定时查一次进度，终态核验最佳回放、训练抽样、同楼新路线、未见楼、英文 RxR 及逐例得失，分析瓶颈后继续迭代。两项未见验证目标各 90%。保留原评分、导航方式及新实验每小时与终态回执，不打包。" >>wake.log 2>&1
+  --stage verify.exit --stage rxr-replay.exit \
+  --description "全图自主关键点导航，R2R 与英文 RxR 联合训练。先读 runs/v3_research/PLAN.md 顶部当前安排。定时查一次进度，终态核验最佳回放、训练抽样、同楼新路线、未见楼、英文 RxR 及逐例得失，分析瓶颈后继续迭代。两项未见验证目标各 90%。保留原评分、导航方式及新实验每小时与终态回执，不打包。" >>wake.log 2>&1
 WAKE
   printf -v command '%q ' bash "$root/scripts/train_k4.sh" --worker "$out" "$@"
   pid=$(tmux new-window -dP -F '#{pane_pid}' -t "$session" -c "$root" -n "$tag-fit" "exec $command")

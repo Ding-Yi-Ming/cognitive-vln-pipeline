@@ -354,13 +354,19 @@ def test_stage_wait_handles_success_failure_pause_and_missing_exit(kp, monkeypat
         keypoint_wait.wait(tmp_path, ["../runner.exit"], [1])
 
 
-def test_r2r_only_selection_requires_complete_validation(kp):
+def test_r2r_selection_requires_both_complete_validation_sets(kp):
     from train_k4 import select_r2r
 
     def row(epoch, count):
         return {"tag": f"r2r-{epoch:02d}", "phase": "r2r", "val_seen": {"episodes":778, "success":1-count/1839}, "r2r": {"split": "val_unseen", "episodes": 1839, "counts": {"success": count}, "success": count / 1839, "spl": 0.1, "ndtw": 0.2}}
 
     rows = [row(1, 735), row(2, 552)]
+    for r in rows:
+        r["rxr"] = {"n": 3669, "counts": {"success": 900}, "sr": 900 / 3669, "spl": 0.2, "ndtw": 0.4}
+    rows[1]["rxr"]["n"] = 3668
+    with pytest.raises(ValueError):
+        select_r2r(rows)
+    rows[1]["rxr"]["n"] = 3669
     result = select_r2r(rows)
     assert result["best_r2r"] is rows[0] and result["final"] is rows[1]
     assert set(result) == {"best_r2r", "final"}
@@ -386,9 +392,14 @@ def test_epoch_records_exact_closed_loop_training_count(kp, monkeypatch, tmp_pat
 
     def probes(c, net, maps, pools, output):
         output.mkdir()
-        (output / "metrics.json").write_text(json.dumps({"r2r": {str(i): {"success": i < 512} for i in range(1024)}}))
-        return {"r2r": {"n": 1024, "success": 0.5}}
+        k = {"r2r": 512, "rxr": 321}
+        (output / "metrics.json").write_text(json.dumps({
+            src: {str(i): {"success": i < n} for i in range(1024)} for src, n in k.items()
+        }))
+        return {src: {"n": 1024, "success": n / 1024} for src, n in k.items()}
 
+    rxr = {"n": 3669, "counts": {"success": 629}, "sr": 629 / 3669, "spl": 0.12, "ndtw": 0.4}
+    monkeypatch.setattr(train_k4.c8_rxr_validation, "validate", lambda *args: {"all": rxr})
     monkeypatch.setattr(train_k4, "probes", probes)
     model = SimpleNamespace(eval=lambda: None)
     rows = []
@@ -396,6 +407,8 @@ def test_epoch_records_exact_closed_loop_training_count(kp, monkeypatch, tmp_pat
     seen_ev = SimpleNamespace(run=lambda *args: seen)
     train_k4.evaluate_epoch(tmp_path, {}, model, model, ev, seen_ev, {}, rows, "r2r-01")
     assert rows[0]["val_seen"] == seen
+    assert rows[0]["rxr"] == rxr
+    assert rows[0]["train_probe"]["rxr"]["success_count"] == 321
     assert rows[0]["train_probe"]["r2r"] == {"n": 1024, "success": 0.5, "success_count": 512}
     assert json.loads((tmp_path / "best.json").read_text())["r2r"]["counts"]["success"] == 900
     assert (tmp_path / "probes-r2r-01.exit").read_text().strip() == "0"
@@ -980,51 +993,92 @@ def test_point_grounding_is_identity_then_trains_all_parts(kp):
     assert torch.equal(original[1], altered[1])
 
 
-@pytest.mark.parametrize("problem", [None, "missing", "wrong_width", "extra", "missing_grounding"])
-def test_warm_start_only_extends_geometry_projection(kp, monkeypatch, tmp_path, problem):
-    import json
-    import train_k4
-    from keypoint_policy import RollingNavigation
+def test_joint_schedule_preserves_full_r2r_and_rxr_order(kp):
+    from rxr_scratch_batches import Pool, joint_schedule, schedule
 
-    source = tmp_path / "source"
-    (source / "r2r-02").mkdir(parents=True)
-    (source / "data").mkdir()
-    checkpoint = source / "r2r-02/weights.pt"
-    checkpoint.write_bytes(b"test")
-    c = {k: {} for k in ("model", "history", "candidates", "policy", "map_architecture")}
-    info = {"train": ["a"], "unseen": ["v"], "diagnostic": {"r2r": [("a", "x")]}}
-    training = {"sources": ["r2r"], "experiment": "r2r_full_reference_iteration_07"}
-    (source / "data/config.json").write_text(json.dumps({**c, "training": training}))
-    (source / "english.json").write_text(json.dumps(info))
-    net = torch.nn.Module()
-    model = {"hidden_dim": 16, "action_dim": 8, "attention_heads": 2, "dropout": 0.0}
-    net.navigation = RollingNavigation(model, budget=5)
-    maps = torch.nn.Linear(3, 2)
-    inherited = {k: torch.randn_like(v) for k, v in net.state_dict().items()}
-    key = "navigation.geometry.0.weight"
-    inherited[key] = torch.randn(8, 9)
-    if problem == "missing":
-        del inherited[key]
-    elif problem == "wrong_width":
-        inherited[key] = torch.randn(8, 8)
-    elif problem == "extra":
-        inherited["unknown.weight"] = torch.ones(1)
-    elif problem == "missing_grounding":
-        del inherited["navigation.grounding.norm.bias"]
-    state = {"tag": "r2r-02", "policy": inherited, "map": maps.state_dict()}
-    monkeypatch.setattr(train_k4, "load", lambda _: state)
-    if problem:
-        with pytest.raises((ValueError, RuntimeError)):
-            train_k4.warm_start(checkpoint, c, info, net, maps)
-    else:
-        result = train_k4.warm_start(checkpoint, c, info, net, maps)
-        assert result["zero_initialized_path_columns"] == 8
-        for k, value in net.state_dict().items():
-            if k == key:
-                assert torch.equal(value[:, :9], inherited[k])
-                assert torch.count_nonzero(value[:, 9:]) == 0
-            else:
-                assert torch.equal(value, inherited[k])
+    def make(prefix, n):
+        routes = {("a", i): [f"{prefix}{i}/{j}" for j in range(3)] for i in range(n)}
+        demos = {eid: SimpleNamespace(scene="a") for ids in routes.values() for eid in ids}
+        return Pool(demos, {}, routes, {})
+
+    pools = {"r2r": make("", 14), "rxr": make("rxr/", 25)}
+    plan = joint_schedule(pools, "173")
+    assert [b for src, b in plan if src == "r2r"] == schedule(pools["r2r"], "173")
+    assert [b for src, b in plan if src == "rxr"] == schedule(pools["rxr"], "173/rxr")
+    assert {src for src, _ in plan[:2]} == {src for src, _ in plan[-2:]} == set(pools)
+    assert plan == joint_schedule(pools, "173")
+    with pytest.raises(ValueError):
+        joint_schedule({"r2r": pools["r2r"]}, "173")
+
+
+def test_joint_epoch_counts_and_audits_both_sources(kp, monkeypatch, tmp_path):
+    import train_k4
+    from rxr_scratch_batches import Pool, joint_schedule
+
+    pools = {}
+    for src in ("r2r", "rxr"):
+        routes = {("a", i): [f"{src}-{i}/{j}" for j in range(3)] for i in range(8)}
+        texts = {i: None for group in routes.values() for i in group}
+        demos = {i: SimpleNamespace(scene="a", cost=[2]) for i in texts if i[-1] != "2"}
+        pools[src] = Pool(demos, texts, routes, {})
+    plan = joint_schedule(pools, "test")
+    log = []
+
+    def update(net, maps, pool, batch, opt, check):
+        n = float(len(batch[0]))
+        return dict(decisions=3*n, go_labels=2*n, branch_hits=n, point_hits=n,
+                    length_hits=n, forecast_labels=3*n, ignored_early_stops=0.)
+
+    monkeypatch.setattr(train_k4, "update", update)
+    monkeypatch.setattr(train_k4, "record", lambda _, fn, row: log.append((fn, row)))
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 0)
+    model = SimpleNamespace(train=lambda: None)
+    lr = SimpleNamespace(step=lambda: None, get_last_lr=lambda: [0.01])
+    fit = train_k4.train(tmp_path, model, model, pools, plan, None, lr, "r2r-01")
+    assert (fit["demos"], fit["instructions"], fit["states"]) == (32, 48, 96)
+    assert {r["source"] for fn, r in log if fn == "audits.jsonl"} == set(pools)
+    for row in fit["by_source"].values():
+        assert (row["steps"], row["decisions"], row["go"]) == (2, 48, 32)
+    with pytest.raises(ValueError, match="Repeated"):
+        train_k4.train(tmp_path, model, model, pools, plan + plan, None, lr, "r2r-01")
+
+
+def test_only_executable_routes_are_used_for_training_probes(kp):
+    from rxr_scratch_batches import Pool, training_probes
+
+    def demo():
+        return SimpleNamespace(scene="a", route=[2, 7], words=torch.ones(3, 768),
+                               samples=[{"initial_rotation": [0, 0, 0, 1]}])
+
+    p = Pool({"rxr/1": demo(), "rxr/2": demo()}, {}, {}, {}, {"rxr/3": 119})
+    info = {"train": ["a"], "unseen": ["b"], "diagnostic": {"rxr": [["a", "rxr/1"]]}}
+    roster = {"online": [("rxr", "a", f"rxr/{i}") for i in (1, 2, 3)]}
+    result = training_probes(info, roster, {"rxr": p}, 2)
+    assert result["diagnostic"]["rxr"] == [("a", "rxr/1"), ("a", "rxr/2")]
+    assert [start.eid for start in p.starts["a"]] == ["rxr/1", "rxr/2"]
+    assert all(start.node == 2 for start in p.starts["a"])
+    with pytest.raises(ValueError):
+        training_probes(info, roster, {"rxr": p}, 3)
+
+
+def test_over_budget_after_expansion_rejected_without_truncating(kp):
+    from keypoint_supervision import OverBudget, prepare
+
+    g = graph(119, [(i, i + 1, 1) for i in range(118)] + [(0, 2, 4)])
+    prefix = SimpleNamespace(samples=[dict(node=0, start=0, label={"route": [118]})],
+                             events=[(None, 0)])
+    with pytest.raises(OverBudget) as error:
+        prepare(prefix, g, {}, [0, *range(2, 119)])
+    assert error.value.edges == 118
+
+
+def test_memory_chunks_keep_full_demonstrations(kp):
+    from rxr_scratch_batches import chunks
+
+    batch = [SimpleNamespace(samples=range(i)) for i in (6, 11, 5, 17)]
+    parts = list(chunks(batch, points=6000))
+    assert parts == [batch[:2], batch[2:3], batch[3:]]
 
 
 def test_directed_geodesic_matches_executor_including_zero_edges(kp):
