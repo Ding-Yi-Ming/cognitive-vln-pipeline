@@ -162,6 +162,16 @@ def distance_trials(net, maps, demos, stops):
     return results
 
 
+def advance_cursor(route, cursor, arrivals):
+    """Advance only through the observed prefix, keeping repeated visits in order."""
+    for _, node in arrivals:
+        if cursor + 1 < len(route) and route[cursor + 1] == node:
+            cursor += 1
+        elif route[cursor] != node and node in route[cursor + 1:]:
+            cursor = route.index(node, cursor + 1)
+    return cursor
+
+
 def feedback_rows(lane, graph, base, valid, stochastic):
     d = lane.d
     success = lane.run["status"] == "STOP" and lane.state.node in valid
@@ -179,11 +189,7 @@ def feedback_rows(lane, graph, base, valid, stochastic):
             weight = return_weight(success, index.tree(u)[0][goal], final)
             examples.append((row, (index.column[action] if action is not None else -1, weight, lane.logp[len(examples)])))
         else:
-            for _, v in lane.events[last:t+1]:
-                if cursor + 1 < len(d.route) and d.route[cursor+1] == v:
-                    cursor += 1
-                elif d.route[cursor] != v and v in d.route[cursor+1:]:
-                    cursor = d.route.index(v, cursor+1)
+            cursor = advance_cursor(d.route, cursor, lane.events[last:t+1])
             last = t+1
             label = correction(graph, index, d.route, cursor, u, BUDGET-t)
             if label is not None:
@@ -316,3 +322,134 @@ def feedback_update(net, maps, pool, ids, opt, stops, stochastic, check, groups=
             raise ValueError("Online feedback did not update both policy and map")
         result.update(scene=scene, ids=ids, supervision=audit, changed=changed)
     return result
+
+
+# Integrated training uses a single update for demonstrations and both outcomes.
+RECOVERY_WEIGHT = .5
+OUTCOME_WEIGHT = .15
+
+
+def advantages(success):
+    """One independent sibling rollout for each instruction, binary terminal reward."""
+    if len(success) % 2:
+        raise ValueError("Incomplete rollout pair")
+    return [float(won) - float(success[i ^ 1]) for i, won in enumerate(success)]
+
+
+def recovery_labels(lane, graph, index, valid):
+    """Correct failed decisions from their actual histories, never from a reset pose."""
+    d = lane.d
+    cursor = offset = 0
+    result = []
+    for row in lane.rows:
+        u, t = row["node"], row["t"]
+        if lane.events[t][1] != u or t < offset:
+            raise ValueError("Out-of-order recovery state")
+        cursor = advance_cursor(d.route, cursor, lane.events[offset:t+1])
+        offset = t + 1
+        # A missed legal STOP is the correction. Never teach a contradictory
+        # movement, and never replace the genuine goal with the current pose.
+        if u in valid:
+            result.append([])
+            continue
+        label = correction(graph, index, d.route, cursor, u, BUDGET - t)
+        if label is None:
+            result.append(None)  # No executable suffix fits the remaining budget.
+            continue
+        path, end, _ = label
+        if not end or path[0] != u or path[-1] != d.route[-1]:
+            raise ValueError("Recovery does not reach the demonstrated goal")
+        result.append([index.column[v] for v in path[1:end[0]+1]])
+    return result
+
+
+def paired_loss(y, actions, sampled, advantage, recovery, scale):
+    """Joint STOP/GO likelihood and ordered correction on the same policy states."""
+    from keypoint_supervision import segment_loss
+
+    action = torch.as_tensor(actions, device=y.stop.device)
+    logp = log_policy(y.stop, y.points, action)
+    drift = (logp.detach() - logp.new_tensor(sampled)).abs().amax().item()
+    if not math.isfinite(drift) or drift > .05:
+        raise ValueError(f"Sampled action and replay differ by {drift}")
+    policy = -(logp * logp.new_tensor(advantage)).sum()
+    correction_loss = y.stop.new_zeros(())
+    labeled = [i for i, r in enumerate(recovery) if r is not None]
+    if labeled:
+        should_stop = y.stop.new_tensor([not recovery[i] for i in labeled])
+        losses = F.binary_cross_entropy_with_logits(y.stop[labeled], should_stop, reduction="none")
+        weight = losses.new_tensor(scale)
+        correction_loss = (losses * weight[labeled]).sum()
+        go = [i for i in labeled if recovery[i]]
+        if go:
+            width = max(len(recovery[i]) for i in go)
+            columns = action.new_tensor([recovery[i] + [-1] * (width-len(recovery[i])) for i in go])
+            movement = segment_loss(y.points[go].float().log_softmax(1), columns)
+            correction_loss = correction_loss + (movement * weight[go]).sum()
+    return policy, correction_loss, drift
+
+
+def paired_feedback(net, maps, pool, ids, stops, audit):
+    """Accumulate gradients before the imitation loss, clipping and single optimizer step."""
+    demos = [pool.demos[i] for i in ids]
+    scene = demos[0].scene
+    if (stops is None or scene not in maps.allowed or len(set(ids)) != len(ids)
+            or any(d.scene != scene or d.eid.startswith("rxr/") or d.route[-1] not in stops[d.eid]
+                   for d in demos)):
+        raise ValueError("Unexpected paired feedback data")
+    base, graph = maps.memories[scene], maps.graphs[scene]
+    training = net.training, maps.training
+    net.eval()
+    maps.eval()
+    try:
+        lanes = collect(net, maps, [d for d in demos for _ in range(2)], True)
+        won = [l.run["status"] == "STOP" and l.state.node in stops[l.d.eid] for l in lanes]
+        adv = advantages(won)
+        segments, labels, traces = [], {}, []
+        corrected_go = corrected_stop = 0
+        for lane, win, weight in zip(lanes, won, adv, strict=True):
+            actions = [base.index.column[v] if v is not None else -1 for v in lane.actions]
+            recovery = ([None] * len(actions) if win else
+                        recovery_labels(lane, graph, base.index, stops[lane.d.eid]))
+            if not len(actions) == len(recovery) == len(lane.rows) == len(lane.logp):
+                raise ValueError("Incomplete sampled episode")
+            if audit:
+                traces.append(dict(eid=lane.d.eid, nodes=[u for _, u in lane.events],
+                                   t=[s["t"] for s in lane.rows], actions=lane.actions,
+                                   recovery_columns=recovery, status=lane.run["status"],
+                                   success=win, advantage=weight))
+            if win and not weight:
+                continue
+            corrected_go += sum(bool(r) for r in recovery)
+            corrected_stop += recovery.count([])
+            n = sum(r is not None for r in recovery)
+            # Preserve the entire decision history for the recurrent plan.
+            segment = Segment(scene, lane.d.eid, lane.d.words,
+                              lane.events[:lane.rows[-1]["t"]+1], lane.rows)
+            segments.append(segment)
+            labels[id(segment)] = list(zip(actions, lane.logp, [weight]*len(actions),
+                                           recovery, [1/max(1,n)]*len(actions), strict=True))
+        pg = recover = max_drift = 0.
+        for group in chunks(segments, len(base.rows)):
+            args = list(zip(*(row for s in group for row in labels[id(s)]), strict=True))
+            x = inputs(group, base)
+            with replay_rnns(net):
+                y = net(net.encode(maps(base)), x)
+            if y.current.tolist() != [r["node"] for s in group for r in s.samples]:
+                raise ValueError("Replay lost the sampled pose")
+            policy, repair, drift = paired_loss(y, *args)
+            objective = (OUTCOME_WEIGHT * policy + RECOVERY_WEIGHT * repair) / len(lanes)
+            if not objective.isfinite():
+                raise ValueError("Nonfinite feedback loss")
+            objective.backward()
+            pg += policy.item()/len(lanes)
+            recover += repair.item()/len(lanes)
+            max_drift = max(max_drift, drift)
+            del y, policy, repair, objective
+        return dict(attempts=len(lanes), successes=sum(won), discordant=adv.count(1.),
+                    correct_moves=corrected_go, correct_stops=corrected_stop,
+                    policy_loss=pg, recovery_loss=recover, replay_error=max_drift,
+                    **({"traces": traces} if audit else {}))
+    finally:
+        net.train(training[0])
+        maps.train(training[1])

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 import torch
 from c8_dual_batches import scene_records
+from keypoint_alignment import ALIGN_WEIGHT, decision_alignment
 from keypoint_supervision import (
     COUNT_WEIGHT,
     FUTURE_WEIGHT,
@@ -271,7 +272,7 @@ def chunks(segments, points=1):
         yield rows
 
 
-def update(net, maps, pool, batch, opt, check, *, trials=None):
+def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, online=False):
     from keypoint_policy import PATH_FEATURES
 
     ids, groups = batch
@@ -283,7 +284,12 @@ def update(net, maps, pool, batch, opt, check, *, trials=None):
     segments = [decisions(pool.demos[i], graph) for i in ids]
     device = base.xyz.device
     opt.zero_grad(set_to_none=True)
-    stats = torch.zeros(12, device=device)
+    extra = {}
+    if online:
+        from keypoint_feedback import paired_feedback
+        extra["feedback"] = paired_feedback(net, maps, pool, ids, stops, check)
+    stats = torch.zeros(13, device=device)
+    same_count = distinct_count = 0
     audits = []
     for items in chunks(segments, len(base.rows)):
         x = inputs(items, base)
@@ -297,7 +303,18 @@ def update(net, maps, pool, batch, opt, check, *, trials=None):
         total = (
             nll + GOAL_WEIGHT * route + FUTURE_WEIGHT * future + COUNT_WEIGHT * count
         )
-        (total.sum() / len(ids)).backward()
+        objective = total.sum() / len(ids)
+        same, different = [], []
+        if stops is not None:
+            matched, same, different = decision_alignment(y, x, base, items, pool, stops)
+            fraction = len(items) / len(ids)
+            stats[12] += matched.detach() * fraction
+            same_count += len(same)
+            distinct_count += len(different)
+            objective = objective + ALIGN_WEIGHT * fraction * matched
+            del matched
+        objective.backward()
+        del objective
         with torch.no_grad():
             stats[:4] += torch.stack(
                 [v.sum() for v in (nll, route, future, count)]
@@ -367,6 +384,8 @@ def update(net, maps, pool, batch, opt, check, *, trials=None):
                 raise ValueError("Invalid keypoint sequence, history, point or STOP")
             audits.append({
                 "ids": [s.eid for s in items],
+                "matched": same,
+                "contrasted": different,
                 "terminal_start": [pool.demos[s.eid].terminal_start for s in items],
                 "stop_mask": t["stop_mask"].tolist(),
                 "current": y.current.tolist(),
@@ -411,6 +430,7 @@ def update(net, maps, pool, batch, opt, check, *, trials=None):
                 "text",
                 "ignored_early_stops",
                 "branch_hits",
+                "alignment",
                 "policy_norm",
                 "map_norm",
             ),
@@ -418,6 +438,7 @@ def update(net, maps, pool, batch, opt, check, *, trials=None):
             strict=True,
         )
     )
+    result.update(extra, same_pairs=same_count, different_pairs=distinct_count)
     if check:
         gate = net.navigation.update_plan
         result["plan_update_gradients"] = gate.context.weight.grad.float().norm(dim=1).tolist()

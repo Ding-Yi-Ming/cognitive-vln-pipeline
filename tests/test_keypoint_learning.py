@@ -145,3 +145,92 @@ def test_r2r_epoch_has_no_rxr_dependency(tmp_path, monkeypatch):
     train_k4.evaluate_epoch(tmp_path, {}, model, model, ev, seen, {"r2r": None}, rows, dest.name)
     assert "rxr" not in rows[0] and set(rows[0]["train_probe"]) == {"r2r"}
     assert train_k4.select_r2r(rows)["best_r2r"]["r2r"] == r2r
+
+
+def _demo(i, route, scene="s", yaw=0):
+    return SimpleNamespace(eid=i, scene=scene, route=tuple(route),
+                           samples=[dict(t=0, initial_rotation=[0, yaw, 0, 1])])
+
+
+def test_matching_preserves_full_pass_and_excludes_ambiguous_destinations():
+    from keypoint_alignment import match_batches, matches
+
+    ds = [_demo(0, [0, 1, 2]), _demo(1, [0, 1, 2]), _demo(2, [0, 3, 4]),
+          _demo(3, [0, 1, 5]), _demo(4, [0, 3, 4], yaw=1), _demo(5, [0, 3, 4], "b")]
+    stops = {0: {2, 5}, 1: {2, 5}, 2: {4}, 3: {4, 5}, 4: {4}, 5: {4}}
+    assert matches(ds, stops) == ([(0, 1)], [(0, 2), (1, 2)])
+    pool = SimpleNamespace(demos={d.eid: d for d in ds})
+    plan = [("r2r", ([0, 1, 2], [[3, 4]])), ("r2r", ([5], [[0, 1]])),
+            ("r2r", ([3, 4], [[2, 5]]))]
+    actual = match_batches(pool, plan, 173)
+    assert actual == match_batches(pool, plan, 173)
+    assert sorted(i for _, (ids, _) in actual for i in ids) == list(range(6))
+    for (name, (ids, text)), (source, (old, groups)) in zip(actual, plan, strict=True):
+        assert name == source and len(ids) == len(old) and text == groups
+        assert {ds[i].scene for i in ids} == {ds[i].scene for i in old}
+    with pytest.raises(ValueError, match="Mixed"):
+        match_batches(pool, [("rxr", plan[0][1])], 173)
+
+
+def test_decision_alignment_ignores_distance_but_separates_wrong_goal_and_branch():
+    from keypoint_alignment import decision_alignment
+
+    ds = [_demo(0, [0, 1, 2]), _demo(1, [0, 1, 2]), _demo(2, [0, 3, 4])]
+    stops = {0: {2}, 1: {2}, 2: {4}}
+    x = dict(departure=torch.tensor([[0, 1, 1, 3, 3]]*3))
+    base = SimpleNamespace(index=SimpleNamespace(column=dict(enumerate(range(5)))))
+    pool = SimpleNamespace(demos={d.eid:d for d in ds})
+    move = torch.tensor([[-torch.inf, 2., 0., 1., 0.], [-torch.inf, 0., 2., 1., 0.],
+                         [-torch.inf, 3., 0., 0., 0.]], requires_grad=True)
+    goal = torch.zeros(3, 5, requires_grad=True)
+    y = SimpleNamespace(goal=goal, points=move, stop=torch.zeros(3))
+    cost, pos, neg = decision_alignment(y, x, base, ds[:2], pool, stops)
+    assert cost.item() == pytest.approx(0., abs=1.e-6)
+    assert pos == [(0, 1)] and neg == []
+    cost, _, neg = decision_alignment(y, x, base, ds, pool, stops)
+    assert neg == [(0, 2), (1, 2)]
+    cost.backward()
+    assert torch.isfinite(move.grad).all() and torch.isfinite(goal.grad).all()
+    assert move.grad[2, 3] < 0 < move.grad[2, 1]
+    assert goal.grad[2, 4] < 0 < goal.grad[2, 2]
+
+
+def test_recovery_uses_real_deviation_and_teaches_only_stop_inside_success_region():
+    from keypoint_paths import PointIndex
+    from keypoint_feedback import recovery_labels
+
+    links = {i: {} for i in range(5)}
+    for a,b in [(0,1), (1,2), (2,3), (1,4), (4,2)]:
+        links[a][b] = links[b][a] = SimpleNamespace(length=1.)
+    graph = SimpleNamespace(links=links)
+    index = PointIndex(graph)
+    lane = SimpleNamespace(d=_demo(1, [0,1,2,3]), events=[(0,u) for u in (0,1,4,2)],
+                           rows=[dict(t=t, node=u) for t,u in ((0,0),(2,4),(3,2))])
+    labels = recovery_labels(lane, graph, index, {2,3})
+    assert labels[0][0] == index.column[1]
+    assert labels[1][0] in (index.column[1], index.column[2])
+    assert labels[2] == []
+    lane.rows[-1]["node"] = 1
+    with pytest.raises(ValueError, match="recovery state"):
+        recovery_labels(lane, graph, index, {2,3})
+
+
+def test_pair_credit_only_for_mixed_outcomes_and_rejects_stale_logp():
+    from keypoint_feedback import advantages, log_policy, paired_loss
+
+    assert advantages([True, True, False, False, False, True]) == [0, 0, 0, 0, -1, 1]
+    with pytest.raises(ValueError, match="Incomplete"):
+        advantages([True])
+    stop = torch.zeros(4, requires_grad=True)
+    points = torch.zeros(4, 3, requires_grad=True)
+    y = SimpleNamespace(stop=stop, points=points)
+    actions = [-1, 0, 2, -1]
+    old = log_policy(stop, points, torch.tensor(actions)).detach().tolist()
+    args = ([1., -1., 0., 0.], [None, None, [], [0,1]], [0.,0.,1.,1.])
+    pg, recovery, error = paired_loss(y, actions, old, *args)
+    assert error == 0
+    (pg+recovery).backward()
+    assert stop.grad[0] < 0 and stop.grad[1] < 0 and stop.grad[2] < 0 < stop.grad[3]
+    assert not points.grad[2].any() and points.grad[3,0] < 0 < points.grad[3,2]
+    with pytest.raises(ValueError, match="replay"):
+        paired_loss(y, actions, [0.]*4, *args)

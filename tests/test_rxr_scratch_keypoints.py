@@ -1030,10 +1030,10 @@ def test_joint_epoch_counts_and_audits_both_sources(kp, monkeypatch, tmp_path):
     plan = joint_schedule(pools, "test")
     log = []
 
-    def update(net, maps, pool, batch, opt, check, *, trials):
-        assert not trials
+    def update(net, maps, pool, batch, opt, check, *, trials, stops, online):
+        assert not trials and not online and stops is None
         n = float(len(batch[0]))
-        return dict(decisions=3*n, go_labels=2*n, branch_hits=n, point_hits=n,
+        return dict(decisions=3*n, go_labels=2*n, branch_hits=n, point_hits=n, same_pairs=0, different_pairs=0,
                     length_hits=n, forecast_labels=3*n, ignored_early_stops=0.)
 
     monkeypatch.setattr(train_k4, "update", update)

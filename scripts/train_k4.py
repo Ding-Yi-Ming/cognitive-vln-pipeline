@@ -14,7 +14,8 @@ import c8_rxr_validation
 import rxr_fit_pool
 import torch
 from c8_generalization import stage
-from keypoint_feedback import distance_trials, success_sets
+from keypoint_alignment import ALIGN_WEIGHT, match_batches
+from keypoint_feedback import OUTCOME_WEIGHT, RECOVERY_WEIGHT, distance_trials, success_sets
 from keypoint_model import configure, initialize
 from keypoint_rollout import Evaluation, navigate, plan_statistics
 from keypoint_supervision import BRANCH_WEIGHT, COUNT_WEIGHT, FUTURE_WEIGHT, PROGRESS_WEIGHT
@@ -44,7 +45,8 @@ from cognitive_vln.map_policy.series import validation_rank
 from cognitive_vln.map_policy.train import seed_all
 from cognitive_vln.static_map.common import file_info, load, save
 
-EXPERIMENT = "r2r_plan_memory_and_progress_10"
+EXPERIMENT = "r2r_matched_instructions_and_paired_feedback_11"
+FEEDBACK_INTERVAL = 8
 TRIAL_INTERVAL = 32
 R2R_TARGET = math.ceil(0.90 * 1839)
 RXR_TARGET = math.ceil(0.90 * c8_rxr_validation.SIZE)
@@ -101,6 +103,8 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None):
     tic = time.perf_counter()
     sums = Counter()
     paired = Counter()
+    feedback = Counter()
+    worst_replay = 0.
     seen = {src: set() for src in pools}
     text = {src: set() for src in pools}
     totals = {src: Counter() for src in pools}
@@ -130,7 +134,15 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None):
                 paired["near_success"] += int(trial["near"]["success"])
                 paired["far_success"] += int(trial["far"]["success"])
             record(out, "distance-trials.jsonl", dict(tag=tag, step=step, trials=trials))
-        stats = update(net, maps, pool, batch, opt, check, trials=trials)
+        online = stops is not None and (check or step % FEEDBACK_INTERVAL == 0)
+        stats = update(net, maps, pool, batch, opt, check, trials=trials, stops=stops, online=online)
+        feedback.update(same_pairs=stats["same_pairs"], different_pairs=stats["different_pairs"])
+        if online:
+            result = stats["feedback"]
+            feedback.update(batches=1, **{k: v for k, v in result.items() if isinstance(v, int)})
+            worst_replay = max(worst_replay, result["replay_error"])
+            record(out, "feedback.jsonl", dict(tag=tag, step=step, scene=pool.demos[ids[0]].scene,
+                                              ids=ids, **result))
         totals[src].update(steps=1, demos=len(ids), instructions=len(texts),
                            decisions=int(stats["decisions"]), go=int(stats["go_labels"]),
                            point_hits=int(stats["point_hits"]), branch_hits=int(stats["branch_hits"]))
@@ -162,6 +174,10 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None):
                 round(sums["action"] / step, 4),
                 "route",
                 round(sums["route"] / step, 4),
+                "sampled wins/tries",
+                (feedback["successes"], feedback["attempts"]),
+                "mixed pairs",
+                feedback["discordant"],
                 "point top1",
                 round(sums["point_hits"] / max(1, sums["go_labels"]), 4),
                 "seconds",
@@ -178,6 +194,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None):
     return dict(
         by_source=totals,
         paired_starts=paired,
+        feedback=dict(feedback, max_replay_error=worst_replay),
         ignored_early_stops=int(sums.pop("ignored_early_stops")),
         steps=len(plan),
         point_top1_coverage=sums["point_hits"] / sums["go_labels"],
@@ -376,7 +393,8 @@ def fit_phase(out, c, net, maps, ev, seen_ev, pools, rows, max_epochs, stops):
         dest = out / tag
         with stage(out, "fit-" + tag):
             dest.mkdir()
-            plan = r2r_pass(pools, f"{SEED}/{tag}")
+            seed = f"{SEED}/{tag}"
+            plan = match_batches(pools["r2r"], r2r_pass(pools, seed), seed + "/poses")
             if opt is None:
                 opt, lr = optimizer(net, maps, hp, len(plan) * hp["decay_epochs"])
             stats = train(out, net, maps, pools, plan, opt, lr, tag, stops=stops)
@@ -464,6 +482,11 @@ def run(out, max_epochs, initialize_from, train_stops):
                 "initialization": str(initialize_from.resolve(strict=True)),
                 "budget": "one complete R2R pass per epoch",
                 "progress_weight": PROGRESS_WEIGHT,
+                "matched_starts": {"weight": ALIGN_WEIGHT, "positive": "same pose and path",
+                                   "negative": "same pose with disjoint valid stop sets"},
+                "paired_feedback": {"interval": FEEDBACK_INTERVAL, "include_audits": True,
+                                    "attempts": 2, "outcome_weight": OUTCOME_WEIGHT,
+                                    "recovery_weight": RECOVERY_WEIGHT, "reward": "train STOP success"},
                 "plan_memory": "learned recurrent goal and survival-weighted next waypoint",
                 "distance_trials": {"interval": TRIAL_INTERVAL, "include_audits": True,
                                     "train_stops": file_info(train_stops)},
