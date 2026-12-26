@@ -122,6 +122,12 @@ class PointIndex:
         self.rows = np.asarray(sorted(graph.links), dtype=np.int64)
         self.column = {u: i for i, u in enumerate(self.rows)}
         column = self.column
+        # Dense columns are in original node order, so heap ties break exactly
+        # as in _settled. Keep recorded edge lengths at their original precision.
+        neighbors = [
+            [(column[v], e.length) for v, e in graph.links[u].items()]
+            for u in self.rows
+        ]
 
         @lru_cache(maxsize=256)
         def tree(node):
@@ -132,18 +138,40 @@ class PointIndex:
             distance = [float("inf")] * n
             departure = [start] * n
             predecessor = [start] * n
-            for u, parent, cost in _settled(graph, node):
-                j = column[u]
-                distance[j] = cost
-                if u != node:
-                    p = column[parent[u]]
-                    predecessor[j] = p
-                    departure[j] = j if p == start else departure[p]
+            distance[start] = 0.0
+            queue = [(0.0, start)]
+            while queue:
+                cost, u = heappop(queue)
+                if cost != distance[u]:
+                    continue
+                for v, length in neighbors[u]:
+                    new = cost + length
+                    if new < distance[v]:
+                        distance[v] = new
+                        predecessor[v] = u
+                        departure[v] = v if u == start else departure[u]
+                        heappush(queue, (new, v))
             return (np.asarray(distance, dtype=np.float32),
                     np.asarray(departure, dtype=np.int64),
                     np.asarray(predecessor, dtype=np.int64))
 
         self.tree = tree
+
+    def path(self, source, target):
+        """Follow the same predecessors used to score points at this pose."""
+        import math
+
+        if target == source:
+            raise ValueError("A zero-length move cannot replace STOP")
+        distance, _, parent = self.tree(source)
+        start, end = self.column[source], self.column[target]
+        if not math.isfinite(distance[end]):
+            raise ValueError("Unreachable keypoint")
+        path = []
+        while end != start:
+            path.append(int(self.rows[end]))
+            end = parent[end]
+        return path[::-1]
 
     def routes(self, nodes):
         import numpy as np

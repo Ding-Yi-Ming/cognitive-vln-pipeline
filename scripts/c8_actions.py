@@ -187,19 +187,25 @@ class Nav2(nn.Module):
         if s not in self.allowed and (torch.is_grad_enabled() or s not in self.unseen):
             raise ValueError("Only training buildings may receive gradients")
         if s not in self.inputs:
-            data = load(self.root / "prepared" / (s + ".pt"))
-            if (
-                data["scene"] != s
-                or data["ids"] != m.ids
-                or not torch.equal(data["index"]["region_rows"], m.regions.cpu())
-            ):
-                raise ValueError("Navigation and map indices differ")
-            self.inputs[s] = (
-                clean_view(to_device(data["inputs"], self.device)),
-                to_device(data["index"], self.device),
-            )
+            from keypoint_layout import SceneLayout
+
+            # A training building may first be read by an inference probe.
+            # Its constant tensors must remain usable in later backward passes.
+            with torch.inference_mode(False), torch.no_grad(), reproducible_encoding():
+                data = load(self.root / "prepared" / (s + ".pt"))
+                if (
+                    data["scene"] != s
+                    or data["ids"] != m.ids
+                    or not torch.equal(data["index"]["region_rows"], m.regions.cpu())
+                ):
+                    raise ValueError("Navigation and map indices differ")
+                self.inputs[s] = SceneLayout(
+                    clean_view(to_device(data["inputs"], self.device)),
+                    to_device(data["index"], self.device),
+                    self.model.passage.steps,
+                )
         with reproducible_encoding(), precision(self.device, self.precision):
-            encoded = self.model(*self.inputs[s])
+            encoded = self.inputs[s].encode(self.model)
         local = self.project("local", encoded.node_embeddings)
         content = self.project("region_content", encoded.region_content)
         return replace(

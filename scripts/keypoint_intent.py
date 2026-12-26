@@ -10,6 +10,7 @@ import torch
 
 import c8_rxr_validation
 from c8_generalization import stage
+from keypoint_wait import exit_if_paused
 from keypoint_model import initialize
 from keypoint_rollout import Evaluation, navigate, plan_statistics
 from train_k4 import restore
@@ -117,6 +118,7 @@ class IntentEvaluation(Evaluation):
 
 def run(checkpoint, out):
     root = checkpoint.parent
+    exit_if_paused(out)
     with stage(out, "preflight"):
         c = read(root / "data/config.json")
         info = read(root / "english.json")
@@ -145,6 +147,7 @@ def run(checkpoint, out):
     results = {}
     with stage(out, "intent"):
         for arm in ARMS:
+            exit_if_paused(out)
             dest = out / arm
             dest.mkdir()
             ev.arm = seen.arm = arm

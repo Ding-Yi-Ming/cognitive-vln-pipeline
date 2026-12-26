@@ -128,6 +128,9 @@ def inputs(segments, m, histories=None):
     from cognitive_vln.map_policy.dataset import collate
 
     data = collate(segments).to(m.xyz.device).inputs
+    # Segment lengths are already known on the host. Moving the histogram
+    # back from CUDA for the recurrent plan would synchronize every forward.
+    data["episode_sizes"] = [len(s.samples) for s in segments]
     rows = [x["node"] for s in segments for x in s.samples]
     if histories is None:
         # Include the current arrival and never the rest of a training route.
@@ -149,7 +152,7 @@ def inputs(segments, m, histories=None):
         "visits": visits,
         "edges": [len(h) - 1 for h in histories],
     }.items():
-        data[k] = torch.as_tensor(values, device=m.xyz.device)
+        data[k] = torch.as_tensor(values).to(m.xyz.device, non_blocking=True)
     return data
 
 
@@ -158,7 +161,7 @@ def targets(segments, m, demos, trials=None):
     lengths, goals, origin, horizon = [], [], [], []
     stop_mask = []
     legal, efficient, starts, finals, plan_origin = [], [], [], [], []
-    layers, preferences = [], []
+    layers, preferences, first_slots = [], [], []
     state_count = 0
     for s in segments:
         demo = demos[s.eid]
@@ -187,6 +190,7 @@ def targets(segments, m, demos, trials=None):
             else:
                 preferences.append(NO_TRIAL)
             offset = len(origin)
+            first_slots.append(offset)
             origin.extend([t] * length)
             horizon.extend(range(length))
             transitions = optimal_transitions(demo, progress)
@@ -209,32 +213,38 @@ def targets(segments, m, demos, trials=None):
         return [row + [-1] * (width - len(row)) for row in rows]
 
     result = {
-        key: torch.tensor(values, device=m.xyz.device, dtype=torch.long)
+        key: torch.tensor(values, dtype=torch.long).to(m.xyz.device, non_blocking=True)
         for key, values in {
             "length": lengths, "goal": goals, "origin": origin, "horizon": horizon,
             "legal": padded(legal), "efficient": padded(efficient),
-            "preference": preferences,
+            "preference": preferences, "first_slots": first_slots,
             "plan_starts": starts, "plan_finals": finals, "plan_origin": plan_origin,
         }.items()
     }
     if not legal:
         for name in ("legal", "efficient"):
             result[name] = result[name].reshape(0, 1)
-    result["stop_mask"] = torch.tensor(stop_mask, device=m.xyz.device, dtype=torch.bool)
+    result["stop_mask"] = torch.tensor(stop_mask, dtype=torch.bool).to(m.xyz.device, non_blocking=True)
     result["plan_states"] = state_count
-    result["plan_layers"] = [
-        torch.tensor(edges, device=m.xyz.device, dtype=torch.long).T.contiguous()
-        for edges in layers
-    ]
+    result["plan_layers"] = []
+    result["plan_groups"] = []
+    # The lattice is a property of the demonstration. Grouping target indices
+    # here avoids a variable-size CUDA unique and host wait at every horizon.
+    for edges in layers:
+        layer = torch.tensor(edges, dtype=torch.long).T.contiguous()
+        unique, group = torch.unique(layer[1], sorted=True, return_inverse=True)
+        result["plan_layers"].append(layer.to(m.xyz.device, non_blocking=True))
+        result["plan_groups"].append((unique.to(m.xyz.device, non_blocking=True),
+                                      group.to(m.xyz.device, non_blocking=True)))
     return result
 
 
 def joint_plan_loss(log_probs, t):
     alpha = log_probs.new_full((t["plan_states"],), -torch.inf)
     alpha = alpha.index_fill(0, t["plan_starts"], 0)
-    for source, target, slot, point in t["plan_layers"]:
+    for layer, (unique, group) in zip(t["plan_layers"], t["plan_groups"], strict=True):
+        source, _, slot, point = layer
         values = alpha[source] + log_probs[slot, point]
-        unique, group = torch.unique(target, sorted=True, return_inverse=True)
         maxima = values.new_full((len(unique),), -torch.inf).scatter_reduce(
             0, group, values, reduce="amax", include_self=True,
         ).detach()
@@ -303,8 +313,8 @@ def loss(output, x, t):
     first, future = torch.zeros_like(stop), torch.zeros_like(stop)
     if t["origin"].numel():
         joint = output.scores(t["origin"], t["horizon"]).log_softmax(-1)
-        now = t["horizon"] == 0
-        moving = t["origin"][now]
+        now = t["first_slots"]
+        moving = t["plan_origin"]
         legal = segment_loss(joint[now], t["legal"])
         efficient = segment_loss(joint[now], t["efficient"])
         progress = progress_loss(joint[now], x["geodesic"][moving], t["legal"], t["preference"])
@@ -321,8 +331,11 @@ def loss(output, x, t):
         future = joint_plan_loss(joint, t).masked_fill(inconsistent, 0)
         count = count.masked_fill(inconsistent, 0)
 
+    counts = x["episode"].new_zeros(len(x["words"])).index_add(
+        0, x["episode"], torch.ones_like(x["episode"])
+    )
+
     def per_instruction(values):
-        counts = torch.bincount(x["episode"], minlength=len(x["words"]))
         return values.new_zeros(len(counts)).index_add(0, x["episode"], values) / counts
 
     return tuple(per_instruction(v) for v in (stop + first, goal, future, count))

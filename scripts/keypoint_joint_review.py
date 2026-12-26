@@ -7,6 +7,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from keypoint_wait import exit_if_paused
+
 
 SIZES = {"r2r": 1839, "val_seen": 778, "rxr": 3669}
 PAIRS = (
@@ -23,8 +25,15 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def await_verified(roots):
+def await_verified(roots, out=None):
     """Sleep on kernel process-exit notifications, never poll training logs."""
+    def check_pause():
+        if out is not None:
+            exit_if_paused(out)
+        for root in roots:
+            exit_if_paused(root)
+
+    check_pause()
     handles = {}
     poll = select.poll()
     try:
@@ -41,7 +50,9 @@ def await_verified(roots):
             handles[fd] = root
             poll.register(fd, select.POLLIN)
         while handles:
-            for fd, _ in poll.poll():
+            ready = poll.poll(1000)
+            check_pause()
+            for fd, _ in ready:
                 print("Runner exited", handles.pop(fd), flush=True)
                 poll.unregister(fd)
                 os.close(fd)
@@ -127,7 +138,7 @@ def combine(base, joint, ab, intent, diagnostic):
 
 def main(out, base, joint, ab, intent, diagnostic):
     roots = (base, joint, ab, intent, diagnostic)
-    await_verified(roots)
+    await_verified(roots, out)
     (out / "dependencies.exit").write_text("0\n")
     result = combine(*roots)
     tmp = out / "summary.tmp"

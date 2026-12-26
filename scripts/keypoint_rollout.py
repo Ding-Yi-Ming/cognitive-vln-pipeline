@@ -1,4 +1,4 @@
-"""Retrieve a subgoal, run one conventional shortest-path query, then decide again."""
+"""Retrieve a subgoal, follow its shortest path, then decide again."""
 
 import math
 from itertools import groupby
@@ -6,7 +6,6 @@ from time import perf_counter
 
 import torch
 from c8_joint_rollout import Evaluation as GraphEvaluation
-from keypoint_paths import shortest_path
 from keypoint_search import search
 from keypoint_supervision import inputs, pose
 
@@ -15,11 +14,17 @@ from cognitive_vln.map_policy.policy import Timer
 from cognitive_vln.map_policy.rollout import initialize
 
 
-def execute(graph, state, run, target, budget):
+def execute(graph, index, state, run, target, budget):
     if target is None:
         run["status"] = "STOP"
         return [], 0.0
-    path, length = shortest_path(graph, state.node, target)
+    path = index.path(state.node, target)
+    # Keep the full planned length even if the physical budget cuts a move short.
+    # The model's float32 distance features are rounded, unlike recorded edges.
+    length, previous = 0.0, state.node
+    for v in path:
+        length += graph.edge(previous, v).length
+        previous = v
     events = []
     for v in path:
         if len(run["nodes"]) - 1 >= budget:
@@ -92,7 +97,7 @@ def navigate(net, encoded, graph, starts, budget, wait=None, *, intent=None):
             node = state.node
             rotation = state.rotation
             edge_index = len(run["nodes"]) - 1
-            pending[i], length = execute(graph, state, run, target, budget)
+            pending[i], length = execute(graph, m.index, state, run, target, budget)
             histories[i].extend(u for _, u in pending[i])
             run["decisions"].append(
                 {

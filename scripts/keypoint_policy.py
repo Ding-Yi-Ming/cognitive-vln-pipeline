@@ -269,7 +269,7 @@ class RollingNavigation(nn.Module):
         gate = self.update_plan.context(F.layer_norm(z, (z.size(-1),))).float()
         sizes = None
         if len(z) != len(x["words"]):
-            sizes = torch.bincount(x["episode"], minlength=len(x["words"])).tolist()
+            sizes = x["episode_sizes"]
         belief = self.update_plan.goals(self.belief(goal), reachable, gate, sizes, memory)
         goal = belief.clamp_min(1e-38).log().masked_fill(~reachable, -torch.inf)
         context = belief @ m.local[m.rows]

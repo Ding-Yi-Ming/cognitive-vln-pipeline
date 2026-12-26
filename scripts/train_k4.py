@@ -17,6 +17,7 @@ from c8_generalization import stage
 from keypoint_alignment import ALIGN_WEIGHT, match_batches
 from keypoint_feedback import OUTCOME_WEIGHT, RECOVERY_WEIGHT, distance_trials, success_sets
 from keypoint_model import configure, initialize
+from keypoint_wait import exit_if_paused
 from keypoint_rollout import Evaluation, navigate, plan_statistics
 from keypoint_supervision import BRANCH_WEIGHT, COUNT_WEIGHT, FUTURE_WEIGHT, PROGRESS_WEIGHT
 from rxr_fit_pool import (
@@ -40,7 +41,6 @@ from rxr_scratch_batches import (
 from train_c8_joint import outcomes, record
 
 from cognitive_vln.map_policy.config import write
-from cognitive_vln.map_policy.geometry_graph import GeometryGraph
 from cognitive_vln.map_policy.series import validation_rank
 from cognitive_vln.map_policy.train import seed_all
 from cognitive_vln.static_map.common import file_info, load, save
@@ -116,6 +116,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None):
         spot = random.Random(f"{SEED}/{tag}/{src}/audit").choice(indices)
         checks.update((indices[0], spot, indices[len(indices) // 2], indices[-1]))
     for step, (src, batch) in enumerate(plan, 1):
+        exit_if_paused(out)
         pool = pools[src]
         ids, groups = batch
         texts = [i for g in groups for i in g]
@@ -257,7 +258,7 @@ def probes(c, net, maps, pools, dest, reuse_paths=(), wait=None):
                 starts = [start for start in starts if (scene, start.eid) not in reused]
                 if not starts:
                     continue
-                graph = GeometryGraph.load(c, scene)
+                graph = maps.graphs[scene]
                 if wait is not None:
                     wait()
                 memory = net.encode(maps(maps.memories[scene]))
@@ -328,6 +329,7 @@ def select_r2r(rows):
 
 
 def evaluate_epoch(out, c, net, maps, ev, seen_ev, pools, rows, tag):
+    exit_if_paused(out)
     dest = out / tag
     net.eval()
     maps.eval()
@@ -450,6 +452,7 @@ def warm_start(checkpoint, c, info, net, maps):
 
 
 def run(out, max_epochs, initialize_from, train_stops):
+    exit_if_paused(out)
     if max_epochs < 1:
         raise ValueError("Epoch budget must be positive")
     with stage(out, "preflight"):

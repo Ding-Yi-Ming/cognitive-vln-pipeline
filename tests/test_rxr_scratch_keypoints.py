@@ -91,12 +91,13 @@ def test_training_probes_reuse_originals_and_infer_only_missing(kp, monkeypatch,
 
     class Maps:
         memories = {"a": memory}
+        graphs = {"a": g}
 
         def __call__(self, base):
             return base
 
     def navigate(net, encoded, graph, starts, budget, wait=None):
-        assert budget == 117
+        assert graph is g and budget == 117
         if wait is not None:
             wait()
         calls.extend(s.eid for s in starts)
@@ -110,7 +111,6 @@ def test_training_probes_reuse_originals_and_infer_only_missing(kp, monkeypatch,
         result = {src: {"n": sum(r["episode"].startswith("rxr/") == (src == "rxr") for r in rows), "success": 0.5} for src in sources}
         (dest / "result.json").write_text(json.dumps(result))
 
-    monkeypatch.setattr(train_k4.GeometryGraph, "load", lambda *args: g)
     monkeypatch.setattr(train_k4, "navigate", navigate)
     monkeypatch.setattr(train_k4.subprocess, "run", measure)
     net = SimpleNamespace(encode=lambda m: SimpleNamespace(memory=m))
@@ -170,15 +170,14 @@ def test_training_window_respects_pause_and_terminal_failure(kp, monkeypatch, tm
 
     pause = tmp_path / "user-paused.json"
     pause.write_text("{}")
-    checks = []
-
-    def resume(delay):
-        checks.append(delay)
-        pause.unlink()
-
-    monkeypatch.setattr(probes.time, "sleep", resume)
-    probes.wait_for_training_window(tmp_path)
-    assert checks == [1]
+    monkeypatch.setattr(probes.time, "sleep", lambda _: pytest.fail("waited while paused"))
+    with pytest.raises(SystemExit) as exc:
+        probes.wait_for_training_window(tmp_path)
+    assert exc.value.code == 75 and pause.exists()
+    with pytest.raises(SystemExit):
+        probes.run(tmp_path, tmp_path / "probe", 1024)
+    assert not (tmp_path / "probe").exists()
+    pause.unlink()
     (tmp_path / "runner.exit").write_text("0")
     assert probes.wait_for_training_window(tmp_path) == 0
     (tmp_path / "runner.exit").write_text("143")
@@ -333,17 +332,38 @@ def test_r2r_only_training_pool_excludes_rxr(kp, monkeypatch, tmp_path):
     assert set(pools["r2r"].demos) == set(pools["r2r"].texts) == {"0", "1"}
 
 
-def test_stage_wait_handles_success_failure_pause_and_missing_exit(kp, monkeypatch, tmp_path):
+def test_pause_precedes_preflight_and_dependency_wait(kp, tmp_path):
+    import train_k4
+    import keypoint_controls
+    import keypoint_intent
+    from keypoint_joint_review import await_verified
+
+    (tmp_path / "user-paused.json").write_text("{}")
+    with pytest.raises(SystemExit) as exc:
+        train_k4.run(tmp_path, 1, None, None)
+    assert exc.value.code == 75 and not (tmp_path / "preflight.exit").exists()
+    with pytest.raises(SystemExit):
+        keypoint_controls.run(None, tmp_path)
+    with pytest.raises(SystemExit):
+        keypoint_intent.run(tmp_path, tmp_path)
+    with pytest.raises(SystemExit):
+        await_verified([tmp_path])
+    with pytest.raises(SystemExit):
+        await_verified([tmp_path / "dependency"], tmp_path)
+
+
+def test_stage_wait_handles_success_failure_pause_and_missing_exit(kp, tmp_path):
     import keypoint_wait
 
     marker = tmp_path / "runner.exit"
     marker.write_text("0")
     pause = tmp_path / "user-paused.json"
     pause.write_text("{}")
-    slept = []
-    monkeypatch.setattr(keypoint_wait.time, "sleep", lambda seconds: (slept.append(seconds), pause.unlink()))
+    with pytest.raises(SystemExit) as exc:
+        keypoint_wait.wait(tmp_path, ["runner.exit"], [999999999])
+    assert exc.value.code == 75 and pause.exists()
+    pause.unlink()
     keypoint_wait.wait(tmp_path, ["runner.exit"], [999999999])
-    assert slept == [1]
     marker.write_text("1")
     with pytest.raises(RuntimeError, match="failed with 1"):
         keypoint_wait.wait(tmp_path, ["runner.exit"], [999999999])
@@ -473,6 +493,31 @@ def test_directed_reachability_includes_unassigned_geometry(kp):
         assert set(d.rows[reachable[0]]) == moves | {u}
 
 
+def test_index_paths_match_reference_on_directed_ties_and_sparse_ids(kp):
+    # Insert the higher-ID branch first. Equal costs must still pick node 2.
+    g = graph(9, [(0, 6, .1), (0, 2, .1), (6, 5, .2), (2, 5, .2),
+                  (0, 5, 1.), (5, 6, .15), (5, 7, .25), (7, 0, .125)])
+    for missing in (1, 3, 4):
+        del g.links[missing]
+    index = kp.PointIndex(g)
+    assert index.path(0, 7) == [2, 5, 7]
+    for u in g.links:
+        distance, first, parent = index.tree(u)
+        for v in g.links:
+            j = index.column[v]
+            if u == v or not np.isfinite(distance[j]):
+                with pytest.raises(ValueError):
+                    index.path(u, v)
+                with pytest.raises(ValueError):
+                    kp.shortest_path(g, u, v)
+                continue
+            path, cost = kp.shortest_path(g, u, v)
+            assert index.path(u, v) == path
+            assert distance[j] == np.float32(cost)
+            assert index.rows[first[j]] == path[0]
+            assert index.rows[parent[j]] == ([u] + path)[-2]
+
+
 def test_full_map_point_scoring_and_gradients(kp):
     from keypoint_policy import point_logits
     from keypoint_search import search
@@ -546,6 +591,9 @@ def test_boundary_labels_cover_points_and_only_causal_history(kp):
     assert t["legal"].tolist() == [[1, 2, 3]] and t["efficient"].tolist() == [[3]]
     assert t["goal"].tolist() == [3, 3]
     assert t["length"].tolist() == [1, 0]
+    assert batch["episode_sizes"] == [2]
+    assert t["first_slots"].tolist() == [0]
+    assert t["plan_origin"].tolist() == [0]
     scores = torch.zeros(1, 6, requires_grad=True)
     loss = segment_loss(scores.log_softmax(1), t["legal"]) + segment_loss(
         scores.log_softmax(1), t["efficient"]
@@ -561,9 +609,10 @@ def test_low_level_traversal_and_budget(kp):
 
     g = graph(12, [(i, i + 1, 1.0) for i in range(11)])
     start = SimpleNamespace(node=0, eid="a", rotation=[0.0, 0.0, 0.0, 1.0])
+    index = kp.PointIndex(g)
     for budget in (7, 11):
         state, r = initialize(g, start)
-        events, length = execute(g, state, r, 11, budget)
+        events, length = execute(g, index, state, r, 11, budget)
         assert length == 11 and len(events) == budget and r["length_m"] == budget
         assert [u for _, u in events] == list(range(1, budget + 1))
         assert len(r["nodes"]) == len(r["path"]) == budget + 1
@@ -571,7 +620,7 @@ def test_low_level_traversal_and_budget(kp):
             assert r["status"] == "MOVE_LIMIT"
         else:
             assert r["status"] is None
-            execute(g, state, r, None, budget)
+            execute(g, index, state, r, None, budget)
             assert r["status"] == "STOP"
 
 
@@ -709,11 +758,17 @@ def test_policy_called_only_at_keypoints(kp, monkeypatch):
     calls = []
     searches = []
 
-    def search(graph, u, v):
-        searches.append((u, v))
-        return kp.shortest_path(graph, u, v)
+    original_path = index.path
 
-    monkeypatch.setattr(keypoint_rollout, "shortest_path", search)
+    def search(u, v):
+        searches.append((u, v))
+        misses = index.tree.cache_info().misses
+        path = original_path(u, v)
+        assert index.tree.cache_info().misses == misses
+        assert path == kp.shortest_path(g, u, v)[0]
+        return path
+
+    monkeypatch.setattr(index, "path", search)
 
     class Net:
         training = False

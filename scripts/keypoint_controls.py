@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 from c8_generalization import stage
+from keypoint_wait import exit_if_paused
 from keypoint_model import configure, initialize
 from keypoint_rollout import Evaluation
 from rxr_fit_pool import POOL, SEED, read
@@ -202,6 +203,7 @@ def fit(dest, arm, block, net, maps, pools, plan, opt, lr, stops):
     tic = perf_counter()
     totals = Counter()
     for step,(source,(ids, groups)) in enumerate(plan,1):
+        exit_if_paused(dest.parent)
         check = step in checks
         if mode == "imitation":
             stats = update(net, maps, pools[source], (ids, groups), opt, check)
@@ -317,6 +319,7 @@ def paired(first, second):
 def run(data, out):
     from keypoint_feedback import success_sets
 
+    exit_if_paused(out)
     with stage(out, "preflight"):
         info = read(FOLDER/"english.json")
         c = configure(out, dict(seed=SEED, sources=["r2r","rxr"], phases=PHASES,
@@ -363,6 +366,7 @@ def run(data, out):
     results = {}
     with stage(out,"controls"):
         for arm in ARMS:
+            exit_if_paused(out)
             with stage(out,arm):
                 results[arm] = experiment(out,arm,c,net,maps,ev,seen_ev,pools,plans[arm],stops)
                 write(out/"partial.json",results)

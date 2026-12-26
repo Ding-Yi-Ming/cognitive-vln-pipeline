@@ -32,6 +32,7 @@ def test_full_segment_matches_live_compaction_and_trains_both_gates():
         pos = m.xyz[u]
         tokens = words[ids[rows]]
         x = dict(words=words[ids[rows].unique()], episode=torch.tensor(episode),
+                 episode_sizes=torch.bincount(torch.as_tensor(episode)).tolist(),
                  edges=torch.tensor([0, 2, 0, 1, 4])[rows], position=pos,
                  rotation=torch.eye(3).repeat(n, 1, 1), visits=torch.ones(n, 4),
                  accessible=torch.ones(n, 4, dtype=torch.bool),

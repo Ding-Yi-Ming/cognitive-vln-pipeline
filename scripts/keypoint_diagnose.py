@@ -11,6 +11,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 import torch
+from keypoint_wait import exit_if_paused
 from keypoint_model import initialize
 from keypoint_paths import shortest_path, teaching_plan
 from keypoint_rollout import execute
@@ -218,7 +219,7 @@ def rollout(net, enc, g, cases, mode, stop):
             c = cases[i]
             state, run, hist = pending[i]
             target = None if halt >= 0 or state.node == point else point
-            events, _ = execute(g, state, run, target, 117)
+            events, _ = execute(g, m.index, state, run, target, 117)
             hist.extend(events)
             if run["status"] is None:
                 keep.append(i)
@@ -249,6 +250,7 @@ def main(root, annotations, out):
     from tokenizers import Tokenizer
     from c8_generalization import stage
 
+    exit_if_paused(out)
     with stage(out, "preflight"):
         c = read(root / "data/config.json")
         assert c["navigation"]["success_m"] == 3 and c["policy"]["edge_budget"] == 117
@@ -295,6 +297,7 @@ def main(root, annotations, out):
                 i = c0["eid"]
                 c0.update(scene=scene, results=records[i])
             for k in range(0, len(cases), 16):
+                exit_if_paused(out)
                 batch = cases[k:k+16]
                 for mode in ("full", "reset", "goal_mid", "progress", "prefix", "landmark", "namesake"):
                     use = batch

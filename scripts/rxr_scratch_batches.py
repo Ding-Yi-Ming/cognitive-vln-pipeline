@@ -320,8 +320,7 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
                 [v.sum() for v in (nll, route, future, count)]
             ) / len(ids)
             length = t["length"]
-            now = t["horizon"] == 0
-            moving = t["origin"][now]
+            moving = t["plan_origin"]
             best = y.points.argmax(1)
             hits = (best[moving, None] == t["legal"]).any(1)
             predicted_branch = x["departure"][moving, best[moving]]

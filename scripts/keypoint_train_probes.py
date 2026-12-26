@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import torch
 import train_k4
+from keypoint_wait import exit_if_paused
 from rxr_fit_pool import POOL, SEED, read
 from rxr_scratch_batches import load_training
 
@@ -68,6 +69,7 @@ def wait_for_training_window(run_dir):
     started = time.perf_counter()
     waiting = False
     while True:
+        exit_if_paused(run_dir)
         code = status(run_dir / "runner.exit")
         if code not in (None, 0):
             raise RuntimeError(f"Training runner failed with {code}")
@@ -78,7 +80,7 @@ def wait_for_training_window(run_dir):
                 raise RuntimeError(f"Training stage {tag} failed with {code}")
             if code is None:
                 active.append(tag)
-        if not active and not (run_dir / "user-paused.json").exists():
+        if not active:
             return time.perf_counter() - started if waiting else 0.0
         if not waiting:
             print("Waiting for training window", active, flush=True)
@@ -176,6 +178,7 @@ def preserve_partial(destination, tag):
 
 
 def run(run_dir, destination, samples):
+    exit_if_paused(run_dir)
     destination.mkdir(exist_ok=True)
     c = read(run_dir / "data/config.json")
     original = read(run_dir / "english.json")
@@ -206,9 +209,7 @@ def run(run_dir, destination, samples):
         waited += wait_for_training_window(run_dir)
 
     while True:
-        if (run_dir / "user-paused.json").exists():
-            time.sleep(10)
-            continue
+        exit_if_paused(run_dir)
         pending = [tag for tag in tags(run_dir) if tag not in completed]
         for tag in pending:
             code = status(run_dir / f"probes-{tag}.exit")

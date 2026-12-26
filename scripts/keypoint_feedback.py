@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import torch
 from torch.nn import functional as F
 
-from keypoint_paths import shortest_path, teaching_plan
+from keypoint_paths import teaching_plan
 from keypoint_rollout import execute
 from keypoint_supervision import COUNT_WEIGHT, FUTURE_WEIGHT, inputs, loss, pose, targets
 from rxr_scratch_batches import GOAL_WEIGHT, MAX_STATE_POINTS, TEXT_WEIGHT, chunks, text_alignment
@@ -34,11 +34,11 @@ def correction(graph, index, route, cursor, node, remaining):
     j = min(range(cursor, len(route)), key=lambda i: (distances[index.column[route[i]]], i))
     if not math.isfinite(distances[index.column[route[j]]]):
         return None
-    path = shortest_path(graph, node, route[j])[0] if node != route[j] else []
+    path = index.path(node, route[j]) if node != route[j] else []
     suffix = (node, *path, *route[j+1:])
     if len(suffix) - 1 > remaining:
         # Near the physical deadline, supervise only if a direct recovery still fits.
-        path = shortest_path(graph, node, route[-1])[0] if node != route[-1] else []
+        path = index.path(node, route[-1]) if node != route[-1] else []
         if len(path) > remaining:
             return None
         suffix = (node, *path)
@@ -103,7 +103,7 @@ def collect(net, maps, demos, stochastic, *, first_moves=None):
         for lane, node in zip(active, moves, strict=True):
             target = None if node < 0 else node
             lane.actions.append(target)
-            arrivals, _ = execute(graph, lane.state, lane.run, target, BUDGET)
+            arrivals, _ = execute(graph, base.index, lane.state, lane.run, target, BUDGET)
             if first_moves is not None:
                 if (not arrivals or len(arrivals) > lane.d.end[0]
                         or tuple(v for _, v in arrivals) != lane.d.route[1:len(arrivals)+1]):

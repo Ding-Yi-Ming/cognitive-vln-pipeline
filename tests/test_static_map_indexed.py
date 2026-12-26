@@ -200,6 +200,36 @@ def test_gradients_and_head_isolation():
         )
 
 
+@pytest.mark.parametrize("with_portal", [True, False])
+def test_navigation_layout_preserves_trainable_encoder(monkeypatch, with_portal):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from keypoint_layout import SceneLayout
+
+    graph, _, _, model, _ = setup(example_scene(with_portal))
+    view, index = clean_view(graph), build_index(graph)
+    layout = SceneLayout(view, index, model.passage.steps)
+
+    def run(encode):
+        model.zero_grad(set_to_none=True)
+        torch.manual_seed(173)
+        m = encode()
+        loss = sum(t.square().sum() for t in
+                   (m.node_embeddings, m.region_content, m.region_topology))
+        loss.backward()
+        return vars(m), {k: p.grad for k, p in model.named_parameters()}
+
+    # Keep one layout across dropout, weight changes, and gradient passes.
+    for training in (False, True):
+        model.train(training)
+        reference = run(lambda: model(view, index))
+        actual = run(lambda: layout.encode(model))
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        with torch.no_grad():
+            model.local_output[1].bias.add_(0.25)
+
+
 def test_empty_groups_and_roomless():
     data = example_scene(False)
     for empty in [False, True]:

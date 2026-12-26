@@ -4,7 +4,14 @@ import argparse
 import os
 from pathlib import Path
 import select
-import time
+
+
+def exit_if_paused(directory):
+    """Leave the marker in place and release resources until an explicit restart."""
+    if (directory / "user-paused.json").exists():
+        print("Paused by user, exiting", directory, flush=True)
+        # A successful exit would allow a dependent shell to start the next job.
+        raise SystemExit(75)
 
 
 def wait(directory, markers, pids):
@@ -19,9 +26,7 @@ def wait(directory, markers, pids):
     print("Waiting for stages", str(directory), markers, flush=True)
     try:
         while True:
-            if (directory / "user-paused.json").exists():
-                time.sleep(1)
-                continue
+            exit_if_paused(directory)
             pending = []
             for name, pid in zip(markers, pids, strict=True):
                 path = directory / name
