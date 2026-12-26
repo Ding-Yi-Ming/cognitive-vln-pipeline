@@ -226,7 +226,7 @@ def phase_rank(row, phase):
 
     from cognitive_vln.map_policy.series import validation_rank
 
-    if phase == "r2r":
+    if phase in {"r2r", "joint"}:
         return validation_rank(row["r2r"])
     if phase != "rxr":
         raise ValueError("Unknown phase")

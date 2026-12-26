@@ -177,7 +177,6 @@ class Nav2(nn.Module):
         return x.float() @ self.projection[key + "_w"] + self.projection[key + "_b"]
 
     def forward(self, m):
-        from cognitive_vln.static_map.common import load
         from cognitive_vln.static_map.evaluation import precision
         from cognitive_vln.static_map.scoring import reproducible_encoding
         from cognitive_vln.static_map.targets import to_device
@@ -192,7 +191,7 @@ class Nav2(nn.Module):
             # A training building may first be read by an inference probe.
             # Its constant tensors must remain usable in later backward passes.
             with torch.inference_mode(False), torch.no_grad(), reproducible_encoding():
-                data = load(self.root / "prepared" / (s + ".pt"))
+                data = self.map_input(s)
                 if (
                     data["scene"] != s
                     or data["ids"] != m.ids
@@ -213,6 +212,10 @@ class Nav2(nn.Module):
             local=local.index_copy(0, m.regions, content),
             topology=self.project("region_topology", encoded.region_topology),
         )
+
+    def map_input(self, scene):
+        from cognitive_vln.static_map.common import load
+        return load(self.root / "prepared" / (scene + ".pt"))
 
 
 C8 = Path("runs/map_point_policy_joint_c8")

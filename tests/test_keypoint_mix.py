@@ -1,0 +1,96 @@
+"""Joint training isolation, route interpretation and exposure guarantees."""
+from collections import Counter
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+
+def test_rewordings_keep_order_and_directions():
+    from keypoint_augment import rewrite, TRAIN, PROBE
+    src = "Walk past the first chair. Turn right before the stairs. Stop near the desk."
+    assert rewrite(src, TRAIN) == "Go past the first chair. Make a right turn before the stairs. Stop close to the desk."
+    assert rewrite(src, PROBE) != rewrite(src, TRAIN)
+    with pytest.raises(ValueError):
+        rewrite(src, {"turn right": "turn left"})
+
+
+def test_replay_geometry_with_right_and_left_turn():
+    from keypoint_augment import geometry
+
+    xyz = np.array([(0., 0., 0.), (0., 0., -2.), (2., 0., -2.), (2., 0., -5.)])
+    g = SimpleNamespace(xyz=xyz, edge=lambda a, b: SimpleNamespace(path=xyz[[a,b]]))
+    assert geometry(g, [0,1,2,3], 0) == [[0, 2.], [90, 2.], [-90, 3.]]
+    assert geometry(g, [0,1,2,3], 90)[0] == [-90, 2.]
+    xyz[3,1] = 2
+    assert geometry(g, [0,1,2,3], 0) is None
+
+
+def test_scale_demo_stop_only_at_final_suffix():
+    from keypoint_mixed_data import scale_demo
+    from cognitive_vln.map_policy.geometry_graph import Edge, GeometryGraph
+
+    xyz = np.array([(0., 0., -i) for i in range(6)])
+    g = GeometryGraph(xyz, list("abcdef"), range(6), {"radius_m": 3, "min_move_m": .3})
+    for i in range(5):
+        g.add(i, i+1, Edge(xyz[[i, i+1]], 1.))
+    r = dict(id="demo", nodes=list(range(6)), stops=[1,4,5], heading=90)
+    demo = scale_demo("s", r, None, g, {})
+    assert demo.terminal_start == 4 and demo.route[-1] == 5
+    assert demo.samples[0]["initial_rotation"][1] == pytest.approx(-.5 ** .5)
+    with pytest.raises(ValueError):
+        scale_demo("s", dict(r, stops=[0,5]), None, g, {})
+
+
+def test_full_english_inputs_never_trade_for_extra_data():
+    from keypoint_mixed_data import epoch_pools, make_plan
+    from rxr_scratch_batches import Pool
+
+    def demo(i, s):
+        return SimpleNamespace(scene=s, eid=i, route=(0, 1), words=i,
+                               samples=[dict(initial_rotation=[0., 0., 0., 1.])])
+    pools, variants, tasks = {}, {}, {}
+    for src in ("r2r", "rxr"):
+        ds = {f"{src}/{i}": demo(f"{src}/{i}", "core") for i in range(24)}
+        ids = list(ds)
+        pools[src] = Pool(ds, {i:i for i in ids}, {i:ids[i:i+2] for i in range(0,24,2)}, {})
+        variants.update({i:demo("rewrite/"+i, "core") for i in ids})
+    for src in ("scale", "geometry"):
+        for i in range(21):
+            key = f"{src}/{i}"
+            tasks[key] = demo(key, src)
+    seen = Counter()
+    for epoch in range(1,9):
+        current = epoch_pools(pools, variants, tasks, epoch)
+        seq = make_plan(current, epoch)
+        for src, (ids, groups) in seq:
+            seen.update(ids)
+        for name, p in current.items():
+            rows = [i for src,(ids,_) in seq if src == name for i in ids]
+            assert len(rows) == len(set(rows)) and set(rows) == p.demos.keys()
+            if name in pools:
+                texts = [i for src,(_,groups) in seq if src == name for g in groups for i in g]
+                assert sorted(texts) == sorted(p.texts)
+                assert set(pools[name].demos) <= set(rows)
+    assert all(seen[i] == 1 for i in tasks)
+    assert all(seen[i] == 8 and seen[d.eid] == 2 for i,d in variants.items())
+
+
+def test_wording_probe_is_paired():
+    from train_keypoint_mix import paired_metrics
+
+    old = {k: {"success":k < 3} for k in range(6)}
+    new = {k: {"success":k > 2} for k in (0,2,5)}
+    assert paired_metrics(old,new) == dict(n=3, original=2, reworded=1, lost=2, gained=1, delta=-1/3)
+    with pytest.raises(ValueError):
+        paired_metrics(new,old)
+
+
+def test_steering_order_cannot_be_explained_by_a_landmark_side():
+    from keypoint_mixed_data import ordered_turns
+
+    g = SimpleNamespace(xyz=np.array([[0.,0.,0.], [0.,0.,-1.], [1.,0.,-1.], [1.,0.,-2.]]))
+    row = dict(nodes=[0,1,2,3], heading=0, text="Door on the left. Turn right. Turn left.")
+    assert ordered_turns(row, g)
+    assert not ordered_turns(dict(row, text="Turn left and turn right."), g)
+    assert not ordered_turns(dict(row, text="Turn around."), g)

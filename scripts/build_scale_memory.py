@@ -34,9 +34,9 @@ def vocabulary(c):
     print(len(texts), table.shape, meta["padding_test_cosine"])
 
 
-def prepare(c, pilot):
+def prepare(c, pilot, geometry=False):
     root = directory(c) / "scale"
-    meta = read(root / ("pilot.json" if pilot else "replay.json"))
+    meta = read(root / ("extra.json" if geometry else "pilot.json" if pilot else "replay.json"))
     cache = load(root / "text.pt")
     vectors = dict(zip(cache["texts"], cache["vectors"], strict=True))
     schema = load(Path(c["data"]["memory_root"]).parent / "encoder_only.pt")["schema"]
@@ -46,12 +46,14 @@ def prepare(c, pilot):
         s = rec["scene"]
         g = GeometryGraph.load(c, s)
         layout = read(root / s / "layout.json")
-        data = make_map(s, g, layout, schema, vectors, c["model"]["route_centers"])
+        if geometry and (layout["objects"] or layout["votes"] or layout["anchors"]):
+            raise ValueError("Unexpected semantics in geometry-only data")
+        data = make_map(s, g, layout, schema, vectors, None if geometry else c["model"]["route_centers"])
         save(root / s / "map.pt", data)
         print(
             s,
             len(data["ids"]),
-            len(data["memory"]["centers"]),
+            len(data["memory"].get("centers", ())),
             len(data["memory"]["regions"]),
             flush=True,
         )
@@ -60,10 +62,10 @@ def prepare(c, pilot):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("config", type=Path)
-    parser.add_argument("stage", choices=["vocabulary", "prepare", "pilot"])
+    parser.add_argument("stage", choices=["vocabulary", "prepare", "pilot", "geometry"])
     a = parser.parse_args()
     c = read(a.config)
     if a.stage == "vocabulary":
         vocabulary(c)
     else:
-        prepare(c, a.stage == "pilot")
+        prepare(c, a.stage == "pilot", a.stage == "geometry")

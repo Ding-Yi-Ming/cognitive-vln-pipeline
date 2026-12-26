@@ -55,7 +55,8 @@ def make_map(scene, graph, layout, schema, vectors, centers):
     x[:n, :3] = torch.as_tensor(graph.xyz)
     valid[:, :3] = True
     begin, end = n, n + len(objects)
-    box = torch.tensor([o[3] for o in objects], dtype=torch.float32)
+    # Unlabelled training buildings have no object or approach rows.
+    box = torch.tensor([o[3] for o in objects], dtype=torch.float32).reshape(-1, 6)
     x[begin:end, :6] = box
     x[begin:end, 6:9] = box[:, :3] - box[:, 3:] / 2
     x[begin:end, 9:12] = box[:, :3] + box[:, 3:] / 2
@@ -171,6 +172,12 @@ def make_map(scene, graph, layout, schema, vectors, centers):
         decision_edges=directed,
         decision_features=feat,
     )
+    if centers is None:
+        # The global keypoint policy never reads legacy route clusters.
+        keys = ("descriptions", "flags", "links", "link_features", "link_counts", "members")
+        memory = dict(zip(keys, assemble_evidence(table, features), strict=True))
+        memory.update(xyz=x[:, :3], kind=kind, valid=valid[:, :3].all(1), regions=index["region_rows"])
+        return dict(scene=scene, ids=ids, index=index, inputs=g, memory=memory)
     select = kind == KINDS.index("geometry")
     c, t, p = route_index(select, directed, length, centers)
     mask = valid[:, :3].all(1)

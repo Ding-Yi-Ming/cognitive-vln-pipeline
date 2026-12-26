@@ -11,7 +11,7 @@ import pytest
 
 @pytest.mark.parametrize("kind,exit_code", [
     ("intent", 0), ("controls", 0), ("diagnosis", 0), ("review", 0),
-    ("train", 0), ("train", 17), ("intent", 23),
+    ("train", 0), ("train", 17), ("intent", 23), ("expanded", 0), ("expanded", 17),
 ])
 def test_tmux_worker_survives_source_replacement(tmp_path, kind, exit_code):
     root = tmp_path / "navigation project"
@@ -48,19 +48,23 @@ fi""")
         path.parent.mkdir(parents=True)
         path.symlink_to(sys.executable)
     program = dict(intent="keypoint_intent", controls="keypoint_controls",
-                   diagnosis="keypoint_diagnose", review="keypoint_joint_review", train="train_k4")[kind]
-    (scripts / "rxr_fit_pool.py").write_text("import sys\nassert sys.argv[1]=='audit-r2r'")
+                   diagnosis="keypoint_diagnose", review="keypoint_joint_review", train="train_k4",
+                   expanded="train_keypoint_mix")[kind]
+    audit = "audit" if kind == "expanded" else "audit-r2r"
+    (scripts / "rxr_fit_pool.py").write_text(f"import sys\nassert sys.argv[1]=='{audit}'")
     (scripts / (program + ".py")).write_text(
         'import json, os, sys\nfrom pathlib import Path\n'
         'assert Path.cwd() == Path.home()\n'
         'Path("called").write_text(json.dumps(sys.argv))\n'
         f'raise SystemExit({exit_code})\n'
     )
-    name = "train_k4.sh" if kind == "train" else "keypoint_experiment.sh"
+    name = "train_k4.sh" if kind in {"train", "expanded"} else "keypoint_experiment.sh"
     launcher = scripts / name
     shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts" / name, launcher)
     out = runs / "regression"
     args = [out, "--initialize-from", data] if kind == "train" else [out.name, kind, data]
+    if kind == "expanded":
+        args = [out, "--expanded", data]
     env = dict(os.environ, HOME=str(root), PATH=str(root / "bin") + os.pathsep + os.environ["PATH"],
                CODEX_THREAD_ID="test-thread")
     subprocess.run(["bash", launcher, *args], env=env, check=True, cwd=tmp_path)
@@ -71,7 +75,7 @@ fi""")
         path.write_text("exit 99\n")
     result = subprocess.run(["bash", "-c", worker], cwd=tmp_path, env=env)
     assert result.returncode == int((out / "runner.exit").read_text()) == exit_code
-    extra = {"train": [out, "--initialize-from", data], "review": [out, *dependencies],
+    extra = {"train": [out, "--initialize-from", data], "expanded": [out, data], "review": [out, *dependencies],
              "diagnosis": [dependencies[0], data, out]}.get(kind, [data, out])
     assert json.loads((root / "called").read_text()) == [
         str(out / "code" / (program + ".py")), *map(str, extra)

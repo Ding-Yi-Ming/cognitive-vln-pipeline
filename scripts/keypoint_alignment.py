@@ -15,7 +15,7 @@ def start_pose(demo):
     return demo.scene, demo.route[0], tuple(demo.samples[0]["initial_rotation"])
 
 
-def match_batches(pool, batches, seed):
+def match_batches(pool, batches, seed, *, source="r2r"):
     """Keep scene order, batch sizes and text groups. Mix goals at each start."""
     rng = random.Random(seed)
     poses = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
@@ -37,8 +37,8 @@ def match_batches(pool, batches, seed):
     plan = []
     for src, (ids, groups) in batches:
         scene = pool.demos[ids[0]].scene
-        if src != "r2r" or any(pool.demos[i].scene != scene for i in ids):
-            raise ValueError("Mixed split or scene in matched R2R pass")
+        if src != source or any(pool.demos[i].scene != scene for i in ids):
+            raise ValueError("Mixed split or scene in matched pass")
         plan.append((src, ([ordered[scene].pop() for _ in ids], groups)))
     if any(ordered.values()):
         raise ValueError("Missing matched instructions")

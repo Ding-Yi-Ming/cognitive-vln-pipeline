@@ -162,6 +162,11 @@ def physical_graph(c, raw, surface):
                 ):
                     break
                 poly = [list(k) for k in surface.request.points]
+                # A successful NavMesh query can snap to a different surface.
+                # Discard the whole connection before introducing any subnodes.
+                if (len(poly) < 2 or math.dist(poly[0], p) > 1e-4
+                        or math.dist(poly[-1], q) > 1e-4):
+                    break
                 segments.append(Edge(poly, dist))
             if (
                 len(segments) != parts

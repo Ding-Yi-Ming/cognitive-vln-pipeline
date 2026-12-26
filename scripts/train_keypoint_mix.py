@@ -1,0 +1,167 @@
+"""One joint run from scratch, no weakly labelled pretraining or transfer."""
+import argparse
+import math
+from collections import Counter
+from pathlib import Path
+
+import torch
+
+import train_k4 as k
+from cognitive_vln.map_policy.config import read, write
+from cognitive_vln.static_map.common import save
+from keypoint_mixed_data import ExpandedMaps, epoch_pools, expansion, make_plan
+from keypoint_policy import KeypointPolicy
+
+RATES = dict(navigation_lr=1e-4, front_lr=1e-4, map_lr=6e-5)
+SOURCES = ["r2r", "rxr", "rewrite", "scale", "landmarks", "geometry"]
+
+
+def paired_metrics(original, alternate):
+    if not alternate or not alternate.keys() <= original.keys():
+        raise ValueError("Missing original for held-out rewording")
+    prior = sum(original[i]["success"] for i in alternate)
+    now = sum(a["success"] for a in alternate.values())
+    lost = sum(original[i]["success"] and not a["success"] for i, a in alternate.items())
+    gains = sum(not original[i]["success"] and a["success"] for i, a in alternate.items())
+    return dict(n=len(alternate), original=prior, reworded=now, lost=lost, gained=gains,
+                delta=(now - prior) / len(alternate))
+
+
+def wording_probe(out, c, net, maps, held, dest):
+    """Paired same-route check only. No effect on stopping or model selection."""
+    k.probes(c, net, maps, [held], dest / "heldout", roster=out / "paired")
+    old = read(dest / "train/metrics.json")["r2r"]
+    new = read(dest / "heldout/metrics.json")["r2r"]
+    if len(new) != 512:
+        raise ValueError("Incomplete held-out check")
+    stats = paired_metrics(old, new)
+    write(dest / "paired.json", stats)
+    print("Paired wording", stats, flush=True)
+
+
+def source_counts(pools):
+    def source(name, i):
+        return i.split("/")[0] if "/" in i else name
+
+    counts = Counter(source(s, i) for s, p in pools.items() for i in p.demos)
+    if set(counts) != set(SOURCES):
+        raise ValueError("Missing training source")
+    return dict(counts)
+
+
+def setup(out, folder, max_epochs):
+    info = read(out / "english-pool/english.json")
+    if info != read(k.FOLDER / "english.json") or info != read(folder / "english-pool/english.json"):
+        raise ValueError("English split or training roles changed")
+    if max_epochs < 8:
+        raise ValueError("One complete ScaleVLN rotation needs eight epochs")
+    settings = dict(
+        experiment="joint_keypoints_13", sources=SOURCES, seed=k.SEED, max_epochs=max_epochs,
+        min_epochs=k.MIN_EPOCHS, patience=k.PATIENCE, batch=k.BATCH, precision="bf16",
+        initialization="random policy, map encoder and projections; no optimizer state",
+        freeze_text_backbone=True, learning_rates=RATES, data=str(folder),
+        budget="all English originals + 1/4 of alternative wordings + 1/8 per ScaleVLN building",
+        selection="R2R val_unseen success, SPL, nDTW", train_probe_samples=1024,
+        feedback=dict(start_epoch=4, sources=["r2r"], interval=k.FEEDBACK_INTERVAL,
+                      trial_interval=k.TRIAL_INTERVAL),
+        weights=dict(goal=k.GOAL_WEIGHT, future=k.FUTURE_WEIGHT, count=k.COUNT_WEIGHT,
+                     progress=k.PROGRESS_WEIGHT, branch=k.BRANCH_WEIGHT, paraphrase=k.TEXT_WEIGHT,
+                     matched=k.ALIGN_WEIGHT, fork=k.FORK_WEIGHT),
+    )
+    c = k.configure(out, settings)
+    write(out / "english-original.json", info)
+    k.seed_all(k.SEED)
+    core = k.load_training(k.FOLDER, info, c)
+    labels = read(folder / "stops.json")
+    stops = {i: s for name, pool in core.items() for i, s in k.success_sets(labels[name], pool).items()}
+    info = k.training_probes(info, read(k.rxr_fit_pool.POOL / "roster.json"), core, 1024)
+    write(out / "english.json", info)
+    net = KeypointPolicy(c).cuda()
+    maps = ExpandedMaps(c, info, "cuda")
+    ev = k.Evaluation(c, "cuda", memories=maps.memories)
+    seen_ev = k.Evaluation(c, "cuda", split="val_seen", memories=maps.memories)
+    if set(ev.roster.scenes) != maps.unseen or not set(seen_ev.roster.scenes) <= maps.allowed:
+        raise ValueError("Validation split mismatch")
+    meta = read(folder / "data/words/metadata.json")
+    if meta["weights"] != read(k.FOLDER / "data/words/metadata.json")["weights"]:
+        raise ValueError("Text backbone changed")
+    variants, tasks, held, added = expansion(folder, core, maps, stops)
+    if len(maps.auxiliary) != 665 or len(maps.allowed) != 726:
+        raise ValueError("Incomplete building coverage for this experiment")
+    if (set(stops) != {i for p in core.values() for i in p.demos} | {d.eid for d in variants.values()} | set(tasks)
+            or any(i.startswith("heldout/") for i in stops)):
+        raise ValueError("Wrong source of training goals")
+    (out / "paired").mkdir()
+    write(out / "paired/english.json", {"diagnostic": {"r2r": read(folder / "paired.json")}})
+    counts = net.parameter_counts()
+    init = dict(initialization=settings["initialization"], policy=counts,
+                trainable_map=sum(p.numel() for p in maps.parameters() if p.requires_grad),
+                map_architecture=c["map_architecture"], neobert=meta["weights"], added=dict(added),
+                original={s: dict(instructions=len(p.texts), demos=len(p.demos), text_only=len(p.over_budget))
+                          for s, p in core.items()}, buildings=len(maps.allowed))
+    write(out / "initialization.json", init)
+    print("random initialization", init, flush=True)
+    return c, net, maps, core, variants, tasks, held, stops, ev, seen_ev
+
+
+def run(out, folder, max_epochs):
+    k.exit_if_paused(out)
+    with k.stage(out, "preflight"):
+        c, net, maps, core, variants, tasks, held, stops, ev, seen_ev = setup(out, folder, max_epochs)
+    rows, opt = [], None
+    with k.stage(out, "joint"):
+        for epoch in range(1, max_epochs+1):
+            k.exit_if_paused(out)
+            tag = f"joint-{epoch:02d}"
+            dest = out / tag
+            with k.stage(out, "fit-" + tag):
+                dest.mkdir()
+                pools = epoch_pools(core, variants, tasks, epoch)
+                plan = make_plan(pools, f"{k.SEED}/{tag}")
+                if opt is None:
+                    opt, lr = k.optimizer(net, maps, RATES, len(plan) * max_epochs)
+                counts = source_counts(pools)
+                manifest = {s: {d.scene for d in p.demos.values()} for s, p in pools.items()}
+                if set.union(*manifest.values()) != maps.allowed:
+                    raise ValueError("Training building coverage incomplete")
+                exposure = dict(counts=counts, steps=len(plan), total=sum(counts.values()),
+                                buildings={s: len(b) for s, b in manifest.items()})
+                print("epoch budget", tag, exposure, flush=True)
+                write(dest / "exposure.json", exposure)
+                write(dest / "schedule.json", [(s, ids) for s, (ids, _) in plan])
+                stats = k.train(out, net, maps, pools, plan, opt, lr, tag, stops=stops,
+                                feedback_sources={"r2r"} if epoch >= 4 else set())
+                if stats["demos"] != exposure["total"] or not math.isfinite(stats["action"]):
+                    raise ValueError("Invalid epoch updates")
+                stats["exposure"] = exposure
+                opt.zero_grad(set_to_none=True)
+                save(dest / "weights.pt", dict(tag=tag, policy=net.state_dict(), map=maps.state_dict()))
+                save(out / "optimizer.pt", dict(tag=tag, optimizer=opt.state_dict(), schedule=lr.state_dict(),
+                                                cpu_rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state()))
+                write(dest / "fit.json", stats)
+            k.evaluate_epoch(out, c, net, maps, ev, seen_ev, core, rows, tag, phase="joint")
+            with k.stage(out, "wording-" + tag):
+                wording_probe(out, c, net, maps, held, dest)
+            if k.phase_status(rows, "joint")["stop"]:
+                break
+    with k.stage(out, "verify"):
+        best = max(rows, key=lambda r: k.validation_rank(r["r2r"]))
+        rxr = max(rows, key=lambda r: k.phase_rank(r, "rxr"))
+        for key, candidate in (("best_r2r", best), ("best_rxr", rxr), ("final", rows[-1])):
+            (out / (key + ".pt")).symlink_to(Path(candidate["tag"]) / "weights.pt")
+        k.restore(out, best["tag"], net, maps)
+        ev.run(net, maps, len(rows)+1, out / "replay")
+        if k.outcomes(out / "replay") != k.outcomes(out / best["tag"] / "r2r"):
+            raise ValueError("Best full replay changed")
+        write(out / "summary.json", dict(best_r2r=best, best_rxr=rxr, final=rows[-1],
+              replay_verified=True, wording=read(out / best["tag"] / "paired.json"),
+              target_met=k.meets_target(best) and best["rxr"]["counts"]["success"] >= k.RXR_TARGET))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--max-epochs", type=int, default=12)
+    args = parser.parse_args()
+    run(args.out.resolve(), args.folder.resolve(), args.max_epochs)

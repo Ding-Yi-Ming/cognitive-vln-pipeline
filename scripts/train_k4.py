@@ -97,7 +97,7 @@ def optimizer(net, maps, hp, steps):
     return opt, torch.optim.lr_scheduler.LambdaLR(opt, factor)
 
 
-def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None):
+def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sources=None):
     net.train()
     maps.train()
     tic = time.perf_counter()
@@ -122,7 +122,9 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None):
         exit_if_paused(out)
         pool = pools[src]
         ids, groups = batch
-        texts = [i for g in groups for i in g]
+        # Single-instruction auxiliary demonstrations have no independent
+        # contrastive group. Their command still participates in all decisions.
+        texts = [i for g in groups for i in g] if groups else ids
         if (seen[src].intersection(ids) or text[src].intersection(texts)
                 or len(set(ids)) != len(ids) or len(set(texts)) != len(texts)):
             raise ValueError("Repeated training instruction")
@@ -131,14 +133,15 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None):
         states += sum(1 + pool.demos[i].cost[0] for i in ids)
         check = step in checks
         trials = {}
-        if stops is not None and (check or step % TRIAL_INTERVAL == 0):
+        feedback_enabled = stops is not None and (feedback_sources is None or src in feedback_sources)
+        if feedback_enabled and (check or step % TRIAL_INTERVAL == 0):
             trials = distance_trials(net, maps, [pool.demos[i] for i in ids], stops)
             for trial in trials.values():
                 paired[trial["prefer"] or "tie"] += 1
                 paired["near_success"] += int(trial["near"]["success"])
                 paired["far_success"] += int(trial["far"]["success"])
             record(out, "distance-trials.jsonl", dict(tag=tag, step=step, trials=trials))
-        online = stops is not None and (check or step % FEEDBACK_INTERVAL == 0)
+        online = feedback_enabled and (check or step % FEEDBACK_INTERVAL == 0)
         stats = update(net, maps, pool, batch, opt, check, trials=trials, stops=stops, online=online)
         if stops is not None:
             fork_count += stats["fork_count"]
@@ -227,7 +230,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None):
 
 
 @torch.inference_mode()
-def probes(c, net, maps, pools, dest, reuse_paths=(), wait=None):
+def probes(c, net, maps, pools, dest, reuse_paths=(), wait=None, *, roster=None):
     """Training fit only. Use the same closed-loop action rule and Habitat scoring."""
     pools = list(pools)
     expected = {
@@ -301,7 +304,7 @@ def probes(c, net, maps, pools, dest, reuse_paths=(), wait=None):
             rxr_fit_pool.__file__,
             "measure",
             str(dest),
-            str(Path(c["run"])),
+            str(Path(c["run"]) if roster is None else roster),
             str(Path(c["run"]) / "data/config.json"),
         ],
         check=True,
@@ -338,7 +341,7 @@ def select_r2r(rows):
     }
 
 
-def evaluate_epoch(out, c, net, maps, ev, seen_ev, pools, rows, tag):
+def evaluate_epoch(out, c, net, maps, ev, seen_ev, pools, rows, tag, *, phase="r2r"):
     exit_if_paused(out)
     dest = out / tag
     net.eval()
@@ -376,7 +379,7 @@ def evaluate_epoch(out, c, net, maps, ev, seen_ev, pools, rows, tag):
         write(dest / "train/result.json", diag)
         row = {
             "tag": tag,
-            "phase": "r2r",
+            "phase": phase,
             "training": read(dest / "fit.json"),
             "train_probe": diag,
             "r2r": r2r,
@@ -385,9 +388,11 @@ def evaluate_epoch(out, c, net, maps, ev, seen_ev, pools, rows, tag):
             "plan": {"r2r": r2r_plan},
         }
         rows.append(row)
-        state = phase_status(rows, "r2r")
+        state = phase_status(rows, phase)
         record(out, "epochs.jsonl", row)
-        write(out / "best.json", select_r2r(rows)["best_r2r"])
+        best = (select_r2r(rows)["best_r2r"] if phase == "r2r"
+                else max(rows, key=lambda item: validation_rank(item["r2r"])))
+        write(out / "best.json", best)
         write(out / "r2r-status.json", state)
         print(tag, "unseen R2R", r2r["success"], "phase", state, flush=True)
 

@@ -112,9 +112,12 @@ class GraphInputs(MemoryAdapter):
 class KeypointMaps(Nav2):
     """Reuse J2's map inputs and projection. No local candidates or route centers."""
 
-    def __init__(self, c, english, device):
-        parent = read(C8 / "data/ready.json")["static_source"]["run_id"]
-        super().__init__(NAV2, parent, device)
+    def __init__(self, c, english, device, *, scratch=False):
+        if scratch:
+            self.fresh_encoder(c, device)
+        else:
+            parent = read(C8 / "data/ready.json")["static_source"]["run_id"]
+            super().__init__(NAV2, parent, device)
         self.config = c
         if self.allowed != set(english["train"]) or self.unseen != set(
             english["unseen"]
@@ -138,6 +141,32 @@ class KeypointMaps(Nav2):
                 self.graphs[scene] = graph
                 self.memories[scene] = adapter.memory(graph, self.device)
             print("maps ready", split, len(scenes), flush=True)
+
+    def fresh_encoder(self, c, device):
+        """Only the input vocabulary and architecture are reused, never parameters."""
+        from cognitive_vln.static_map.common import load
+        from cognitive_vln.static_map.model import IndexedMapEncoder
+
+        torch.nn.Module.__init__(self)
+        self.root, self.device = NAV2, torch.device(device)
+        split = read(NAV2 / "split_manifest.json")
+        self.allowed, self.unseen = set(split["train"]), set(split["val_unseen"])
+        if self.allowed & (self.unseen | set(split["test"])):
+            raise ValueError("Invalid training buildings")
+        # The exported data schema is stored alongside the old encoder.
+        schema = load(NAV2 / "encoder_only.pt")["schema"]
+        arch = c["map_architecture"]
+        self.model = IndexedMapEncoder(schema, c["model"]["text_dim"], arch).to(device)
+        for name, p in self.model.named_parameters():
+            p.requires_grad_(".attention.lin_skip." not in name)
+        self.projection = torch.nn.ParameterDict()
+        for key in ("local", "region_content", "region_topology"):
+            w = torch.empty(arch["memory_dim"], c["model"]["hidden_dim"], device=device)
+            self.projection[key + "_w"] = torch.nn.Parameter(torch.nn.init.xavier_uniform_(w))
+            self.projection[key + "_b"] = torch.nn.Parameter(w.new_zeros(w.size(1)))
+        self.precision = c["training"]["precision"]
+        self.inputs = {}
+        self.eval()
 
     def forward(self, base):
         if base is not self.memories[base.scene] or (

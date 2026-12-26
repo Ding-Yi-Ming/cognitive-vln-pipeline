@@ -10,6 +10,12 @@ if [[ ${1:-} != --worker ]]; then
   session=navigation-research
   tag=$(basename "$out")
   tag="r2r-${tag#map_point_policy_r2r_iteration_}"
+  if [[ ${1:-} == --expanded ]]; then
+    tag="mix-${tag#r2r-map_point_policy_joint_iteration_}"
+    folder=$(realpath -e "${2:?supply the verified data folder}")
+    shift 2
+    set -- --expanded "$folder" "$@"
+  fi
   [[ "$tag" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "Invalid tmux window name" >&2; exit 1; }
   wake="$HOME/.local/share/research-tools/codex_wake_on_result.py"
   "$wake" --thread "${CODEX_THREAD_ID:?missing originating conversation}" --probe
@@ -23,6 +29,9 @@ if [[ ${1:-} != --worker ]]; then
   done
   mkdir -p "$(dirname "$out")"
   mkdir "$out"
+  if [[ ${1:-} == --expanded ]]; then
+    printf '%s\n' "$2" >"$out/expanded.path"
+  fi
   # Snapshot the worker shell as well as Python before handing off to tmux.
   mkdir "$out/code"
   cp scripts/*.py scripts/train_k4.sh "$out/code/"
@@ -35,11 +44,17 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
 printf '%s\n' "$$" > wake.pid
+phase=r2r
+detail="每次先单独训练 R2R，完整验证有效后再扩数据。"
+if [[ -e expanded.path ]]; then
+  phase=joint
+  detail="用户明确要求混合从零联合训练。检查全部来源、512 对同路线改写、同楼新路线、R2R 与英语 RxR 完整验证。"
+fi
 exec "$HOME/.local/share/research-tools/codex_wake_on_result.py" \
   --thread "$(cat codex-thread.txt)" --directory "$PWD" --progress-interval 3600 \
-  --stage "runner.exit:$(cat trainer.pid)" --stage preflight.exit --stage r2r.exit \
+  --stage "runner.exit:$(cat trainer.pid)" --stage preflight.exit --stage "$phase.exit" \
   --stage verify.exit \
-  --description "全图自主关键点导航。每次先单独训练 R2R，完整验证有效后再扩数据。先读 runs/v3_research/PLAN.md 顶部。定时检查进度，终态核验回放、训练抽样、近远试走、同楼新路线、未见楼、长途与逐例得失，分析后继续迭代。保留原评分、导航方式及每小时与终态回执，不打包。" >>wake.log 2>&1
+  --description "全图自主关键点导航。${detail}先读 runs/v3_research/PLAN.md 顶部。定时检查进度，终态核验回放、训练抽样、近远试走、同楼新路线、未见楼、长途与逐例得失，分析后继续迭代。保留原评分、导航方式及每小时与终态回执，不打包。" >>wake.log 2>&1
 WAKE
   printf -v command '%q ' bash "$out/code/train_k4.sh" --worker "$root" "$out" "$@"
   pid=$(tmux new-window -dP -F '#{pane_pid}' -t "$session" -c "$root" -n "$tag-fit" "exec $command")
@@ -70,6 +85,13 @@ pool="$out/english-pool"
 frozen="$root/runs/v3_research/rxr-scratch-checks/en"
 cd "$src"
 date -u
+if [[ ${1:-} == --expanded ]]; then
+  shift
+  "$root/.sim/bin/python" "$out/code/rxr_fit_pool.py" audit "$pool"
+  "$root/.model/bin/python" "$out/code/train_keypoint_mix.py" "$out" "$@"
+  date -u
+  exit 0
+fi
 # Recheck R2R against the raw split, without requiring the RxR corpus.
 "$root/.sim/bin/python" "$out/code/rxr_fit_pool.py" audit-r2r "$pool"
 # Keep the diagnostic manifest isolated from other running processes.
