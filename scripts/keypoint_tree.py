@@ -51,8 +51,11 @@ def roads(index):
 @lru_cache(maxsize=4)
 @torch.inference_mode(False)
 def device_roads(index, device):
+    """Cache the policy's distance feature once per resident graph, never learned values."""
     meters, hops, _, _, turns = roads(index)
-    return tuple(torch.as_tensor(v, device=device) for v in (meters, hops, turns))
+    distance = torch.as_tensor(meters, device=device)
+    log_distance = distance.masked_fill(~distance.isfinite(), 0).log1p()
+    return log_distance, torch.as_tensor(hops, device=device), torch.as_tensor(turns, device=device)
 
 
 def tree_rows(index, histories, parent, device, budget):

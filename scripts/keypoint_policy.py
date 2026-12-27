@@ -44,13 +44,11 @@ class Prediction:
         """Gather exact supervised cells after inference, never feed targets to the policy."""
         w = legal.clamp_min(0)
         g = goal[moving]
-        dist, hops, _ = device_roads(self.encoded.memory.index, w.device)
+        log_distance, hops, _ = device_roads(self.encoded.memory.index, w.device)
         left = self.route_key[moving[:, None], w]
         right = self.goal_query[moving, g]
         score = (left * right[:, None]).sum(-1)
-        metric = dist[w, g[:, None]]
-        score = score + self.distance_weight[moving[:, None], w] * metric.masked_fill(
-            ~metric.isfinite(), 0).log1p()
+        score = score + self.distance_weight[moving[:, None], w] * log_distance[w, g[:, None]]
         score = score + self.prior[moving, g, None]
         valid = (legal >= 0) & (hops[w, g[:, None]] <= self.remaining[moving[:, None], w])
         return score.masked_fill(~valid, -torch.inf) - self.points[moving].logsumexp(1, keepdim=True)
@@ -191,58 +189,88 @@ class JointNavigation(nn.Module):
         return key, query, penalty.squeeze(-1), stop.float(), self.gate(state).float()
 
 
-def prior_columns(evidence, gate, sizes, memory):
+def prior_columns(evidence, gate, sizes, previous):
     """Learn how much of the previous complete distribution survives this step."""
     def bias(previous, blend):
         return blend.sigmoid() * (previous * previous.size(1)).log1p()
-    if memory is not None:
-        if list(sizes) != [1]*len(evidence) or memory.goal.shape != evidence.shape:
-            raise ValueError("Wrong number of active trajectories")
-        return bias(memory.goal, gate)
-    prior = torch.zeros_like(evidence)
+    # A live rollout has one previous distribution per lane. A training
+    # tile can start midway through one trajectory; its other starts are fresh.
+    if previous is None:
+        prior = torch.zeros_like(evidence)
+    else:
+        first = bias(previous, gate[:len(previous)])
+        prior = F.pad(first, (0, 0, 0, len(evidence) - len(first)))
     if max(sizes) == 1:
         return prior
     starts = list(accumulate(sizes, initial=0))[:-1]
-    for j in range(1, max(sizes)):
-        ids = torch.as_tensor([a+j for a, s in zip(starts, sizes, strict=True) if s > j],
-                              device=gate.device)
+    steps = [[a+j for a, s in zip(starts, sizes, strict=True) if s > j]
+             for j in range(1, max(sizes))]
+    indices = torch.tensor([i for step in steps for i in step]).to(gate.device, non_blocking=True)
+    for ids in indices.split(list(map(len, steps))):
         prev = (evidence[ids-1] + prior[ids-1]).softmax(1)
         prior = prior.index_copy(0, ids, bias(prev, gate[ids]))
     return prior
 
 
-def score_pairs(key, query, scale, meters, hops, remaining):
+def score_pairs(key, query, scale, log_distance, hops, remaining):
     s = torch.bmm(key.float(), query.float().transpose(1, 2))
-    s = s + scale[:, :, None] * meters.masked_fill(~meters.isfinite(), 0).log1p()
-    valid = hops[None] <= remaining[:, :, None]
+    s.add_(scale[:, :, None] * log_distance)
     # Finite floor inside reductions prevents NaN derivatives on empty rows.
-    return s.masked_fill(~valid, -1.e30)
+    return s.masked_fill_(hops[None] > remaining[:, :, None], -1.e30)
 
 
-def marginals(key, query, scale, meters, hops, remaining, gate, sizes, memory):
-    # Stream over independent states, never over a subset of allowed targets.
-    # Recompute large score tiles on backward, retaining only the 1-D marginals.
-    n = key.size(1)
-    chunk = max(1, 24_000_000 // (n*n))
-    large = len(key)*n*n > 30_000_000
-    def reduce(k, q, s, r, prior=None):
-        z = score_pairs(k, q, s, meters, hops, r)
-        if prior is None:
-            return z.logsumexp(1)
-        return (z+prior[:, None]).logsumexp(2)
-    def tiles(prior=None):
-        result = []
-        for i in range(0, len(key), chunk):
-            sl = slice(i, i+chunk)
-            args = key[sl], query[sl], scale[sl], remaining[sl], None if prior is None else prior[sl]
-            result.append(checkpoint(reduce, *args, use_reentrant=False) if large and torch.is_grad_enabled()
-                          else reduce(*args))
-        return torch.cat(result)
-    columns = tiles()
-    prior = prior_columns(columns, gate, sizes, memory)
-    points = tiles(prior)
-    goal = columns + prior
-    return points.masked_fill(remaining < 0, -torch.inf), goal, prior
+# Actual decision states, not optimizer batches. The 80 GB training GPU has
+# room for wider feature tiles and the two FP32 logsumexp inputs (~9 B/pair
+# including the mask). Keep a separate bound on retained activation memory.
+FEATURE_TOKENS = 90_000
+FEATURE_PAIRS = 155_000_000
+RETAIN_TOKENS = 120_000
+RETAIN_PAIRS = 400_000_000
+SCORE_PAIRS = 96_000_000
+RETAIN_SCORES = 800_000_000
+# Keep the tiling used to generate the deployment traces. With BF16, changing
+# matrix shapes can flip a close argmax even at the same parameter values.
+ROLLOUT_TOKENS = 60_000
+ROLLOUT_PAIRS = 24_000_000
+
+
+def _reduce_pairs(key, query, scale, log_distance, hops, remaining, gate, sizes, previous):
+    # Both marginals share the same FP32 logits and their backward matmuls.
+    scores = score_pairs(key, query, scale, log_distance, hops, remaining)
+    columns = scores.logsumexp(1)
+    prior = prior_columns(columns, gate, sizes, previous)
+    points = (scores + prior[:, None]).logsumexp(2)
+    return points.masked_fill(remaining < 0, -torch.inf), columns + prior, prior
+
+
+def marginals(key, query, scale, log_distance, hops, remaining, gate, sizes, memory, *, rollout=False):
+    count, n = key.shape[:2]
+    if not sizes or min(sizes) < 1 or sum(sizes) != count:
+        raise ValueError("Invalid trajectory lengths")
+    if memory is not None and (max(sizes) != 1 or memory.goal.shape != (count, n)):
+        raise ValueError("Wrong number of active trajectories")
+    chunk = max(1, (ROLLOUT_PAIRS if rollout else SCORE_PAIRS) // (n*n))
+    recompute = torch.is_grad_enabled() and count*n*n > RETAIN_SCORES
+    bounds = list(accumulate(sizes, initial=0))
+    parts = []
+    for start in range(0, count, chunk):
+        end = min(start + chunk, count)
+        sl = slice(start, end)
+        lengths = [min(end, b) - max(start, a) for a, b in zip(bounds, bounds[1:])
+                   if a < end and b > start]
+        previous = None
+        if memory is not None:
+            previous = memory.goal[sl]
+        elif start not in bounds:
+            # Continue from the unmasked goal logits, including their gradient.
+            previous = parts[-1][1][-1:].softmax(1)
+        args = (key[sl], query[sl], scale[sl], log_distance, hops, remaining[sl],
+                gate[sl], lengths, previous)
+        parts.append(checkpoint(_reduce_pairs, *args, use_reentrant=False, preserve_rng_state=False)
+                     if recompute else _reduce_pairs(*args))
+    if len(parts) == 1:
+        return parts[0]
+    return tuple(torch.cat(xs) for xs in zip(*parts, strict=True))
 
 
 class KeypointPolicy(nn.Module):
@@ -300,8 +328,13 @@ class KeypointPolicy(nn.Module):
         budget = self.navigation.budget
         n = len(m.rows)
         count = len(x["episode"])
-        max_rows = max(1, min(60_000//len(m.local), 24_000_000//(n*n)))
-        large = count*n*n > 30_000_000 or count*len(m.local) > 60_000
+        # Paired feedback and its replay both use gradients with dropout off.
+        # Only deployment and ordinary no-grad collection keep the narrow tiles.
+        rollout = not torch.is_grad_enabled()
+        tokens, pairs = ((ROLLOUT_TOKENS, ROLLOUT_PAIRS) if rollout
+                         else (FEATURE_TOKENS, FEATURE_PAIRS))
+        max_rows = max(1, min(tokens//len(m.local), pairs//(n*n)))
+        large = count*n*n > RETAIN_PAIRS or count*len(m.local) > RETAIN_TOKENS
         with torch.autocast(m.xyz.device.type, dtype=torch.bfloat16, enabled=m.xyz.is_cuda):
             words, _ = self.reader.language(x["words"], x["mask"])
             parts = []
@@ -314,9 +347,10 @@ class KeypointPolicy(nn.Module):
             here = tree["nodes"].gather(1, tree["prefix"][:, None]-1)
             remaining = budget - x["edges"][:, None] - tree["depth"]
             remaining = remaining.masked_fill((tree["depth"] == 0) | ~x["accessible"], -1)
-            meters, hops, _ = device_roads(m.index, m.rows.device)
-            points, goal, prior = marginals(key, query, scale, meters, hops, remaining, gate,
-                                             x["episode_sizes"], memory)
+            log_distance, hops, _ = device_roads(m.index, m.rows.device)
+            points, goal, prior = marginals(
+                key, query, scale, log_distance, hops, remaining, gate,
+                x["episode_sizes"], memory, rollout=rollout)
             # If no nonempty continuation can return to the current point, it
             # remains a valid destination by stopping here. Never invent a GO.
             terminal = torch.zeros_like(goal, dtype=torch.bool).scatter_(1, here, True)

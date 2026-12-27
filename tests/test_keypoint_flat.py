@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import torch
 
+import keypoint_policy as policy
 from cognitive_vln.map_policy.candidates import RouteState
 from cognitive_vln.map_policy.dataset import Segment
 from keypoint_layers import FlatGraph, relations
@@ -137,8 +138,11 @@ def test_marginals_and_pair_loss_match_dense_enumeration(case):
     net,maps,m=case
     x=inputs([segment(m,[0,1,2],[0,1,2])],m)
     y=net(net.encode(maps(m)),x)
-    dist,hops,_=device_roads(m.index,m.rows.device)
-    z=score_pairs(y.route_key,y.goal_query,y.distance_weight,dist,hops,y.remaining)
+    log_distance,hops,_=device_roads(m.index,m.rows.device)
+    raw = torch.from_numpy(roads(m.index)[0])
+    torch.testing.assert_close(log_distance, raw.masked_fill(~raw.isfinite(), 0).log1p())
+    assert raw[0,5].isinf()  # The cached feature must not mutate reachability.
+    z=score_pairs(y.route_key,y.goal_query,y.distance_weight,log_distance,hops,y.remaining)
     z=z+y.prior[:,None]
     torch.testing.assert_close(y.goal[:,:5], z.logsumexp(1)[:,:5])
     torch.testing.assert_close(y.points[y.remaining>=0],z.logsumexp(2)[y.remaining>=0])
@@ -155,6 +159,142 @@ def test_marginals_and_pair_loss_match_dense_enumeration(case):
         torch.testing.assert_close(v,t,atol=2e-5,rtol=1e-5)
 
 
+@pytest.mark.parametrize("tile,checkpointed", [(1, False), (2, True), (4, False), (99, False)])
+def test_score_tiles_preserve_causal_marginals_and_all_gradients(monkeypatch, tile, checkpointed):
+    # Include both mid-trajectory cuts and a fresh command in a continued tile.
+    torch.manual_seed(327)
+    sizes = [3, 1, 5, 2]
+    count, n = sum(sizes), 6
+    monkeypatch.setattr(policy, "SCORE_PAIRS", tile*n*n)
+    monkeypatch.setattr(policy, "RETAIN_SCORES", 0 if checkpointed else count*n*n)
+    key, query, scale, gate = params = [
+        torch.randn(*shape, requires_grad=True)
+        for shape in [(count, n, 4), (count, n, 4), (count, n), (count, 1)]]
+    distance = torch.rand(n, n)
+    hops = torch.randint(0, 4, (n, n), dtype=torch.uint8).fill_diagonal_(0)
+    remaining = torch.randint(0, 5, (count, n))
+    remaining[:, 0] = -1
+    remaining[-1] = -1
+    logits = (key @ query.transpose(1, 2) + scale[..., None] * distance)
+    logits = logits.masked_fill(~(hops <= remaining[..., None]), -1.e30)
+    goals, priors = [], []
+    for episode in logits.split(sizes):
+        for j, step in enumerate(episode):
+            prior = torch.zeros(n) if j == 0 else (
+                gate[len(goals)].sigmoid() * (goals[-1].softmax(0) * n).log1p())
+            goals.append(step.logsumexp(0) + prior)
+            priors.append(prior)
+    prior = torch.stack(priors)
+    points = (logits + prior[:, None]).logsumexp(2).masked_fill(remaining < 0, -torch.inf)
+    expected = points, torch.stack(goals), prior
+    calls = []
+    score = policy.score_pairs
+
+    def record(k, *args):
+        calls.append(len(k))
+        return score(k, *args)
+
+    monkeypatch.setattr(policy, "score_pairs", record)
+    actual = marginals(key, query, scale, distance, hops, remaining, gate, sizes, None)
+    assert sum(calls) == count and max(calls) <= tile
+    torch.testing.assert_close(actual, expected)
+
+    def gradient(outputs):
+        p, g, prior = outputs
+        return torch.autograd.grad(p[remaining >= 0].sum() + g[:, 1].sum() + prior[:, 2].sum(), params)
+
+    torch.testing.assert_close(gradient(actual), gradient(expected), atol=2.e-5, rtol=1.e-5)
+
+
+def test_score_tiles_do_not_cross_live_lanes(monkeypatch):
+    monkeypatch.setattr(policy, "ROLLOUT_PAIRS", 8)
+    key = torch.eye(2).expand(5, -1, -1)
+    scale, distance = torch.zeros(5, 2), torch.zeros(2, 2)
+    gate = torch.zeros(5, 1)
+    memory = PlanMemory(torch.tensor([[.2, .8], [.7, .3], [.5, .5], [.9, .1], [.1, .9]]))
+    args = key, key, scale, distance, distance, torch.ones_like(scale), gate
+    points, goals, prior = marginals(*args, [1]*5, memory, rollout=True)
+    expected = .5 * (2 * memory.goal).log1p()
+    torch.testing.assert_close(prior, expected)
+    torch.testing.assert_close(goals, key.logsumexp(1) + expected)
+    torch.testing.assert_close(points, (key + expected[:, None]).logsumexp(2))
+    with pytest.raises(ValueError, match="active trajectories"):
+        marginals(*args, [1, 2, 2], memory)
+
+
+def test_wide_training_tiles_preserve_deployment_tiling(case, monkeypatch):
+    net, maps, m = case
+    mem = net.encode(maps(m))
+    x = inputs([segment(m, [0, 1, 3, 4], [0, 1, 3])], m)
+    monkeypatch.setattr(policy, "ROLLOUT_PAIRS", len(m.rows)**2)
+    widths = []
+    net.history.register_forward_pre_hook(lambda _module, args: widths.append(len(args[2])))
+    train = net(mem, x)
+    assert widths == [3]
+    net.eval()
+    with torch.no_grad():
+        rollout = net(mem, x)
+    replay = net(mem, x)
+    assert widths == [3, 1, 1, 1, 3]
+    for field in ("points", "goal", "stop"):
+        torch.testing.assert_close(getattr(rollout, field), getattr(replay, field))
+        torch.testing.assert_close(getattr(train, field), getattr(replay, field),
+                                   atol=2.e-5, rtol=1.e-5)
+    replay.points[2, 0].backward()
+    assert net.navigation.gate.weight.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("limit", [0, 10_000])
+def test_sampled_replay_compacts_by_time_without_detaching_the_plan(case, monkeypatch, limit):
+    from keypoint_feedback import replay_sampled
+
+    net, maps, m = case
+    net.eval()
+    maps.eval()
+    segments = [segment(m, [0, 1, 3, 4], [0, 1, 3]), segment(m, [1], [0]),
+                segment(m, [2, 1, 0], [0, 2])]
+    lanes = [SimpleNamespace(d=s, rows=s.samples, events=s.events) for s in segments]
+    packed = net(net.encode(maps(m)), inputs(segments, m))
+    monkeypatch.setattr(policy, "RETAIN_TOKENS", limit)
+    replay, order = replay_sampled(net, net.encode(maps(m)), lanes)
+    assert order == [(0, 0), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2)]
+    for field in ("stop", "points", "goal"):
+        torch.testing.assert_close(getattr(replay, field), getattr(packed, field)[[0, 3, 4, 1, 5, 2]],
+                                   atol=2.e-5, rtol=1.e-5)
+    params = (net.navigation.gate.weight, net.navigation.query.weight, maps.model.text[1].weight)
+    actual = torch.autograd.grad(replay.points[-1, 0], params)
+    expected = torch.autograd.grad(packed.points[2, 0], params)
+    assert all(g.norm() > 0 for g in actual)
+    torch.testing.assert_close(actual, expected, atol=2.e-5, rtol=1.e-5)
+
+
+def test_grouped_sampling_and_gradient_replay_call_the_same_policy(case, monkeypatch):
+    from keypoint_feedback import grouped_feedback
+
+    net, maps, m = case
+    m.index.graph.ids = m.ids
+    maps.graphs = {m.scene: m.index.graph}
+    demo = segment(m, [0, 1, 3, 4], [0, 1, 3])
+    demo.route, demo.eid = (0, 1, 3, 4), "1"
+    pool = SimpleNamespace(demos={"1": demo}, feedback_rollouts=2)
+    # The first lane stops at the start, the other moves once and then stops.
+    draws = iter([[0., 1.], [0.]])
+    monkeypatch.setattr(torch, "rand_like", lambda x: x.new_tensor(next(draws)))
+    calls = []
+
+    def observe(module, args, output):
+        calls.append((module.training, output.stop.requires_grad, output.current.tolist()))
+
+    net.register_forward_hook(observe)
+    stats = grouped_feedback(net, maps, pool, ["1"], {"1": {4}}, True)
+    assert calls[:2] == calls[2:] and len(calls) == 4
+    assert all(not training and grad for training, grad, _ in calls)
+    assert stats["replay_error"] < 1.e-5 and stats["attempts"] == 2
+    assert stats["goal_states"] == stats["correct_moves"] + stats["correct_stops"] > 0
+    assert net.training and maps.training
+    assert maps.model.text[1].weight.grad.norm() > 0
+
+
 def test_goal_can_reverse_route_preference_under_identical_feasibility():
     key=torch.eye(2)[None]
     q=torch.tensor([[[3.,0.],[0.,2.]]])
@@ -164,10 +304,10 @@ def test_goal_can_reverse_route_preference_under_identical_feasibility():
 
 def test_budget_excludes_only_impossible_pairs_and_allows_direct_arrival(case):
     _,_,m=case
-    dist,hops,*_=roads(m.index)
+    dist,hops,_=device_roads(m.index,m.rows.device)
     key=torch.ones(1,6,2)
     query=torch.ones_like(key)
-    z=score_pairs(key,query,torch.zeros(1,6),torch.tensor(dist),torch.tensor(hops),
+    z=score_pairs(key,query,torch.zeros(1,6),dist,hops,
                   torch.tensor([[-1,0,1,2,3,-1]]))
     assert (z[0,0] < -1e20).all()
     assert (z[0,1] > -1e20).nonzero().flatten().tolist()==[1]

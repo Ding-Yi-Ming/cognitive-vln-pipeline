@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import torch
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from keypoint_paths import teaching_plan
 from keypoint_rollout import execute
@@ -92,7 +93,8 @@ def log_policy(stop, points, action):
 
 
 @torch.no_grad()
-def collect(net, maps, demos, stochastic, *, first_moves=None, encoded=None, initial_goals=None):
+def collect(net, maps, demos, stochastic, *, first_moves=None, encoded=None, initial_goals=None,
+            for_replay=False):
     scene = demos[0].scene
     if scene not in maps.allowed or any(d.scene != scene for d in demos):
         raise ValueError("Only training buildings can supply feedback")
@@ -116,7 +118,11 @@ def collect(net, maps, demos, stochastic, *, first_moves=None, encoded=None, ini
             row = pose(len(lane.events)-1, s.start, s.initial_rotation, s.node, s.position.tolist(), s.rotation)
             lane.rows.append(row)
             segments.append(Segment(scene, lane.d.eid, lane.d.words, lane.events, [row]))
-        y = net(memory, inputs(segments, base), memory=plan)
+        # Match the differentiable replay's BF16 kernels. Discard this graph
+        # immediately after the step; sampling and physical execution stay detached.
+        x = inputs(segments, base)
+        with torch.set_grad_enabled(for_replay):
+            y = net(memory, x, memory=plan)
         if initial_goals is not None and plan is None:
             for lane, goal in zip(active, y.memory.goal.detach().cpu().numpy(), strict=True):
                 initial_goals.setdefault(lane.d.eid, goal)
@@ -151,6 +157,7 @@ def collect(net, maps, demos, stochastic, *, first_moves=None, encoded=None, ini
         keep = [i for i, lane in enumerate(active) if lane.run["status"] is None]
         plan = y.memory.select(keep) if keep else None
         active = [active[i] for i in keep]
+        del y
     return lanes
 
 
@@ -266,53 +273,55 @@ def feedback_update(net, maps, pool, ids, opt, stops, stochastic, check, groups=
     net.eval()
     maps.eval()
     opt.zero_grad(set_to_none=True)
-    lanes = collect(net, maps, demos, stochastic)
+    encoded = net.encode(maps(base)) if stochastic else None
+    lanes = collect(net, maps, demos, stochastic, encoded=encoded, for_replay=stochastic)
     if not stochastic:
         net.train()
         maps.train()
-    labels, segments, audit = {}, [], []
-    # A sampled action's log probability depends on all preceding plan updates.
-    # Pack complete lanes together but never restart memory midway through one.
-    limit = BUDGET + 1 if stochastic else max(1, MAX_STATE_POINTS // len(base.rows))
+    labels, segments, audit, sampled_labels = {}, [], [], []
+    limit = max(1, MAX_STATE_POINTS // len(base.rows))
     hits = states = 0
     for lane in lanes:
         pairs, success = feedback_rows(lane, graph, base, stops[lane.d.eid], stochastic)
         hits += success
         states += len(pairs)
-        for offset in range(0, len(pairs), limit):
-            part = pairs[offset:offset+limit]
-            rows = [row for row, _ in part]
-            # Keep all causal events through the last supervised state only.
-            seg = Segment(scene, lane.d.eid, lane.d.words, lane.events[:rows[-1]["t"]+1], rows)
-            labels[id(seg)] = ([label for _, label in part], len(part)/len(pairs))
-            segments.append(seg)
+        if stochastic:
+            sampled_labels.append([label for _, label in pairs])
+        else:
+            for offset in range(0, len(pairs), limit):
+                part = pairs[offset:offset+limit]
+                rows = [row for row, _ in part]
+                # Keep all causal events through the last supervised state only.
+                seg = Segment(scene, lane.d.eid, lane.d.words, lane.events[:rows[-1]["t"]+1], rows)
+                labels[id(seg)] = ([label for _, label in part], len(part)/len(pairs))
+                segments.append(seg)
         if check:
             audit.append(dict(id=lane.d.eid, success=success, status=lane.run["status"],
                               history=[v for _, v in lane.events], choices=lane.actions,
                               states=[r["t"] for r in lane.rows], supervised=[r["t"] for r,_ in pairs],
                               feedback=[v if stochastic else v[0][0] for _,v in pairs]))
     value = replay_error = 0.
+    if stochastic:
+        y, order = replay_sampled(net, encoded, lanes)
+        actions, weights, sampled = zip(*(sampled_labels[i][t] for i, t in order), strict=True)
+        logp, replay_error = checked_log_policy(y, actions, sampled)
+        objective = -(logp * y.stop.new_tensor(weights)).sum() / len(ids)
+        if not objective.isfinite():
+            raise ValueError("Nonfinite online objective")
+        objective.backward()
+        value = objective.item()
     for part in chunks(segments, len(base.rows)):
         x = inputs(part, base)
         if set(x) & {"goal", "reward", "route", "options", "length", "progress"}:
             raise ValueError("Label leakage")
         y = net(net.encode(maps(base)), x)
         supervision = [v for s in part for v in labels[id(s)][0]]
-        if stochastic:
-            a, w, sampled = zip(*supervision)
-            action = torch.tensor(a, device=y.stop.device)
-            logp = log_policy(y.stop, y.points, action)
-            replay_error = max(replay_error, (logp.detach()-logp.new_tensor(sampled)).abs().max().item())
-            if replay_error > .05:
-                raise ValueError(f"Policy replay log probability changed by {replay_error}")
-            objective = -(logp * y.stop.new_tensor(w)).sum() / len(ids)
-        else:
-            t = corrected_targets(supervision, scene, base)
-            if not torch.equal(y.current, y.current.new_tensor([v[0][0][0] for v in supervision])):
-                raise ValueError("Expert corrected another pose")
-            first, goal, pairs = loss(y, x, t)
-            weights = first.new_tensor([labels[id(s)][1] for s in part])
-            objective = (weights * (first + GOAL_WEIGHT*goal + PAIR_WEIGHT*pairs)).sum() / len(ids)
+        t = corrected_targets(supervision, scene, base)
+        if not torch.equal(y.current, y.current.new_tensor([v[0][0][0] for v in supervision])):
+            raise ValueError("Expert corrected another pose")
+        first, goal, pairs = loss(y, x, t)
+        weights = first.new_tensor([labels[id(s)][1] for s in part])
+        objective = (weights * (first + GOAL_WEIGHT*goal + PAIR_WEIGHT*pairs)).sum() / len(ids)
         if not objective.isfinite():
             raise ValueError("Nonfinite online objective")
         objective.backward()
@@ -369,7 +378,7 @@ def advantages(success, group_size=2):
 
 
 def group_outcomes(lanes, ids, stops, group_size):
-    """Align rewards by command before splitting replay into memory-limited chunks."""
+    """Align rewards by command before replaying the sampled steps."""
     if (group_size < 2 or len(ids) != len(set(ids)) or len(lanes) != group_size * len(ids)
             or any(lane.d.eid != ids[k // group_size] for k, lane in enumerate(lanes))):
         raise ValueError("Rollout groups do not match the sampled instructions")
@@ -409,15 +418,20 @@ def recovery_labels(lane, graph, index, valid):
     return result
 
 
-def paired_loss(y, actions, sampled, advantage, recovery, scale):
-    """Joint STOP/GO likelihood and ordered correction on the same policy states."""
-    from keypoint_supervision import segment_loss
-
+def checked_log_policy(y, actions, sampled):
     action = torch.as_tensor(actions, device=y.stop.device)
     logp = log_policy(y.stop, y.points, action)
     drift = (logp.detach() - logp.new_tensor(sampled)).abs().amax().item()
     if not math.isfinite(drift) or drift > .05:
         raise ValueError(f"Sampled action and replay differ by {drift}")
+    return logp, drift
+
+
+def paired_loss(y, actions, sampled, advantage, recovery, scale):
+    """Joint STOP/GO likelihood and ordered correction on the same policy states."""
+    from keypoint_supervision import segment_loss
+
+    logp, drift = checked_log_policy(y, actions, sampled)
     policy = -(logp * logp.new_tensor(advantage)).sum()
     correction_loss = y.stop.new_zeros(())
     labeled = [i for i, r in enumerate(recovery) if r is not None]
@@ -429,10 +443,54 @@ def paired_loss(y, actions, sampled, advantage, recovery, scale):
         go = [i for i in labeled if recovery[i]]
         if go:
             width = max(len(recovery[i]) for i in go)
-            columns = action.new_tensor([recovery[i] + [-1] * (width-len(recovery[i])) for i in go])
+            columns = torch.tensor([recovery[i] + [-1] * (width-len(recovery[i])) for i in go],
+                                   device=y.points.device, dtype=torch.long)
             movement = segment_loss(y.points[go].float().log_softmax(1), columns)
             correction_loss = correction_loss + (movement * weight[go]).sum()
     return policy, correction_loss, drift
+
+
+def replay_sampled(net, encoded, lanes):
+    """Rebuild the exact active batch and prefix padding from each sampling step.
+
+    BF16 action probabilities can change when flattening unrelated time steps
+    together. Compact in sampling order, including lanes with zero advantage,
+    and keep the recurrent goal attached to the next step's computation graph.
+    """
+    from keypoint_policy import RETAIN_PAIRS, RETAIN_TOKENS
+
+    base = encoded.memory
+    active = list(range(len(lanes)))
+    plan = None
+    order, outputs = [], []
+    step = retained = 0
+    while active:
+        segments = []
+        for i in active:
+            lane = lanes[i]
+            row = lane.rows[step]
+            segments.append(Segment(base.scene, lane.d.eid, lane.d.words,
+                                    lane.events[:row["t"]+1], [row]))
+            order.append((i, step))
+        x = inputs(segments, base)
+        if set(x) & {"goal", "reward", "route", "options", "length", "progress"}:
+            raise ValueError("Label leakage")
+        # Only keep a bounded prefix of activations. Map encoding is shared
+        # across steps and checkpointing never resamples an action.
+        retained += len(active)
+        if retained * len(base.ids) > RETAIN_TOKENS or retained * len(base.rows)**2 > RETAIN_PAIRS:
+            y = checkpoint(net, encoded, x, plan, use_reentrant=False, preserve_rng_state=False)
+        else:
+            y = net(encoded, x, memory=plan)
+        outputs.append((y.current, y.stop, y.points, y.goal))
+        step += 1
+        keep = [j for j, i in enumerate(active) if step < len(lanes[i].rows)]
+        plan = y.memory.select(keep) if keep else None
+        active = [active[j] for j in keep]
+    current, stop, points, goal = (torch.cat(v) for v in zip(*outputs, strict=True))
+    if current.tolist() != [lanes[i].rows[t]["node"] for i, t in order]:
+        raise ValueError("Replay lost the sampled pose")
+    return SimpleNamespace(stop=stop, points=points, goal=goal), order
 
 
 def grouped_feedback(net, maps, pool, ids, stops, audit):
@@ -450,9 +508,11 @@ def grouped_feedback(net, maps, pool, ids, stops, audit):
     net.eval()
     maps.eval()
     try:
-        lanes = collect(net, maps, [d for d in demos for _ in range(group_size)], True)
+        encoded = net.encode(maps(base))
+        lanes = collect(net, maps, [d for d in demos for _ in range(group_size)], True,
+                        encoded=encoded, for_replay=True)
         won, adv, counts = group_outcomes(lanes, ids, stops, group_size)
-        segments, labels, traces = [], {}, []
+        labels, traces = [], []
         corrected_go = corrected_stop = 0
         for lane, win, weight in zip(lanes, won, adv, strict=True):
             actions = [base.index.column[v] if v is not None else -1 for v in lane.actions]
@@ -465,32 +525,23 @@ def grouped_feedback(net, maps, pool, ids, stops, audit):
                                    t=[s["t"] for s in lane.rows], actions=lane.actions,
                                    recovery_columns=recovery, status=lane.run["status"],
                                    success=win, advantage=weight))
-            if win and not weight:
-                continue
             corrected_go += sum(bool(r) for r in recovery)
             corrected_stop += recovery.count([])
             n = sum(r is not None for r in recovery)
-            # Preserve the entire decision history for the recurrent plan.
-            segment = Segment(scene, lane.d.eid, lane.d.words,
-                              lane.events[:lane.rows[-1]["t"]+1], lane.rows)
-            segments.append(segment)
-            labels[id(segment)] = list(zip(actions, lane.logp, [weight]*len(actions),
-                                           recovery, [1/max(1,n)]*len(actions), strict=True))
+            labels.append(list(zip(actions, lane.logp, [weight]*len(actions),
+                                   recovery, [1/max(1,n)]*len(actions), strict=True)))
         pg = recover = max_drift = goal_recovery = 0.
         goal_states = 0
-        for group in chunks(segments, len(base.rows)):
-            args = list(zip(*(row for s in group for row in labels[id(s)]), strict=True))
-            x = inputs(group, base)
-            y = net(net.encode(maps(base)), x)
-            if y.current.tolist() != [r["node"] for s in group for r in s.samples]:
-                raise ValueError("Replay lost the sampled pose")
+        if not all(won):
+            y, order = replay_sampled(net, encoded, lanes)
+            args = list(zip(*(labels[i][t] for i, t in order), strict=True))
             policy, repair, drift = paired_loss(y, *args)
             # Failed lanes keep their actual history. Only states with a
             # feasible recovery or valid STOP receive destination supervision.
             labeled = [j for j, label in enumerate(args[3]) if label is not None]
             if labeled:
-                columns = destination_columns(group, base, stops)
-                area = destination_loss(y.goal[labeled], columns[x["episode"][labeled]])
+                columns = destination_columns([lane.d for lane in lanes], base, stops)
+                area = destination_loss(y.goal[labeled], columns[[order[j][0] for j in labeled]])
                 weights = area.new_tensor(args[4])[labeled]
                 goal_cost = (weights * area).sum()
                 repair = repair + GOAL_WEIGHT * goal_cost
