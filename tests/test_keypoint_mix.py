@@ -21,6 +21,27 @@ def test_control_matches_exact_reference_batches(tmp_path):
     assert not compare_schedule(tmp_path, "joint-02", plan)
 
 
+def test_boundary_allows_only_the_new_stop_policy_in_control(tmp_path, monkeypatch):
+    import train_keypoint_mix as mix
+
+    original = dict.fromkeys(("model", "history", "policy", "candidates", "data", "labels", "navigation"))
+    original.update(map_architecture={}, training=dict(initialization="encoder", seed=7, min_epochs=8,
+                                                       patience=5, max_epochs=12))
+    (tmp_path / "data").mkdir()
+    mix.write(tmp_path / "data/config.json", original)
+    mix.write(tmp_path / "initialization.json", dict(warm_start=dict(checkpoint=1, optimizer_restored=False)))
+    monkeypatch.setattr(mix.k, "file_info", lambda path: 1)
+    trial = dict(original, training=dict(original["training"], raw_map_control="ref", initialization="raw",
+                                         **mix.k.R2R_STOPPING))
+    with pytest.raises(ValueError, match="schedule"):
+        mix.verify_control(tmp_path, trial, None)
+    mix.verify_control(tmp_path, trial, None, at_boundary=True)
+    for field in ("seed", "max_epochs", "min_gain_pp"):
+        changed = dict(trial, training=dict(trial["training"], **{field: 99}))
+        with pytest.raises(ValueError, match="schedule"):
+            mix.verify_control(tmp_path, changed, None, at_boundary=True)
+
+
 def test_raw_map_excludes_both_learned_policy_modules():
     from train_keypoint_mix import shared_policy
 
@@ -221,6 +242,26 @@ def unseen_rollout(success):
                 counts={"success": success}, spl=0.4, ndtw=0.5)
 
 
+def test_staged_plateau_skips_next_fit_and_still_verifies(tmp_path, monkeypatch):
+    import train_keypoint_mix as mix
+
+    folder = tmp_path / "epoch-updates" / "joint-03"
+    folder.mkdir(parents=True)
+    rows = [dict(phase="joint", tag=f"joint-{i:02d}", r2r=unseen_rollout(n))
+            for i, n in enumerate((991, 978, 990), 1)]
+    config = dict(training=dict(learning_rates={}, feedback={}))
+    monkeypatch.setattr(mix.keypoint_epoch, "setup_root", lambda root: folder)
+    monkeypatch.setattr(mix, "setup", lambda *a, **kw: (config,) + (None,)*9)
+    monkeypatch.setattr(mix, "supplement", lambda *a: ({}, set()))
+    monkeypatch.setattr(mix.keypoint_epoch, "resume_epoch", lambda *a: (rows, None, None))
+    monkeypatch.setattr(mix, "epoch_pools", lambda *a, **kw: pytest.fail("unexpected extra epoch"))
+    calls = []
+    monkeypatch.setattr(mix, "final_evaluation", lambda *args: calls.append(args[-1]))
+    mix.run(tmp_path, None, 12)
+    assert calls == [rows] and not (tmp_path / "joint-04").exists()
+    assert mix.read(tmp_path / "joint.exit") == mix.read(tmp_path / "verify.exit") == 0
+
+
 def test_joint_intermediate_only_validates_complete_unseen(tmp_path, monkeypatch):
     import train_k4 as k
 
@@ -286,6 +327,7 @@ def test_joint_final_evaluates_one_winner(tmp_path, monkeypatch, changed):
     mix.final_evaluation(*args)
     assert calls == [("restore", "joint-02"), ("replay", 2), ("extra", 2), ("wording", "held")]
     summary = k.read(tmp_path / "summary.json")
+    assert summary["stop_reason"] == "epoch_budget" and not summary["scale_rotation_complete"]
     assert summary["best_r2r"]["tag"] == "joint-02" and summary["wording"]["n"] == 512
     assert "best_rxr" not in summary and "rxr" not in summary["final"]
     assert (tmp_path / "best_r2r.pt").resolve().parent.name == "joint-02"

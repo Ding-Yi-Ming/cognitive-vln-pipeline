@@ -121,7 +121,7 @@ def load_selected(checkpoint, c, info, net, maps):
                 prior_score=summary["best_r2r"]["r2r"]["counts"]["success"])
 
 
-def verify_control(reference, c, checkpoint):
+def verify_control(reference, c, checkpoint, *, at_boundary=False):
     """The only change to the paired full run is its map representation."""
     original = read(reference / "data/config.json")
     if original["map_architecture"].get("type") == "raw_graph":
@@ -131,8 +131,13 @@ def verify_control(reference, c, checkpoint):
             raise ValueError("Control differs from reference: " + key)
     training = dict(c["training"])
     del training["raw_map_control"]
-    training["initialization"] = original["training"]["initialization"]
-    if json.loads(json.dumps(training)) != original["training"]:
+    expected = dict(original["training"])
+    if at_boundary:
+        # The paired root manifest predates the revision staged for both jobs.
+        # Keep the data, optimiser and per-epoch schedule checks exact.
+        expected.update(k.R2R_STOPPING)
+    training["initialization"] = expected["initialization"]
+    if json.loads(json.dumps(training)) != expected:
         raise ValueError("Training data or schedule differs from reference")
     prior = read(reference / "initialization.json")["warm_start"]
     if prior["checkpoint"] != k.file_info(checkpoint) or prior["optimizer_restored"]:
@@ -153,12 +158,12 @@ def setup(out, folder, max_epochs, initialize_from=None, *, long_routes=None, ra
     info = read(out / "english-pool/english.json")
     if info != read(k.FOLDER / "english.json") or info != read(folder / "english-pool/english.json"):
         raise ValueError("English split or training roles changed")
-    if max_epochs < 8:
-        raise ValueError("One complete ScaleVLN rotation needs eight epochs")
+    if max_epochs < 1:
+        raise ValueError("Epoch budget must be positive")
     settings = dict(
         experiment="mixed_rolling_keypoints", sources=SOURCES, seed=k.SEED, max_epochs=max_epochs,
         training_references=k.file_info(k.rxr_fit_pool.REFERENCES),
-        min_epochs=k.MIN_EPOCHS, patience=k.PATIENCE, batch=k.BATCH, precision="bf16",
+        **k.R2R_STOPPING, batch=k.BATCH, precision="bf16",
         initialization="verified mixed policy and map" if initialize_from else "random policy and map",
         freeze_text_backbone=True, learning_rates=CONTINUATION_RATES if initialize_from else RATES,
         scale_batch=SCALE_BATCH, data=str(folder),
@@ -198,7 +203,7 @@ def setup(out, folder, max_epochs, initialize_from=None, *, long_routes=None, ra
                         initialization="shared navigation policy with fresh raw projection")
     c = k.configure(out, settings)
     if raw_map_control:
-        verify_control(raw_map_control, c, initialize_from)
+        verify_control(raw_map_control, c, initialize_from, at_boundary=(out / "change.json").is_file())
     write(out / "english-original.json", info)
     k.seed_all(k.SEED)
     core = k.load_training(k.FOLDER, info, c)
@@ -258,7 +263,10 @@ def final_evaluation(out, c, net, maps, ev, seen_ev, core, held, rows):
     for key, candidate in (("best_r2r", best), ("final", rows[-1])):
         (out / (key + ".pt")).symlink_to(Path(candidate["tag"]) / "weights.pt")
     write(out / "best.json", full)
+    status = k.phase_status(rows, "joint")
     write(out / "summary.json", dict(best_r2r=full, final=rows[-1], replay_verified=True,
+          stop_reason="plateau" if status["stop"] else "epoch_budget",
+          scale_rotation_complete=len(rows) >= 8,
           wording=full["wording"], target_met=k.meets_target(full)
           and full["rxr"]["counts"]["success"] >= k.RXR_TARGET))
     print("Verified joint evaluation", tag, full["r2r"]["success"], full["rxr"]["sr"], flush=True)
@@ -301,7 +309,9 @@ def run(out, folder, max_epochs, resume_from=None, initialize_from=None, long_ro
             rows, opt, lr = resume(out, resume_from, net, maps, core, variants, tasks, rates, max_epochs)
     with k.stage(out, "joint"):
         for epoch in range(len(rows) + 1, max_epochs+1):
-            if k.phase_status(rows, "joint")["stop"]:
+            status = k.phase_status(rows, "joint")
+            if status["stop"]:
+                print("Stopping joint training after full R2R validation", status, flush=True)
                 break
             k.exit_if_paused(out)
             if rows:

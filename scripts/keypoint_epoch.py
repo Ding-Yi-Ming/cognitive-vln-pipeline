@@ -127,7 +127,8 @@ def resume_epoch(out, folder, net, maps, rates, decay_epochs):
     phase = tag.split("-")[0]
     with (out / "epochs.jsonl").open() as stream:
         rows = list(map(json.loads, stream))
-    if not rows or rows[-1]["tag"] != tag or k.phase_status(rows, phase)["epochs"] != len(rows):
+    status = k.phase_status(rows, phase)
+    if not rows or rows[-1]["tag"] != tag or status["epochs"] != len(rows):
         raise ValueError("Epoch history does not match the requested boundary")
     for row in rows:
         k.phase_rank(row, phase)
@@ -162,7 +163,10 @@ def resume_epoch(out, folder, net, maps, rates, decay_epochs):
     np.random.set_state(boundary["numpy"])
     torch.set_rng_state(boundary["cpu"])
     torch.cuda.set_rng_state(boundary["cuda"])
-    k.write(folder / "resumed.json", dict(through=tag, steps=steps, lr=lr.get_last_lr()))
+    # A new stopping policy can take effect immediately, before any more updates.
+    k.write(out / "r2r-status.json", status)
+    k.write(folder / "resumed.json", dict(through=tag, steps=steps, lr=lr.get_last_lr(),
+                                         validation=status))
     print("Resumed training", tag, steps, lr.get_last_lr(), flush=True)
     return rows, opt, lr
 

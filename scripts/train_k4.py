@@ -22,8 +22,7 @@ from keypoint_wait import exit_if_paused
 from keypoint_rollout import Evaluation, navigate, plan_statistics
 from keypoint_supervision import BRANCH_WEIGHT, COUNT_WEIGHT, FUTURE_WEIGHT, PROGRESS_WEIGHT
 from rxr_fit_pool import (
-    MIN_EPOCHS,
-    PATIENCE,
+    R2R_STOPPING,
     SEED,
     phase_rank,
     phase_status,
@@ -562,8 +561,7 @@ def run(out, max_epochs, initialize_from, train_stops):
                 "sources": ["r2r"],
                 "phases": PHASES,
                 "max_epochs": max_epochs,
-                "min_epochs": MIN_EPOCHS,
-                "patience": PATIENCE,
+                **R2R_STOPPING,
                 "selection": "complete R2R validation SR, SPL, nDTW",
                 "experiment": EXPERIMENT,
                 "training_references": file_info(rxr_fit_pool.REFERENCES),

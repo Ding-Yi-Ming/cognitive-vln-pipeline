@@ -112,6 +112,9 @@ def test_update_uses_same_weights_moments_schedule_and_rng(tmp_path, monkeypatch
     assert len(calls) == 1
     n, m = model()
     rows, new_opt, new_lr = e.resume_epoch(tmp_path, folder, n, m, rates, 10)
+    status = k.read(tmp_path / "r2r-status.json")
+    assert status == k.read(folder / "resumed.json")["validation"]
+    assert status["min_gain_successes"] == 10 and not status["stop"]
     assert (random.random(), np.random.rand(), torch.rand(1).item()) == expected
     assert rows == [row] and cuda == [17]
     assert new_lr.last_epoch == 1 and new_lr.get_last_lr() == lr.get_last_lr()

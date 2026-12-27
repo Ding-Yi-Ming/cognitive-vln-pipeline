@@ -128,11 +128,10 @@ def test_selection_transfers_best_not_last(modules):
         pool.select(rows)
 
 
-@pytest.mark.parametrize("src", ["rxr", "r2r"])
-def test_plateau_restart_on_own_validation_only(modules, src):
+def test_rxr_plateau_restart_on_own_validation_only(modules):
     pool, _ = modules
-    other = "r2r" if src == "rxr" else "rxr"
-    rows = [row(src, i, **{other: 500 + i}) for i in range(1, 8)]
+    src = "rxr"
+    rows = [row(src, i, r2r=500 + i) for i in range(1, 8)]
     assert not pool.phase_status(rows, src)["stop"]
     rows.append(row(src, 8))
     assert pool.phase_status(rows, src)["stop"]
@@ -147,6 +146,37 @@ def test_plateau_restart_on_own_validation_only(modules, src):
     rows[-1][src]["spl"] = rows[7][src]["spl"]
     rows[-1][src]["ndtw"] += 0.001
     assert pool.phase_status(rows, src)["stale"] == 0
+
+
+@pytest.mark.parametrize("phase", ["r2r", "joint"])
+def test_early_growth_requires_three_complete_unseen_validations(modules, phase):
+    pool, _ = modules
+    rows = [row(phase, i, r2r=k, rxr=1000 + 100*i)
+            for i, k in enumerate((991, 978, 1000), 1)]
+    for n in (0, 1, 2):
+        assert not pool.phase_status(rows[:n], phase)["stop"]
+    assert pool.phase_status(rows[:2], phase)["warning"]
+    status = pool.phase_status(rows, phase)
+    assert status["stop"] and status["best"] == phase + "-03"
+    assert (status["gain_successes"], status["min_gain_successes"]) == (9, 10)
+    rows[-1] = row(phase, 3, r2r=1001)
+    assert not pool.phase_status(rows, phase)["stop"]
+    rows[-1]["r2r"]["episodes"] = 1838
+    with pytest.raises(ValueError, match="full val_unseen"):
+        pool.phase_status(rows, phase)
+
+
+@pytest.mark.parametrize("phase", ["r2r", "joint"])
+def test_growth_compares_running_bests_and_preserves_rank_ties(modules, phase):
+    pool, _ = modules
+    rows = [row(phase, i, r2r=k) for i, k in enumerate((998, 1075, 1060, 1050, 1075), 1)]
+    assert all(not pool.phase_status(rows[:n], phase)["stop"] for n in (2, 3, 4))
+    rows[-1]["r2r"]["spl"] += .01
+    status = pool.phase_status(rows, phase)
+    assert status["stop"] and status["best"] == phase + "-05"
+    assert status["reference_through"] == phase + "-02" and status["gain_successes"] == 0
+    rows[-1] = row(phase, 5, r2r=1085)
+    assert not pool.phase_status(rows, phase)["stop"]
 
 
 def test_continues_beyond_decay_window_and_resets_at_switch(modules):

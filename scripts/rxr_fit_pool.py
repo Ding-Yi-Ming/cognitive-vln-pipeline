@@ -1,6 +1,7 @@
 """Audit the entire English training pool. Keep missing action labels missing."""
 
 import json
+import math
 import pickle
 import random
 import sys
@@ -217,14 +218,13 @@ def measure(dest, folder, cfg):
     print("Train probes", stats, flush=True)
 
 
-# Use the project's full-validation early stopping rule independently per dataset.
-MIN_EPOCHS = 8
-PATIENCE = 5
+# Only runs selected on complete R2R val_unseen have been backtested for this rule.
+R2R_STOPPING = dict(min_epochs=3, patience=3, min_gain_pp=0.5)
+RXR_MIN_EPOCHS = 8
+RXR_PATIENCE = 5
 
 
 def phase_rank(row, phase):
-    import math
-
     from cognitive_vln.map_policy.series import validation_rank
 
     if phase in {"r2r", "joint"}:
@@ -246,7 +246,7 @@ def phase_rank(row, phase):
 
 
 def phase_status(rows, phase):
-    """Only the current phase's own validation can reset its patience."""
+    """Select by the full rank, but measure R2R progress in successful episodes."""
     history = [row for row in rows if row["phase"] == phase]
     if any(row["tag"] != f"{phase}-{i:02d}" for i, row in enumerate(history, 1)):
         raise ValueError("Duplicate or incomplete epoch history")
@@ -255,13 +255,22 @@ def phase_status(rows, phase):
     ranks = [phase_rank(row, phase) for row in history]
     peak = ranks.index(max(ranks))
     stale = len(history) - 1 - peak
-    return {
-        "epochs": len(history),
-        "best": history[peak]["tag"],
-        "rank": ranks[peak],
-        "stale": stale,
-        "stop": len(history) >= MIN_EPOCHS and stale >= PATIENCE,
-    }
+    n = len(history)
+    state = dict(epochs=n, best=history[peak]["tag"], rank=ranks[peak], stale=stale)
+    if phase == "rxr":
+        return dict(state, stop=n >= RXR_MIN_EPOCHS and stale >= RXR_PATIENCE)
+
+    # At epoch 3 compare the best so far with epoch 1. Later compare two
+    # running bests so a temporary dip and rebound cannot reset patience.
+    through = max(1, n - R2R_STOPPING["patience"])
+    previous = max(ranks[:through])[0]
+    gain = ranks[peak][0] - previous
+    minimum = math.ceil(history[0]["r2r"]["episodes"] * R2R_STOPPING["min_gain_pp"] / 100)
+    ready = n >= R2R_STOPPING["min_epochs"]
+    return dict(state, reference_through=history[through - 1]["tag"],
+                reference_successes=previous, gain_successes=gain, min_gain_successes=minimum,
+                warning=1 < n and not ready and gain < minimum,
+                stop=ready and gain < minimum)
 
 
 def select(rows):
