@@ -24,10 +24,37 @@ class HistoryPair:
     alternate: "Segment"
     after: int
     return_edges: int
+    shared_edge: bool = False
+
+
+def _shared_arrivals(items, pool, stops, index, budget):
+    """Pair distinct views only after both commands actually reach the same pose."""
+    for i, j in combinations(range(len(items)), 2):
+        a, b = items[i], items[j]
+        if (a.eid not in pool.raw_starts or b.eid not in pool.raw_starts
+                or pool.raw_starts[a.eid] != pool.raw_starts[b.eid]):
+            continue
+        da, db = pool.demos[a.eid], pool.demos[b.eid]
+        if (da.scene != db.scene or start_pose(da) == start_pose(db)
+                or min(len(da.route), len(db.route)) < 3
+                or da.route[:2] != db.route[:2]
+                or tuple(da.samples[1]["rotation"]) != tuple(db.samples[1]["rotation"])):
+            continue
+        split = next((k for k, (u, v) in enumerate(zip(da.route, db.route)) if u != v), None)
+        if (split is None or not set(da.route[split:]).isdisjoint(db.route[split:])
+                or not stops[a.eid].isdisjoint(stops[b.eid])
+                or not stops[a.eid].isdisjoint(db.route) or not stops[b.eid].isdisjoint(da.route)):
+            continue
+        # Each history is a counterexample for the other command. Reject
+        # pairs where only one direction is physically recoverable.
+        if all(math.isfinite(index.tree(u[-1])[0][index.column[v[-1]]])
+               and len(u) - 1 + len(index.path(u[-1], v[-1])) <= budget
+               for u, v in ((da.route, db.route), (db.route, da.route))):
+            yield i, j
 
 
 def history_pairs(items, different, pool, stops, index, budget):
-    """Replay an executed prefix with a different command from that exact pose.
+    """Compare commands from identical starts or verified common arrivals.
 
     Limit each history and each command to one extra use per batch. The final
     location must be wrong for the alternate command, and an executable path
@@ -36,7 +63,9 @@ def history_pairs(items, different, pool, stops, index, budget):
     from cognitive_vln.map_policy.dataset import Segment
 
     pairs, histories, commands = [], set(), set()
-    for left, right in different:
+    candidates = [(i, j, False) for i, j in different]
+    candidates.extend((i, j, True) for i, j in _shared_arrivals(items, pool, stops, index, budget))
+    for left, right, shared in candidates:
         for i, j in ((left, right), (right, left)):
             if i in histories or j in commands:
                 continue
@@ -44,7 +73,7 @@ def history_pairs(items, different, pool, stops, index, budget):
             if a.eid not in pool.raw_starts or b.eid not in pool.raw_starts:
                 continue
             da, db = pool.demos[a.eid], pool.demos[b.eid]
-            if (start_pose(da) != start_pose(db)
+            if ((not shared and start_pose(da) != start_pose(db))
                     or pool.raw_starts[a.eid] != pool.raw_starts[b.eid]
                     or not stops[a.eid].isdisjoint(stops[b.eid])
                     or not stops[b.eid].isdisjoint(da.route)
@@ -66,8 +95,15 @@ def history_pairs(items, different, pool, stops, index, budget):
             after = next((k for k, r in enumerate(poses) if r["t"] >= split), len(poses)-1)
             if after < 1 or poses[-1]["node"] != node:
                 raise ValueError("Invalid alternate history boundary")
-            alt = Segment(a.scene, b.eid, b.words, a.events, poses)
-            pairs.append(HistoryPair(i, alt, after, edges))
+            events = a.events
+            if shared:
+                # The initial view affects the first edge's egocentric motion.
+                # From that arrival onward the full edge history is identical.
+                initial = db.samples[0]["initial_rotation"]
+                events = b.events[:2] + a.events[2:]
+                poses = [db.samples[0]] + [dict(row, initial_rotation=initial) for row in poses[1:]]
+            alt = Segment(a.scene, b.eid, b.words, events, poses)
+            pairs.append(HistoryPair(i, alt, after, edges, shared))
             histories.add(i)
             commands.add(j)
     return pairs
@@ -177,7 +213,13 @@ def match_batches(pool, batches, seed, *, source="r2r"):
     rng = random.Random(seed)
     poses = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     for eid, d in pool.demos.items():
-        poses[d.scene][start_pose(d)][d.route].append(eid)
+        key = start_pose(d)
+        if source == "rxr":
+            # Keep the original command and its rewrite in the same block,
+            # but only human instructions can supply contrasting histories.
+            original = eid.removeprefix("rewrite/")
+            key = (pool.raw_starts[original], d.route[:2])
+        poses[d.scene][key][d.route].append(eid)
     ordered = {}
     for scene, starts in sorted(poses.items()):
         blocks = list(starts.values())
@@ -188,6 +230,8 @@ def match_batches(pool, batches, seed, *, source="r2r"):
             rng.shuffle(paths)
             for path in paths:
                 rng.shuffle(path)
+                if source == "rxr":
+                    path.sort(key=lambda i: i.startswith("rewrite/"))
             # Interleave different routes before their alternative instructions.
             for row in zip_longest(*paths):
                 ordered[scene].extend(i for i in row if i is not None)

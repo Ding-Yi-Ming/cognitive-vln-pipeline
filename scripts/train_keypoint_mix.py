@@ -9,6 +9,7 @@ from pathlib import Path
 import torch
 
 import train_k4 as k
+import keypoint_dagger
 import keypoint_epoch
 from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.static_map.common import save
@@ -92,6 +93,10 @@ def setup(out, folder, max_epochs, initialize_from=None, *, long_routes=None):
         scale_batch=SCALE_BATCH, data=str(folder),
         budget="all English originals + 1/4 of alternative wordings + 1/8 per ScaleVLN building",
         replanning="extra first arrival only on paired near failure and far success",
+        history_pairs="exact start pose or verified shared edge with original initial rotations",
+        dagger=dict(sources=["r2r", "rxr"], rotation=keypoint_dagger.ROTATION,
+                    weight=keypoint_dagger.RECOVERY_WEIGHT, policy="greedy deployment",
+                    refresh="replace the selected shard including recovered successes"),
         selection="R2R val_unseen success, SPL, nDTW", train_probe_samples=1024,
         evaluation=dict(each_epoch=["r2r_val_unseen"],
                         best_only=["val_seen", "rxr_en", "train_probes", "paired_wording"]),
@@ -228,10 +233,13 @@ def run(out, folder, max_epochs, resume_from=None, initialize_from=None, long_ro
                         s: sum("rewrite/" + i in pools[s].demos for i in focus & p.demos.keys())
                         for s, p in core.items()
                     }
+                active = set(feedback["sources"]) if epoch >= feedback["start_epoch"] else set()
+                if active:
+                    exposure["dagger"] = keypoint_dagger.aggregate(
+                        out, dest, rows[-1] if rows else None, epoch, k.SEED, net, maps, core, pools, stops)
                 print("epoch budget", tag, exposure, flush=True)
                 write(dest / "exposure.json", exposure)
                 write(dest / "schedule.json", [(s, ids) for s, (ids, _) in plan])
-                active = set(feedback["sources"]) if epoch >= feedback["start_epoch"] else set()
                 stats = k.train(out, net, maps, pools, plan, opt, lr, tag, stops=stops,
                                 feedback_sources=active)
                 if stats["demos"] != exposure["total"] or not math.isfinite(stats["action"]):

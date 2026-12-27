@@ -119,6 +119,11 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
         indices = [i for i, (name, _) in enumerate(plan, 1) if src == name]
         spot = random.Random(f"{SEED}/{tag}/{src}/audit").choice(indices)
         checks.update((indices[0], spot, indices[len(indices) // 2], indices[-1]))
+        if pools[src].corrections:
+            corrections = [i for i in indices
+                           if any(eid in pools[src].corrections for eid in plan[i-1][1][0])]
+            checks.add(corrections[0])
+            checks.add(random.Random(f"{SEED}/{tag}/{src}/dagger").choice(corrections))
     for step, (src, batch) in enumerate(plan, 1):
         exit_if_paused(out)
         pool = pools[src]
@@ -132,10 +137,15 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
         seen[src].update(ids)
         text[src].update(texts)
         minimum = sum(1 + pool.demos[i].cost[0] for i in ids)
-        check = step in checks
+        source_step = totals[src]["steps"] + 1
+        # Preserve an actual contrast after a common arrival, even if the
+        # first RxR batch happened to contain no usable pair.
+        check = step in checks or (
+            src == "rxr" and bool(pool.corrections) and source_step <= 8
+            and not totals[src]["shared_arrivals"]
+        )
         trials = {}
         feedback_enabled = stops is not None and (feedback_sources is None or src in feedback_sources)
-        source_step = totals[src]["steps"] + 1
         if feedback_enabled and (check or source_step % TRIAL_INTERVAL == 0):
             trials = distance_trials(net, maps, [pool.demos[i] for i in ids], stops)
             for trial in trials.values():
@@ -162,7 +172,10 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
             totals[src].update(online_attempts=result["attempts"], online_successes=result["successes"],
                                recovery_moves=result["correct_moves"], recovery_stops=result["correct_stops"])
         if stops is not None:
-            totals[src].update(history_pairs=stats["history_pairs"], history_states=stats["history_states"])
+            totals[src].update(history_pairs=stats["history_pairs"], history_states=stats["history_states"],
+                               shared_arrivals=stats["shared_arrivals"],
+                               dagger_episodes=stats.get("dagger_episodes", 0),
+                               dagger_states=stats.get("dagger_states", 0))
         totals[src].update(steps=1, demos=len(ids), instructions=len(texts), replans=extra,
                            decisions=int(stats["decisions"]), go=int(stats["go_labels"]),
                            efficient_hits=int(stats["efficient_hits"]),
@@ -210,6 +223,9 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
             raise ValueError(f"Incomplete epoch for {src}")
         if totals[src]["decisions"] - totals[src]["go"] != len(pool.demos):
             raise ValueError("Expected one STOP per demonstration")
+        if (totals[src]["dagger_episodes"] != len(pool.corrections)
+                or totals[src]["dagger_states"] != sum(len(err) for _, err in pool.corrections.values())):
+            raise ValueError("Incomplete DAgger replay")
     if sums["decisions"] != states:
         raise ValueError("Wrong number of physical decision labels")
     if stops is not None and fork_count != sum(

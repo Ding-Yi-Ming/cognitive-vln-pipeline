@@ -1,0 +1,172 @@
+"""Independent physical replay, split boundaries, and corrective gradients."""
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
+
+
+@pytest.fixture(autouse=True)
+def scripts(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+
+
+@pytest.fixture
+def tiny():
+    from cognitive_vln.map_policy.candidates import RouteState
+    from keypoint_paths import PointIndex
+    from keypoint_supervision import pose
+
+    xyz = np.array([[8., 0., 1.], [0., 0., 1.], [0., 0., 0.], [1., 0., 0.], [-1., 0., 0.]])
+    links = {u: {} for u in range(1, 5)}
+    for u in (1, 3, 4):
+        for a, b in ((2, u), (u, 2)):
+            links[a][b] = SimpleNamespace(path=xyz[[a,b]].tolist(), length=1.)
+    graph = SimpleNamespace(xyz=xyz, ids=list("x1234"), links=links, edge=lambda a,b: links[a][b])
+
+    def make(eid, route, rotation):
+        state = RouteState(graph, route[0], rotation)
+        events, rows = [], []
+        for j, u in enumerate(route):
+            if j:
+                state.advance(u)
+            events.append(state.event)
+            rows.append(pose(j, route[0], rotation, u, xyz[u].tolist(), state.rotation))
+        return SimpleNamespace(scene="s", eid=eid, route=route, events=events, samples=rows,
+                               words=torch.full((2, 8), float(route[-1])))
+
+    a = make("rxr/1", (1, 2, 3), [0., 0., 0., 1.])
+    b = make("rxr/2", (1, 2, 4), [0., 1., 0., 0.])
+    return graph, PointIndex(graph), a, b, make
+
+
+def test_different_initial_yaws_require_identical_arrival_and_true_history(tiny):
+    from keypoint_alignment import history_pairs, matches
+    from rxr_scratch_batches import Pool
+
+    _, index, a, b, make = tiny
+    pool = Pool({a.eid:a, b.eid:b}, {}, {}, {}, raw_starts={a.eid:(0,0,1), b.eid:(0,0,1)})
+    stops = {a.eid:{3}, b.eid:{4}}
+    assert matches([a,b], stops) == ([], [])
+    pairs = history_pairs([a,b], [], pool, stops, index, 4)
+    assert len(pairs) == 2
+    assert not np.array_equal(a.events[1][0], b.events[1][0])
+    for p in pairs:
+        x, y = (a, b) if p.original == 0 else (b, a)
+        expected = make(y.eid, x.route, y.samples[0]["rotation"])
+        assert p.shared_edge and p.after == 2 and p.return_edges == 2
+        assert p.alternate.words is y.words
+        for real, want in zip(p.alternate.events, expected.events, strict=True):
+            assert real[1] == want[1]
+            np.testing.assert_array_equal(real[0], want[0])
+        for real, want in zip(p.alternate.samples, expected.samples, strict=True):
+            for k in ("t", "rotation", "initial_rotation", "node", "position"):
+                assert real[k] == want[k]
+            assert not {"label", "options"} & real.keys()
+    assert not history_pairs([a,b], [], pool, stops, index, 3)
+    assert not history_pairs([a,b], [], pool, {a.eid:{2,3}, b.eid:{4}}, index, 4)
+    pool.raw_starts[a.eid] = (0,0,.7)
+    assert not history_pairs([a,b], [], pool, stops, index, 4)
+    pool.raw_starts[a.eid] = (0,0,1)
+    b.samples[1]["rotation"] = b.samples[0]["rotation"]
+    assert not history_pairs([a,b], [], pool, stops, index, 4)
+
+
+def trace(moves=(4, None), nodes=(1,2,4), steps=(0,2)):
+    return dict(epoch=3, scene="s", nodes=list(nodes), actions=list(moves), steps=list(steps),
+                status="STOP")
+
+
+def test_dagger_replays_real_detour_and_only_corrects_errors(tiny):
+    from keypoint_dagger import replay
+
+    graph, ix, a, _, _ = tiny
+    # Compact columns 1,2 correspond to nodes 2,3. Allow both legal movements.
+    seg, labels = replay(a, graph, ix, {3}, trace())
+    assert [r["node"] for r in seg.samples] == [1,4]
+    assert [n for _,n in seg.events] == [1,2,4]
+    assert labels == {0:[1,2],1:[1,2]}
+    assert all("options" not in r and "label" not in r for r in seg.samples)
+    # The first short selection is correct. Only the early STOP needs correction.
+    _, labels = replay(a, graph, ix, {3}, trace((2,None), (1,2), (0,1)))
+    assert labels == {1:[2]}
+    # Missed legal stop, then stopped too late.
+    _, labels = replay(a, graph, ix, {3}, trace((3,2,None), (1,2,3,2), (0,2,3)))
+    assert labels == {1:[],2:[2]}
+    assert replay(a, graph, ix, {3}, trace((3,None), (1,2,3))) is None
+    with pytest.raises(ValueError, match="physical"):
+        replay(a, graph, ix, {3}, trace(nodes=(1,3,4)))
+    with pytest.raises(ValueError, match="physical"):
+        replay(a, graph, ix, {3}, trace(steps=(0,1)))
+    with pytest.raises(ValueError, match="terminal"):
+        replay(a, graph, ix, {3}, trace((None,4), (1,2,4)))
+
+
+def test_dagger_gradients_are_local_to_corrected_decisions(tiny):
+    from keypoint_dagger import correction_loss, replay
+
+    graph, ix, a, b, _ = tiny
+    base = SimpleNamespace(index=ix, rows=torch.tensor(ix.rows))
+    stops = {a.eid:{3},b.eid:{4}}
+    bank = {a.eid:replay(a, graph, ix, {3}, trace((2,None), (1,2), (0,1))),
+            b.eid:replay(b, graph, ix, {4}, trace((4,2,None), (1,2,4,2), (0,2,3)))}
+    y = SimpleNamespace(stop=torch.zeros(5, requires_grad=True),
+                        points=torch.zeros(5,4,requires_grad=True), goal=torch.zeros(5,4,requires_grad=True))
+    loss = correction_loss(y, [r[0] for r in bank.values()], bank, base, stops)
+    loss.backward()
+    assert y.stop.grad.tolist() == [0, .5, 0, -.25, .25]
+    assert not torch.any(y.points.grad[[0,2,3]]) and not torch.any(y.goal.grad[[0,2]])
+    assert y.points.grad[1,2] < 0 and y.points.grad[4,3] < 0
+    assert y.goal.grad[1,2] < 0 and y.goal.grad[3,3] < 0 and y.goal.grad[4,3] < 0
+
+
+def test_dagger_replaces_learned_failures_and_preserves_other_shards(tiny, tmp_path, monkeypatch):
+    import keypoint_dagger as dd
+    from rxr_scratch_batches import Pool
+
+    graph, ix, a, b, _ = tiny
+    empty = lambda: Pool({}, {}, {}, {})
+    core = {"r2r":empty(),"rxr":Pool({a.eid:a, b.eid:b}, {}, {}, {})}
+    maps = SimpleNamespace(graphs={"s":graph}, memories={"s":SimpleNamespace(index=ix)},
+                           allowed={"s"}, unseen={"other"}, auxiliary={})
+    stops = {a.eid:{3}, b.eid:{4}}
+    result = {}
+    for epoch in range(1,5):
+        for scene, ids in dd.shard(core, epoch, 173).items():
+            assert scene == "s" and not result.keys() & set(ids)
+            result.update(dict.fromkeys(ids,epoch))
+    assert set(result) == {a.eid,b.eid}
+    def run(epoch, previous):
+        dest = tmp_path / str(epoch)
+        dest.mkdir()
+        pools = {"r2r":empty(), "rxr":empty()}
+        summary = dd.aggregate(tmp_path, dest, previous, epoch, 173, None, maps, core, pools, stops)
+        return dict(tag=str(epoch), training=dict(exposure=dict(dagger=summary))), pools["rxr"].corrections
+    monkeypatch.setattr(dd, "shard", lambda c,e,s: {"s":[a.eid if e==1 or e==5 else b.eid]})
+    monkeypatch.setattr(dd,"collect_shard",lambda *args: ({a.eid:dict(trace(),epoch=1)},Counter(collected=1)))
+    prev,bank = run(1,None)
+    assert list(bank) == [a.eid]
+    monkeypatch.setattr(dd,"collect_shard",lambda *args: ({},Counter(collected=1,success=1)))
+    prev,bank = run(2,prev)
+    assert list(bank) == [a.eid]
+    prev,bank = run(3,prev)
+    prev,bank = run(4,prev)
+    prev,bank = run(5,prev)
+    assert not bank
+
+
+def test_no_augmented_sources_or_validation_maps_in_dagger(tiny, tmp_path):
+    import keypoint_dagger as dd
+
+    _, _, a, _, _ = tiny
+    with pytest.raises(ValueError, match="original"):
+        dd.shard({"r2r":SimpleNamespace(demos={"rewrite/1":a})},1,173)
+    module = torch.nn.Linear(2,2)
+    maps = torch.nn.Linear(2,2)
+    maps.allowed, maps.unseen = {"s"}, {"s"}
+    with pytest.raises(ValueError, match="map"):
+        dd.collect_shard(tmp_path, {"s":[a.eid]}, {a.eid:a}, module, maps, {}, 1)
+    assert module.training and maps.training

@@ -69,7 +69,8 @@ def test_full_english_inputs_never_trade_for_extra_data():
     for src in ("r2r", "rxr"):
         ds = {f"{src}/{i}": demo(f"{src}/{i}", "core") for i in range(24)}
         ids = list(ds)
-        pools[src] = Pool(ds, {i:i for i in ids}, {i:ids[i:i+2] for i in range(0,24,2)}, {})
+        pools[src] = Pool(ds, {i:i for i in ids}, {i:ids[i:i+2] for i in range(0,24,2)}, {},
+                          raw_starts={i: (0., 0., 0.) for i in ids})
         variants.update({i:demo("rewrite/"+i, "core") for i in ids})
     for src in ("scale", "geometry"):
         for i in range(21):

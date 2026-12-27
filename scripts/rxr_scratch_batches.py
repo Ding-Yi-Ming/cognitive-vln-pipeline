@@ -46,6 +46,7 @@ class Pool:
     forks: dict = field(default_factory=dict)
     normalized: dict = field(default_factory=dict)
     raw_starts: dict = field(default_factory=dict)
+    corrections: dict = field(default_factory=dict)
 
 
 def route_regions(c, scene, graph):
@@ -323,9 +324,12 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
     if online:
         from keypoint_feedback import paired_feedback
         extra["feedback"] = paired_feedback(net, maps, pool, ids, stops, check)
+    if pool.corrections and any(i in pool.corrections for i in ids):
+        from keypoint_dagger import train_corrections
+        extra.update(train_corrections(net, maps, base, ids, pool.corrections, stops, check))
     stats = torch.zeros(14, device=device)
     same_count = distinct_count = 0
-    pair_count = paired_states = 0
+    pair_count = paired_states = shared_arrivals = 0
     history_stats = stats.new_zeros(2)
     audits = []
     for items in chunks(segments, len(base.rows)):
@@ -365,11 +369,14 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
                 objective = objective + ALIGN_WEIGHT * costs.sum()
                 history_stats += costs.detach()
                 pair_count += len(pairs)
+                shared_arrivals += sum(p.shared_edge for p in pairs)
                 paired_states += sum(len(p.alternate.samples) - p.after for p in pairs)
                 if check:
                     for p, halt, goal in zip(pairs, binary.tolist(), area.tolist(), strict=True):
                         pair_audit.append(dict(
                             history=items[p.original].eid, instruction=p.alternate.eid,
+                            shared_edge=p.shared_edge,
+                            initial_rotation=list(p.alternate.samples[0]["initial_rotation"]),
                             after=p.after, return_edges=p.return_edges, stop_nll=halt, goal_nll=goal,
                             steps=[s["t"] for s in p.alternate.samples],
                             nodes=[int(u) for _, u in p.alternate.events],
@@ -539,6 +546,7 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
     )
     result.update(extra, same_pairs=same_count, different_pairs=distinct_count)
     result["history_pairs"] = pair_count
+    result["shared_arrivals"] = shared_arrivals
     result["history_states"] = paired_states
     result["history_stop_loss"], result["history_goal_loss"] = history_stats.tolist()
     result["fork_count"] = len(prefixes)
