@@ -40,20 +40,6 @@ def test_feedback_only_for_audited_natural_sources():
             feedback_source(invalid)
 
 
-def test_plan_width_supplied_on_cpu_preserves_logits_and_gradients():
-    from keypoint_policy import selected_point_logits
-
-    q = torch.randn(3, 7, 8, requires_grad=True)
-    k = torch.randn(3, 5, 8, requires_grad=True)
-    args = (q, k, torch.ones(3, 5, dtype=torch.bool), torch.arange(5),
-            torch.arange(3), torch.tensor([1, 1, 2, 2]), torch.tensor([0, 1, 2, 0]))
-    slow = selected_point_logits(*args)
-    fast = selected_point_logits(*args, width=3)
-    assert torch.equal(slow, fast)
-    assert all(torch.equal(a, b) for a, b in zip(torch.autograd.grad(slow.sum(), (q, k)),
-                                                 torch.autograd.grad(fast.sum(), (q, k))))
-
-
 @pytest.mark.parametrize("phase", ["r2r", "joint"])
 def test_update_uses_same_weights_moments_schedule_and_rng(tmp_path, monkeypatch, phase):
     import keypoint_epoch as e

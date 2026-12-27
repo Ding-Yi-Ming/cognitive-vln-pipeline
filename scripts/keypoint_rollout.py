@@ -50,7 +50,7 @@ def navigate(net, encoded, graph, starts, budget, wait=None, *, intent=None, tra
     active = [i for i, s in enumerate(states) if s is not None]
     pending = {i: [states[i].event] for i in active}
     histories = {i: [states[i].node] for i in active}
-    previous = memory = None
+    memory = None
     while active:
         if wait is not None:
             wait()
@@ -71,7 +71,7 @@ def navigate(net, encoded, graph, starts, budget, wait=None, *, intent=None, tra
             )
         x = inputs(segments, m, [histories[i] for i in active])
         timer.mark("transfer")
-        y = net(encoded, x, previous, memory)
+        y = net(encoded, x, memory=memory)
         if intent is not None:
             y = intent.revise(y, active)
         timer.mark("map_read")
@@ -136,14 +136,13 @@ def navigate(net, encoded, graph, starts, budget, wait=None, *, intent=None, tra
         if intent is not None:
             intent.advance(y, plans, active, keep)
         active = [active[j] for j in keep]
-        previous = y.history[:, keep, :].contiguous() if active else None
         memory = y.memory.select(keep) if active else None
     return runs
 
 
 class Evaluation(GraphEvaluation):
     rollout = staticmethod(partial(navigate, trace_goals=True))
-    decision = "rolling_plan_first_keypoint_then_shortest_path"
+    decision = "joint_route_and_goal_then_shortest_path"
 
     def encode(self, net, maps, scene):
         return net.encode(maps(self.memories[scene]))

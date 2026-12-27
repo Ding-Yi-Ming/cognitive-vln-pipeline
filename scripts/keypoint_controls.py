@@ -325,6 +325,7 @@ def run(data, out):
         c = configure(out, dict(seed=SEED, sources=["r2r","rxr"], phases=PHASES,
                                batch=BATCH, freeze_text_backbone=True, train_probe_samples=1024,
                                selection="fixed final budget and separately best R2R validation",
+                               initial_goal_share=.5, compare_routes=True,
                                experiment="fixed_budget_data_and_feedback"))
         if c["navigation"]["success_m"] != 3 or c["policy"]["edge_budget"] != 117:
             raise ValueError("Evaluation specification changed")

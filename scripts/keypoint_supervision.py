@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
-from keypoint_paths import optimal_transitions, shortest_path, teaching_plan
+from keypoint_paths import shortest_path, teaching_plan
 from torch.nn import functional as F
 
 EMPTY = np.empty((0, 12), dtype=np.float32)
@@ -227,16 +227,15 @@ def inputs(segments, m, histories=None):
         "edges": [len(h) - 1 for h in histories],
     }.items():
         data[k] = torch.as_tensor(values).to(m.xyz.device, non_blocking=True)
+    from keypoint_tree import tree_rows
+    data["tree"] = tree_rows(m.index, histories, predecessor, m.xyz.device, 117)
     return data
 
 
 def targets(segments, m, demos, trials=None, *, stops=None):
     index = m.index
-    lengths, goals, origin, horizon = [], [], [], []
-    stop_mask, boundaries = [], []
-    legal, efficient, starts, finals, plan_origin = [], [], [], [], []
-    layers, preferences, first_slots = [], [], []
-    state_count = 0
+    lengths, goals, stop_mask, boundaries = [], [], [], []
+    legal, efficient, moving, preferences = [], [], [], []
     for s in segments:
         demo = demos[s.eid]
         if demo.scene != s.scene:
@@ -268,24 +267,7 @@ def targets(segments, m, demos, trials=None, *, stops=None):
                 preferences.append({"near": -1, None: 0, "far": 1}[trial["prefer"]])
             else:
                 preferences.append(NO_TRIAL)
-            offset = len(origin)
-            first_slots.append(offset)
-            origin.extend([t] * length)
-            horizon.extend(range(length))
-            transitions = optimal_transitions(demo, progress)
-            positions = sorted({progress} | {j for edges in transitions for _, j, _ in edges})
-            state = {p: state_count + i for i, p in enumerate(positions)}
-            state_count += len(positions)
-            starts.append(state[progress])
-            finals.append(state[len(demo.route) - 1])
-            plan_origin.append(t)
-            for ahead, edges in enumerate(transitions):
-                if ahead == len(layers):
-                    layers.append([])
-                layers[ahead].extend(
-                    (state[i], state[j], offset + ahead, index.column[node])
-                    for i, j, node in edges
-                )
+            moving.append(t)
 
     def padded(rows):
         width = max(map(len, rows), default=1)
@@ -294,10 +276,9 @@ def targets(segments, m, demos, trials=None, *, stops=None):
     result = {
         key: torch.tensor(values, dtype=torch.long).to(m.xyz.device, non_blocking=True)
         for key, values in {
-            "length": lengths, "goal": goals, "origin": origin, "horizon": horizon,
+            "length": lengths, "goal": goals, "moving": moving,
             "legal": padded(legal), "efficient": padded(efficient),
-            "preference": preferences, "first_slots": first_slots,
-            "plan_starts": starts, "plan_finals": finals, "plan_origin": plan_origin,
+            "preference": preferences,
         }.items()
     }
     if not legal:
@@ -305,36 +286,7 @@ def targets(segments, m, demos, trials=None, *, stops=None):
             result[name] = result[name].reshape(0, 1)
     result["stop_mask"] = torch.tensor(stop_mask, dtype=torch.bool).to(m.xyz.device, non_blocking=True)
     result["terminal_start"] = boundaries
-    result["plan_states"] = state_count
-    result["plan_layers"] = []
-    result["plan_groups"] = []
-    # The lattice is a property of the demonstration. Grouping target indices
-    # here avoids a variable-size CUDA unique and host wait at every horizon.
-    for edges in layers:
-        layer = torch.tensor(edges, dtype=torch.long).T.contiguous()
-        unique, group = torch.unique(layer[1], sorted=True, return_inverse=True)
-        result["plan_layers"].append(layer.to(m.xyz.device, non_blocking=True))
-        result["plan_groups"].append((unique.to(m.xyz.device, non_blocking=True),
-                                      group.to(m.xyz.device, non_blocking=True)))
     return result
-
-
-def joint_plan_loss(log_probs, t):
-    alpha = log_probs.new_full((t["plan_states"],), -torch.inf)
-    alpha = alpha.index_fill(0, t["plan_starts"], 0)
-    for layer, (unique, group) in zip(t["plan_layers"], t["plan_groups"], strict=True):
-        source, _, slot, point = layer
-        values = alpha[source] + log_probs[slot, point]
-        maxima = values.new_full((len(unique),), -torch.inf).scatter_reduce(
-            0, group, values, reduce="amax", include_self=True,
-        ).detach()
-        sums = values.new_zeros(len(unique)).scatter_add(
-            0, group, (values - maxima[group]).exp(),
-        )
-        alpha = alpha.index_copy(0, unique, maxima + sums.log())
-    result = log_probs.new_zeros(len(t["length"]))
-    values = -alpha[t["plan_finals"]] / t["length"][t["plan_origin"]]
-    return result.index_add(0, t["plan_origin"], values)
 
 
 def segment_loss(log_probs, indices):
@@ -359,8 +311,7 @@ def destination_loss(scores, columns):
     return segment_loss(scores.float().log_softmax(1), columns)
 
 
-FUTURE_WEIGHT = 0.5
-COUNT_WEIGHT = 0.25
+PAIR_WEIGHT = 0.5
 BRANCH_WEIGHT = 0.25
 PROGRESS_WEIGHT = 0.25
 
@@ -431,30 +382,27 @@ def loss(output, x, t, *, initial_goal_share=0.):
         # Preserve precise endpoint grounding inside the acceptable set.
         area = destination_loss(output.goal, t["destinations"][x["episode"]])
         goal = 0.5 * (goal + area)
-    count = F.cross_entropy(
-        output.length, length - 1, ignore_index=-1, reduction="none"
-    )
-    first, future = torch.zeros_like(stop), torch.zeros_like(stop)
-    if t["origin"].numel():
-        # The CPU plan already supplies the exact maximum horizon.
-        joint = output.scores(t["origin"], t["horizon"], width=len(t["plan_layers"])).log_softmax(-1)
-        now = t["first_slots"]
-        moving = t["plan_origin"]
-        legal = segment_loss(joint[now], t["legal"])
-        efficient = segment_loss(joint[now], t["efficient"])
-        progress = progress_loss(joint[now], x["geodesic"][moving], t["legal"], t["preference"])
+    first, pair = torch.zeros_like(stop), torch.zeros_like(stop)
+    moving = t["moving"]
+    if moving.numel():
+        joint = output.points[moving].float().log_softmax(1)
+        legal = segment_loss(joint, t["legal"])
+        efficient = segment_loss(joint, t["efficient"])
+        progress = progress_loss(joint, x["geodesic"][moving], t["legal"], t["preference"])
+        # The exact demonstrated endpoint is compatible with every listed
+        # prefix. Other nearby stopping sites get marginal supervision only:
+        # some are separated from this path by walls or an earlier doorway.
+        logp = output.pair_logp(moving, t["legal"], t["goal"])
+        pair = pair.index_add(0, moving, -logp.logsumexp(1))
         # If following a winning point needs more decisions on the reference,
         # avoid pushing it away through the minimum-length lattice.
         far = t["legal"].gather(1, (t["legal"] >= 0).sum(1, keepdim=True) - 1)
         chosen = torch.where(t["preference"][:, None] == -1, t["legal"][:, :1], far)
         conflict = (t["preference"].abs() == 1) & ~(t["efficient"] == chosen).any(1)
         movement = 0.5 * (legal + torch.where(conflict, legal, efficient))
-        branch = branch_loss(joint[now], x["departure"][moving], t["legal"])
+        branch = branch_loss(joint, x["departure"][moving], t["legal"])
         movement = (1 - BRANCH_WEIGHT) * movement + BRANCH_WEIGHT * branch
         first = first.index_add(0, moving, movement + PROGRESS_WEIGHT * progress)
-        inconsistent = torch.zeros_like(length, dtype=torch.bool).index_copy(0, moving, conflict)
-        future = joint_plan_loss(joint, t).masked_fill(inconsistent, 0)
-        count = count.masked_fill(inconsistent, 0)
 
     counts = x["episode"].new_zeros(len(x["words"])).index_add(
         0, x["episode"], torch.ones_like(x["episode"])
@@ -465,4 +413,4 @@ def loss(output, x, t, *, initial_goal_share=0.):
 
     route = goal_by_instruction(goal, x["episode"], counts, initial_goal_share,
                                 scores=output.goal, destinations=t.get("destinations"))
-    return per_instruction(stop + first), route, per_instruction(future), per_instruction(count)
+    return per_instruction(stop + first), route, per_instruction(pair)

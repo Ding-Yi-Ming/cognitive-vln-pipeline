@@ -13,8 +13,7 @@ from keypoint_alignment import (
     history_pairs, select_anchor_routes,
 )
 from keypoint_supervision import (
-    COUNT_WEIGHT,
-    FUTURE_WEIGHT,
+    PAIR_WEIGHT,
     OverBudget,
     branch_loss,
     destination_columns,
@@ -310,7 +309,6 @@ def chunks(segments, points=1):
 
 
 def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, online=False):
-    from keypoint_policy import PATH_FEATURES
 
     ids, groups = batch
     scene = pool.demos[ids[0]].scene
@@ -329,7 +327,7 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
     if pool.corrections and any(i in pool.corrections for i in ids):
         from keypoint_dagger import train_corrections
         extra.update(train_corrections(net, maps, base, ids, pool, stops, check))
-    stats = torch.zeros(15, device=device)
+    stats = torch.zeros(14, device=device)
     same_count = distinct_count = heading_count = 0
     pair_count = paired_states = shared_arrivals = 0
     history_stats = stats.new_zeros(2)
@@ -340,14 +338,14 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
         if stops is not None:
             t["destinations"] = destination_columns(items, base, stops)
         m = maps(base)
-        if not m.local.requires_grad or not m.topology.requires_grad:
+        if not m.local.requires_grad or not m.native.requires_grad:
             raise ValueError("Missing gradients for map readout")
         with torch.autocast("cuda", dtype=torch.bfloat16):
             encoded = net.encode(m)
             y = net(encoded, x)
-            nll, route, future, count = loss(y, x, t, initial_goal_share=net.initial_goal_share)
+            nll, route, pair_loss = loss(y, x, t, initial_goal_share=net.initial_goal_share)
         total = (
-            nll + GOAL_WEIGHT * route + FUTURE_WEIGHT * future + COUNT_WEIGHT * count
+            nll + GOAL_WEIGHT * route + PAIR_WEIGHT * pair_loss
         )
         objective = total.sum() / len(ids)
         same, different, goal_only = [], [], []
@@ -362,7 +360,7 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
                 y, x, base, items, pool, stops, goal_only=goal_only,
             )
             fraction = len(items) / len(ids)
-            stats[12] += matched.detach() * fraction
+            stats[11] += matched.detach() * fraction
             same_count += len(same)
             distinct_count += len(different)
             objective = objective + ALIGN_WEIGHT * fraction * matched
@@ -394,27 +392,27 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
         objective.backward()
         del objective, encoded
         with torch.no_grad():
-            stats[:4] += torch.stack(
-                [v.sum() for v in (nll, route, future, count)]
+            stats[:3] += torch.stack(
+                [v.sum() for v in (nll, route, pair_loss)]
             ) / len(ids)
             length = t["length"]
-            moving = t["plan_origin"]
+            moving = t["moving"]
             best = y.points.argmax(1)
             hits = (best[moving, None] == t["legal"]).any(1)
             predicted_branch = x["departure"][moving, best[moving]]
             desired_branch = t["legal"][:, 0]
-            stats[4] += hits.sum()
-            stats[5] += (length > 0).sum()
-            stats[6] += len(length)
-            stats[7] += (y.length.argmax(1) + 1 == length).sum()
-            stats[8] += len(t["origin"])
-            stats[10] += (~t["stop_mask"]).sum()
-            stats[11] += (predicted_branch == desired_branch).sum()
-            stats[13] += (best[moving, None] == t["efficient"]).any(1).sum()
+            stats[3] += hits.sum()
+            stats[4] += (length > 0).sum()
+            stats[5] += len(length)
+            stats[6] += ((y.stop >= 0) == (length == 0))[t["stop_mask"]].sum()
+            stats[7] += t["stop_mask"].sum()
+            stats[9] += (~t["stop_mask"]).sum()
+            stats[10] += (predicted_branch == desired_branch).sum()
+            stats[12] += (best[moving, None] == t["efficient"]).any(1).sum()
             if stops is not None:
                 sizes = torch.as_tensor(x["episode_sizes"], device=device)
                 predicted = y.goal[sizes.cumsum(0) - sizes].argmax(1, keepdim=True)
-                stats[14] += (predicted == t["destinations"]).any(1).sum()
+                stats[13] += (predicted == t["destinations"]).any(1).sum()
         if check:
             expected = []
             for s, boundary in zip(items, t["terminal_start"], strict=True):
@@ -446,21 +444,14 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
                 or length.tolist() != expected
                 or not torch.isfinite(total).all()
                 or not x["geodesic"][x["accessible"]].isfinite().all()
-                or not torch.equal(y.goal.isfinite(), x["accessible"])
-                or not torch.equal(
-                    y.points.isfinite(),
-                    x["accessible"] & (base.rows[None] != y.current[:, None]),
-                )
-                or not torch.equal(
-                    y.scores(t["origin"], t["horizon"]).isfinite(),
-                    x["accessible"][t["origin"]] & (
-                        (t["horizon"][:, None] != 0)
-                        | (base.rows[None] != y.current[t["origin"], None])
-                    ),
-                )
+                or (y.goal.isfinite() & ~x["accessible"]).any()
+                or not torch.equal(y.points.isfinite(), y.remaining >= 0)
+                or not torch.equal(x["tree"]["depth"][x["geodesic"] == 0],
+                                   torch.zeros_like(x["edges"]))
+                or not torch.isfinite(y.pair_logp(moving, legal, t["goal"])[legal >= 0]).all()
+                or (y.pair_logp(moving, legal, t["goal"]).logsumexp(1) > 1.e-4).any()
                 or base.rows[t["goal"]].tolist()
                 != [s.samples[-1]["node"] for s in items for _ in s.samples]
-                or len(t["origin"]) != sum(expected)
                 or not y.goal.gather(1, t["goal"][:, None]).isfinite().all()
                 or t["stop_mask"].tolist() != [
                     r["t"] < boundary or not r["options"]
@@ -489,16 +480,14 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
                 "valid_goals": ([base.rows[cols[cols >= 0]].tolist()
                                   for cols in t["destinations"]] if stops is not None else []),
                 "remaining": length.tolist(),
-                "origin": t["origin"].tolist(),
-                "horizon": t["horizon"].tolist(),
+                "legal_pair_logp": y.pair_logp(moving, legal, t["goal"]).logsumexp(1).detach().tolist(),
                 "legal": t["legal"].tolist(),
                 "efficient": t["efficient"].tolist(),
                 "preference": t["preference"].tolist(),
                 "expected_first_edge_to": base.rows[desired_branch].tolist(),
                 "predicted_first_edge_to": base.rows[predicted_branch].tolist(),
                 "branch_nll": branch_nll.detach().tolist(),
-                "joint_states": t["plan_states"],
-                "joint_edges": [layer.size(1) for layer in t["plan_layers"]],
+                "candidate_pairs": int(y.points.size(1)**2 * len(length)),
                 "point_counts": x["accessible"].sum(1).tolist(),
                 "history": [[u for _, u in s.events[:r["t"] + 1]] for s in items for r in s.samples],
                 "input_fields": sorted(x),
@@ -530,7 +519,7 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
     if groups:
         alignment = text_alignment(net, pool, groups, device)
         (TEXT_WEIGHT * alignment).backward()
-        stats[9] = alignment.detach()
+        stats[8] = alignment.detach()
     norms = [
         torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0, error_if_nonfinite=True)
         for m in (net, maps)
@@ -540,13 +529,12 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
             (
                 "action",
                 "route",
-                "future",
-                "count",
+                "joint_pair",
                 "point_hits",
                 "go_labels",
                 "decisions",
-                "length_hits",
-                "forecast_labels",
+                "stop_hits",
+                "stop_labels",
                 "text",
                 "ignored_early_stops",
                 "branch_hits",
@@ -570,28 +558,12 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
     result["fork_area_loss"], result["fork_exit_loss"] = fork_stats.tolist()
     if check:
         result["fork_checks"] = fork_checks
-        if net.navigation.descriptions is not None:
-            gradient = net.navigation.descriptions.weight.grad
-            result["description_gradients"] = {
-                name: part.float().norm().item()
-                for name, part in zip(("objects", "rooms"), gradient.chunk(2, dim=1), strict=True)
-            }
-        evidence = net.navigation.evidence.project.weight
-        result["evidence_gradient"] = evidence.grad.float().norm().item()
-        if not (0 < result["evidence_gradient"] < math.inf):
-            raise ValueError("Invalid gradient for destination evidence")
-        before_evidence = evidence.detach().clone()
-        gate = net.navigation.update_plan
-        result["plan_update_gradients"] = gate.context.weight.grad.float().norm(dim=1).tolist()
-        path_grad = net.navigation.geometry[0].weight.grad[:, -PATH_FEATURES:]
-        result["path_gradient_norm"] = path_grad.float().norm().item()
-        if not (0 < result["path_gradient_norm"] < math.inf):
-            raise ValueError("Path features received no valid gradient")
-        grounding = net.navigation.grounding
-        result["grounding_gradients"] = {
-            name: sum(p.grad.float().square().sum().item() for p in layer.parameters() if p.grad is not None) ** 0.5
-            for name, layer in (("attention", grounding.words), ("fusion", grounding.fuse), ("normalization", grounding.norm))
-        }
+        result["pair_key_gradient"] = float(net.navigation.key.weight.grad.norm())
+        result["goal_query_gradient"] = float(net.navigation.query.weight.grad.norm())
+        result["path_gradient"] = float(net.navigation.path.weight.grad.norm())
+        if not all(0 < result[name] < math.inf for name in
+                   ("pair_key_gradient", "goal_query_gradient", "path_gradient")):
+            raise ValueError("Invalid route-goal gradient")
         groups = {**net.groups(), **maps.audit_groups()}
         before = {}
         for name, layers in groups.items():
@@ -603,8 +575,6 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
             before[name] = [(p, p.detach().clone()) for p in grad]
     opt.step()
     if check:
-        if torch.equal(before_evidence, evidence):
-            raise ValueError("Destination evidence was not updated")
         for name, params in before.items():
             if not torch.stack(
                 [p.isfinite().all() for p, _ in params]

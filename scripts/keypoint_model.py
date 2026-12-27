@@ -1,17 +1,17 @@
-"""Train a full-map keypoint policy with independently pretrained static maps."""
+"""Train a full-map keypoint policy on raw static semantic graphs."""
 
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
-from c8_actions import C8, NAV2, Nav2
+from c8_actions import C8, NAV2
 from keypoint_paths import PointIndex
 from keypoint_policy import KeypointPolicy
 
 from cognitive_vln.map_policy.config import read, static_source, write
 from cognitive_vln.map_policy.geometry_graph import GeometryGraph
 from cognitive_vln.map_policy.memory_adapter import MemoryAdapter, graph_evidence
-from cognitive_vln.static_map.common import file_info
+from keypoint_layers import FlatGraph
 from cognitive_vln.static_map.passage import connectivity
 
 J2 = Path("runs/map_point_policy_c8_j2")
@@ -21,36 +21,19 @@ def configure(out, training):
     c = read(J2 / "data/config.json")
     model = c["model"]
     model.pop("route_centers")
-    # Keep the semantic graph width independent of the 512-dimensional decoder.
-    model["semantic_dim"] = model["action_dim"]
-    model["action_dim"] = model["hidden_dim"]
-    c["history"].update(mode="physical_edge_events", execution_events=True)
+    model.update(action_dim=model["hidden_dim"], interaction_rounds=2)
+    c["history"] = dict(type="causal_tree_transformer", num_layers=2, execution_events=True)
     c.update(
-        run=str(out),
-        name=f"R2R-{model['action_dim']}-rolling-global-keypoints",
-        candidates={
-            "mode": "all_reachable_geometry",
-            "normalization": "single_global_softmax",
-            "allow_revisit": True,
-        },
-        labels={
-            "move": "executor_first_edge_mass_and_order_preserving_shortest_segments",
-            "plan": "all_complete_minimum_decision_legal_suffixes",
-            "stop": "positive_at_full_end_ignore_continuous_final_success_suffix",
-            "history": "replay_observed_near_failure_with_successful_far_alternative",
-            "goal": "aligned_endpoint_and_train_success_set",
-        },
-        policy={
-            "actions": "predict_remaining_keypoints_execute_first",
-            "edge_budget": read(J2 / "data/budget.json")["max_moves"],
-            "shared_candidate_scorer": True,
-        },
-        map_architecture=({"type": "raw_graph"} if training.get("raw_map_control")
-                          else read(NAV2 / "resolved_config.json")["architecture"]),
+        run=str(out), name="flat-graph-joint-route-goal",
+        candidates=dict(mode="all_reachable_geometry", normalization="joint_segment_destination",
+                        allow_revisit=True),
+        labels=dict(move="all_executable_prefixes_with_reference_endpoint",
+                    stop="full_end_ignore_earlier_final_suffix",
+                    goal="aligned_endpoint_and_train_success_set"),
+        policy=dict(actions="stop_or_executable_segment", edge_budget=read(J2 / "data/budget.json")["max_moves"]),
+        map_architecture=dict(type="flat_relational_transformer", layers=3),
         training=training,
     )
-    if training.get("point_descriptions"):
-        c["policy"]["point_descriptions"] = True
     root = out / "data"
     root.mkdir(parents=True)
     for path in (
@@ -74,7 +57,7 @@ class KeypointMap:
     kind: torch.Tensor
     valid: torch.Tensor
     regions: torch.Tensor
-    topology: torch.Tensor
+    native: torch.Tensor
     descriptions: torch.Tensor
     flags: torch.Tensor
     links: torch.Tensor
@@ -84,16 +67,13 @@ class KeypointMap:
     index: PointIndex
     rows: torch.Tensor
     approach: torch.Tensor
+    passages: torch.Tensor
 
 
 class GraphInputs(MemoryAdapter):
     """Use only the raw graph for geometry, language and action indexing."""
 
-    def __init__(self, c, scene, *, raw=False):
-        self.raw = raw
-        if not raw:
-            super().__init__(c, scene)
-            return
+    def __init__(self, c, scene):
         # The directory also stores learned embeddings. Memory-map the file
         # and select only source fields, never materialize any encoded tensors.
         self.scene = scene
@@ -118,12 +98,12 @@ class GraphInputs(MemoryAdapter):
         approach = torch.zeros(len(graph.ids), dtype=torch.bool)
         approach[d["object_approach_index"][1]] = True
         arrays = (
-            None if self.raw else d["node_embeddings"],
+            None,
             d["coordinates"].masked_fill(~valid[:, None], 0),
             d["node_kind"],
             valid,
             d["region_rows"],
-            None if self.raw else d["region_topology"],
+            None,
             *graph_evidence(d, self.scene, self.map_text),
         )
         base = KeypointMap(
@@ -133,49 +113,24 @@ class GraphInputs(MemoryAdapter):
             index,
             torch.as_tensor(index.rows, device=device),
             approach.to(device),
+            room_edges(d, device),
         )
-        return raw_features(base, d) if self.raw else base
+        return base
 
 
-def raw_features(base, index):
-    """One record per node, one per room's direct neighbors. No learned encoding."""
-    if base.local is not None or base.topology is not None:
-        raise ValueError("Raw graph control received encoded features")
-    if not torch.equal(base.regions.cpu(), index["region_rows"]):
-        raise ValueError("Mismatched room directory")
-    # No world-coordinate origin specific to a building. The existing reader
-    # still gets exact xyz, pose, heading, distances and the full action graph.
-    xyz = base.xyz.float()
-    delta = (xyz - xyz[base.rows].mean(0)).masked_fill(~base.valid[:, None], 0)
-    labels = base.descriptions.float()
-    local = torch.cat((torch.nn.functional.layer_norm(labels, (labels.size(1),)),
-                       delta / (1 + delta.norm(dim=1, keepdim=True)),
-                       base.valid[:, None].float(), base.flags.float()), dim=1)
-    # A fixed mean of raw adjacent-room records preserves the reader's room
-    # slot layout. Only real crossings count. Isolated rooms get zero.
-    adj = connectivity(index).to(device=xyz.device, dtype=torch.float32)
-    neighbors = (adj @ local[base.regions]) / adj.sum(1, keepdim=True).clamp_min(1)
-    return replace(base, local=local, topology=neighbors)
+def room_edges(index, device):
+    pairs = connectivity(index).nonzero().T
+    return index["region_rows"][pairs].to(device)
 
 
-class KeypointMaps(Nav2):
-    """Reuse J2's map inputs and projection. No local candidates or route centers."""
-
-    def __init__(self, c, english, device, *, scratch=False):
-        self.raw = c["map_architecture"].get("type") == "raw_graph"
-        if self.raw:
-            torch.nn.Module.__init__(self)
-            self.device = torch.device(device)
-            self.load_split()
-            # Frozen text, centered xyz, coordinate validity and two graph flags.
-            self.projection = torch.nn.Linear(c["model"]["text_dim"] + 6,
-                                               c["model"]["hidden_dim"], bias=False).to(device)
-            self.eval()
-        elif scratch:
-            self.fresh_encoder(c, device)
-        else:
-            parent = read(C8 / "data/ready.json")["static_source"]["run_id"]
-            super().__init__(NAV2, parent, device)
+class KeypointMaps(torch.nn.Module):
+    """Raw scene directories are immutable. Only the new graph layers are learned."""
+    def __init__(self, c, english, device):
+        super().__init__()
+        self.device = torch.device(device)
+        self.load_split()
+        self.model = FlatGraph(c).to(device)
+        self.eval()
         self.config = c
         if self.allowed != set(english["train"]) or self.unseen != set(
             english["unseen"]
@@ -185,7 +140,7 @@ class KeypointMaps(Nav2):
         self.graphs = {}
         for split, scenes in (("train", self.allowed), ("val_unseen", self.unseen)):
             for scene in sorted(scenes):
-                adapter = GraphInputs(c, scene, raw=self.raw)
+                adapter = GraphInputs(c, scene)
                 graph = GeometryGraph.load(c, scene)
                 keep = adapter.verified_edges()[0]
                 if (
@@ -206,55 +161,23 @@ class KeypointMaps(Nav2):
         if self.allowed & (self.unseen | set(split["test"])):
             raise ValueError("Invalid training buildings")
 
-    def fresh_encoder(self, c, device):
-        """Only the input vocabulary and architecture are reused, never parameters."""
-        from cognitive_vln.static_map.common import load
-        from cognitive_vln.static_map.model import IndexedMapEncoder
-
-        torch.nn.Module.__init__(self)
-        self.root, self.device = NAV2, torch.device(device)
-        self.load_split()
-        # The exported data schema is stored alongside the old encoder.
-        schema = load(NAV2 / "encoder_only.pt")["schema"]
-        arch = c["map_architecture"]
-        self.model = IndexedMapEncoder(schema, c["model"]["text_dim"], arch).to(device)
-        for name, p in self.model.named_parameters():
-            p.requires_grad_(".attention.lin_skip." not in name)
-        self.projection = torch.nn.ParameterDict()
-        for key in ("local", "region_content", "region_topology"):
-            w = torch.empty(arch["memory_dim"], c["model"]["hidden_dim"], device=device)
-            self.projection[key + "_w"] = torch.nn.Parameter(torch.nn.init.xavier_uniform_(w))
-            self.projection[key + "_b"] = torch.nn.Parameter(w.new_zeros(w.size(1)))
-        self.precision = c["training"]["precision"]
-        self.inputs = {}
-        self.eval()
-
     def forward(self, base):
         if base is not self.memories[base.scene] or (
-            base.scene in self.unseen and self.training
+            base.scene not in self.allowed and
+            (self.training or torch.is_grad_enabled() or base.scene not in self.unseen)
         ):
-            raise ValueError("Unexpected or training-time validation inputs")
-        if self.raw:
-            if base.scene not in self.allowed and (torch.is_grad_enabled() or base.scene not in self.unseen):
-                raise ValueError("Only training buildings may receive gradients")
-            return replace(base, local=self.projection(base.local), topology=self.projection(base.topology))
-        return super().forward(base)
+            raise ValueError("Unverified or training-time validation building")
+        with torch.autocast(self.device.type, enabled=self.device.type == "cuda", dtype=torch.bfloat16):
+            native, local = self.model(base)
+        return replace(base, native=native, local=local)
 
     def audit_groups(self):
-        groups = {"projection": (self.projection,)}
-        if not self.raw:
-            groups["map_encoder"] = (self.model,)
-        return groups
+        return {"flat_map": (self.model,)}
 
 
 def initialize(c, info, device):
-    net = KeypointPolicy(c)
+    net = KeypointPolicy(c).to(device)
     maps = KeypointMaps(c, info, device)
-    provenance = {
-        "map_source": file_info(NAV2 / "encoder_only.pt"),
-        "projection_source": file_info(NAV2.parent.parent / "train_alignment.pt"),
-        "random_policy": net.parameter_counts()["total"],
-        "trainable_map": sum(p.numel() for p in maps.parameters() if p.requires_grad),
-        "navigation_initialization": "random; no deleted K5 or old navigation weights",
-    }
-    return net.to(device), maps, provenance
+    return net, maps, dict(random_policy=net.parameter_counts()["total"],
+                           trainable_map=sum(p.numel() for p in maps.parameters()),
+                           navigation_initialization="random")

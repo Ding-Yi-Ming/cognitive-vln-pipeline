@@ -6,52 +6,6 @@ import numpy as np
 import pytest
 
 
-def test_control_matches_exact_reference_batches(tmp_path):
-    import json
-    from train_keypoint_mix import compare_schedule
-
-    folder = tmp_path / "joint-01"
-    folder.mkdir()
-    (folder / "schedule.json").write_text(json.dumps([["rxr", ["a", "b"]], ["r2r", ["c"]]]))
-    plan = [("rxr", (["a", "b"], [])), ("r2r", (["c"], []))]
-    assert compare_schedule(tmp_path, "joint-01", plan)
-    for bad in (plan[::-1], plan[:1], [("rxr", (["b", "a"], [])), plan[1]]):
-        with pytest.raises(ValueError, match="batch order"):
-            compare_schedule(tmp_path, "joint-01", bad)
-    assert not compare_schedule(tmp_path, "joint-02", plan)
-
-
-def test_boundary_allows_only_the_new_stop_policy_in_control(tmp_path, monkeypatch):
-    import train_keypoint_mix as mix
-
-    original = dict.fromkeys(("model", "history", "policy", "candidates", "data", "labels", "navigation"))
-    original.update(map_architecture={}, training=dict(initialization="encoder", seed=7, min_epochs=8,
-                                                       patience=5, max_epochs=12))
-    (tmp_path / "data").mkdir()
-    mix.write(tmp_path / "data/config.json", original)
-    mix.write(tmp_path / "initialization.json", dict(warm_start=dict(checkpoint=1, optimizer_restored=False)))
-    monkeypatch.setattr(mix.k, "file_info", lambda path: 1)
-    trial = dict(original, training=dict(original["training"], raw_map_control="ref", initialization="raw",
-                                         **mix.k.R2R_STOPPING))
-    with pytest.raises(ValueError, match="schedule"):
-        mix.verify_control(tmp_path, trial, None)
-    mix.verify_control(tmp_path, trial, None, at_boundary=True)
-    for field in ("seed", "max_epochs", "min_gain_pp"):
-        changed = dict(trial, training=dict(trial["training"], **{field: 99}))
-        with pytest.raises(ValueError, match="schedule"):
-            mix.verify_control(tmp_path, changed, None, at_boundary=True)
-
-
-def test_raw_map_excludes_both_learned_policy_modules():
-    from train_keypoint_mix import shared_policy
-
-    source = {"maps.adapter": 0, "semantic.input": 1, "history.gru": 2,
-              "reader.language": 3, "navigation.key": 4}
-    assert shared_policy(source) == {"history.gru": 2, "reader.language": 3, "navigation.key": 4}
-    with pytest.raises(ValueError, match="learned-map"):
-        shared_policy({"maps.adapter": 0, "reader.language": 3})
-
-
 def test_raw_directory_excludes_cached_learned_vectors(tmp_path, monkeypatch):
     import keypoint_model as km
     torch = pytest.importorskip("torch")
@@ -66,50 +20,11 @@ def test_raw_directory_excludes_cached_learned_vectors(tmp_path, monkeypatch):
     data.update({k: torch.full((3, 4), torch.nan) for k in excluded})
     torch.save(data, tmp_path / "s.pt")
     c = {"data": {"memory_root": str(tmp_path), "map_text": "frozen"}}
-    raw = km.GraphInputs(c, "s", raw=True)
+    raw = km.GraphInputs(c, "s")
     assert raw.d.keys().isdisjoint(excluded)
     monkeypatch.setattr(km, "static_source", lambda _: {"run_id": "other"})
     with pytest.raises(ValueError, match="Stale graph"):
-        km.GraphInputs(c, "s", raw=True)
-
-
-def test_raw_projection_keeps_direct_room_links_and_blocks_unseen_training():
-    from dataclasses import replace
-    from keypoint_model import KeypointMap, KeypointMaps, raw_features
-    torch = pytest.importorskip("torch")
-    m = KeypointMap(scene="s", ids=list(range(5)), local=None, topology=None,
-                    xyz=torch.arange(15).reshape(5, 3).float(), kind=None,
-                    valid=torch.ones(5, dtype=torch.bool), regions=torch.tensor([2, 3, 4]),
-                    descriptions=torch.eye(5), flags=torch.zeros(5, 2),
-                    links=None, link_features=None, link_counts=None, members=None,
-                    index=None, rows=torch.tensor([0, 1]), approach=None)
-    index = dict(region_rows=m.regions, base_region_mask=torch.ones(3, dtype=torch.bool),
-                 node_region_ptr=torch.zeros(6, dtype=torch.long),
-                 region_passage_index=torch.tensor([[0], [3], [0]]))
-    raw = raw_features(m, index)
-    torch.testing.assert_close(raw.topology[:2], raw.local[[3, 2]])
-    assert not raw.topology[2].count_nonzero()
-    with pytest.raises(ValueError, match="encoded features"):
-        raw_features(replace(m, local=torch.ones(5, 1)), index)
-    # Only the shared, pointwise linear projection may learn map-side weights.
-    maps = KeypointMaps.__new__(KeypointMaps)
-    torch.nn.Module.__init__(maps)
-    maps.raw = True
-    maps.projection = torch.nn.Linear(11, 8, bias=False)
-    maps.allowed, maps.unseen, maps.memories = {"s"}, set(), {"s": raw}
-    y = maps(raw)
-    assert y.local.shape == (5, 8) and y.topology.shape == (3, 8)
-    (y.local.sum() + y.topology.sum()).backward()
-    assert maps.projection.weight.grad.norm() > 0
-    assert set(maps.audit_groups()) == {"projection"}
-    maps.allowed, maps.unseen = set(), {"s"}
-    with pytest.raises(ValueError, match="validation inputs"):
-        maps(raw)
-    maps.eval()
-    with pytest.raises(ValueError, match="training buildings"):
-        maps(raw)
-    with torch.no_grad():
-        assert maps(raw).local.shape == (5, 8)
+        km.GraphInputs(c, "s")
 
 
 def test_rewordings_keep_order_and_directions():

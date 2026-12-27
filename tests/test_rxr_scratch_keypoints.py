@@ -524,39 +524,6 @@ def test_index_paths_match_reference_on_directed_ties_and_sparse_ids(kp):
             assert index.rows[parent[j]] == ([u] + path)[-2]
 
 
-def test_full_map_point_scoring_and_gradients(kp):
-    from keypoint_policy import point_logits
-    from keypoint_search import search
-
-    n = 6699
-    g = graph(n, [(i, (i + 1) % n, 1.0) for i in range(n)])
-    index = kp.PointIndex(g)
-    rows = torch.as_tensor(index.rows)
-    assert index.column[n - 1] == n - 1
-    x = torch.ones(1, 2, 1, requires_grad=True)
-    keys = torch.zeros(1, n, 1)
-    keys[0, -1, 0] = 1
-    keys[0, 0, 0] = 2
-    keys.requires_grad_()
-    y = point_logits(x, keys, torch.tensor(index.accessible([0])), rows, rows[:1])
-    assert y.shape == (1, 2, n)
-    assert y[0, 0, 0].isneginf() and y[0, 1, 0] == 2
-    assert y[0, 0].softmax(0)[-1].item() == pytest.approx(np.e / (n - 2 + np.e))
-    (plan,) = search(
-        SimpleNamespace(
-            encoded=SimpleNamespace(memory=SimpleNamespace(rows=rows)),
-            length=torch.tensor([[0.0, 1.0]]),
-            stop=torch.tensor([-0.5]),
-            points=y[:, 0],
-            scores=lambda origin, horizon: y[origin, horizon],
-        )
-    )
-    assert plan.nodes == [n - 1, 0] and plan.scored == n - 1
-    (-y[0, 0].log_softmax(0)[1]).backward()
-    assert keys.grad[0, 0] == 0 and keys.grad[0, 1] < 0
-    assert (keys.grad[0, 2:] > 0).all()
-
-
 def test_boundary_labels_cover_points_and_only_causal_history(kp):
     from keypoint_supervision import (
         Demo,
@@ -598,8 +565,7 @@ def test_boundary_labels_cover_points_and_only_causal_history(kp):
     assert t["goal"].tolist() == [3, 3]
     assert t["length"].tolist() == [1, 0]
     assert batch["episode_sizes"] == [2]
-    assert t["first_slots"].tolist() == [0]
-    assert t["plan_origin"].tolist() == [0]
+    assert t["moving"].tolist() == [0]
     scores = torch.zeros(1, 6, requires_grad=True)
     loss = segment_loss(scores.log_softmax(1), t["legal"]) + segment_loss(
         scores.log_softmax(1), t["efficient"]
@@ -608,7 +574,7 @@ def test_boundary_labels_cover_points_and_only_causal_history(kp):
     assert scores.grad[0, 3] < scores.grad[0, 1] < scores.grad[0, 4]
 
 
-def test_early_arrival_preserves_optimal_goals_horizon_and_causal_inputs(kp):
+def test_early_arrival_preserves_optimal_goals_and_causal_inputs(kp):
     from keypoint_supervision import Demo, decisions, inputs, pose, targets, loss
     g = graph(5, [(0, 1, 1), (1, 2, 1), (2, 3, 1), (3, 4, 1)])
     route, end, cost = kp.teaching_plan(g, tuple(range(5)))
@@ -632,9 +598,10 @@ def test_early_arrival_preserves_optimal_goals_horizon_and_causal_inputs(kp):
     assert not {"goal", "length", "terminal_start", "stop_mask"} & x.keys()
     logits = torch.zeros(2, 5, requires_grad=True)
     y = SimpleNamespace(stop=torch.zeros(3, requires_grad=True), goal=torch.zeros(3, 5),
-                        length=torch.zeros(3, 117), scores=lambda origin,horizon,*,width: logits)
-    action, _, forecast, _ = loss(y, x, t)
-    (action + forecast).sum().backward()
+                        points=torch.cat((logits, torch.zeros(1,5))),
+                        pair_logp=lambda rows,w,g: logits.log_softmax(1).gather(1,w.clamp_min(0)).masked_fill(w<0,-torch.inf))
+    action, _, pair = loss(y, x, t)
+    (action + pair).sum().backward()
     assert y.stop.grad[0] > 0 and y.stop.grad[1] == 0 and y.stop.grad[2] < 0
     assert (logits.grad[:, 4] < 0).all() and torch.isfinite(logits.grad).all()
 
@@ -662,7 +629,6 @@ def test_low_level_traversal_and_budget(kp):
 
 
 def test_ties_unreachable_and_binary_stop(kp):
-    from keypoint_policy import point_logits
     from keypoint_search import search
 
     # Map row ids include non-geometric gaps. The last point has a large
@@ -671,18 +637,11 @@ def test_ties_unreachable_and_binary_stop(kp):
     valid = torch.tensor(
         [[True, True, True, False]] * 3 + [[False, False, False, True]]
     )
-    logits = point_logits(
-        torch.ones(4, 1, 1),
-        torch.tensor([0.0, 1.0, 1.0, 99.0]).reshape(1, 4, 1),
-        valid,
-        rows,
-        rows,
-    )
+    logits = torch.tensor([[0.,1.,1.,99.]]).expand(4,-1)
+    logits = logits.masked_fill(~valid | torch.eye(4, dtype=torch.bool), -torch.inf)
     y = SimpleNamespace(
         encoded=SimpleNamespace(memory=SimpleNamespace(rows=rows)),
-        points=logits[:, 0],
-        scores=lambda origin, horizon: logits[origin, horizon],
-        length=torch.zeros(4, 1),
+        points=logits,
         stop=torch.tensor([-1.0, -1.0, 0.0, -1.0]),
     )
     first, second, stopped, isolated = search(y)
@@ -707,9 +666,9 @@ def test_stop_only_loss_is_finite(kp):
         points=torch.full((1, 1, 1), -torch.inf),
     )
     x = {"episode": torch.tensor([0]), "words": torch.ones(1, 1, 1)}
-    action, goal, future, count = loss(y, x, t)
+    action, goal, pair = loss(y, x, t)
     assert action.item() == pytest.approx(np.log(2))
-    assert goal.item() == future.item() == count.item() == 0
+    assert goal.item() == pair.item() == 0
     action.sum().backward()
     assert y.stop.grad.item() < 0
 
@@ -741,39 +700,11 @@ def test_suffix_supervision_has_no_future_inputs(kp):
     demo = SimpleNamespace(scene="a", route=(0, 1, 2, 3), cost=[3, 2, 1, 0], end=[1, 2, 3], terminal_start=3)
     t = targets([s], m, {"x": demo})
     assert t["length"].tolist() == [3, 2, 1, 0]
-    assert t["origin"].tolist() == [0, 0, 0, 1, 1, 2]
-    assert t["horizon"].tolist() == [0, 1, 2, 0, 1, 0]
+    assert t["moving"].tolist() == [0, 1, 2]
     assert t["legal"].flatten().tolist() == [1, 2, 3]
     x = inputs([s], m)
     assert x["visits"].tolist()[1] == [1, 1, 0, 0]
     assert "options" not in x and "goal" not in x and "horizon" not in x
-
-
-def test_forecast_reaches_first_decision(kp):
-    from keypoint_policy import Itinerary
-
-    torch.manual_seed(3)
-    plan = Itinerary(16, 8, 2, 0.0, 7)
-    captured = []
-
-    def save(module, args, output):
-        output.retain_grad()
-        captured.append(output)
-
-    plan.feedback.register_forward_hook(save)
-    state = torch.randn(1, 16)
-    steps, length = plan(
-        state,
-        torch.randn(1, 3, 16),
-        torch.ones(1, 3, dtype=torch.bool),
-        torch.randn(1, 2, 8),
-        torch.tensor([[True, True]]),
-        torch.tensor([3]),
-    )
-    steps[0, 0, 0].backward()
-    assert length[0, 3:].isneginf().all()
-    assert captured[0].grad[0, 1:3].abs().sum() > 0
-    assert captured[0].grad[0, 3:].abs().sum() == 0
 
 
 def test_policy_called_only_at_keypoints(kp, monkeypatch):
@@ -810,9 +741,9 @@ def test_policy_called_only_at_keypoints(kp, monkeypatch):
     class Net:
         training = False
 
-        def __call__(self, enc, x, previous, memory):
+        def __call__(self, enc, x, memory):
             calls.append(x["anchors"][0].tolist())
-            assert (previous is None) == (len(calls) == 1)
+            assert x["tree"]["prefix"].item() == (1 if len(calls)==1 else 12)
             assert (memory is None) == (len(calls) == 1)
             return SimpleNamespace(
                 stop=torch.tensor([-2.0 if len(calls) == 1 else 2.0]),
@@ -888,145 +819,6 @@ def test_trajectory_audit(kp, tmp_path):
     assert stats["consecutive_repeat_rate"] == pytest.approx(1 / 3)
 
 
-def test_only_j2_reader_history_and_semantic_map_are_transferred(kp):
-    from keypoint_policy import KeypointPolicy
-
-    modules = {
-        "maps": torch.nn.Linear(2, 3),
-        "semantic": torch.nn.Linear(3, 4),
-        "history": torch.nn.Linear(4, 5),
-        "reader": torch.nn.Linear(5, 6),
-    }
-    navigation = torch.nn.Linear(6, 7)
-    fresh = {k: v.clone() for k, v in navigation.state_dict().items()}
-    model = SimpleNamespace(**modules, navigation=navigation)
-    old = {}
-    for name, layer in modules.items():
-        prefix = "joint.map" if name == "semantic" else name
-        for key, value in layer.state_dict().items():
-            old[f"{prefix}.{key}"] = torch.ones_like(value)
-    for prefix in ("head.stop", "plan", "joint.ground", "navigation"):
-        old[prefix + ".weight"] = torch.zeros_like(navigation.weight)
-    counts = KeypointPolicy.initialize_front(model, old)
-    assert sum(counts.values()) == sum(
-        p.numel() for layer in modules.values() for p in layer.parameters()
-    )
-    assert all((p == 1).all() for layer in modules.values() for p in layer.parameters())
-    for key, v in navigation.state_dict().items():
-        assert torch.equal(v, fresh[key])
-    del old["reader.bias"]
-    with pytest.raises(RuntimeError, match="bias"):
-        KeypointPolicy.initialize_front(model, old)
-
-
-def test_navigation_uses_only_map_points_and_causal_state(kp):
-    from keypoint_policy import Encoded, RollingNavigation
-
-    torch.manual_seed(173)
-    model = {"hidden_dim": 16, "action_dim": 8, "attention_heads": 2, "dropout": 0.0}
-    nav = RollingNavigation(model, budget=5)
-    # No local candidate table, region routing or old route-center features.
-    m = SimpleNamespace(
-        local=torch.randn(7, 16, requires_grad=True),
-        rows=torch.tensor([0, 2, 5, 6]),
-        xyz=torch.tensor([[float(i), 0.0, 0.0] for i in range(7)]),
-    )
-    x = {
-        "position": torch.zeros(1, 3),
-        "episode": torch.tensor([0]), "words": torch.ones(1, 3, 16),
-        "rotation": torch.eye(3)[None],
-        "edges": torch.tensor([1]),
-        "visits": torch.tensor([[1, 0, 0, 0]]),
-        "accessible": torch.tensor([[True, True, False, True]]),
-        "geodesic": torch.tensor([[0.0, 3.0, float("inf"), 8.0]]),
-        "departure": torch.tensor([[0, 1, 0, 1]]),
-        "predecessor": torch.tensor([[0, 0, 0, 1]]),
-    }
-    z = torch.randn(1, 16, requires_grad=True)
-    encoded = Encoded(m, nav.key(m.local[m.rows]))
-    task = (None, torch.randn(1, 3, 16), torch.ones(1, 3, dtype=torch.bool))
-    y = nav(encoded, x, task, z, torch.tensor([0]), None)
-    assert y.points.shape == (1, 4) and y.queries.shape == (1, 5, 8)
-    assert y.points[0].isfinite().tolist() == [False, True, False, True]
-    assert torch.equal(y.goal.isfinite(), x["accessible"])
-    future = y.scores(torch.zeros(4, dtype=torch.long), torch.arange(1, 5))
-    assert future[:, 0].isfinite().all() and future[:, 2].isneginf().all()
-    assert y.length[0, 4].isneginf()
-    (-y.points[0].log_softmax(0)[3] + y.stop.square().sum()).backward()
-    assert nav.geometry[0].weight.grad[:, 9:].abs().sum() > 0
-    assert z.grad.abs().sum() > 0 and m.local.grad[6].abs().sum() > 0
-    assert m.local.grad[5].abs().sum() == 0
-    for parts in nav.groups().values():
-        assert all(
-            any(
-                p.grad is not None and p.grad.abs().sum() > 0
-                for p in layer.parameters()
-            )
-            for layer in parts if layer is not nav.update_plan  # single initial decision
-        )
-
-
-@pytest.mark.parametrize("revisit", [False, True])
-def test_joint_suffix_probability_and_gradients_match_enumeration(kp, revisit):
-    from keypoint_supervision import joint_plan_loss, targets
-
-    if revisit:
-        route = (0, 1, 0, 2)
-        demo = SimpleNamespace(scene="a", route=route, cost=[3, 2, 1, 0], end=[1, 2, 3], terminal_start=3)
-        progress, accepted = 0, [(1, 0, 2)]
-        options = [(1, True)]
-        n = 3
-    else:
-        route = tuple(range(13))
-        cost = [4] * 4 + [3, 2, 2, 1, 1, 1, 1, 1, 0]
-        demo = SimpleNamespace(scene="a", route=route, cost=cost, end=[1, 2, 3, 4, 6, 8, 9, 12, 12, 12, 12, 12], terminal_start=12)
-        progress = 4
-        accepted = [(5, 7, 12), (5, 8, 12), (6, 7, 12), (6, 8, 12), (6, 9, 12)]
-        options = [(5, True), (6, True)]
-        n = 13
-    index = kp.PointIndex(graph(n, [(i, (i + 1) % n, 1.0) for i in range(n)]))
-    m = SimpleNamespace(index=index, xyz=torch.zeros(n, 3))
-    s = SimpleNamespace(scene="a", eid="x", samples=[{"t": progress, "node": route[progress], "options": options}])
-    t = targets([s], m, {"x": demo})
-    torch.manual_seed(173)
-    scores = torch.randn(3, n, dtype=torch.double, requires_grad=True)
-    log_probs = scores.log_softmax(1)
-    actual = joint_plan_loss(log_probs, t).sum()
-    paths = torch.stack([sum(log_probs[h, node] for h, node in enumerate(path)) for path in accepted])
-    expected = -paths.logsumexp(0) / 3
-    assert actual.item() == pytest.approx(expected.item(), abs=1e-12)
-    actual_grad = torch.autograd.grad(actual, scores, retain_graph=True)[0]
-    expected_grad = torch.autograd.grad(expected, scores)[0]
-    torch.testing.assert_close(actual_grad, expected_grad, atol=1e-12, rtol=1e-12)
-    assert actual >= 0 and actual_grad.isfinite().all()
-    if not revisit:
-        union = sum(log_probs[h, list(sorted({p[h] for p in accepted}))].logsumexp(0) for h in range(3))
-        assert union > paths.logsumexp(0)
-        assert (5, 9, 12) not in accepted
-
-
-def test_selected_readout_matches_full_logits_and_gradients(kp):
-    from keypoint_policy import point_logits, selected_point_logits
-
-    torch.manual_seed(173)
-    queries = torch.randn(5, 117, 8, requires_grad=True)
-    keys = torch.randn(5, 19, 8, requires_grad=True)
-    rows = torch.arange(19) * 2
-    current = rows[:5]
-    valid = torch.rand(5, 19) > 0.2
-    origin = torch.tensor([4, 1, 0, 3, 0, 4, 1])
-    horizon = torch.tensor([0, 2, 116, 51, 0, 1, 0])
-    full = point_logits(queries, keys, valid, rows, current)[origin, horizon]
-    selected = selected_point_logits(queries, keys, valid, rows, current, origin, horizon)
-    torch.testing.assert_close(selected, full)
-    a = torch.autograd.grad(selected.masked_fill(~selected.isfinite(), 0).square().sum(), (queries, keys), retain_graph=True)
-    b = torch.autograd.grad(full.masked_fill(~full.isfinite(), 0).square().sum(), (queries, keys))
-    for x, y in zip(a, b, strict=True):
-        torch.testing.assert_close(x, y)
-    empty = torch.empty(0, dtype=torch.long)
-    assert selected_point_logits(queries, keys, valid, rows, current, empty, empty).shape == (0, 19)
-
-
 @pytest.mark.parametrize("problem", [None, "architecture", "source", "mixed", "split", "tag", "weights"])
 def test_warm_start_strictly_checks_weights_and_training_splits(kp, monkeypatch, tmp_path, problem):
     import json
@@ -1067,33 +859,6 @@ def test_warm_start_strictly_checks_weights_and_training_splits(kp, monkeypatch,
         assert result["strict"] and not result["optimizer_restored"]
 
 
-def test_point_grounding_is_identity_then_trains_all_parts(kp):
-    from keypoint_policy import PointGrounding
-
-    torch.manual_seed(173)
-    module = PointGrounding(16, 8, 2, 0.0)
-    keys = torch.randn(2, 37, 8)
-    words = torch.randn(2, 5, 16)
-    mask = torch.tensor([[True, True, True, False, False], [True] * 5])
-    assert torch.equal(module(keys, words, mask), keys)
-    opt = torch.optim.SGD(module.parameters(), lr=0.1)
-    target = torch.randn_like(keys)
-    for _ in range(3):
-        opt.zero_grad(set_to_none=True)
-        (module(keys, words, mask) - target).square().mean().backward()
-        opt.step()
-    for layer in (module.norm, module.words, module.fuse):
-        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in layer.parameters())
-    padded = words.clone()
-    padded[0, 3:] = 1000
-    assert torch.equal(module(keys, words, mask), module(keys, padded, mask))
-    changed = words.clone()
-    changed[0, :3] *= -1
-    original, altered = module(keys, words, mask), module(keys, changed, mask)
-    assert not torch.equal(original[0, -1], altered[0, -1])
-    assert torch.equal(original[1], altered[1])
-
-
 def test_joint_schedule_preserves_full_r2r_and_rxr_order(kp):
     from rxr_scratch_batches import Pool, joint_schedule, schedule
 
@@ -1130,7 +895,7 @@ def test_joint_epoch_counts_and_audits_both_sources(kp, monkeypatch, tmp_path):
         n = float(len(batch[0]))
         return dict(decisions=3*n, go_labels=2*n, branch_hits=n, point_hits=n, same_pairs=0, different_pairs=0,
                     replan_states=0, efficient_hits=n,
-                    length_hits=n, forecast_labels=3*n, ignored_early_stops=0.)
+                    stop_hits=n, stop_labels=3*n, ignored_early_stops=0.)
 
     monkeypatch.setattr(train_k4, "update", update)
     monkeypatch.setattr(train_k4, "record", lambda _, fn, row: log.append((fn, row)))
@@ -1218,21 +983,6 @@ def test_route_columns_follow_executor_on_ties_with_sparse_ids(kp):
             assert rows[last[i, j]] == ([u] + path)[-2]
 
 
-def test_executable_geometry_rotates_with_robot_and_masks_unreachable(kp):
-    from keypoint_policy import spatial
-
-    xyz = torch.tensor([[0., 0., 0.], [1., 0., 0.], [1., 0., 1.], [0., 0., 1.]])
-    x = dict(position=xyz[:1], rotation=torch.tensor([[[0., 0., 1.], [0., 1., 0.], [-1., 0., 0.]]]),
-             departure=torch.tensor([[0, 1, 1, 0]]), predecessor=torch.tensor([[0, 0, 1, 0]]),
-             geodesic=torch.tensor([[0., 1., 2., torch.inf]]),
-             accessible=torch.tensor([[True, True, True, False]]), visits=torch.zeros(1, 4))
-    features = spatial(xyz[None] @ x["rotation"], x, xyz)
-    assert features.shape == (1, 4, 17) and features.isfinite().all()
-    assert features[0, 2, 9:15].tolist() == [0., 0., 1., -1., 0., 0.]
-    assert features[0, 2, 15:].tolist() == pytest.approx([np.log(3), np.log(3 - np.sqrt(2))])
-    assert features[0, [0, 3], 9:].count_nonzero() == 0
-
-
 def test_branch_loss_sums_probability_of_executable_first_edge(kp):
     from keypoint_supervision import branch_loss
 
@@ -1279,7 +1029,8 @@ def test_full_destination_differs_from_early_stop_and_mask_has_no_stop_gradient(
     assert not t["stop_mask"].all()
     n=len(seg.samples)
     y=SimpleNamespace(stop=torch.zeros(n,requires_grad=True),goal=torch.zeros(n,5),
-                      length=torch.zeros(n,117),scores=lambda origin,horizon,*,width: torch.zeros(len(origin),5))
+                      points=torch.zeros(n,5),
+                      pair_logp=lambda rows,w,g: torch.zeros_like(w,dtype=torch.float).masked_fill(w<0,-torch.inf))
     action, *_=loss(y,x,t)
     action.sum().backward()
     assert y.stop.grad[0]>0 and y.stop.grad[-1]<0

@@ -67,67 +67,6 @@ def test_paired_stop_and_goal_gradients_respect_split_and_original_pose():
     assert y.goal.grad[4,0] < 0 and y.goal.grad[4,1] > 0
 
 
-def test_full_segment_matches_live_compaction_and_trains_both_gates():
-    from keypoint_policy import Encoded, RollingNavigation
-
-    torch.manual_seed(173)
-    nav = RollingNavigation(dict(hidden_dim=16, action_dim=8, attention_heads=2, dropout=0.), 6)
-    with torch.no_grad():
-        nav.evidence.project.weight.normal_(std=.05)
-    m = SimpleNamespace(local=torch.randn(7, 16), rows=torch.tensor([0, 2, 5, 6]),
-                        xyz=torch.randn(7, 3))
-    encoded = Encoded(m, nav.key(m.local[m.rows]))
-    z = torch.randn(5, 16, requires_grad=True)
-    ids = torch.tensor([0, 0, 1, 1, 1])
-    words = torch.randn(2, 4, 16)
-    current = torch.tensor([0, 2, 6, 5, 0])
-
-    def predict(rows, episode, memory=None):
-        n = len(rows)
-        u = current[rows]
-        pos = m.xyz[u]
-        tokens = words[ids[rows]]
-        x = dict(words=words[ids[rows].unique()], episode=torch.tensor(episode),
-                 episode_sizes=torch.bincount(torch.as_tensor(episode)).tolist(),
-                 edges=torch.tensor([0, 2, 0, 1, 4])[rows], position=pos,
-                 rotation=torch.eye(3).repeat(n, 1, 1), visits=torch.ones(n, 4),
-                 accessible=torch.ones(n, 4, dtype=torch.bool),
-                 geodesic=(pos[:, None] - m.xyz[m.rows]).norm(dim=-1),
-                 departure=torch.zeros(n, 4, dtype=torch.long),
-                 predecessor=torch.zeros(n, 4, dtype=torch.long))
-        return nav(encoded, x, (None, tokens, torch.ones(n, 4, dtype=torch.bool)),
-                   z[rows], u, None, memory)
-
-    full = predict(list(range(5)), ids.tolist())
-    first = predict([0, 2], [0, 1])
-    second = predict([1, 3], [0, 1], first.memory)
-    last = predict([4], [0], second.memory.select([1]))
-    for rows, y in (([0, 2], first), ([1, 3], second), ([4], last)):
-        for name in ("points", "goal", "length", "stop"):
-            torch.testing.assert_close(getattr(full, name)[rows], getattr(y, name))
-    scores = full.scores(torch.arange(5), torch.zeros(5, dtype=torch.long))
-    torch.testing.assert_close(scores, full.points)
-    (-scores[-1, 1] - full.goal[-1, 1]).backward()
-    assert (nav.update_plan.context.weight.grad.norm(dim=1) > 0).all()
-    assert (nav.update_plan.evidence.grad.norm(dim=1) > 0).all()
-    assert nav.evidence.project.weight.grad.norm() > 0
-    assert nav.evidence.value.weight.grad.norm() > 0
-    assert (z.grad[:2] == 0).all() and (z.grad[2:].norm(dim=1) > 0).all()
-
-
-def test_consumed_or_unreachable_prior_and_no_moves():
-    from keypoint_policy import PlanMemory, PlanUpdate
-
-    layer = PlanUpdate(4)
-    logits = torch.tensor([[-torch.inf, 1., 2.], [-torch.inf] * 3, [-torch.inf, 0., 0.]])
-    previous = torch.tensor([[1., 0., 0.], [0., 0., 1.], [0., .2, 0.]])
-    memory = PlanMemory(previous, previous)
-    scores = layer.moves(logits, previous, torch.arange(3), torch.zeros(3, 2), memory)
-    torch.testing.assert_close(scores[0], logits[0].log_softmax(0))
-    assert scores[1].isneginf().all()
-    torch.testing.assert_close(scores[2].exp(), torch.tensor([0., .55, .45]))
-
-
 def test_distance_only_ranks_legal_prefix_and_yields_to_success():
     from keypoint_supervision import progress_loss
 
@@ -209,32 +148,6 @@ def test_r2r_epoch_has_no_rxr_dependency(tmp_path, monkeypatch):
 def _demo(i, route, scene="s", yaw=0):
     return SimpleNamespace(eid=i, scene=scene, route=tuple(route),
                            samples=[dict(t=0, initial_rotation=[0, yaw, 0, 1])])
-
-
-def test_point_descriptions_use_only_native_links_and_average_overlaps():
-    from keypoint_policy import PointDescriptions
-
-    labels = torch.tensor([[1., 0.], [0., 1.], [2., 0.], [0., 2.], [1., 1.], [1., 1.]])
-    m = SimpleNamespace(rows=torch.tensor([4, 5]), regions=torch.tensor([2, 3]),
-                        links=torch.tensor([[1, 0, 0, 1], [4, 4, 5, 5]]),
-                        link_features=torch.tensor([[0.], [1.], [1.], [1.]]),
-                        link_counts=torch.tensor([0, 0, 0, 0, 2, 2]),
-                        members=torch.zeros(6, 2))
-    m.members[4, 1] = 1
-    m.members[5] = 1
-    layer = PointDescriptions(2, 4)
-    residual = layer(m, labels)
-    assert not residual.count_nonzero()
-    residual.sum().backward()
-    assert all(part.abs().sum() > 0 for part in layer.weight.grad.chunk(2, dim=1))
-    with torch.no_grad():
-        layer.weight.copy_(torch.eye(4))
-    norm = torch.nn.functional.layer_norm(labels, (2,))
-    expected = torch.stack((torch.cat([norm[0], norm[3]]), torch.zeros(4)))
-    torch.testing.assert_close(layer(m, labels), expected)
-    m.members, m.regions = m.members[:, :0], m.regions[:0]
-    m.link_features.zero_()
-    assert not layer(m, labels).count_nonzero()
 
 
 def test_goal_budget_preserves_unit_weight_on_short_and_long_routes():
@@ -374,23 +287,6 @@ def test_shared_fork_supervises_only_final_decision_and_equivalent_exits():
         assert grad[::2].count_nonzero() == 0
         assert (grad[1, 2:4] < 0).all() and grad[1, 4] > 0
         assert (grad[3, 2:4] > 0).all() and grad[3, 4] < 0
-
-
-def test_destination_evidence_groups_physical_exits_without_pruning():
-    from keypoint_policy import DestinationEvidence
-
-    mod = DestinationEvidence(4, 2)
-    keys = torch.randn(1, 5, 4)
-    prob = torch.tensor([[.1, .2, .4, .3, 0.]], requires_grad=True)
-    branches = torch.tensor([[0, 1, 1, 3, 0]])
-    assert torch.equal(mod(keys, prob, branches), keys)
-    with torch.no_grad():
-        mod.project.weight[0, 0] = mod.project.weight[1, 3] = 1.
-    residual = mod(keys, prob, branches) - keys
-    torch.testing.assert_close(residual[:, :, 0], prob)
-    torch.testing.assert_close(residual[:, :, 1], torch.tensor([[.1, .6, .6, .3, .1]]))
-    residual[0, 1, 1].backward()
-    torch.testing.assert_close(prob.grad, torch.tensor([[0., 1., 1., 0., 0.]]))
 
 
 def test_success_set_credits_only_mapped_reachable_nodes():

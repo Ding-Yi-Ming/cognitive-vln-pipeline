@@ -14,7 +14,7 @@ from cognitive_vln.map_policy.rollout import Start
 from cognitive_vln.static_map.common import load
 from keypoint_alignment import align_events, match_batches
 from keypoint_long_routes import first_entry_cost, motion_filter
-from keypoint_model import KeypointMap, KeypointMaps, raw_features
+from keypoint_model import KeypointMap, KeypointMaps, room_edges
 from keypoint_paths import PointIndex
 from keypoint_supervision import prepare
 from rxr_scratch_batches import BATCH, Pool, schedule
@@ -24,7 +24,7 @@ LONG_SOURCES = {"composed", "envdrop_geometry"}
 
 class ExpandedMaps(KeypointMaps):
     def __init__(self, c, english, device):
-        super().__init__(c, english, device, scratch=True)
+        super().__init__(c, english, device)
         self.auxiliary = {}
 
     def add_building(self, folder, scene):
@@ -51,17 +51,12 @@ class ExpandedMaps(KeypointMaps):
         tensors = {k: m[k].to(self.device) for k in fields}
         base = KeypointMap(
             scene=scene, ids=data["ids"], index=idx, rows=torch.as_tensor(idx.rows, device=self.device),
-            approach=tensors["flags"][:, 1].bool(), local=None, topology=None, **tensors,
+            approach=tensors["flags"][:, 1].bool(), local=None, native=None, passages=room_edges(data["index"], self.device), **tensors,
         )
-        self.memories[scene] = raw_features(base, data["index"]) if self.raw else base
+        self.memories[scene] = base
         self.allowed.add(scene)
         self.graphs[scene] = graph
         self.auxiliary[scene] = file
-
-    def map_input(self, scene):
-        if scene in self.auxiliary:
-            return load(self.auxiliary[scene])
-        return super().map_input(scene)
 
 
 def scale_demo(scene, row, words, graph, cache):

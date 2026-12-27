@@ -20,7 +20,7 @@ from keypoint_model import configure, initialize
 import keypoint_epoch
 from keypoint_wait import exit_if_paused
 from keypoint_rollout import Evaluation, navigate, plan_statistics
-from keypoint_supervision import BRANCH_WEIGHT, COUNT_WEIGHT, FUTURE_WEIGHT, PROGRESS_WEIGHT
+from keypoint_supervision import BRANCH_WEIGHT, PAIR_WEIGHT, PROGRESS_WEIGHT
 from rxr_fit_pool import (
     R2R_STOPPING,
     SEED,
@@ -45,7 +45,7 @@ from cognitive_vln.map_policy.series import validation_rank
 from cognitive_vln.map_policy.train import seed_all
 from cognitive_vln.static_map.common import file_info, load, save
 
-EXPERIMENT = "r2r_paired_histories_16"
+EXPERIMENT = "r2r_flat_route_goal"
 FEEDBACK_INTERVAL = 8
 TRIAL_INTERVAL = 32
 R2R_TARGET = math.ceil(0.90 * 1839)
@@ -269,9 +269,9 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
         efficient_hits=int(sums.pop("efficient_hits")),
         branch_top1=sums["branch_hits"] / sums["go_labels"],
         branch_hits=int(sums.pop("branch_hits")),
-        length_accuracy=sums["length_hits"] / sums["go_labels"],
-        forecast_labels=int(sums.pop("forecast_labels")),
-        length_hits=int(sums.pop("length_hits")),
+        stop_accuracy=sums["stop_hits"] / sums["stop_labels"],
+        stop_labels=int(sums.pop("stop_labels")),
+        stop_hits=int(sums.pop("stop_hits")),
         go_labels=int(sums.pop("go_labels")),
         point_hits=int(sums.pop("point_hits")),
         decisions=int(sums.pop("decisions")),
@@ -528,19 +528,11 @@ def warm_start(checkpoint, c, info, net, maps):
     state = load(checkpoint)
     if state["tag"] != checkpoint.parent.name or not state["tag"].startswith("r2r-"):
         raise ValueError("Expected own R2R checkpoint")
-    # Only whole, newly introduced modules may start from initialization.
-    introduced = {"plan_memory": "navigation.update_plan.",
-                  "destination_evidence": "navigation.evidence."}
-    new = {k: v for k, v in net.state_dict().items()
-           if any(k.startswith(prefix) and marker not in original["training"]
-                  for marker, prefix in introduced.items())}
-    if new.keys() & state["policy"].keys():
-        raise ValueError("Checkpoint has unreported navigation parameters")
-    net.load_state_dict({**new, **state["policy"]}, strict=True)
+    net.load_state_dict(state["policy"], strict=True)
     maps.load_state_dict(state["map"], strict=True)
     return {"checkpoint": file_info(checkpoint), "tag": state["tag"], "strict": True,
-            "optimizer_restored": False, "initialized": sorted(new),
-            "all_policy_and_map_weights_restored": not new,
+            "optimizer_restored": False, "initialized": [],
+            "all_policy_and_map_weights_restored": True,
             "training_sources": sources}
 
 
@@ -568,19 +560,19 @@ def run(out, max_epochs, initialize_from, train_stops):
                 "batch": BATCH,
                 "goal_weight": GOAL_WEIGHT,
                 "goal_target": "half exact endpoint, half train success-set likelihood",
-                "destination_evidence": "per point and per first edge, all reachable points",
+                "initial_goal_share": 0.5,
+                "compare_routes": True,
+                "destination_evidence": "joint executable segment and destination",
                 "shared_forks": {"weight": FORK_WEIGHT, "scope": "distinct train goals",
                                  "targets": "destination set and outgoing edge given GO"},
-                "future_weight": FUTURE_WEIGHT,
-                "count_weight": COUNT_WEIGHT,
+                "pair_weight": PAIR_WEIGHT,
                 "contrastive_weight": TEXT_WEIGHT,
                 "temperature": TEMPERATURE,
                 "freeze_text_backbone": True,
                 "point_grounding": {"scope": "all physical points", "attention": "point-to-instruction tokens", "uses_goals_or_future_for_inputs": False},
-                "path_features": ["egocentric_departure_xyz", "egocentric_arrival_xyz",
-                                  "log1p_distance", "log1p_detour"],
+                "path_features": "shared causal encoder over actual and hypothetical arrivals",
                 "branch_weight_within_movement": BRANCH_WEIGHT,
-                "initialization": str(initialize_from.resolve(strict=True)),
+                "initialization": str(initialize_from.resolve(strict=True)) if initialize_from else "random",
                 "budget": "one complete R2R pass per epoch",
                 "progress_weight": PROGRESS_WEIGHT,
                 "matched_starts": {"weight": ALIGN_WEIGHT, "positive": "same pose and path",
@@ -591,7 +583,7 @@ def run(out, max_epochs, initialize_from, train_stops):
                                     "failed_goal_weight_in_recovery": GOAL_WEIGHT,
                                     "attempts": 2, "outcome_weight": OUTCOME_WEIGHT,
                                     "recovery_weight": RECOVERY_WEIGHT, "reward": "train STOP success"},
-                "plan_memory": "learned recurrent goal and survival-weighted next waypoint",
+                "plan_memory": "learned prior over all physical goal columns",
                 "distance_trials": {"interval": TRIAL_INTERVAL, "include_audits": True,
                                     "train_stops": file_info(train_stops)},
                 "validation": {"train_probe": 1024, "val_seen": 778, "val_unseen": 1839},
@@ -610,12 +602,11 @@ def run(out, max_epochs, initialize_from, train_stops):
         info = training_probes(info, read(rxr_fit_pool.POOL / "roster.json"), pools, 1024)
         write(folder / "english.json", info)
         net, maps, provenance = initialize(c, info, "cuda")
-        transferred = warm_start(initialize_from, c, info, net, maps)
-        provenance.pop("random_policy")
-        provenance.update(
-            navigation_initialization="R2R transfer with learned plan update",
-            warm_start=transferred,
-        )
+        if initialize_from is not None:
+            transferred = warm_start(initialize_from, c, info, net, maps)
+            provenance.pop("random_policy")
+            provenance.update(navigation_initialization="same flat R2R architecture",
+                              warm_start=transferred)
         ev = Evaluation(c, "cuda", memories=maps.memories)
         seen_ev = Evaluation(c, "cuda", split="val_seen", memories=maps.memories)
         if (not set(seen_ev.roster.scenes) <= set(info["train"])
@@ -660,15 +651,16 @@ def run(out, max_epochs, initialize_from, train_stops):
         result["best_replay_verified"] = True
         # Post-selection analysis only. Habitat distances and the previous
         # policy's per-episode outcomes never enter training or model selection.
-        comparison = out / "vs-initial"
-        subprocess.run([
-            c["data"]["simulator"], str(Path(__file__).with_name("keypoint_intent_metrics.py")),
-            str(initialize_from.resolve().parent), str(out / winner), str(comparison),
-        ], check=True)
-        result["vs_initial"] = read(comparison / "paired.json")
-        for split in ("r2r", "val_seen"):
-            if result["vs_initial"][split]["all"]["after"] != result["best_r2r"][split]["counts"]["success"]:
-                raise ValueError("Paired outcomes disagree with full validation")
+        if initialize_from is not None:
+            comparison = out / "vs-initial"
+            subprocess.run([
+                c["data"]["simulator"], str(Path(__file__).with_name("keypoint_intent_metrics.py")),
+                str(initialize_from.resolve().parent), str(out / winner), str(comparison),
+            ], check=True)
+            result["vs_initial"] = read(comparison / "paired.json")
+            for split in ("r2r", "val_seen"):
+                if result["vs_initial"][split]["all"]["after"] != result["best_r2r"][split]["counts"]["success"]:
+                    raise ValueError("Paired outcomes disagree with full validation")
         result["r2r_target_met"] = meets_target(result["best_r2r"])
         write(out / "r2r-verified.json", result)
         print("Verified R2R", winner, flush=True)
@@ -680,7 +672,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--max-epochs", type=int, default=4)
-    parser.add_argument("--initialize-from", type=Path, required=True)
+    parser.add_argument("--initialize-from", type=Path)
     parser.add_argument("--train-stops", type=Path, required=True)
     args = parser.parse_args()
     run(args.out.resolve(), args.max_epochs, args.initialize_from, args.train_stops.resolve(strict=True))

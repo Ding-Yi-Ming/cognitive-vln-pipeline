@@ -86,29 +86,6 @@ def teaching_plan(graph, route):
     return route, end, cost
 
 
-def optimal_transitions(demo, start):
-    layers = []
-    active = {start}
-    for remaining in range(demo.cost[start], 0, -1):
-        edges = [
-            (i, j, demo.route[j])
-            for i in sorted(active)
-            for j in range(i + 1, demo.end[i] + 1)
-            if demo.cost[j] + 1 == remaining
-        ]
-        if not edges:
-            raise ValueError("Incomplete optimal suffix")
-        for i in active:
-            nodes = [node for src, _, node in edges if src == i]
-            if len(nodes) != len(set(nodes)):
-                raise ValueError("Duplicate physical transition in one suffix state")
-        layers.append(edges)
-        active = {j for _, j, _ in edges}
-    if active != {len(demo.route) - 1}:
-        raise ValueError("Optimal suffix did not terminate")
-    return layers
-
-
 class PointIndex:
     """All physical points, in node order. Only directed reachability restricts GO."""
 
@@ -119,6 +96,7 @@ class PointIndex:
 
         if not graph.links:
             raise ValueError("Missing geometry")
+        self.graph = graph
         self.rows = np.asarray(sorted(graph.links), dtype=np.int64)
         self.column = {u: i for i, u in enumerate(self.rows)}
         column = self.column

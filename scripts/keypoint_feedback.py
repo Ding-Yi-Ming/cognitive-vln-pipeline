@@ -1,6 +1,5 @@
 """Closed-loop training on training buildings. No deployment or scoring changes."""
 import math
-from contextlib import contextmanager
 from types import SimpleNamespace
 
 import torch
@@ -9,7 +8,7 @@ from torch.nn import functional as F
 from keypoint_paths import teaching_plan
 from keypoint_rollout import execute
 from keypoint_supervision import (
-    COUNT_WEIGHT, FUTURE_WEIGHT, destination_columns, destination_loss, final_approach, inputs, loss,
+    PAIR_WEIGHT, destination_columns, destination_loss, final_approach, inputs, loss,
     pose, targets,
 )
 from rxr_scratch_batches import GOAL_WEIGHT, MAX_STATE_POINTS, TEXT_WEIGHT, chunks, text_alignment
@@ -257,22 +256,6 @@ def corrected_targets(labels, scene, base):
     return targets(segments, base, demos)
 
 
-@contextmanager
-def replay_rnns(net):
-    # cuDNN needs training buffers for backward. Preserve exact inference
-    # dropout probabilities for all layers during policy-gradient replay.
-    saved = [(m, m.dropout, m.training) for m in net.modules() if isinstance(m, torch.nn.RNNBase)]
-    try:
-        for m, _, _ in saved:
-            m.dropout = 0.
-            m.train()
-        yield
-    finally:
-        for m, dropout, training in saved:
-            m.dropout = dropout
-            m.train(training)
-
-
 def feedback_update(net, maps, pool, ids, opt, stops, stochastic, check, groups=()):
     demos = [pool.demos[i] for i in ids]
     scene = demos[0].scene
@@ -313,11 +296,7 @@ def feedback_update(net, maps, pool, ids, opt, stops, stochastic, check, groups=
         x = inputs(part, base)
         if set(x) & {"goal", "reward", "route", "options", "length", "progress"}:
             raise ValueError("Label leakage")
-        if stochastic:
-            with replay_rnns(net):
-                y = net(net.encode(maps(base)), x)
-        else:
-            y = net(net.encode(maps(base)), x)
+        y = net(net.encode(maps(base)), x)
         supervision = [v for s in part for v in labels[id(s)][0]]
         if stochastic:
             a, w, sampled = zip(*supervision)
@@ -331,10 +310,9 @@ def feedback_update(net, maps, pool, ids, opt, stops, stochastic, check, groups=
             t = corrected_targets(supervision, scene, base)
             if not torch.equal(y.current, y.current.new_tensor([v[0][0][0] for v in supervision])):
                 raise ValueError("Expert corrected another pose")
-            first, goal, future, count = loss(y, x, t)
+            first, goal, pairs = loss(y, x, t)
             weights = first.new_tensor([labels[id(s)][1] for s in part])
-            objective = (weights * (first + GOAL_WEIGHT*goal + FUTURE_WEIGHT*future
-                                    + COUNT_WEIGHT*count)).sum() / len(ids)
+            objective = (weights * (first + GOAL_WEIGHT*goal + PAIR_WEIGHT*pairs)).sum() / len(ids)
         if not objective.isfinite():
             raise ValueError("Nonfinite online objective")
         objective.backward()
@@ -503,8 +481,7 @@ def grouped_feedback(net, maps, pool, ids, stops, audit):
         for group in chunks(segments, len(base.rows)):
             args = list(zip(*(row for s in group for row in labels[id(s)]), strict=True))
             x = inputs(group, base)
-            with replay_rnns(net):
-                y = net(net.encode(maps(base)), x)
+            y = net(net.encode(maps(base)), x)
             if y.current.tolist() != [r["node"] for s in group for r in s.samples]:
                 raise ValueError("Replay lost the sampled pose")
             policy, repair, drift = paired_loss(y, *args)
