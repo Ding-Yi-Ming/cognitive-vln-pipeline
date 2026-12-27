@@ -385,6 +385,56 @@ def test_recovery_does_not_reward_stopping_on_a_demonstrated_pass_through():
     assert recovery_labels(lane, None, None, valid) == [None, []]
 
 
+@pytest.mark.parametrize("size", [2, 4, 8])
+def test_group_feedback_matches_all_pair_objectives_and_gradients(size):
+    import itertools
+    from keypoint_feedback import advantages
+
+    patterns = list(itertools.product((False, True), repeat=size))
+    rewards = torch.tensor(patterns, dtype=torch.double)
+    flat = [win for group in patterns for win in group]
+    credit = torch.tensor(advantages(flat, size), dtype=torch.double).reshape_as(rewards)
+    torch.testing.assert_close(credit.sum(1), torch.zeros_like(rewards[:, 0]))
+    assert not credit[[0, -1]].any()
+    logp = torch.linspace(-6., 0., rewards.numel(), dtype=torch.double).reshape_as(rewards)
+    logp.requires_grad_()
+    grouped = -(logp * credit).mean(1)
+    pairs = torch.stack([
+        -(logp[:, i] - logp[:, j]) * (rewards[:, i] - rewards[:, j]) / 2
+        for i, j in itertools.combinations(range(size), 2)
+    ]).mean(0)
+    torch.testing.assert_close(grouped, pairs)
+    torch.testing.assert_close(torch.autograd.grad(grouped.sum(), logp)[0],
+                               torch.autograd.grad(pairs.sum(), logp)[0])
+
+
+def test_rollout_credit_stays_with_its_instruction_and_requires_a_stop():
+    from keypoint_feedback import advantages, group_outcomes
+
+    def lane(eid, node, status="STOP"):
+        return SimpleNamespace(d=SimpleNamespace(eid=eid), state=SimpleNamespace(node=node),
+                               run={"status": status})
+
+    ids = ["a", "b", "c", "d"]
+    stops = {eid: {n} for n, eid in enumerate(ids)}
+    lanes = ([lane("a", 0)] * 4 + [lane("b", 0)] * 4
+             + [lane("c", 2)] * 3 + [lane("c", 2, "MOVE_LIMIT")]
+             + [lane("d", 3), lane("d", 4)] * 2)
+    wins, credit, counts = group_outcomes(lanes, ids, stops, 4)
+    assert wins == [True] * 4 + [False] * 4 + [True] * 3 + [False] + [True, False] * 2
+    assert credit == pytest.approx([0.] * 8 + [1/3] * 3 + [-1.] + [2/3, -2/3] * 2)
+    assert counts == dict(groups=4, all_won=1, all_failed=1, discordant=2,
+                          first_pair_discordant=1)
+    for bad in (lanes[:-1], lanes[::-1]):
+        with pytest.raises(ValueError):
+            group_outcomes(bad, ids, stops, 4)
+    with pytest.raises(ValueError):
+        group_outcomes(lanes[:4] * 2, ["a", "a"], stops, 4)
+    for values, size in (([], 2), ([False], 1), ([True] * 3, 2)):
+        with pytest.raises(ValueError):
+            advantages(values, size)
+
+
 def test_pair_credit_only_for_mixed_outcomes_and_rejects_stale_logp():
     from keypoint_feedback import advantages, log_policy, paired_loss
 

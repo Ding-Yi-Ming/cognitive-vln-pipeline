@@ -21,6 +21,7 @@ from keypoint_policy import KeypointPolicy
 
 RATES = dict(navigation_lr=1e-4, front_lr=1e-4, map_lr=6e-5)
 CONTINUATION_RATES = dict(navigation_lr=2e-5, front_lr=2e-5, map_lr=1.2e-5)
+FEEDBACK_ROLLOUTS = 4
 SOURCES = ["r2r", "rxr", "rewrite", "scale", "landmarks", "geometry"]
 
 
@@ -101,7 +102,9 @@ def setup(out, folder, max_epochs, initialize_from=None, *, long_routes=None):
         evaluation=dict(each_epoch=["r2r_val_unseen"],
                         best_only=["val_seen", "rxr_en", "train_probes", "paired_wording"]),
         feedback=dict(start_epoch=1 if initialize_from else 4, sources=["r2r", "rxr"], interval=k.FEEDBACK_INTERVAL,
-                      trial_interval=k.TRIAL_INTERVAL),
+                      trial_interval=k.TRIAL_INTERVAL, rollouts=FEEDBACK_ROLLOUTS,
+                      reward="train STOP success", baseline="mean of the other attempts on the same instruction",
+                      outcome_weight=k.OUTCOME_WEIGHT, recovery_weight=k.RECOVERY_WEIGHT),
         weights=dict(goal=k.GOAL_WEIGHT, future=k.FUTURE_WEIGHT, count=k.COUNT_WEIGHT,
                      progress=k.PROGRESS_WEIGHT, branch=k.BRANCH_WEIGHT, paraphrase=k.TEXT_WEIGHT,
                      matched=k.ALIGN_WEIGHT, paired_histories=k.ALIGN_WEIGHT, fork=k.FORK_WEIGHT),
@@ -235,6 +238,9 @@ def run(out, folder, max_epochs, resume_from=None, initialize_from=None, long_ro
                     }
                 active = set(feedback["sources"]) if epoch >= feedback["start_epoch"] else set()
                 if active:
+                    for src in active:
+                        pools[src].feedback_rollouts = feedback["rollouts"]
+                    exposure["rollouts_per_instruction"] = feedback["rollouts"]
                     exposure["dagger"] = keypoint_dagger.aggregate(
                         out, dest, rows[-1] if rows else None, epoch, k.SEED, net, maps, core, pools, stops)
                 print("epoch budget", tag, exposure, flush=True)

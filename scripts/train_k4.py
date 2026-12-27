@@ -165,11 +165,17 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
         feedback.update(same_pairs=stats["same_pairs"], different_pairs=stats["different_pairs"])
         if online:
             result = stats["feedback"]
+            if (result["groups"] != len(ids) or result["attempts"] != len(ids) * pool.feedback_rollouts
+                    or result["discordant"] + result["all_won"] + result["all_failed"] != len(ids)
+                    or result["first_pair_discordant"] > result["discordant"]):
+                raise ValueError("Incomplete groups in online feedback")
             feedback.update(batches=1, **{k: v for k, v in result.items() if isinstance(v, int)})
             worst_replay = max(worst_replay, result["replay_error"])
             record(out, "feedback.jsonl", dict(tag=tag, step=step, source=src, scene=pool.demos[ids[0]].scene,
                                               ids=ids, **result))
             totals[src].update(online_attempts=result["attempts"], online_successes=result["successes"],
+                               online_groups=result["groups"], mixed_groups=result["discordant"],
+                               mixed_first_pairs=result["first_pair_discordant"],
                                recovery_moves=result["correct_moves"], recovery_stops=result["correct_stops"])
         if stops is not None:
             totals[src].update(history_pairs=stats["history_pairs"], history_states=stats["history_states"],
@@ -210,7 +216,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
                 round(sums["route"] / step, 4),
                 "sampled wins/tries",
                 (feedback["successes"], feedback["attempts"]),
-                "mixed pairs",
+                "mixed groups",
                 feedback["discordant"],
                 "point top1",
                 round(sums["point_hits"] / max(1, sums["go_labels"]), 4),

@@ -365,16 +365,40 @@ def feedback_update(net, maps, pool, ids, opt, stops, stochastic, check, groups=
     return result
 
 
-# Integrated training uses a single update for demonstrations and both outcomes.
+# Demonstrations, sampled outcomes and recovery all share one optimizer step.
 RECOVERY_WEIGHT = .5
 OUTCOME_WEIGHT = .15
 
 
-def advantages(success):
-    """One independent sibling rollout for each instruction, binary terminal reward."""
-    if len(success) % 2:
-        raise ValueError("Incomplete rollout pair")
-    return [float(won) - float(success[i ^ 1]) for i, won in enumerate(success)]
+def advantages(success, group_size=2):
+    """Average the existing pairwise reward difference over all other attempts.
+
+    Each contiguous group starts from one instruction and pose. Excluding
+    the current sample keeps its baseline independent of its own actions.
+    """
+    if group_size < 2 or not success or len(success) % group_size:
+        raise ValueError("Incomplete rollout group")
+    result = []
+    for start in range(0, len(success), group_size):
+        group = success[start:start + group_size]
+        wins = sum(group)
+        result.extend((group_size * float(won) - wins) / (group_size - 1) for won in group)
+    return result
+
+
+def group_outcomes(lanes, ids, stops, group_size):
+    """Align rewards by command before splitting replay into memory-limited chunks."""
+    if (group_size < 2 or len(ids) != len(set(ids)) or len(lanes) != group_size * len(ids)
+            or any(lane.d.eid != ids[k // group_size] for k, lane in enumerate(lanes))):
+        raise ValueError("Rollout groups do not match the sampled instructions")
+    won = [l.run["status"] == "STOP" and l.state.node in stops[l.d.eid] for l in lanes]
+    outcomes = [sum(won[i:i+group_size]) for i in range(0, len(won), group_size)]
+    # Keep a paired control within each group without changing the updates.
+    first_pair = sum(won[i] != won[i+1] for i in range(0, len(won), group_size))
+    counts = dict(groups=len(ids), all_won=outcomes.count(group_size), all_failed=outcomes.count(0),
+                  discordant=sum(0 < n < group_size for n in outcomes),
+                  first_pair_discordant=first_pair)
+    return won, advantages(won, group_size), counts
 
 
 def recovery_labels(lane, graph, index, valid):
@@ -429,23 +453,23 @@ def paired_loss(y, actions, sampled, advantage, recovery, scale):
     return policy, correction_loss, drift
 
 
-def paired_feedback(net, maps, pool, ids, stops, audit):
+def grouped_feedback(net, maps, pool, ids, stops, audit):
     """Accumulate gradients before the imitation loss, clipping and single optimizer step."""
+    group_size = pool.feedback_rollouts
     demos = [pool.demos[i] for i in ids]
     scene = demos[0].scene
-    if (stops is None or scene not in maps.allowed or len(set(ids)) != len(ids)
+    if (stops is None or scene not in maps.allowed or group_size < 2 or len(set(ids)) != len(ids)
             or len({feedback_source(i) for i in ids}) != 1
             or any(d.scene != scene or d.eid not in stops or d.route[-1] not in stops[d.eid]
                    for d in demos)):
-        raise ValueError("Unexpected paired feedback data")
+        raise ValueError("Unexpected grouped feedback data")
     base, graph = maps.memories[scene], maps.graphs[scene]
     training = net.training, maps.training
     net.eval()
     maps.eval()
     try:
-        lanes = collect(net, maps, [d for d in demos for _ in range(2)], True)
-        won = [l.run["status"] == "STOP" and l.state.node in stops[l.d.eid] for l in lanes]
-        adv = advantages(won)
+        lanes = collect(net, maps, [d for d in demos for _ in range(group_size)], True)
+        won, adv, counts = group_outcomes(lanes, ids, stops, group_size)
         segments, labels, traces = [], {}, []
         corrected_go = corrected_stop = 0
         for lane, win, weight in zip(lanes, won, adv, strict=True):
@@ -501,7 +525,7 @@ def paired_feedback(net, maps, pool, ids, stops, audit):
             del y, policy, repair, objective
         if goal_states != corrected_go + corrected_stop:
             raise ValueError("Destination and recovery states differ")
-        return dict(attempts=len(lanes), successes=sum(won), discordant=adv.count(1.),
+        return dict(attempts=len(lanes), successes=sum(won), **counts,
                     goal_states=goal_states, goal_recovery_loss=goal_recovery,
                     correct_moves=corrected_go, correct_stops=corrected_stop,
                     policy_loss=pg, recovery_loss=recover, replay_error=max_drift,

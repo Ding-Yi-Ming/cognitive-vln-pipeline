@@ -47,6 +47,7 @@ class Pool:
     normalized: dict = field(default_factory=dict)
     raw_starts: dict = field(default_factory=dict)
     corrections: dict = field(default_factory=dict)
+    feedback_rollouts: int = 2
 
 
 def route_regions(c, scene, graph):
@@ -322,8 +323,8 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
     extra = {"replan_states": sum(len(s.samples) - 1 - pool.demos[s.eid].cost[0]
                                    for s in segments)}
     if online:
-        from keypoint_feedback import paired_feedback
-        extra["feedback"] = paired_feedback(net, maps, pool, ids, stops, check)
+        from keypoint_feedback import grouped_feedback
+        extra["feedback"] = grouped_feedback(net, maps, pool, ids, stops, check)
     if pool.corrections and any(i in pool.corrections for i in ids):
         from keypoint_dagger import train_corrections
         extra.update(train_corrections(net, maps, base, ids, pool.corrections, stops, check))
