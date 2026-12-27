@@ -112,6 +112,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
     states = replans = 0
     torch.cuda.reset_peak_memory_stats()
     checks = set()
+    continuation_checks = set()
     fork_count = 0
     for src in pools:
         if stops is not None:
@@ -124,6 +125,11 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
                            if any(eid in pools[src].corrections for eid in plan[i-1][1][0])]
             checks.add(corrections[0])
             checks.add(random.Random(f"{SEED}/{tag}/{src}/dagger").choice(corrections))
+            if pools[src].continuations:
+                verified = [i for i in corrections if any(
+                    eid in pools[src].continuations for eid in plan[i-1][1][0])]
+                continuation_checks.add(verified[0])
+                continuation_checks.add(random.Random(f"{SEED}/{tag}/{src}/suffix").choice(verified))
     for step, (src, batch) in enumerate(plan, 1):
         exit_if_paused(out)
         pool = pools[src]
@@ -154,6 +160,8 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
                 paired["far_success"] += int(trial["far"]["success"])
             record(out, "distance-trials.jsonl", dict(tag=tag, step=step, source=src, trials=trials))
         online = feedback_enabled and (check or source_step % FEEDBACK_INTERVAL == 0)
+        # Observing an extra continuation must not schedule another online update.
+        check = check or step in continuation_checks
         stats = update(net, maps, pool, batch, opt, check, trials=trials, stops=stops, online=online)
         extra = stats["replan_states"]
         if not 0 <= extra <= len(ids) or stats["decisions"] != minimum + extra:
@@ -181,6 +189,8 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
             totals[src].update(history_pairs=stats["history_pairs"], history_states=stats["history_states"],
                                shared_arrivals=stats["shared_arrivals"],
                                dagger_episodes=stats.get("dagger_episodes", 0),
+                               continuation_episodes=stats.get("continuation_episodes", 0),
+                               continuation_states=stats.get("continuation_states", 0),
                                dagger_states=stats.get("dagger_states", 0))
         totals[src].update(steps=1, demos=len(ids), instructions=len(texts), replans=extra,
                            decisions=int(stats["decisions"]), go=int(stats["go_labels"]),
@@ -232,6 +242,10 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
         if (totals[src]["dagger_episodes"] != len(pool.corrections)
                 or totals[src]["dagger_states"] != sum(len(err) for _, err in pool.corrections.values())):
             raise ValueError("Incomplete DAgger replay")
+        if (totals[src]["continuation_episodes"] != len(pool.continuations)
+                or totals[src]["continuation_states"] != sum(
+                    len(err) for _, err in pool.continuations.values())):
+            raise ValueError("Incomplete verified continuations")
     if sums["decisions"] != states:
         raise ValueError("Wrong number of physical decision labels")
     if stops is not None and fork_count != sum(

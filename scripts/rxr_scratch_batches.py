@@ -47,6 +47,7 @@ class Pool:
     normalized: dict = field(default_factory=dict)
     raw_starts: dict = field(default_factory=dict)
     corrections: dict = field(default_factory=dict)
+    continuations: dict = field(default_factory=dict)
     feedback_rollouts: int = 2
 
 
@@ -327,7 +328,7 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
         extra["feedback"] = grouped_feedback(net, maps, pool, ids, stops, check)
     if pool.corrections and any(i in pool.corrections for i in ids):
         from keypoint_dagger import train_corrections
-        extra.update(train_corrections(net, maps, base, ids, pool.corrections, stops, check))
+        extra.update(train_corrections(net, maps, base, ids, pool, stops, check))
     stats = torch.zeros(14, device=device)
     same_count = distinct_count = 0
     pair_count = paired_states = shared_arrivals = 0

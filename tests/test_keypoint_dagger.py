@@ -123,6 +123,66 @@ def test_dagger_gradients_are_local_to_corrected_decisions(tiny):
     assert y.goal.grad[1,2] < 0 and y.goal.grad[3,3] < 0 and y.goal.grad[4,3] < 0
 
 
+def test_verified_movement_keeps_stop_on_failure_and_preserves_prefix(tiny):
+    from keypoint_dagger import continuation, correction_loss, replay
+
+    graph, index, a, _, _ = tiny
+    base = SimpleNamespace(index=index, rows=torch.tensor(index.rows))
+    stops = {a.eid: {3}}
+    failed = trace((2, 4, None), (1, 2, 4), (0, 1, 2))
+    failed["continuation"] = trace((2, 3, None), (1, 2, 3), (0, 1, 2))
+    old = {a.eid: replay(a, graph, index, stops[a.eid], failed)}
+    new = {a.eid: continuation(a, graph, index, stops[a.eid], failed)}
+    seg, actions = new[a.eid]
+    assert actions == {1: [index.column[3]], 2: []}
+    assert [n for _, n in seg.events] == [1, 2, 3]
+    assert [n for _, n in old[a.eid][0].events] == [1, 2, 4]
+
+    def outputs():
+        return SimpleNamespace(stop=torch.zeros(3, requires_grad=True),
+                               points=torch.zeros(3, 4, requires_grad=True),
+                               goal=torch.zeros(3, 4, requires_grad=True))
+
+    x, y = outputs(), outputs()
+    stop = correction_loss(x, [old[a.eid][0]], old, base, stops, stop_only=new)
+    nav = correction_loss(y, [seg], new, base, stops, movement_only=True)
+    (stop + nav).backward()
+    assert x.stop.grad.tolist() == [0., .25, .25]
+    assert x.points.grad is None and x.goal.grad is None and y.stop.grad is None
+    assert not y.points.grad[[0, 2]].any() and not y.goal.grad[0].any()
+    assert y.points.grad[1, index.column[3]] < 0 and y.goal.grad[2, index.column[3]] < 0
+    failed["continuation"] = trace()
+    with pytest.raises(ValueError, match="successful continuation"):
+        continuation(a, graph, index, stops[a.eid], failed)
+
+
+def test_verified_movement_credits_equivalent_lengths_and_skips_valid_go(tiny):
+    from keypoint_dagger import continuation
+
+    graph, index, a, _, _ = tiny
+    failed = trace()
+    failed["continuation"] = trace((2, 3, None), (1, 2, 3), (0, 1, 2))
+    _, labels = continuation(a, graph, index, {2, 3}, failed)
+    assert labels == {0: [index.column[2], index.column[3]], 2: []}
+    failed = trace((2, 4, None), (1, 2, 4), (0, 1, 2))
+    failed["continuation"] = trace((2, 3, None), (1, 2, 3), (0, 1, 2))
+    assert continuation(a, graph, index, {2, 3}, failed) is None
+    failed["continuation"]["nodes"][1] = 1
+    with pytest.raises(ValueError, match="physical"):
+        continuation(a, graph, index, {3}, failed)
+
+
+def test_continuation_requires_ordered_navigable_visits():
+    from keypoint_continuations import covers
+
+    path = [(0., 0., 0.), (5., 0., 0.), (10., 0., 0.)]
+    import math
+    assert covers(path, [(1.5, 0., 0.), path[-1]], math.dist)
+    assert not covers(path, [path[-1], path[0]], math.dist)
+    assert not covers(path, [path[1]], lambda a, b: 5.)
+    assert not covers(path, [], math.dist)
+
+
 def test_dagger_replaces_learned_failures_and_preserves_other_shards(tiny, tmp_path, monkeypatch):
     import keypoint_dagger as dd
     from rxr_scratch_batches import Pool

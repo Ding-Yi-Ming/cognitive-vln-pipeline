@@ -1,6 +1,7 @@
 """Aggregate corrections on deployment trajectories from English training buildings."""
 
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 import random
 from types import SimpleNamespace
 
@@ -10,7 +11,8 @@ from torch.nn import functional as F
 from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.map_policy.dataset import Segment
 from cognitive_vln.map_policy.rollout import Start, initialize
-from keypoint_feedback import BUDGET, RECOVERY_WEIGHT, recovery_labels
+from keypoint_continuations import SAMPLES, verify
+from keypoint_feedback import BUDGET, RECOVERY_WEIGHT, collect, recovery_columns, recovery_labels
 from keypoint_rollout import execute, navigate
 from keypoint_supervision import destination_columns, destination_loss, inputs, pose, segment_loss
 from keypoint_wait import exit_if_paused
@@ -42,7 +44,7 @@ def start(d):
     return Start(d.eid, d.route[0], d.samples[0]["initial_rotation"], d.words)
 
 
-def replay(demo, graph, index, valid, trace):
+def _physical(demo, graph, index, valid, trace):
     """Recover each pose from the executed keypoints. Never feed a future action to the policy."""
     nodes, actions = trace["nodes"], trace["actions"]
     if (demo.scene != trace["scene"] or not actions or not nodes or nodes[0] != demo.route[0]
@@ -61,13 +63,18 @@ def replay(demo, graph, index, valid, trace):
             or nodes != [u for _, u in lane.events]
             or trace["steps"] != [r["t"] for r in lane.rows]):
         raise ValueError("DAgger trajectory differs from physical replay")
-    if run["status"] == "STOP" and state.node in valid:
+    return lane, run["status"] == "STOP" and state.node in valid
+
+
+def replay(demo, graph, index, valid, trace):
+    lane, success = _physical(demo, graph, index, valid, trace)
+    if success:
         return None
     # Only correct a mistaken decision. Preserve the causal prefix, including
     # its earlier correct moves. Give any matching executable prefix credit.
     labels = recovery_labels(lane, graph, index, valid)
     errors = {}
-    for j, (action, label) in enumerate(zip(actions, labels, strict=True)):
+    for j, (action, label) in enumerate(zip(trace["actions"], labels, strict=True)):
         if label is None:
             continue
         if label and action is not None and index.column[action] in label:
@@ -83,13 +90,67 @@ def replay(demo, graph, index, valid, trace):
     return segment, errors
 
 
+def continuation(demo, graph, index, valid, trace):
+    """Teach only the movement and destination from the first changed decision."""
+    other = trace["continuation"]
+    lane, success = _physical(demo, graph, index, valid, other)
+    fork = next((j for j, (a, b) in enumerate(zip(trace["actions"], other["actions"]))
+                 if a != b), None)
+    if (not success or fork is None or other["scene"] != trace["scene"]
+            or trace["steps"][:fork+1] != other["steps"][:fork+1]):
+        raise ValueError("Not a successful continuation from the same decisions")
+    end = other["steps"][fork] + 1
+    if trace["nodes"][:end] != other["nodes"][:end]:
+        raise ValueError("Inconsistent history before the fork")
+    labels = {}
+    nodes = tuple(other["nodes"])
+    for j in range(fork, len(lane.rows)):
+        cursor, action = other["steps"][j], other["actions"][j]
+        node = nodes[cursor]
+        if action is None:
+            # At the destination the navigation loss teaches only the goal area.
+            labels[j] = []
+        elif node not in valid:
+            options = recovery_columns(index, nodes, cursor, node, BUDGET - cursor)
+            if not options or index.column[action] not in options:
+                raise ValueError("Sampled action is not an executable prefix")
+            labels[j] = options
+    if not any(labels.values()) and other["actions"][fork] is not None:
+        return None
+    segment = Segment(demo.scene, demo.eid, demo.words, lane.events, lane.rows)
+    return segment, labels
+
+
+def alternatives(out, ids, demos, net, maps, stops, encoded):
+    """Sample only on failed commands. Rank before checking reference anchors."""
+    index = encoded.memory.index
+    options = defaultdict(list)
+    for k in range(0, len(ids), 32 // SAMPLES):
+        exit_if_paused(out)
+        batch = [demos[i] for i in ids[k:k+32 // SAMPLES] for _ in range(SAMPLES)]
+        goals = {}
+        lanes = collect(net, maps, batch, True, encoded=encoded, initial_goals=goals)
+        for lane in lanes:
+            i, node = lane.d.eid, lane.state.node
+            if lane.run["status"] != "STOP" or node not in stops[i]:
+                continue
+            mass = float(goals[i][index.tree(node)[0] < 3.].sum())
+            options[i].append(dict(
+                scene=lane.d.scene, status="STOP", mass=mass,
+                nodes=[u for _, u in lane.events], actions=lane.actions,
+                steps=[r["t"] for r in lane.rows]))
+    for traces in options.values():
+        traces.sort(key=lambda t: -t["mass"])
+    return options
+
+
 @torch.inference_mode()
 def collect_shard(out, selected, demos, net, maps, stops, epoch):
     """Use the same deterministic rollout and STOP as validation on train maps only."""
     training = net.training, maps.training
     net.eval()
     maps.eval()
-    failed, counts = {}, Counter()
+    failed, counts, choices = {}, Counter(), {}
     try:
         for scene, ids in selected.items():
             exit_if_paused(out)
@@ -117,7 +178,27 @@ def collect_shard(out, selected, demos, net, maps, stops, epoch):
                         steps=[q["edge_index"] for q in decisions],
                         actions=[reverse[q["selected"]] if q["selected"] is not None else None
                                  for q in decisions])
+            missed = [i for i in ids if i in failed]
+            if missed:
+                # Sampling must not perturb later dropout or online rollout seeds.
+                device = encoded.memory.rows.device
+                with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+                    seed = int(torch.initial_seed()) + epoch + counts["collected"]
+                    generator = (torch.cuda.default_generators[device.index]
+                                 if device.type == "cuda" else torch.default_generator)
+                    generator.manual_seed(seed % (2**63))
+                    options = alternatives(out, missed, demos, net, maps, stops, encoded)
+                counts["sampled"] += len(missed) * SAMPLES
+                counts["stopped_in_goal"] += sum(map(len, options.values()))
+                if options:
+                    choices[scene] = options
             del encoded
+        candidates = {s: {i: [r["nodes"] for r in traces] for i, traces in options.items()}
+                      for s, options in choices.items()}
+        for i, rank in verify(out, candidates).items():
+            trace = failed[i]
+            trace["continuation"] = choices[trace["scene"]][i][rank]
+            counts["verified"] += 1
     finally:
         net.train(training[0])
         maps.train(training[1])
@@ -153,6 +234,15 @@ def aggregate(out, dest, previous, epoch, seed, net, maps, core, pools, stops):
             continue
         name = "rxr" if eid.startswith("rxr/") else "r2r"
         pools[name].corrections[eid] = result
+        if "continuation" in trace:
+            other = continuation(d, maps.graphs[d.scene], maps.memories[d.scene].index,
+                                 stops[eid], trace)
+            if other is not None:
+                pools[name].continuations[eid] = other
+                counts["continuations"] += 1
+                counts["continuation_states"] += len(other[1])
+            else:
+                counts["no_movement"] += 1
         retained[eid] = trace
         counts[name] += 1
         counts["reused" if eid in old and eid not in refreshed else "fresh"] += 1
@@ -166,8 +256,8 @@ def aggregate(out, dest, previous, epoch, seed, net, maps, core, pools, stops):
     return summary
 
 
-def correction_loss(y, segments, labels, base, stops):
-    """Imitate the graph expert only at selected decisions. No stale policy gradients."""
+def correction_loss(y, segments, labels, base, stops, *, stop_only=(), movement_only=False):
+    """Keep STOP on failure histories. Move goal and point losses together."""
     positions, owners, targets, weights = [], [], [], []
     offset = 0
     for owner, s in enumerate(segments):
@@ -179,37 +269,57 @@ def correction_loss(y, segments, labels, base, stops):
             weights.append(1 / len(errors))
         offset += len(s.samples)
     scores = y.stop[positions].float()
-    loss = F.binary_cross_entropy_with_logits(
-        scores, scores.new_tensor([not r for r in targets]), reduction="none")
-    goal = destination_loss(y.goal[positions], destination_columns(segments, base, stops)[owners])
-    loss = loss + GOAL_WEIGHT * goal
-    go = [j for j, r in enumerate(targets) if r]
+    weight = scores.new_tensor(weights)
+    loss = scores.new_zeros(())
+    if not movement_only:
+        binary = F.binary_cross_entropy_with_logits(
+            scores, scores.new_tensor([not r for r in targets]), reduction="none")
+        loss = (binary * weight).sum()
+    nav = [j for j, owner in enumerate(owners) if segments[owner].eid not in stop_only]
+    if not nav:
+        return loss
+    goal = destination_loss(y.goal[[positions[j] for j in nav]],
+                            destination_columns(segments, base, stops)[[owners[j] for j in nav]])
+    loss = loss + GOAL_WEIGHT * (goal * weight[nav]).sum()
+    go = [j for j in nav if targets[j]]
     if go:
         width = max(map(len, targets))
         cols = torch.tensor([targets[j] + [-1]*(width-len(targets[j])) for j in go],
                             device=scores.device, dtype=torch.long)
         logits = y.points[[positions[j] for j in go]].float().log_softmax(1)
-        loss = loss.index_add(0, torch.tensor(go, device=scores.device), segment_loss(logits, cols))
-    return (loss * loss.new_tensor(weights)).sum()
+        loss = loss + (segment_loss(logits, cols) * weight[go]).sum()
+    return loss
 
 
-def train_corrections(net, maps, base, ids, bank, stops, check):
-    segments = [bank[i][0] for i in ids if i in bank]
+def train_corrections(net, maps, base, ids, pool, stops, check):
+    bank, suffix = pool.corrections, pool.continuations
+    if any(i in suffix and i not in bank for i in ids):
+        raise ValueError("Continuation without failed history")
     total = base.xyz.new_zeros(())
-    for part in chunks(segments, len(base.rows)):
-        x = inputs(part, base)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            y = net(net.encode(maps(base)), x)
-        loss = correction_loss(y, part, bank, base, stops) / len(ids)
-        (RECOVERY_WEIGHT * loss).backward()
-        total += loss.detach()
-        del y, x, loss
-    stats = dict(dagger_episodes=len(segments), dagger_loss=total.item(),
-                 dagger_states=sum(len(bank[s.eid][1]) for s in segments))
-    if check:
-        stats["dagger_labels"] = [
-            dict(id=s.eid, history=[u for _, u in s.events], steps=[r["t"] for r in s.samples],
-                 labels=[[j, [int(base.index.rows[c]) for c in label]]
-                         for j, label in bank[s.eid][1].items()])
-            for s in segments]
+    stats = {}
+    for key, labels in (("dagger", bank), ("continuation", suffix)):
+        segments = [labels[i][0] for i in ids if i in labels]
+        movement_only = key == "continuation"
+        # Extra histories must not shift dropout or sampling for subsequent batches.
+        devices = [base.xyz.device] if base.xyz.is_cuda else []
+        with (torch.random.fork_rng(devices=devices) if movement_only and segments else nullcontext()):
+            for part in chunks(segments, len(base.rows)):
+                x = inputs(part, base)
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    y = net(net.encode(maps(base)), x)
+                loss = correction_loss(y, part, labels, base, stops,
+                                       stop_only=() if movement_only else suffix,
+                                       movement_only=movement_only) / len(ids)
+                (RECOVERY_WEIGHT * loss).backward()
+                total += loss.detach()
+                del y, x, loss
+        stats[key + "_episodes"] = len(segments)
+        stats[key + "_states"] = sum(len(labels[s.eid][1]) for s in segments)
+        if check:
+            stats[key + "_labels"] = [
+                dict(id=s.eid, history=[u for _, u in s.events], steps=[r["t"] for r in s.samples],
+                     labels=[[j, [int(base.index.rows[c]) for c in label]]
+                             for j, label in labels[s.eid][1].items()])
+                for s in segments]
+    stats["dagger_loss"] = total.item()
     return stats

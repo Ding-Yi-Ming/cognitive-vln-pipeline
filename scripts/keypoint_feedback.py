@@ -93,15 +93,17 @@ def log_policy(stop, points, action):
 
 
 @torch.no_grad()
-def collect(net, maps, demos, stochastic, *, first_moves=None):
+def collect(net, maps, demos, stochastic, *, first_moves=None, encoded=None, initial_goals=None):
     scene = demos[0].scene
     if scene not in maps.allowed or any(d.scene != scene for d in demos):
         raise ValueError("Only training buildings can supply feedback")
     if first_moves is not None and (stochastic or len(first_moves) != len(demos)):
         raise ValueError("Expect one paired deterministic intervention per lane")
     graph = maps.graphs[scene]
-    memory = net.encode(maps(maps.memories[scene]))
+    memory = encoded if encoded is not None else net.encode(maps(maps.memories[scene]))
     base = memory.memory
+    if base.scene != scene:
+        raise ValueError("Rollouts and encoded map disagree")
     lanes = []
     for d in demos:
         state, run = initialize(graph, Start(d.eid, d.route[0], d.samples[0]["initial_rotation"], d.words))
@@ -116,6 +118,9 @@ def collect(net, maps, demos, stochastic, *, first_moves=None):
             lane.rows.append(row)
             segments.append(Segment(scene, lane.d.eid, lane.d.words, lane.events, [row]))
         y = net(memory, inputs(segments, base), memory=plan)
+        if initial_goals is not None and plan is None:
+            for lane, goal in zip(active, y.memory.goal.detach().cpu().numpy(), strict=True):
+                initial_goals.setdefault(lane.d.eid, goal)
         can_move = y.points.isfinite().any(1)
         if not torch.isfinite(y.stop).all() or torch.isnan(y.points).any():
             raise ValueError("Nonfinite rollout policy")

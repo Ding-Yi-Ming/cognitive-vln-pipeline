@@ -97,6 +97,8 @@ def setup(out, folder, max_epochs, initialize_from=None, *, long_routes=None):
         history_pairs="exact start pose or verified shared edge with original initial rotations",
         dagger=dict(sources=["r2r", "rxr"], rotation=keypoint_dagger.ROTATION,
                     weight=keypoint_dagger.RECOVERY_WEIGHT, policy="greedy deployment",
+                    samples_per_failure=keypoint_dagger.SAMPLES,
+                    stop="failed history", movement="verified suffix or graph recovery",
                     refresh="replace the selected shard including recovered successes"),
         selection="R2R val_unseen success, SPL, nDTW", train_probe_samples=1024,
         evaluation=dict(each_epoch=["r2r_val_unseen"],
