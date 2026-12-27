@@ -75,6 +75,9 @@ fi""")
     assert "wake.sh" in wake and "--progress-interval 3600" in wake_script
     assert "reports/navigation/研究问题与证据.md" in wake_script
     assert "runs/v3_research/PLAN.md" in wake_script
+    if kind in {"train", "expanded"}:
+        assert "每轮检查训练速度" in wake_script
+        assert "修改代码加速" in wake_script
     # Emulate a checkout while the worker is queued, then execute the exact tmux command.
     for path in scripts.iterdir():
         path.write_text("exit 99\n")
