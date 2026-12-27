@@ -47,6 +47,8 @@ def configure(out, training):
         map_architecture=read(NAV2 / "resolved_config.json")["architecture"],
         training=training,
     )
+    if training.get("point_descriptions"):
+        c["policy"]["point_descriptions"] = True
     root = out / "data"
     root.mkdir(parents=True)
     for path in (

@@ -260,14 +260,41 @@ class DestinationEvidence(nn.Module):
         return keys + self.project(evidence).to(keys.dtype)
 
 
+class PointDescriptions(nn.Module):
+    """Expose native landmark and region labels to the shared point scorer.
+
+    Pool once per encoded map, before the instruction attends to the points.
+    No reference endpoints or new traversable edges enter the map.
+    """
+
+    def __init__(self, width, out):
+        super().__init__()
+        # Exactly preserve the loaded policy until the first optimizer update.
+        self.weight = nn.Parameter(torch.zeros(out, 2 * width))
+
+    def forward(self, m, words):
+        labels = F.layer_norm(words.float(), (words.size(-1),))
+        # Incoming edges are contiguous. Only the object -> approach geometry
+        # links carry an object description, never ordinary decision edges.
+        source = m.links[0]
+        flag = m.link_features[:, -1:].float()
+        messages = torch.cat((labels[source] * flag, flag), 1)
+        sums = torch.segment_reduce(messages, "sum", lengths=m.link_counts)[m.rows]
+        objects = sums[:, :-1] / sums[:, -1:].clamp_min(1)
+        inside = m.members[m.rows].float()
+        rooms = (inside @ labels[m.regions]) / inside.sum(1, keepdim=True).clamp_min(1)
+        return F.linear(torch.cat((objects, rooms), 1), self.weight)
+
+
 class RollingNavigation(nn.Module):
     """Fresh navigation decoder; its only map inputs come from the shared encoder."""
 
-    def __init__(self, model, budget):
+    def __init__(self, model, budget, *, point_descriptions=False):
         super().__init__()
         d, h, p = model["hidden_dim"], model["action_dim"], model["dropout"]
         self.budget = budget
         self.key = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, h))
+        self.descriptions = PointDescriptions(d, h) if point_descriptions else None
         self.geometry = mlp(POINT_FEATURES + PATH_FEATURES, h, h, 0.0)
         self.grounding = PointGrounding(d, h, model["attention_heads"], p)
         self.destination = nn.Linear(d, h)
@@ -281,8 +308,11 @@ class RollingNavigation(nn.Module):
         self.evidence = DestinationEvidence(h, model["attention_heads"])
 
     def groups(self):
+        pointer = (self.key, self.query, self.geometry, self.grounding)
+        if self.descriptions is not None:
+            pointer += (self.descriptions,)
         return {
-            "pointer": (self.key, self.query, self.geometry, self.grounding),
+            "pointer": pointer,
             "goal": (self.destination, self.goal_geometry, self.fusion, self.evidence),
             "plan": (self.plan, self.update_plan),
             "stop": (self.stop,),
@@ -346,7 +376,13 @@ class KeypointPolicy(nn.Module):
         self.semantic = SemanticGraph(d, model["semantic_dim"], p)
         self.history = History(model, c["history"])
         self.reader = Reader(model)
-        self.navigation = RollingNavigation(model, c["policy"]["edge_budget"])
+        self.navigation = RollingNavigation(
+            model, c["policy"]["edge_budget"],
+            point_descriptions=c["policy"].get("point_descriptions", False),
+        )
+        training = c.get("training", {})
+        self.initial_goal_share = training.get("initial_goal_share", 0.)
+        self.compare_routes = training.get("compare_routes", False)
 
     def initialize_front(self, source):
         """Strictly import only the J2 modules upstream of the navigation decoder."""
@@ -387,8 +423,11 @@ class KeypointPolicy(nn.Module):
         return {"total": sum(counts.values()), "modules": counts}
 
     def encode(self, m):
-        m, _ = self.semantic(self.maps(m), self.reader.language.adapter)
-        return Encoded(m, self.navigation.key(m.local[m.rows]))
+        m, labels = self.semantic(self.maps(m), self.reader.language.adapter)
+        points = self.navigation.key(m.local[m.rows])
+        if self.navigation.descriptions is not None:
+            points = points + self.navigation.descriptions(m, labels)
+        return Encoded(m, points)
 
     def forward(self, encoded, x, previous=None, memory=None):
         m = encoded.memory

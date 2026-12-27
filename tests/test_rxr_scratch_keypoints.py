@@ -816,6 +816,7 @@ def test_policy_called_only_at_keypoints(kp, monkeypatch):
             assert (memory is None) == (len(calls) == 1)
             return SimpleNamespace(
                 stop=torch.tensor([-2.0 if len(calls) == 1 else 2.0]),
+                goal=torch.arange(len(index.rows), dtype=torch.float32)[None],
                 memory=SimpleNamespace(select=lambda keep: keep),
                 history=torch.ones(2, 1, 3),
             )
@@ -838,8 +839,10 @@ def test_policy_called_only_at_keypoints(kp, monkeypatch):
     searches.clear()
     waits = []
     (repeated,) = keypoint_rollout.navigate(
-        Net(), encoded, g, [start], 117, wait=lambda: waits.append(True)
+        Net(), encoded, g, [start], 117, wait=lambda: waits.append(True), trace_goals=True
     )
+    assert "goal_top5" not in run["decisions"][0]
+    assert repeated["decisions"][0]["goal_top5"] == [g.ids[u] for u in index.rows[::-1][:5]]
     assert waits == [True, True]
     assert repeated["nodes"] == run["nodes"] and repeated["status"] == run["status"]
 

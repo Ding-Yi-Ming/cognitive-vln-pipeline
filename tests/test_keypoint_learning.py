@@ -211,6 +211,103 @@ def _demo(i, route, scene="s", yaw=0):
                            samples=[dict(t=0, initial_rotation=[0, yaw, 0, 1])])
 
 
+def test_point_descriptions_use_only_native_links_and_average_overlaps():
+    from keypoint_policy import PointDescriptions
+
+    labels = torch.tensor([[1., 0.], [0., 1.], [2., 0.], [0., 2.], [1., 1.], [1., 1.]])
+    m = SimpleNamespace(rows=torch.tensor([4, 5]), regions=torch.tensor([2, 3]),
+                        links=torch.tensor([[1, 0, 0, 1], [4, 4, 5, 5]]),
+                        link_features=torch.tensor([[0.], [1.], [1.], [1.]]),
+                        link_counts=torch.tensor([0, 0, 0, 0, 2, 2]),
+                        members=torch.zeros(6, 2))
+    m.members[4, 1] = 1
+    m.members[5] = 1
+    layer = PointDescriptions(2, 4)
+    residual = layer(m, labels)
+    assert not residual.count_nonzero()
+    residual.sum().backward()
+    assert all(part.abs().sum() > 0 for part in layer.weight.grad.chunk(2, dim=1))
+    with torch.no_grad():
+        layer.weight.copy_(torch.eye(4))
+    norm = torch.nn.functional.layer_norm(labels, (2,))
+    expected = torch.stack((torch.cat([norm[0], norm[3]]), torch.zeros(4)))
+    torch.testing.assert_close(layer(m, labels), expected)
+    m.members, m.regions = m.members[:, :0], m.regions[:0]
+    m.link_features.zero_()
+    assert not layer(m, labels).count_nonzero()
+
+
+def test_goal_budget_preserves_unit_weight_on_short_and_long_routes():
+    from keypoint_supervision import goal_by_instruction
+
+    ids = torch.tensor([0, 1, 1, 1, 1, 2, 2])
+    values = torch.arange(7, dtype=torch.float32, requires_grad=True)
+    counts = ids.bincount()
+    old = goal_by_instruction(values, ids, counts, 0.)
+    new = goal_by_instruction(values, ids, counts, .5)
+    torch.testing.assert_close(old, torch.tensor([0., 2.5, 5.5]))
+    torch.testing.assert_close(new, torch.tensor([0., 1.75, 5.25]))
+    new.sum().backward()
+    torch.testing.assert_close(values.grad, torch.tensor([1., .625, .125, .125, .125, .75, .25]))
+
+
+def test_first_goal_rank_ignores_padding_unreachable_points_and_other_valid_choices():
+    from keypoint_supervision import goal_by_instruction
+
+    scores = torch.tensor([[4., 3., 2., -torch.inf], [5., 6., 0., 1.],
+                           [-torch.inf, 1., -torch.inf, -torch.inf]], requires_grad=True)
+    ids = torch.tensor([0, 0, 1])
+    area = torch.tensor([[2, 1, -1], [1, -1, -1]])
+    result = goal_by_instruction(torch.ones(3), ids, ids.bincount(), .5,
+                                 scores=scores, destinations=area)
+    assert result[0].item() == pytest.approx(.75 + .25 * torch.nn.functional.softplus(torch.tensor(1.)).item())
+    assert result[1].item() == pytest.approx(.75)
+    result.sum().backward()
+    assert torch.isfinite(scores.grad).all()
+    assert scores.grad[0, 0] > 0 > scores.grad[0, 1]
+    assert not scores.grad[0, 2:].count_nonzero() and not scores.grad[1:].count_nonzero()
+
+
+def test_cross_heading_pairs_change_goals_only_and_require_original_start():
+    from keypoint_alignment import cross_heading_goals, decision_alignment
+
+    a, b = _demo(0, [0, 1, 2]), _demo(1, [0, 3, 4], yaw=1)
+    ds = [a, b]
+    starts = {0: (1., 2., 3.), 1: (1., 2., 3.)}
+    stops = {0: {1, 2}, 1: {4}}
+    assert not cross_heading_goals(ds, {0: {1, 2}, 1: {2, 4}}, starts)
+    assert not cross_heading_goals(ds, stops, {0: starts[0]})
+    assert not cross_heading_goals(ds, stops, {0: starts[0], 1: (1., 2., 3.1)})
+    pairs = cross_heading_goals(ds, stops, starts)
+    assert pairs == [(0, 1)]
+    base = SimpleNamespace(index=SimpleNamespace(column={i:i for i in range(5)}))
+    pool = SimpleNamespace(demos={0:a, 1:b})
+    y = SimpleNamespace(goal=torch.zeros(2, 5, requires_grad=True),
+                        points=torch.zeros(2, 5, requires_grad=True), stop=torch.zeros(2))
+    x = {"departure": torch.arange(5).expand(2, -1)}
+    cost, same, distinct = decision_alignment(y, x, base, ds, pool, stops, goal_only=pairs)
+    assert same == distinct == []
+    cost.backward()
+    assert y.points.grad is None
+    assert y.goal.grad[0, 1] < 0 and y.goal.grad[0, 2] < 0 < y.goal.grad[0, 4]
+    assert y.goal.grad[1, 4] < 0 < y.goal.grad[1, 2]
+
+
+def test_common_goal_only_supervises_clear_fork_after_shared_arrival():
+    from keypoint_alignment import shared_forks
+
+    a, b = _demo(0, [0, 1, 2, 3, 6]), _demo(1, [0, 1, 4, 5, 6], yaw=1)
+    starts, stops, demos = {0: (0,), 1: (0,)}, {0: {6}, 1: {6}}, {0:a, 1:b}
+    for d in (a, b):
+        d.samples.append(dict(rotation=[0, 0, 0, 1]))
+    assert not shared_forks(demos, stops)
+    assert shared_forks(demos, stops, raw_starts=starts) == {0: [1], 1: [1]}
+    assert not shared_forks(demos, {0: {1, 6}, 1: {6}}, raw_starts=starts)
+    assert not shared_forks(demos, stops, raw_starts={0: (0,), 1: (1,)})
+    b.route = (0, 1, 4, 3, 6)
+    assert not shared_forks(demos, stops, raw_starts=starts)
+
+
 def test_forks_use_only_ambiguous_starts_and_deduplicate_paraphrases():
     from keypoint_alignment import fork_prefix, shared_forks
 

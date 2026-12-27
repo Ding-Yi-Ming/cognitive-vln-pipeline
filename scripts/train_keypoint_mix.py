@@ -67,16 +67,34 @@ def load_selected(checkpoint, c, info, net, maps):
     if (not summary["replay_verified"] or checkpoint != source / tag / "weights.pt"
             or not tag.startswith("joint-") or original["training"]["sources"] != SOURCES):
         raise ValueError("Expected the replayed winner of mixed training")
-    for key in ("model", "history", "candidates", "policy", "map_architecture"):
+    for key in ("model", "history", "candidates", "map_architecture"):
         if original[key] != c[key]:
             raise ValueError("Incompatible checkpoint: " + key)
+    migrate = original["policy"] != c["policy"]
+    if migrate and (original["policy"].get("point_descriptions", False) or
+                    c["policy"] != dict(original["policy"], point_descriptions=True)):
+        raise ValueError("Incompatible checkpoint: policy")
     if (read(source / "english.json") != json.loads(json.dumps(info))
             or read(source / "initialization.json")["neobert"] !=
             read(k.FOLDER / "data/words/metadata.json")["weights"]):
         raise ValueError("English splits, probes or backbone changed")
-    k.restore(source, tag, net, maps)
+    initialized = []
+    if migrate:
+        state = k.load(checkpoint)
+        key = "navigation.descriptions.weight"
+        new = net.state_dict()[key]
+        if state["tag"] != tag or key in state["policy"] or new.count_nonzero().item():
+            raise ValueError("Invalid point description initialization")
+        net.load_state_dict({**state["policy"], key: new}, strict=True)
+        maps.load_state_dict(state["map"], strict=True)
+        net.eval()
+        maps.eval()
+        initialized.append(key)
+    else:
+        k.restore(source, tag, net, maps)
     return dict(tag=tag, checkpoint=k.file_info(checkpoint), optimizer_restored=False,
-                strict=True, prior_score=summary["best_r2r"]["r2r"]["counts"]["success"])
+                strict=True, initialized=initialized,
+                prior_score=summary["best_r2r"]["r2r"]["counts"]["success"])
 
 
 def setup(out, folder, max_epochs, initialize_from=None, *, long_routes=None):
@@ -95,6 +113,10 @@ def setup(out, folder, max_epochs, initialize_from=None, *, long_routes=None):
         budget="all English originals + 1/4 of alternative wordings + 1/8 per ScaleVLN building",
         replanning="extra first arrival only on paired near failure and far success",
         history_pairs="exact start pose or verified shared edge with original initial rotations",
+        point_descriptions=True, initial_goal_share=0.5, compare_routes=True,
+        initial_goal_loss="equal likelihood and best valid vs highest scoring invalid point",
+        goal_pairs="disjoint stop sets at identical pose or same original xyz across headings",
+        shared_forks="disjoint goals or distinct paths to one goal after a common arrival",
         dagger=dict(sources=["r2r", "rxr"], rotation=keypoint_dagger.ROTATION,
                     weight=keypoint_dagger.RECOVERY_WEIGHT, policy="greedy deployment",
                     samples_per_failure=keypoint_dagger.SAMPLES,

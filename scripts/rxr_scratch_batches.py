@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 from c8_dual_batches import scene_records
 from keypoint_alignment import (
-    ALIGN_WEIGHT, FORK_WEIGHT, decision_alignment, fork_loss, fork_prefix, history_loss,
+    ALIGN_WEIGHT, FORK_WEIGHT, cross_heading_goals, decision_alignment, fork_loss, fork_prefix, history_loss,
     history_pairs, select_anchor_routes,
 )
 from keypoint_supervision import (
@@ -329,8 +329,8 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
     if pool.corrections and any(i in pool.corrections for i in ids):
         from keypoint_dagger import train_corrections
         extra.update(train_corrections(net, maps, base, ids, pool, stops, check))
-    stats = torch.zeros(14, device=device)
-    same_count = distinct_count = 0
+    stats = torch.zeros(15, device=device)
+    same_count = distinct_count = heading_count = 0
     pair_count = paired_states = shared_arrivals = 0
     history_stats = stats.new_zeros(2)
     audits = []
@@ -345,15 +345,22 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
         with torch.autocast("cuda", dtype=torch.bfloat16):
             encoded = net.encode(m)
             y = net(encoded, x)
-            nll, route, future, count = loss(y, x, t)
+            nll, route, future, count = loss(y, x, t, initial_goal_share=net.initial_goal_share)
         total = (
             nll + GOAL_WEIGHT * route + FUTURE_WEIGHT * future + COUNT_WEIGHT * count
         )
         objective = total.sum() / len(ids)
-        same, different = [], []
+        same, different, goal_only = [], [], []
         pair_audit = []
         if stops is not None:
-            matched, same, different = decision_alignment(y, x, base, items, pool, stops)
+            if net.compare_routes and pool.raw_starts:
+                goal_only = cross_heading_goals(
+                    [pool.demos[s.eid] for s in items], stops, pool.raw_starts,
+                )
+                heading_count += len(goal_only)
+            matched, same, different = decision_alignment(
+                y, x, base, items, pool, stops, goal_only=goal_only,
+            )
             fraction = len(items) / len(ids)
             stats[12] += matched.detach() * fraction
             same_count += len(same)
@@ -404,6 +411,10 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
             stats[10] += (~t["stop_mask"]).sum()
             stats[11] += (predicted_branch == desired_branch).sum()
             stats[13] += (best[moving, None] == t["efficient"]).any(1).sum()
+            if stops is not None:
+                sizes = torch.as_tensor(x["episode_sizes"], device=device)
+                predicted = y.goal[sizes.cumsum(0) - sizes].argmax(1, keepdim=True)
+                stats[14] += (predicted == t["destinations"]).any(1).sum()
         if check:
             expected = []
             for s, boundary in zip(items, t["terminal_start"], strict=True):
@@ -466,6 +477,8 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
                 "ids": [s.eid for s in items],
                 "matched": same,
                 "contrasted": different,
+                "goal_only": goal_only,
+                "initial_goal_share": net.initial_goal_share,
                 "history_pairs": pair_audit,
                 "terminal_start": t["terminal_start"],
                 "anchor_end": [pool.demos[s.eid].terminal_start for s in items],
@@ -539,6 +552,7 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
                 "branch_hits",
                 "alignment",
                 "efficient_hits",
+                "start_goal_hits",
                 "policy_norm",
                 "map_norm",
             ),
@@ -546,7 +560,8 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
             strict=True,
         )
     )
-    result.update(extra, same_pairs=same_count, different_pairs=distinct_count)
+    result.update(extra, same_pairs=same_count, different_pairs=distinct_count,
+                  cross_heading_goals=heading_count)
     result["history_pairs"] = pair_count
     result["shared_arrivals"] = shared_arrivals
     result["history_states"] = paired_states
@@ -555,6 +570,12 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
     result["fork_area_loss"], result["fork_exit_loss"] = fork_stats.tolist()
     if check:
         result["fork_checks"] = fork_checks
+        if net.navigation.descriptions is not None:
+            gradient = net.navigation.descriptions.weight.grad
+            result["description_gradients"] = {
+                name: part.float().norm().item()
+                for name, part in zip(("objects", "rooms"), gradient.chunk(2, dim=1), strict=True)
+            }
         evidence = net.navigation.evidence.project.weight
         result["evidence_gradient"] = evidence.grad.float().norm().item()
         if not (0 < result["evidence_gradient"] < math.inf):

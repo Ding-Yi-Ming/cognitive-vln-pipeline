@@ -393,7 +393,32 @@ def branch_loss(log_probs, departure, legal):
     return -log_probs.masked_fill(~same, -torch.inf).logsumexp(1)
 
 
-def loss(output, x, t):
+def destination_rank(scores, columns):
+    """Compare the best acceptable point with its strongest real competitor."""
+    # destination_columns places a valid entry first and pads on the right.
+    # Repeat that entry for padding so column zero can still be a negative.
+    valid = torch.zeros_like(scores, dtype=torch.bool)
+    valid.scatter_(1, torch.where(columns < 0, columns[:, :1], columns), True)
+    positive = scores.masked_fill(~valid, -torch.inf).amax(1)
+    negative = scores.masked_fill(valid, -torch.inf).amax(1)
+    return F.softplus(negative - positive)
+
+
+def goal_by_instruction(values, episode, counts, initial_share, *, scores=None, destinations=None):
+    """Reserve part of the fixed goal budget for the first, unassisted read."""
+    mean = values.new_zeros(len(counts)).index_add(0, episode, values) / counts
+    if not initial_share:
+        return mean
+    # inputs() concatenates all states of each demonstration in time order.
+    start = counts.cumsum(0) - counts
+    initial = values[start]
+    if destinations is not None:
+        # Keep the full likelihood to learn from missing candidates too.
+        initial = .5 * (initial + destination_rank(scores[start].float(), destinations))
+    return torch.lerp(mean, initial, initial_share)
+
+
+def loss(output, x, t, *, initial_goal_share=0.):
     length = t["length"]
     stop = F.binary_cross_entropy_with_logits(
         output.stop, (length == 0).float(), reduction="none"
@@ -438,4 +463,6 @@ def loss(output, x, t):
     def per_instruction(values):
         return values.new_zeros(len(counts)).index_add(0, x["episode"], values) / counts
 
-    return tuple(per_instruction(v) for v in (stop + first, goal, future, count))
+    route = goal_by_instruction(goal, x["episode"], counts, initial_goal_share,
+                                scores=output.goal, destinations=t.get("destinations"))
+    return per_instruction(stop + first), route, per_instruction(future), per_instruction(count)

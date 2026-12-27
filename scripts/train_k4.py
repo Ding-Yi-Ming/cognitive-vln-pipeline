@@ -116,7 +116,10 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
     fork_count = 0
     for src in pools:
         if stops is not None:
-            pools[src].forks = shared_forks(pools[src].demos, stops)
+            pools[src].forks = shared_forks(
+                pools[src].demos, stops,
+                raw_starts=pools[src].raw_starts if net.compare_routes else None,
+            )
         indices = [i for i, (name, _) in enumerate(plan, 1) if src == name]
         spot = random.Random(f"{SEED}/{tag}/{src}/audit").choice(indices)
         checks.update((indices[0], spot, indices[len(indices) // 2], indices[-1]))
@@ -187,6 +190,8 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
                                recovery_moves=result["correct_moves"], recovery_stops=result["correct_stops"])
         if stops is not None:
             totals[src].update(history_pairs=stats["history_pairs"], history_states=stats["history_states"],
+                               cross_heading_goals=stats["cross_heading_goals"],
+                               start_goal_hits=int(stats["start_goal_hits"]),
                                shared_arrivals=stats["shared_arrivals"],
                                dagger_episodes=stats.get("dagger_episodes", 0),
                                continuation_episodes=stats.get("continuation_episodes", 0),

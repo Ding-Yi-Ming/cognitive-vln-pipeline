@@ -260,8 +260,23 @@ def matches(demos, stops):
     return same, different
 
 
-def shared_forks(demos, stops):
-    """Find decisions at a shared arrival before disjoint goals diverge.
+def cross_heading_goals(demos, stops, raw_starts):
+    """Only compare destination sets. Each human command keeps its own view."""
+    pairs = []
+    for i, j in combinations(range(len(demos)), 2):
+        a, b = demos[i], demos[j]
+        if (a.eid in raw_starts and b.eid in raw_starts
+                and raw_starts[a.eid] == raw_starts[b.eid]
+                and a.scene == b.scene and a.route[0] == b.route[0]
+                and min(len(a.route), len(b.route)) > 1
+                and start_pose(a) != start_pose(b)
+                and stops[a.eid].isdisjoint(stops[b.eid])):
+            pairs.append((i, j))
+    return pairs
+
+
+def shared_forks(demos, stops, *, raw_starts=None):
+    """Find decisions at a shared arrival before two routes diverge.
 
     Initial headings need not match after actually traversing a common path.
     Keep the start comparison strict and query each fork with its own events.
@@ -274,7 +289,11 @@ def shared_forks(demos, stops):
     forks = defaultdict(set)
     for group in groups.values():
         for a, b in combinations(group, 2):
-            if not stops[a.eid].isdisjoint(stops[b.eid]):
+            separated = stops[a.eid].isdisjoint(stops[b.eid])
+            if not separated and not (
+                raw_starts and a.eid in raw_starts and b.eid in raw_starts
+                and raw_starts[a.eid] == raw_starts[b.eid] and a.route[-1] == b.route[-1]
+            ):
                 continue
             split = next((k for k, (u, v) in enumerate(zip(a.route, b.route))
                           if u != v), None)
@@ -283,7 +302,15 @@ def shared_forks(demos, stops):
             t = split - 1
             if tuple(a.samples[t]["rotation"]) != tuple(b.samples[t]["rotation"]):
                 continue
-            if start_pose(a) != start_pose(b):
+            if not separated:
+                # Same endpoint: require two distinct interior steps per way
+                # outside both stop sets. Ignore tiny detours/early rejoins.
+                left, right = a.route[split:split+2], b.route[split:split+2]
+                if (min(len(left), len(right)) < 2 or not set(left).isdisjoint(right)
+                        or not stops[a.eid].union(stops[b.eid]).isdisjoint(
+                            (a.route[t], *left, *right))):
+                    continue
+            elif start_pose(a) != start_pose(b):
                 # With distinct starting views, only mine clear separations.
                 # A detour that rejoins the other route is weak evidence.
                 if (a.route[t] in stops[a.eid] or a.route[t] in stops[b.eid]
@@ -335,13 +362,13 @@ def divergence(p, q):
     return .5 * sum((x * (x.clamp_min(1.e-30).log() - m)).sum(1) for x in (p, q))
 
 
-def decision_alignment(y, x, base, segments, pool, stops):
+def decision_alignment(y, x, base, segments, pool, stops, *, goal_only=()):
     """At the shared start, compare the actual goal and outgoing edge distributions."""
     demos = [pool.demos[s.eid] for s in segments]
     same, different = matches(demos, stops)
     if any(s.samples[0]["t"] != 0 for s in segments):
         raise ValueError("Only comparison at the demonstrated start is valid")
-    if not same and not different:
+    if not same and not different and not goal_only:
         return y.stop.new_zeros(()), same, different
     starts = torch.tensor([len(s.samples) for s in segments], device=y.goal.device)
     starts = starts.cumsum(0) - starts
@@ -353,7 +380,7 @@ def decision_alignment(y, x, base, segments, pool, stops):
     if same:
         i, j = torch.tensor(same, device=goal.device).T
         cost = .5 * (divergence(goal[i], goal[j]) + divergence(branches[i], branches[j])).mean()
-    if different:
+    if different or goal_only:
         # Compare both instructions against both destinations, including all
         # interchangeable stopping points. No penalty for choosing another
         # legal waypoint along the same exit.
@@ -361,14 +388,18 @@ def decision_alignment(y, x, base, segments, pool, stops):
         mask = torch.zeros_like(goal, dtype=torch.bool)
         row, col = torch.tensor(rows, device=goal.device).T
         mask[row, col] = True
-        i, j = torch.tensor(different, device=goal.device).T
+        i, j = torch.tensor([*different, *goal_only], device=goal.device).T
         left, right = torch.cat((i, j)), torch.cat((j, i))
         logits = y.goal[starts[left]].float()
 
         def mass(indices):
             return logits.masked_fill(~mask[indices], -torch.inf).logsumexp(1)
 
-        rank = F.softplus(mass(right) - mass(left))
+        cost = cost + F.softplus(mass(right) - mass(left)).mean()
+    if different:
+        # Only identical poses can also supply a negative outgoing edge.
+        i, j = torch.tensor(different, device=goal.device).T
+        left, right = torch.cat((i, j)), torch.cat((j, i))
         first = torch.tensor([base.index.column[d.route[1]] if len(d.route) > 1 else 0
                               for d in demos], device=goal.device)
         correct, other = first[left], first[right]
@@ -376,5 +407,5 @@ def decision_alignment(y, x, base, segments, pool, stops):
         # distribution over distances beyond either exit.
         edges = branches.clamp_min(1.e-30).log()
         edge_rank = F.softplus(edges[left, other] - edges[left, correct])
-        cost = cost + (rank + edge_rank.masked_fill(correct == other, 0)).mean()
+        cost = cost + edge_rank.masked_fill(correct == other, 0).mean()
     return cost, same, different

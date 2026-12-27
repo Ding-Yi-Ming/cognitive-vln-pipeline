@@ -1,6 +1,7 @@
 """Retrieve a subgoal, follow its shortest path, then decide again."""
 
 import math
+from functools import partial
 from itertools import groupby
 from time import perf_counter
 
@@ -41,7 +42,7 @@ def execute(graph, index, state, run, target, budget):
 
 
 @torch.inference_mode()
-def navigate(net, encoded, graph, starts, budget, wait=None, *, intent=None):
+def navigate(net, encoded, graph, starts, budget, wait=None, *, intent=None, trace_goals=False):
     m = encoded.memory
     if net.training or graph.ids != m.ids:
         raise ValueError("Invalid deployment policy or map")
@@ -77,6 +78,12 @@ def navigate(net, encoded, graph, starts, budget, wait=None, *, intent=None):
         plans = search(y)
         stops = y.stop.tolist()
         timer.mark("selection")
+        if trace_goals:
+            # Record predictions only after choosing the action. Resolve the
+            # graph IDs here so a later audit never needs validation labels
+            # in the policy, or another forward pass.
+            values, columns = y.goal.topk(min(5, y.goal.size(1)), dim=1)
+            goals = m.rows[columns].masked_fill(~values.isfinite(), -1).tolist()
         keep = []
         for j, i in enumerate(active):
             state, run = states[i], runs[i]
@@ -122,6 +129,8 @@ def navigate(net, encoded, graph, starts, budget, wait=None, *, intent=None):
                     ),
                 }
             )
+            if trace_goals:
+                run["decisions"][-1]["goal_top5"] = [graph.ids[u] for u in goals[j] if u >= 0]
             if run["status"] is None:
                 keep.append(j)
         if intent is not None:
@@ -133,7 +142,7 @@ def navigate(net, encoded, graph, starts, budget, wait=None, *, intent=None):
 
 
 class Evaluation(GraphEvaluation):
-    rollout = staticmethod(navigate)
+    rollout = staticmethod(partial(navigate, trace_goals=True))
     decision = "rolling_plan_first_keypoint_then_shortest_path"
 
     def encode(self, net, maps, scene):
