@@ -592,11 +592,7 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
             name: sum(p.grad.float().square().sum().item() for p in layer.parameters() if p.grad is not None) ** 0.5
             for name, layer in (("attention", grounding.words), ("fusion", grounding.fuse), ("normalization", grounding.norm))
         }
-        groups = {
-            **net.groups(),
-            "map_encoder": (maps.model,),
-            "projection": (maps.projection,),
-        }
+        groups = {**net.groups(), **maps.audit_groups()}
         before = {}
         for name, layers in groups.items():
             grad = [

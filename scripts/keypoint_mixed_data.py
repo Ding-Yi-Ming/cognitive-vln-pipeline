@@ -14,7 +14,7 @@ from cognitive_vln.map_policy.rollout import Start
 from cognitive_vln.static_map.common import load
 from keypoint_alignment import align_events, match_batches
 from keypoint_long_routes import first_entry_cost, motion_filter
-from keypoint_model import KeypointMap, KeypointMaps
+from keypoint_model import KeypointMap, KeypointMaps, raw_features
 from keypoint_paths import PointIndex
 from keypoint_supervision import prepare
 from rxr_scratch_batches import BATCH, Pool, schedule
@@ -49,10 +49,11 @@ class ExpandedMaps(KeypointMaps):
         fields = ("xyz", "kind", "valid", "regions", "descriptions", "flags", "links",
                   "link_features", "link_counts", "members")
         tensors = {k: m[k].to(self.device) for k in fields}
-        self.memories[scene] = KeypointMap(
+        base = KeypointMap(
             scene=scene, ids=data["ids"], index=idx, rows=torch.as_tensor(idx.rows, device=self.device),
             approach=tensors["flags"][:, 1].bool(), local=None, topology=None, **tensors,
         )
+        self.memories[scene] = raw_features(base, data["index"]) if self.raw else base
         self.allowed.add(scene)
         self.graphs[scene] = graph
         self.auxiliary[scene] = file

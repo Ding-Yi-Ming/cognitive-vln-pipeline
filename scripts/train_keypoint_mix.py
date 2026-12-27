@@ -58,6 +58,14 @@ def source_counts(pools):
     return dict(counts)
 
 
+def shared_policy(state):
+    """Discard both learned map modules; retain every other policy tensor."""
+    prefixes = ("maps.", "semantic.")
+    if not all(any(k.startswith(prefix) for k in state) for prefix in prefixes):
+        raise ValueError("Control requires the ordinary learned-map policy")
+    return {k: v for k, v in state.items() if not k.startswith(prefixes)}
+
+
 def load_selected(checkpoint, c, info, net, maps):
     """Start a new data schedule from one verified, full mixed checkpoint."""
     source = checkpoint.parent.parent
@@ -67,9 +75,15 @@ def load_selected(checkpoint, c, info, net, maps):
     if (not summary["replay_verified"] or checkpoint != source / tag / "weights.pt"
             or not tag.startswith("joint-") or original["training"]["sources"] != SOURCES):
         raise ValueError("Expected the replayed winner of mixed training")
-    for key in ("model", "history", "candidates", "map_architecture"):
+    raw = c["map_architecture"].get("type") == "raw_graph"
+    for key in ("model", "history", "candidates"):
         if original[key] != c[key]:
             raise ValueError("Incompatible checkpoint: " + key)
+    if raw:
+        if not (net.raw and maps.raw and c["training"].get("raw_map_control")):
+            raise ValueError("Raw graph initialization requires a paired control")
+    elif original["map_architecture"] != c["map_architecture"]:
+        raise ValueError("Incompatible checkpoint: map_architecture")
     migrate = original["policy"] != c["policy"]
     if migrate and (original["policy"].get("point_descriptions", False) or
                     c["policy"] != dict(original["policy"], point_descriptions=True)):
@@ -79,17 +93,27 @@ def load_selected(checkpoint, c, info, net, maps):
             read(k.FOLDER / "data/words/metadata.json")["weights"]):
         raise ValueError("English splits, probes or backbone changed")
     initialized = []
-    if migrate:
+    if migrate or raw:
         state = k.load(checkpoint)
-        key = "navigation.descriptions.weight"
-        new = net.state_dict()[key]
-        if state["tag"] != tag or key in state["policy"] or new.count_nonzero().item():
-            raise ValueError("Invalid point description initialization")
-        net.load_state_dict({**state["policy"], key: new}, strict=True)
-        maps.load_state_dict(state["map"], strict=True)
+        if state["tag"] != tag:
+            raise ValueError("Wrong transfer checkpoint")
+        policy = shared_policy(state["policy"]) if raw else dict(state["policy"])
+        if migrate:
+            key = "navigation.descriptions.weight"
+            new = net.state_dict()[key]
+            if key in policy or new.count_nonzero().item():
+                raise ValueError("Invalid point description initialization")
+            policy[key] = new
+            initialized.append(key)
+        net.load_state_dict(policy, strict=True)
+        if raw:
+            if set(maps.state_dict()) != {"projection.weight"}:
+                raise ValueError("Expected one raw-input projection only")
+            initialized.append("map.projection.weight")
+        else:
+            maps.load_state_dict(state["map"], strict=True)
         net.eval()
         maps.eval()
-        initialized.append(key)
     else:
         k.restore(source, tag, net, maps)
     return dict(tag=tag, checkpoint=k.file_info(checkpoint), optimizer_restored=False,
@@ -97,7 +121,35 @@ def load_selected(checkpoint, c, info, net, maps):
                 prior_score=summary["best_r2r"]["r2r"]["counts"]["success"])
 
 
-def setup(out, folder, max_epochs, initialize_from=None, *, long_routes=None):
+def verify_control(reference, c, checkpoint):
+    """The only change to the paired full run is its map representation."""
+    original = read(reference / "data/config.json")
+    if original["map_architecture"].get("type") == "raw_graph":
+        raise ValueError("Expected an encoded-map reference")
+    for key in ("model", "history", "policy", "candidates", "data", "labels", "navigation"):
+        if original[key] != c[key]:
+            raise ValueError("Control differs from reference: " + key)
+    training = dict(c["training"])
+    del training["raw_map_control"]
+    training["initialization"] = original["training"]["initialization"]
+    if json.loads(json.dumps(training)) != original["training"]:
+        raise ValueError("Training data or schedule differs from reference")
+    prior = read(reference / "initialization.json")["warm_start"]
+    if prior["checkpoint"] != k.file_info(checkpoint) or prior["optimizer_restored"]:
+        raise ValueError("Changed initialization for paired control")
+
+
+def compare_schedule(reference, tag, plan):
+    """Match recorded batches exactly when the reference has run this epoch."""
+    path = reference / tag / "schedule.json"
+    if not path.is_file() and tag != "joint-01":
+        return False
+    if read(path) != [[src, list(ids)] for src, (ids, _) in plan]:
+        raise ValueError("Paired instructions or batch order changed for " + tag)
+    return True
+
+
+def setup(out, folder, max_epochs, initialize_from=None, *, long_routes=None, raw_map_control=None):
     info = read(out / "english-pool/english.json")
     if info != read(k.FOLDER / "english.json") or info != read(folder / "english-pool/english.json"):
         raise ValueError("English split or training roles changed")
@@ -139,7 +191,14 @@ def setup(out, folder, max_epochs, initialize_from=None, *, long_routes=None):
             commands=k.file_info(long_routes / "commands.json"),
             exposure="all verified supplements plus a second rotation of distant English rewrites",
         )
+    if raw_map_control:
+        if initialize_from is None:
+            raise ValueError("Provide the same starting checkpoint as the reference")
+        settings.update(raw_map_control=str(raw_map_control),
+                        initialization="shared navigation policy with fresh raw projection")
     c = k.configure(out, settings)
+    if raw_map_control:
+        verify_control(raw_map_control, c, initialize_from)
     write(out / "english-original.json", info)
     k.seed_all(k.SEED)
     core = k.load_training(k.FOLDER, info, c)
@@ -217,15 +276,21 @@ def supplement(manifests, root, core, variants, maps, stops):
     return extra, focus
 
 
-def run(out, folder, max_epochs, resume_from=None, initialize_from=None, long_routes=None):
+def run(out, folder, max_epochs, resume_from=None, initialize_from=None, long_routes=None,
+        raw_map_control=None):
     k.exit_if_paused(out)
     manifests = keypoint_epoch.setup_root(out)
     if (manifests / "long-routes.path").is_file():
         long_routes = Path((manifests / "long-routes.path").read_text().strip())
     with k.stage(manifests, "preflight"):
         c, net, maps, core, variants, tasks, held, stops, ev, seen_ev = setup(
-            manifests, folder, max_epochs, initialize_from, long_routes=long_routes)
+            manifests, folder, max_epochs, initialize_from, long_routes=long_routes,
+            raw_map_control=raw_map_control)
         extra, focus = supplement(manifests, long_routes, core, variants, maps, stops)
+        if raw_map_control:
+            for name in ("english.json", "anchor-routes.json", "distant-rewrites.json"):
+                if read(manifests / name) != read(raw_map_control / name):
+                    raise ValueError("Control coverage differs for " + name)
         rates = c["training"]["learning_rates"]
         feedback = c["training"]["feedback"]
         rows, opt = [], None
@@ -255,6 +320,10 @@ def run(out, folder, max_epochs, resume_from=None, initialize_from=None, long_ro
                     raise ValueError("Training building coverage incomplete")
                 exposure = dict(counts=counts, steps=len(plan), total=sum(counts.values()),
                                 buildings={s: len(b) for s, b in manifest.items()})
+                if raw_map_control:
+                    exposure["matched_reference_schedule"] = compare_schedule(raw_map_control, tag, plan)
+                    print("Raw map control", tag, exposure, flush=True)
+                    write(dest / "control.json", exposure)
                 if extra:
                     exposure["distant_rewrites"] = {
                         s: sum("rewrite/" + i in pools[s].demos for i in focus & p.demos.keys())
@@ -292,6 +361,8 @@ if __name__ == "__main__":
     parser.add_argument("folder", type=Path)
     parser.add_argument("--max-epochs", type=int, default=12)
     parser.add_argument("--long-routes", type=Path)
+    parser.add_argument("--raw-map-control", type=Path,
+                        help="Remove map encoders and match this full encoded-map run")
     start = parser.add_mutually_exclusive_group()
     start.add_argument("--resume-from", type=Path, help="Resume an identical schedule after validation")
     start.add_argument("--initialize-from", type=Path, help="Use verified mixed weights with a fresh optimizer")
@@ -299,4 +370,5 @@ if __name__ == "__main__":
     run(args.out.resolve(), args.folder.resolve(), args.max_epochs,
         args.resume_from.resolve(strict=True) if args.resume_from else None,
         args.initialize_from.resolve(strict=True) if args.initialize_from else None,
-        args.long_routes.resolve(strict=True) if args.long_routes else None)
+        args.long_routes.resolve(strict=True) if args.long_routes else None,
+        args.raw_map_control.resolve(strict=True) if args.raw_map_control else None)

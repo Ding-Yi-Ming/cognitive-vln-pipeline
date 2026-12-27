@@ -368,12 +368,14 @@ class RollingNavigation(nn.Module):
 class KeypointPolicy(nn.Module):
     def __init__(self, c):
         super().__init__()
-        from cognitive_vln.map_policy.joint import SemanticGraph
-
         model = c["model"]
         d, p = model["hidden_dim"], model["dropout"]
-        self.maps = MapAdapters(d, p)
-        self.semantic = SemanticGraph(d, model["semantic_dim"], p)
+        self.raw = c.get("map_architecture", {}).get("type") == "raw_graph"
+        if not self.raw:
+            from cognitive_vln.map_policy.joint import SemanticGraph
+
+            self.maps = MapAdapters(d, p)
+            self.semantic = SemanticGraph(d, model["semantic_dim"], p)
         self.history = History(model, c["history"])
         self.reader = Reader(model)
         self.navigation = RollingNavigation(
@@ -406,7 +408,7 @@ class KeypointPolicy(nn.Module):
         r = self.reader
         return {
             "language": (r.language,),
-            "map": (self.maps, self.semantic),
+            **({} if self.raw else {"map": (self.maps, self.semantic)}),
             "history": (self.history,),
             "query": (r.pose, r.query, r.kind_embedding, r.approach, r.fuse, r.norm),
             **{f"round_{i}": (layer,) for i, layer in enumerate(r.rounds, 1)},
@@ -423,7 +425,10 @@ class KeypointPolicy(nn.Module):
         return {"total": sum(counts.values()), "modules": counts}
 
     def encode(self, m):
-        m, labels = self.semantic(self.maps(m), self.reader.language.adapter)
+        if self.raw:
+            labels = self.reader.language.adapter(m.descriptions.float())
+        else:
+            m, labels = self.semantic(self.maps(m), self.reader.language.adapter)
         points = self.navigation.key(m.local[m.rows])
         if self.navigation.descriptions is not None:
             points = points + self.navigation.descriptions(m, labels)

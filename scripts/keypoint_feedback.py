@@ -351,8 +351,7 @@ def feedback_update(net, maps, pool, ids, opt, stops, stochastic, check, groups=
              for m in (net, maps)]
     before = {}
     if check:
-        for name, layers in {**net.groups(), "map_encoder": (maps.model,),
-                             "projection": (maps.projection,)}.items():
+        for name, layers in {**net.groups(), **maps.audit_groups()}.items():
             params = [p for layer in layers for p in layer.parameters()
                       if p.grad is not None and p.grad.abs().max().item() > 0]
             if params:
@@ -364,7 +363,7 @@ def feedback_update(net, maps, pool, ids, opt, stops, stochastic, check, groups=
                   replay_logp_max_error=replay_error, policy_norm=norms[0], map_norm=norms[1])
     if check:
         changed = [name for name,(p,v) in before.items() if p.isfinite().all() and not torch.equal(p,v)]
-        if not {"map_encoder", "projection"} <= set(changed) or len(changed) < 3:
+        if not maps.audit_groups().keys() <= set(changed) or not set(net.groups()).intersection(changed):
             raise ValueError("Online feedback did not update both policy and map")
         result.update(scene=scene, ids=ids, supervision=audit, changed=changed)
     return result
