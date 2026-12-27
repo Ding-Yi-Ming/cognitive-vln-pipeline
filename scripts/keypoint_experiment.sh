@@ -39,7 +39,7 @@ if [[ $1 != --worker ]]; then
   if [[ "$kind" == review ]];then phase=dependencies;fi
   printf -v cmd '%q ' "$wake" --thread "$CODEX_THREAD_ID" --directory "$out" --progress-interval 3600 \
      --stage "runner.exit:$pid" --stage preflight.exit --stage "$phase.exit" --stage verify.exit \
-     --description "导航对照实验 $tag。先读 runs/v3_research/PLAN.md 顶部。定时查一次，终态核对各组结果与回放。用户要求 A/B、09 和规划记忆实验都完成后一起分析，不重复启动。真值诊断不得充当正式分数。不打包。"
+     --description "导航对照实验 $tag。先读 reports/navigation/研究问题与证据.md 的当前问答和 runs/v3_research/PLAN.md 顶部。定时查一次，终态核对各组结果与回放。有新证据就更新相关结论、影响范围和复查条件。用户要求 A/B、09 和规划记忆实验都完成后一起分析，不重复启动。真值诊断不得充当正式分数。不打包。"
   echo "exec $cmd >>wake.log 2>&1" > "$out/wake.sh"
   tmux new-window -dP -F '#{pane_pid}' -t "$session" -c "$out" -n "$tag-wake" 'exec bash wake.sh' > "$out/wake.pid"
   echo "$session:$tag PID $pid, $session:$tag-wake, $out"

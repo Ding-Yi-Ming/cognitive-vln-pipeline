@@ -71,7 +71,10 @@ fi""")
                CODEX_THREAD_ID="test-thread")
     subprocess.run(["bash", launcher, *args], env=env, check=True, cwd=tmp_path)
     worker, wake = (root / "windows").read_text().splitlines()
-    assert "wake.sh" in wake and "3600" in (out / "wake.sh").read_text()
+    wake_script = (out / "wake.sh").read_text()
+    assert "wake.sh" in wake and "--progress-interval 3600" in wake_script
+    assert "reports/navigation/研究问题与证据.md" in wake_script
+    assert "runs/v3_research/PLAN.md" in wake_script
     # Emulate a checkout while the worker is queued, then execute the exact tmux command.
     for path in scripts.iterdir():
         path.write_text("exit 99\n")

@@ -54,7 +54,7 @@ exec "$HOME/.local/share/research-tools/codex_wake_on_result.py" \
   --thread "$(cat codex-thread.txt)" --directory "$PWD" --progress-interval 3600 \
   --stage "runner.exit:$(cat trainer.pid)" --stage preflight.exit --stage "$phase.exit" \
   --stage verify.exit \
-  --description "全图自主关键点导航。${detail}先读 runs/v3_research/PLAN.md 顶部。运行中检查进度和真实轨迹，有依据就修改和测试，兼容更新通过 scripts/keypoint_epoch.py 在下轮生效，无需等整个实验结束。故障先修复。完整结束后并行核验回放、训练抽样、近远试走、同楼新路线、未见楼、长途与逐例得失，持续自主推进。保留原评分、导航方式及每小时与终态回执，不打包。" >>wake.log 2>&1
+  --description "全图自主关键点导航。${detail}先读 reports/navigation/研究问题与证据.md 的当前问答和 runs/v3_research/PLAN.md 顶部。决策前复查旧结论、影响范围和修改价值。有新证据就更新结论及复查条件。运行中检查进度和真实轨迹，有依据就修改和测试，兼容更新通过 scripts/keypoint_epoch.py 在下轮生效，无需等整个实验结束。故障先修复。完整结束后并行核验回放、训练抽样、近远试走、同楼新路线、未见楼、长途与逐例得失，持续自主推进。保留原评分、导航方式及每小时与终态回执，不打包。" >>wake.log 2>&1
 WAKE
   printf -v command '%q ' bash "$out/code/train_k4.sh" --worker "$root" "$out" "$@"
   pid=$(tmux new-window -dP -F '#{pane_pid}' -t "$session" -c "$root" -n "$tag-fit" "exec $command")

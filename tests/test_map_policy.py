@@ -589,6 +589,31 @@ def test_multi_positive_bce_and_continue_mask():
     assert schedule(0, 100, 5) < schedule(5, 100, 5) > schedule(99, 100, 5)
 
 
+@pytest.mark.parametrize("status, positions, success, entered", [
+    ("STOP", [5, 2.99], True, True),
+    ("STOP", [5, 3.00], False, False),
+    ("STOP", [5, 3.01], False, False),
+    ("STOP", [5, 2.5, 4], False, True),
+    ("MOVE_LIMIT", [5, 2.5], False, True),
+    ("STOP", [5, 1], False, False),
+    ("NO_ATTACHMENT", [], False, False),
+])
+def test_success_requires_stop_strictly_within_three_navigable_meters(
+    status, positions, success, entered
+):
+    class Detour(Surface):
+        def distance(self, a, b):
+            # A wall puts the point at x=1 four walking meters from the goal.
+            return 4.0 if a[0] == 1 else super().distance(a, b)
+
+    episode = {"goal": [0, 0, 0], "locations": [[5, 0, 0], [0, 0, 0]]}
+    run = {"status": status, "path": [[x, 0, 0] for x in positions], "length_m": 6.0}
+    result = score(Detour(), episode, run, 3.0)
+    assert result["success"] == success
+    assert result["entered"] == entered
+    assert result["missed"] == (entered and not success)
+
+
 def test_limits_and_no_waypoint_are_not_stop():
     g = graph()
     for node, limit, status in [(2, 2, "NO_WAYPOINT"), (0, 0, "MOVE_LIMIT")]:
