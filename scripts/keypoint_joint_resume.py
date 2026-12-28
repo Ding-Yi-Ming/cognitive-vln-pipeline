@@ -19,6 +19,9 @@ def check_inputs(source, out, *, at_boundary=False):
         config = read(root / "data/config.json")
         config.pop("run")
         config["training"].pop("evaluation", None)
+        # Stopping policy changes neither saved updates nor supervision.
+        for key in ("min_epochs", "patience", "min_gain_pp"):
+            config["training"].pop(key, None)
         if at_boundary:
             training = config["training"]
             limit = training.pop("max_epochs")

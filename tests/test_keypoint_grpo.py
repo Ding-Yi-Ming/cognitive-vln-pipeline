@@ -85,10 +85,10 @@ def test_feedback_has_two_real_epochs_without_losing_global_best():
                       spl=.43, ndtw=.56, counts=dict(success=k))
         return dict(tag=f"joint-{i:02d}", phase="joint", r2r=scores, training=dict(rl_batches=groups))
 
-    rows = [row(i, 1100) for i in range(1, 4)]
+    rows = [row(i, 1100) for i in range(1, 7)]
     assert phase_status(rows, "joint")["stop"]
-    rows.append(row(4, 1098, 3))
+    rows.append(row(7, 1098, 3))
     assert not phase_status(rows, "joint")["stop"]
-    rows.append(row(5, 1099, 2))
+    rows.append(row(8, 1099, 2))
     status = phase_status(rows, "joint")
     assert status["best"] == "joint-01" and status["stop"]

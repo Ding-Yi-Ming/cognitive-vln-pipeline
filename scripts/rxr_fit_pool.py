@@ -218,8 +218,8 @@ def measure(dest, folder, cfg):
     print("Train probes", stats, flush=True)
 
 
-# Only runs selected on complete R2R val_unseen have been backtested for this rule.
-R2R_STOPPING = dict(min_epochs=3, patience=3, min_gain_pp=0.5)
+# Every strictly better full validation rank resets the observation window.
+R2R_STOPPING = dict(patience=5)
 RXR_MIN_EPOCHS = 8
 RXR_PATIENCE = 5
 
@@ -246,7 +246,7 @@ def phase_rank(row, phase):
 
 
 def phase_status(rows, phase):
-    """Select by the full rank, but measure R2R progress in successful episodes."""
+    """Use the same complete validation rank for selection and patience."""
     history = [row for row in rows if row["phase"] == phase]
     if any(row["tag"] != f"{phase}-{i:02d}" for i, row in enumerate(history, 1)):
         raise ValueError("Duplicate or incomplete epoch history")
@@ -260,21 +260,13 @@ def phase_status(rows, phase):
     if phase == "rxr":
         return dict(state, stop=n >= RXR_MIN_EPOCHS and stale >= RXR_PATIENCE)
 
-    # At epoch 3 compare the best so far with epoch 1. Later compare two
-    # running bests so a temporary dip and rebound cannot reset patience.
-    through = max(1, n - R2R_STOPPING["patience"])
-    previous = max(ranks[:through])[0]
-    gain = ranks[peak][0] - previous
-    minimum = math.ceil(history[0]["r2r"]["episodes"] * R2R_STOPPING["min_gain_pp"] / 100)
-    ready = n >= R2R_STOPPING["min_epochs"]
-    # Do not use two supervised epochs to stop a new reward phase after
-    # a single measurement. Preserve the global rank and improvement rule.
+    patience = R2R_STOPPING["patience"]
+    ready = stale >= patience
+    # Give a new reward phase at least two actual measurements.
     if ready and phase == "joint" and history[-1].get("training", {}).get("rl_batches"):
-        ready = ready and bool(history[-2].get("training", {}).get("rl_batches"))
-    return dict(state, reference_through=history[through - 1]["tag"],
-                reference_successes=previous, gain_successes=gain, min_gain_successes=minimum,
-                warning=1 < n and not ready and gain < minimum,
-                stop=ready and gain < minimum)
+        ready = bool(history[-2].get("training", {}).get("rl_batches"))
+    return dict(state, patience=patience, warning=stale >= patience - 1 and not ready,
+                stop=ready)
 
 
 def select(rows):

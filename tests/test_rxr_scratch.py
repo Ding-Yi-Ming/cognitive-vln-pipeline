@@ -172,17 +172,22 @@ def test_rxr_plateau_restart_on_own_validation_only(modules):
 
 
 @pytest.mark.parametrize("phase", ["r2r", "joint"])
-def test_early_growth_requires_three_complete_unseen_validations(modules, phase):
+def test_small_record_resets_five_consecutive_full_validations(modules, phase):
     pool, _ = modules
     rows = [row(phase, i, r2r=k, rxr=1000 + 100*i)
             for i, k in enumerate((991, 978, 1000), 1)]
     for n in (0, 1, 2):
         assert not pool.phase_status(rows[:n], phase)["stop"]
-    assert pool.phase_status(rows[:2], phase)["warning"]
     status = pool.phase_status(rows, phase)
-    assert status["stop"] and status["best"] == phase + "-03"
-    assert (status["gain_successes"], status["min_gain_successes"]) == (9, 10)
-    rows[-1] = row(phase, 3, r2r=1001)
+    assert not status["stop"] and status["best"] == phase + "-03"
+    assert status["stale"] == 0
+    for i in range(4, 8):
+        rows.append(row(phase, i, r2r=998))
+        assert not pool.phase_status(rows, phase)["stop"]
+    assert pool.phase_status(rows, phase)["warning"]
+    rows.append(row(phase, 8, r2r=1000))
+    assert pool.phase_status(rows, phase)["stop"]
+    rows[-1] = row(phase, 8, r2r=1001)
     assert not pool.phase_status(rows, phase)["stop"]
     rows[-1]["r2r"]["episodes"] = 1838
     with pytest.raises(ValueError, match="full val_unseen"):
@@ -196,8 +201,8 @@ def test_growth_compares_running_bests_and_preserves_rank_ties(modules, phase):
     assert all(not pool.phase_status(rows[:n], phase)["stop"] for n in (2, 3, 4))
     rows[-1]["r2r"]["spl"] += .01
     status = pool.phase_status(rows, phase)
-    assert status["stop"] and status["best"] == phase + "-05"
-    assert status["reference_through"] == phase + "-02" and status["gain_successes"] == 0
+    assert not status["stop"] and status["best"] == phase + "-05"
+    assert status["stale"] == 0
     rows[-1] = row(phase, 5, r2r=1085)
     assert not pool.phase_status(rows, phase)["stop"]
 

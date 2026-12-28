@@ -168,7 +168,7 @@ def test_fixed_schedule_feedback_does_not_replay_or_count_as_demonstration():
                  training={"exposure": {}})
             for i, n in enumerate([454, 674, 764, 814], 1)]
     rows[-1]["training"]["exposure"].update(dagger={"states": 38134}, rollouts_per_instruction=4)
-    for i in range(5, 8):
+    for i in range(5, 10):
         status = k.training_status(rows, "joint")
         assert status["epochs"] + 1 == i and status["best"] == "joint-04"
         assert status["stage_epochs"] == i - 5 and status["next_stage"] == "demonstration"
@@ -191,16 +191,16 @@ def test_joint_plateaus_advance_training_without_resetting_selection():
                          training={"exposure": {"stage": status["next_stage"]}}))
         return k.training_status(rows, "joint")
 
-    for score in (454, 674, 764, 790, 790, 795):
+    for score in (454, 674, 764, 790, 790, 795, 799, 795, 799, 798, 791):
         assert complete(score)["next_stage"] == "demonstration"
-    assert complete(799)["next_stage"] == "recovery"  # only nine gains over 790
-    for score in (791, 793):
+    assert complete(799)["next_stage"] == "recovery"
+    for score in (791, 793, 795, 799):
         assert complete(score)["next_stage"] == "recovery"
     assert complete(798)["next_stage"] == "feedback"
-    for score in (790, 795, 809, 800, 808):
+    for score in (790, 795, 809, 800, 808, 801, 808):
         assert not complete(score)["stop"]
     state = complete(809)
-    assert state["stop"] and state["stage_epochs"] == 6 and state["best"] == "joint-13"
+    assert state["stop"] and state["stage_epochs"] == 8 and state["best"] == "joint-20"
     rows[-1]["training"]["exposure"]["stage"] = "recovery"
     with pytest.raises(ValueError, match="transition"):
         k.training_status(rows, "joint")
@@ -233,13 +233,13 @@ def test_staged_plateau_skips_next_fit_and_still_verifies(tmp_path, monkeypatch,
     import train_keypoint_mix as mix
 
     stages = ("demonstration",) if finish else mix.k.JOINT_STAGES
-    folder = tmp_path / "epoch-updates" / f"joint-{3*len(stages):02d}"
+    folder = tmp_path / "epoch-updates" / f"joint-{1+5*len(stages):02d}"
     folder.mkdir(parents=True)
     if finish:
         (folder / "finish-after-validation").touch()
     rows = [dict(phase="joint", tag=f"joint-{i:02d}", r2r=unseen_rollout(n),
-                 training={"exposure": {"stage": stages[(i-1)//3]}})
-            for i, n in enumerate((991, 978, 990)*len(stages), 1)]
+                 training={"exposure": {"stage": stages[max(0, i-2)//5]}})
+            for i, n in enumerate([991] + [990]*5*len(stages), 1)]
     config = dict(training=dict(learning_rates={}, feedback={}))
     monkeypatch.setattr(mix.keypoint_epoch, "setup_root", lambda root: folder)
     monkeypatch.setattr(mix, "setup", lambda *a, **kw: (config,) + (None,)*9)
@@ -389,6 +389,9 @@ def test_joint_resume_rejects_training_changes_and_failed_validation(tmp_path, m
     monkeypatch.setattr(jr, "load", lambda _: pytest.fail("read checkpoint before validation"))
     with pytest.raises(RuntimeError, match="r2r-joint-02.exit failed"):
         jr.resume(out, src / "joint-02", None, None, {}, {}, {}, {}, 12)
+    cfg["training"].update(patience=5)
+    jr.write(out / "data/config.json", cfg)
+    jr.check_inputs(src, out)
     cfg["training"]["seed"] += 1
     jr.write(out / "data/config.json", cfg)
     with pytest.raises(ValueError, match="configuration changed"):
