@@ -12,6 +12,7 @@ import torch
 import train_k4 as k
 import keypoint_dagger
 import keypoint_epoch
+import keypoint_grpo
 from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.static_map.common import save
 from keypoint_long_routes import distant_variants
@@ -218,8 +219,10 @@ def check_supervision(exposure, stats):
         raise ValueError("Online sampling before feedback stage")
 
 
-def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=None):
+def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=None, *, grpo=False):
     k.exit_if_paused(out)
+    if grpo and resume_from is None:
+        raise ValueError("Start GRPO from a supervised checkpoint")
     manifests = keypoint_epoch.setup_root(out)
     finish = manifests != out and (manifests / "finish-after-validation").exists()
     if (manifests / "long-routes.path").is_file():
@@ -239,6 +242,15 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
         elif resume_from is not None:
             from keypoint_joint_resume import resume
             rows, opt, lr = resume(out, resume_from, net, maps, core, variants, tasks, rates, DECAY_EPOCHS)
+        group = keypoint_grpo.RouteGRPO() if grpo else None
+        if group:
+            spec = dict(source=str(resume_from), draws=keypoint_grpo.DRAWS,
+                        interval_per_source=keypoint_grpo.INTERVAL, sources=["r2r", "rxr"],
+                        success=1., tracking=keypoint_grpo.TRACKING, weight=keypoint_grpo.WEIGHT,
+                        stop_mass_temperature=keypoint_grpo.MASS_TEMP, updates_per_group=1,
+                        reference_kl=0., anchor="all demonstration losses")
+            write(manifests / "grpo.json", spec)
+            print("On-policy GRPO", spec, flush=True)
     with k.stage(out, "joint"):
         replay = None
         while not finish and (max_epochs is None or len(rows) < max_epochs):
@@ -274,13 +286,18 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
                         for s, p in core.items()
                     }
                 exposure["stage"] = "departure"
+                if group:
+                    exposure["grpo"] = spec
                 print("epoch budget", tag, exposure, flush=True)
                 write(dest / "exposure.json", exposure)
                 write(dest / "schedule.json", [(s, ids) for s, (ids, _) in plan])
                 if replay is None:
                     replay = RouteGraphs(net, maps)
                 stats = fit_plans(out, net, maps, pools, plan, opt, lr, tag, stops=stops,
-                                  replay=replay)
+                                  replay=replay, grpo=group)
+                if group and (stats["rl_rollouts"] != keypoint_grpo.DRAWS * stats["rl_groups"]
+                              or not stats["rl_signal"]):
+                    raise ValueError("Invalid on-policy exposure")
                 if stats["demos"] != exposure["total"] or not math.isfinite(stats["loss"]):
                     raise ValueError("Invalid departure updates")
                 stats["exposure"] = exposure
@@ -304,8 +321,9 @@ if __name__ == "__main__":
     parser.add_argument("--long-routes", type=Path)
     parser.add_argument("--via-routes", type=Path, help="Verified alternatives for synthetic expansion slots")
     parser.add_argument("--resume-from", type=Path, help="Resume the same architecture at an epoch boundary")
+    parser.add_argument("--grpo", action="store_true", help="Add on-policy route groups to supervised continuation")
     args = parser.parse_args()
     run(args.out.resolve(), args.folder.resolve(), args.max_epochs,
         args.resume_from.resolve(strict=True) if args.resume_from else None,
         args.long_routes.resolve(strict=True) if args.long_routes else None,
-        args.via_routes.resolve(strict=True) if args.via_routes else None)
+        args.via_routes.resolve(strict=True) if args.via_routes else None, grpo=args.grpo)

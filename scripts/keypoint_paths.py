@@ -101,12 +101,28 @@ def _routes():
         lib = Path(build) / "routes.so"
         subprocess.run(["g++", "-std=c++17", "-O3", "-ffp-contract=off", "-fPIC", "-shared",
                         str(Path(__file__).with_suffix(".cpp")), "-o", str(lib)], check=True)
-        run = ctypes.CDLL(str(lib)).routes
+        kernel = ctypes.CDLL(str(lib))
+        run = kernel.routes
     columns = np.ctypeslib.ndpointer(np.int64, ndim=1, flags="C_CONTIGUOUS")
     costs = np.ctypeslib.ndpointer(np.float64, ndim=1, flags="C_CONTIGUOUS")
     run.argtypes = [ctypes.c_int64] * 3 + [columns, columns, costs] + [ctypes.c_void_p] * 4
     run.restype = ctypes.c_int
+    run.alignment = kernel.alignment
+    run.alignment.argtypes = [ctypes.c_int64, ctypes.c_int64, costs, costs]
+    run.alignment.restype = ctypes.c_double
     return run
+
+
+def alignment_cost(costs):
+    """Rolling-row dynamic programming on the resampled path distances."""
+    import numpy as np
+
+    n, m = costs.shape
+    if not n or not m:
+        raise ValueError("Empty trajectory")
+    row = np.full(m + 1, np.inf)
+    row[0] = 0.
+    return _routes().alignment(n, m, costs.ravel(), row)
 
 
 class PointIndex:

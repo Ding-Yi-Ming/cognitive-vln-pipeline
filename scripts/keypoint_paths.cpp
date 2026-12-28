@@ -10,6 +10,21 @@
 using Column = int64_t;
 using Entry = std::pair<double, Column>;
 
+// Exact DTW recurrence for training rewards. Its input is the same cdist
+// matrix as in the reference scorer. Only the rolling row is mutable.
+extern "C" double alignment(Column n, Column m, const double* costs, double* row) noexcept {
+    for (Column i = 0; i < n; ++i) {
+        double diagonal = row[0];
+        row[0] = std::numeric_limits<double>::infinity();
+        for (Column j = 1; j <= m; ++j) {
+            const double above = row[j];
+            row[j] = *costs++ + std::min({above, diagonal, row[j-1]});
+            diagonal = above;
+        }
+    }
+    return row[m];
+}
+
 // For a single pose return the executor's tree. For a range of origins return
 // metric distances and minimum edge counts for the static policy features.
 extern "C" int routes(Column n, Column begin, Column end, const Column* offsets,

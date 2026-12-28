@@ -9,6 +9,7 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 from cognitive_vln.map_policy.rollout import Start
+from keypoint_grpo import INTERVAL
 from keypoint_supervision import training_decisions
 from keypoint_wait import exit_if_paused
 from rxr_fit_pool import SEED
@@ -87,7 +88,7 @@ def departures(demos, base, check, stops, budget):
             choices.to(base.xyz.device, non_blocking=True), sites.to(base.xyz.device, non_blocking=True))
 
 
-def update(net, maps, pool, batch, opt, check, *, stops, replay=None):
+def update(net, maps, pool, batch, opt, check, *, stops, replay=None, grpo=None, seed=None):
     ids, groups = batch
     demos = [pool.demos[i] for i in ids]
     base = maps.memories[demos[0].scene]
@@ -109,6 +110,27 @@ def update(net, maps, pool, batch, opt, check, *, stops, replay=None):
     # The route gradients have already been written by a graph replay.
     # Backward on the independent paraphrase term adds into the same buffers.
     total.backward()
+    rl = {}
+    if grpo is not None:
+        # Same parameter version, single Adam step. Preserve the demonstration
+        # gradients (including captured ones) and isolate the sampling RNG.
+        if check:
+            before_rl = {name: [(p, p.grad.clone() if p.grad is not None else 0.)
+                                for p in module.parameters() if p.requires_grad]
+                         for name, module in (("policy", net), ("map", maps))}
+        torch.cuda.synchronize()
+        started = time.perf_counter()
+        rl, sample = grpo.apply(net, maps, base, starts, demos, stops, seed, check)
+        torch.cuda.synchronize()
+        rl["rl_seconds"] = time.perf_counter() - started
+        if check:
+            sample["gradient_norms"] = {
+                name: float(torch.stack([(p.grad - prev).norm() for p, prev in pairs
+                                         if p.grad is not None]).norm())
+                for name, pairs in before_rl.items()
+            }
+            del before_rl
+            evidence["grpo"] = sample
     # Check both unclipped norms with the other metrics in one transfer before
     # the optimizer can consume the gradients.
     norms = [torch.nn.utils.clip_grad_norm_(m.parameters(), 1., error_if_nonfinite=False)
@@ -117,6 +139,7 @@ def update(net, maps, pool, batch, opt, check, *, stops, replay=None):
     if not all(map(math.isfinite, values)):
         raise ValueError("Non-finite diffusion batch")
     stats = dict(zip(METRICS, values, strict=True))
+    stats.update(rl)
     if check:
         if evidence["here"] != [base.index.column[x.node] for x in starts]:
             raise ValueError("Start row differs from demonstrated departure")
@@ -142,7 +165,7 @@ def update(net, maps, pool, batch, opt, check, *, stops, replay=None):
     return stats, evidence
 
 
-def train(out, net, maps, pools, plan, opt, lr, tag, *, stops, replay):
+def train(out, net, maps, pools, plan, opt, lr, tag, *, stops, replay, grpo=None):
     net.train()
     maps.train()
     seen = {s: set() for s in pools}
@@ -176,8 +199,11 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops, replay):
                 raise ValueError("Repeated training example")
             roster.update(entries)
         started = time.perf_counter()
+        policy = (grpo if src in ("r2r", "rxr") and totals[src]["steps"] % INTERVAL == 0
+                  else None)
+        seed = SEED + 1000000 * int(tag.split("-")[-1]) + step if policy else None
         stats, audit = update(net, maps, pools[src], batch, opt, step in checks,
-                              stops=stops, replay=replay)
+                              stops=stops, replay=replay, grpo=policy, seed=seed)
         duration = time.perf_counter() - started
         stats.update(demos=len(ids), steps=1, seconds=duration)
         sums.update(stats)
@@ -197,6 +223,8 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops, replay):
                   "blank_top1", round(sums["blank_hits"]/sums["points"], 4),
                   "peak_GiB", round(torch.cuda.max_memory_allocated()/2**30, 2),
                   "graph_steps", replay.hits - previous_hits, "graphs", len(replay.graphs),
+                  *(("rl_rollouts", sums["rl_rollouts"], "rl_mixed", sums["rl_mixed"],
+                     "rl_seconds", round(sums["rl_seconds"], 1)) if grpo else ()),
                   "seconds", round(time.perf_counter()-tic, 1), flush=True)
     for src, pool in pools.items():
         if seen[src] != pool.demos.keys() or words[src] != pool.texts.keys():

@@ -267,6 +267,10 @@ def phase_status(rows, phase):
     gain = ranks[peak][0] - previous
     minimum = math.ceil(history[0]["r2r"]["episodes"] * R2R_STOPPING["min_gain_pp"] / 100)
     ready = n >= R2R_STOPPING["min_epochs"]
+    # Do not use two supervised epochs to stop a new reward phase after
+    # a single measurement. Preserve the global rank and improvement rule.
+    if ready and phase == "joint" and history[-1].get("training", {}).get("rl_batches"):
+        ready = ready and bool(history[-2].get("training", {}).get("rl_batches"))
     return dict(state, reference_through=history[through - 1]["tag"],
                 reference_successes=previous, gain_successes=gain, min_gain_successes=minimum,
                 warning=1 < n and not ready and gain < minimum,

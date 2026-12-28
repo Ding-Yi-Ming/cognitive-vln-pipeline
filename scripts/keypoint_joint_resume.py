@@ -24,7 +24,7 @@ def check_inputs(source, out, *, at_boundary=False):
             limit = training.pop("max_epochs")
             training["decay_epochs"] = training.get("decay_epochs", limit)
             training.pop("stages", None)
-            training["feedback"].pop("start_epoch", None)
+            training.get("feedback", {}).pop("start_epoch", None)
         return config
 
     if contract(source) != contract(out):
@@ -101,7 +101,7 @@ def resume(out, previous, net, maps, core, variants, tasks, rates, decay_epochs)
         raise ValueError("Require the epoch matching the saved optimizer")
     history = []
     revisions = {}
-    if at_boundary:
+    if (source / "epochs.jsonl").is_file():
         with (source / "epochs.jsonl").open() as stream:
             revisions = {r["tag"]: r.get("revision") for r in map(json.loads, stream)}
     for i in range(1, count + 1):
