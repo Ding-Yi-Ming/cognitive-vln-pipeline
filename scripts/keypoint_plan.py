@@ -233,6 +233,9 @@ class RoutePolicy(nn.Module):
                                 length_prediction=logits.argmax(1).tolist(), blank_guess=guess.tolist())
         return total, stats, evidence
 
+    def select(self, state, starts):
+        return [(points, None) for points in self.plan(state)]
+
     @torch.no_grad()
     def plan(self, state):
         """Decode exactly one sequence per start, without sampling or reranking."""
@@ -291,10 +294,12 @@ def run_plan(net, encoded, graph, starts, budget, wait=None):
     with torch.autocast(m.xyz.device.type, enabled=m.xyz.is_cuda, dtype=torch.bfloat16):
         context = net(encoded, [starts[i] for i in active])
         timer.mark("map_read")
-        plans = net.plan(context)
+        plans = net.select(context, [starts[i] for i in active])
         timer.mark("denoise")
-    for i, raw in zip(active, plans, strict=True):
+    for i, (raw, ranking) in zip(active, plans, strict=True):
         state, run = states[i], runs[i]
+        if ranking is not None:
+            run["ranking"] = ranking
         points = [u for u, _ in groupby(raw)]
         run["departure_plan"] = [graph.ids[u] for u in raw]
         run["policy_calls"] = 1

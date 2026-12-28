@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Run the controlled language or scorer adaptation in its own recoverable window.
+set -euo pipefail
+umask 077
+
+if [[ ${1:-} != --worker ]]; then
+  [[ $# == 5 ]] || { echo "Usage: $0 parent snapshot prepared output language|ranking" >&2; exit 1; }
+  root=$(cd "$(dirname "$0")/.." && pwd -P)
+  cd "$root"
+  base=$(realpath -e "$1")
+  snapshot=$(realpath -e "$2")
+  prepared=$(realpath -e "$3")
+  out=$(realpath -m "$4")
+  mode=$5
+  [[ $mode == language || $mode == ranking ]]
+  test -s "$snapshot/best.json"
+  test "$(cat "$prepared/runner.exit")" = 0
+  test -d "$(cat "$prepared/cache.path")"
+  session=navigation-research
+  tag="transfer-$(basename "$out" | sed 's/^map_point_policy_joint_iteration_//')"
+  [[ "$tag" =~ ^[a-zA-Z0-9_-]+$ ]]
+  wake="$HOME/.local/share/research-tools/codex_wake_on_result.py"
+  "$wake" --thread "${CODEX_THREAD_ID:?missing originating conversation}" --probe
+  tmux has-session -t "=$session" 2>/dev/null || tmux new-session -d -s "$session" -n work -c "$root"
+  windows=$(tmux list-windows -t "$session" -F '#W')
+  for name in "$tag-fit" "$tag-wake"; do
+    if grep -Fxq "$name" <<<"$windows"; then
+      echo "Window $name already exists" >&2
+      exit 1
+    fi
+  done
+  mkdir "$out"
+  mkdir "$out/code"
+  cp scripts/*.py scripts/keypoint_paths.cpp scripts/train_route_adaptation.sh "$out/code/"
+  git rev-parse HEAD >"$out/revision.txt"
+  git diff HEAD -- scripts >"$out/source.patch"
+  printf '%s\n' "$CODEX_THREAD_ID" >"$out/codex-thread.txt"
+  printf '%s\n' "$mode" >"$out/mode.txt"
+  cat >"$out/wake.sh" <<'WAKE'
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+printf '%s\n' "$$" >wake.pid
+exec "$HOME/.local/share/research-tools/codex_wake_on_result.py" \
+  --thread "$(cat codex-thread.txt)" --directory "$PWD" --progress-interval 3600 \
+  --stage "runner.exit:$(cat trainer.pid)" --stage preflight.exit --stage features.exit \
+  --stage fit.exit --stage verify.exit \
+  --description "导航继承权重对照 $(cat mode.txt)。先看 reports/navigation/研究问题与证据.md 及 runs/v3_research/PLAN.md 顶部。不要恢复第 25 组。优先修复故障，核查速度、梯度、冻结参数与真实执行。对照第 26 组第 11 轮，分别查语言零更新、大小评分器对同一份候选的得失和强化学习有效信号。完整核对未见楼、同楼新路线、英语 RxR、长途与同路新表述。低收益及时停，后续从已验证的最佳权重初始化并继承已验证的改进，保持原评价标准和每小时、终态回执。持续自主推进，不打包。" >>wake.log 2>&1
+WAKE
+  printf -v command '%q ' bash "$out/code/train_route_adaptation.sh" --worker "$root" "$out" "$base" "$snapshot" "$prepared" "$mode"
+  pid=$(tmux new-window -dP -F '#{pane_pid}' -t "$session" -c "$root" -n "$tag-fit" "exec $command")
+  printf '%s\n' "$pid" >"$out/trainer.pid"
+  printf -v command '%q ' bash "$out/wake.sh"
+  tmux new-window -d -t "$session" -c "$out" -n "$tag-wake" "exec $command"
+  echo "$session:$tag-fit PID $pid, $session:$tag-wake, $out"
+  exit 0
+fi
+root=$2
+out=$3
+test ! -e "$out/runner.pid"
+printf '%s\n' "$$" >"$out/runner.pid"
+exec >>"$out/train.log" 2>&1
+trap 'rc=$?;printf "%s\n" "$rc" >"$out/runner.exit.tmp";mv "$out/runner.exit.tmp" "$out/runner.exit"' EXIT
+cd "$root"
+src=$(cat runs/map_point_policy_joint_c8/source.path)
+nav=$(cat runs/static_map_spatial_c9/source.path)
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True XFORMERS_IGNORE_FLASH_VERSION_CHECK=1
+export PYTHONUNBUFFERED=1 MAGNUM_LOG=quiet HABITAT_SIM_LOG=quiet HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false MKL_THREADING_LAYER=SEQUENTIAL
+export PYTHONPATH="$nav:$out/code:$root/artifacts/static-map-20261218/deps:$src"
+cd "$src"
+date -u
+"$root/.model/bin/python" "$out/code/train_route_adaptation.py" "$4" "$5" "$6" "$out" "$7"
+date -u

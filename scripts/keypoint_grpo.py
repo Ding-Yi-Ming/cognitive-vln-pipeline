@@ -11,12 +11,11 @@ from cognitive_vln.map_policy.rollout import initialize
 from cognitive_vln.map_policy.scoring import resample
 from keypoint_paths import alignment_cost
 from keypoint_plan import decision_geometry, legal_slots
+from keypoint_ranking import DRAWS, TRACKING
 from keypoint_rollout import execute
 
-DRAWS = 4
 INTERVAL = 8
 WEIGHT = 2.
-TRACKING = .5
 MASS_TEMP = .35
 
 
@@ -48,7 +47,7 @@ def point_logits(scores, terminal, nearby):
         return torch.where(terminal[:, None], covered, scores.float())
 
 
-def sample(net, state, geometry, generator):
+def sample(net, state, geometry, generator, *, shared_noise=False):
     """Sample a length and successive conditional reveals, never using labels."""
     if net.training:
         raise ValueError("Sampling requires dropout off")
@@ -58,7 +57,24 @@ def sample(net, state, geometry, generator):
               (state.depth <= state.remaining[:, None])).any(1)
     options = torch.arange(logits.size(1), device=device)
     logits = logits.masked_fill(~mobile[:, None] & (options > 0), -torch.inf)
-    draws = torch.multinomial(logits.detach().softmax(1), DRAWS, True, generator=generator)
+
+    def draw(scores, initial=False):
+        probs = scores.detach().softmax(1)
+        if not shared_noise:
+            return torch.multinomial(probs, DRAWS if initial else 1, True, generator=generator)
+        # Fixed stratified lengths and fixed per-step quantiles for deployment.
+        # No dependence on example ID, other routes in a batch or training RNG.
+        u = torch.rand(DRAWS, device=device, generator=generator)
+        if initial:
+            u = (torch.arange(DRAWS, device=device) + u) / DRAWS
+            u = u[None].expand(len(probs), -1)
+        else:
+            u = u.repeat(len(probs)//DRAWS)[:, None]
+        cumulative = probs.cumsum(1)
+        quantile = u.clamp_max(1.-1.e-6) * cumulative[:, -1:]
+        return torch.searchsorted(cumulative, quantile.contiguous(), right=True)
+
+    draws = draw(logits, initial=True)
     count = draws.flatten()
     logps = [logits.log_softmax(1).gather(1, draws).flatten()]
     live = [torch.ones_like(count, dtype=torch.bool)]
@@ -85,12 +101,12 @@ def sample(net, state, geometry, generator):
 
         for _ in range(width):
             # Bound activation memory for unusually long sampled plans.
-            if width <= 12:
+            if width <= 12 or not torch.is_grad_enabled():
                 predicted, top, active = reveal(tokens)
             else:
                 predicted, top, active = checkpoint(
                     reveal, tokens, use_reentrant=False, preserve_rng_state=False)
-            node = torch.multinomial(predicted.detach().softmax(1), 1, generator=generator)
+            node = draw(predicted)
             chosen = predicted.log_softmax(1).gather(1, node).flatten()
             logps.append(chosen.masked_fill(~active, 0.))
             live.append(active)

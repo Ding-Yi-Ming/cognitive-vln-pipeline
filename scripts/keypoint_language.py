@@ -1,0 +1,110 @@
+"""Fine-tune the original top two NeoBERT blocks on navigation, instruction side only."""
+
+from collections import defaultdict
+
+import torch
+from torch import nn
+from torch.nn.utils.rnn import pad_sequence
+
+from keypoint_plan import RoutePolicy, departure
+from keypoint_wait import exit_if_paused
+
+
+def split_encoder(path):
+    from transformers import AutoModel, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
+    model, info = AutoModel.from_pretrained(
+        path, local_files_only=True, trust_remote_code=True, output_loading_info=True)
+    if (any(info[k] for k in ("missing_keys", "mismatched_keys", "error_msgs"))
+            or set(info["unexpected_keys"]) - {"decoder.bias", "decoder.weight"}
+            or len(model.transformer_encoder) != 28 or model.config.hidden_size != 768):
+        raise ValueError(f"Unexpected NeoBERT: {info}")
+    model.cuda().eval().requires_grad_(False)
+    top = InstructionTop(model.transformer_encoder[-2:], model.layer_norm, model.freqs_cis)
+    model.transformer_encoder = model.transformer_encoder[:-2]
+    model.layer_norm = nn.Identity()
+    if any(p.requires_grad for p in model.parameters()):
+        raise ValueError("Lower encoder was unfrozen")
+    return tokenizer, model, top.requires_grad_(True)
+
+
+class InstructionTop(nn.Module):
+    def __init__(self, blocks, norm, freqs):
+        super().__init__()
+        self.blocks = blocks
+        self.norm = norm
+        self.register_buffer("freqs", freqs, persistent=False)
+
+    def forward(self, hidden, lengths):
+        # Retain the two boundary tokens through both attention blocks. Only
+        # the physical padding is masked; the navigation reader drops CLS/SEP.
+        columns = torch.arange(hidden.size(1), device=hidden.device)
+        mask = columns < lengths[:, None]
+        freq = self.freqs[:hidden.size(1)].unsqueeze(0)
+        with torch.autocast(hidden.device.type, enabled=False):
+            for block in self.blocks:
+                hidden, _ = block(hidden, mask[:, None, None, :], freq, False)
+            words = self.norm(hidden)[:, 1:-1]
+        keep = columns[:-2] < (lengths - 2)[:, None]
+        return words.masked_fill(~keep[:, :, None], 0).bfloat16()
+
+
+class InstructionBank:
+    """Store frozen layer 26 activations, never the output of a trainable layer."""
+
+    def __init__(self):
+        self.rows = defaultdict(list)
+
+    def lookup(self, scene, start):
+        # Probe rewordings can share an ID with an original. Match the actual
+        # input as well. The episode identifier is never fed to the network.
+        for frozen, value in self.rows.get((scene, start.eid), ()):
+            if torch.equal(frozen, start.words):
+                return value
+        raise ValueError(f"Unverified instruction {scene}/{start.eid}")
+
+    @torch.no_grad()
+    def fill(self, out, rows, tokenizer, lower, top):
+        rows = sorted(rows, key=lambda r: len(r[3]))
+        worst = 0.
+        for offset in range(0, len(rows), 64):
+            exit_if_paused(out)
+            batch = rows[offset:offset+64]
+            inputs = tokenizer([v[2] for v in batch], padding=True, truncation=False,
+                               return_tensors="pt", return_special_tokens_mask=True)
+            lengths = inputs.attention_mask.sum(1)
+            expected = torch.tensor([len(r[3])+2 for r in batch])
+            cols = torch.arange(inputs.input_ids.size(1))
+            mask = inputs.attention_mask.bool() & ~inputs.special_tokens_mask.bool()
+            if (not torch.equal(expected, lengths) or lengths.max() > lower.config.max_length
+                    or not torch.equal(mask, (cols > 0) & (cols < lengths[:, None]-1))):
+                raise ValueError("Text tokenization differs from the original cache")
+            x = lower(input_ids=inputs.input_ids.cuda(), attention_mask=inputs.attention_mask.cuda()).last_hidden_state
+            words = top(x, lengths.cuda()).cpu()
+            # Check actual alignment, allowing for FP32 attention recomputed
+            # with another batch shape before the original BF16 rounding.
+            old = pad_sequence([r[3] for r in batch], batch_first=True).float()
+            diff = (words.float()-old).flatten(1).norm(dim=1) / old.flatten(1).norm(dim=1)
+            if not torch.isfinite(diff).all() or diff.max() > .01:
+                raise ValueError(f"NeoBERT split changed instruction features: {diff.max()}")
+            worst = max(worst, float(diff.max()))
+            hidden = x.cpu()
+            for i, (scene, eid, _, original) in enumerate(batch):
+                self.rows[scene, eid].append((original, hidden[i, :lengths[i]].clone()))
+            if offset % 3200 == 0:
+                print("NeoBERT frozen inputs", offset+len(batch), "/", len(rows), worst, flush=True)
+        return dict(inputs=len(rows), max_relative_error=worst)
+
+
+class LanguagePolicy(RoutePolicy):
+    def forward(self, encoded, starts):
+        if not hasattr(self, "tail"):
+            return super().forward(encoded, starts)
+        m = encoded.memory
+        here, distance, depth, _, mask, rotation = departure(
+            m.index, starts, m.xyz.device, self.budget)
+        prefix = [self.bank.lookup(m.scene, e) for e in starts]
+        hidden = pad_sequence(prefix, batch_first=True).to(m.xyz.device, non_blocking=True)
+        words = self.tail(hidden, mask.sum(1)+2)
+        return self.read_departure(m, (here, distance, depth, words, mask, rotation))
