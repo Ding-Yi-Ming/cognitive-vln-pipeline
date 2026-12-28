@@ -18,7 +18,7 @@ from cognitive_vln.static_map.common import save
 from keypoint_long_routes import distant_variants
 from keypoint_mixed_data import (
     ExpandedMaps, LONG_SOURCES, SCALE_BATCH, apply_via_routes, epoch_pools, expansion,
-    load_long_routes, load_via_routes, make_plan,
+    include_prefixes, load_long_routes, load_prefixes, load_via_routes, make_plan,
 )
 from keypoint_plan import PlanEvaluation, RoutePolicy
 from keypoint_plan_train import train as fit_plans
@@ -63,7 +63,7 @@ def source_counts(pools):
     return dict(counts)
 
 
-def setup(out, folder, max_epochs, *, long_routes=None, via_routes=None):
+def setup(out, folder, max_epochs, *, long_routes=None, via_routes=None, prefixes=None):
     info = read(out / "english-pool/english.json")
     if info != read(k.FOLDER / "english.json") or info != read(folder / "english-pool/english.json"):
         raise ValueError("English split or training roles changed")
@@ -94,6 +94,9 @@ def setup(out, folder, max_epochs, *, long_routes=None, via_routes=None):
     if via_routes is not None:
         settings["via_routes"] = dict(directory=str(via_routes), coverage=read(via_routes / "coverage.json"),
                                       commands=k.file_info(via_routes / "commands.json"))
+    if prefixes is not None:
+        settings["prefixes"] = dict(directory=str(prefixes), coverage=read(prefixes / "coverage.json"),
+                                    commands=k.file_info(prefixes / "commands.json"))
     c = k.configure(out, settings)
     c.update(name="flat-graph-destination-diffusion", history=dict(type="start_only"),
              labels=dict(route="full_trace_with_equivalent_boundaries", stop="feasible_training_sites",
@@ -219,22 +222,29 @@ def check_supervision(exposure, stats):
         raise ValueError("Online sampling before feedback stage")
 
 
-def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=None, *, grpo=False):
+def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=None, *,
+        grpo=False, prefixes=None):
     k.exit_if_paused(out)
     if grpo and resume_from is None:
         raise ValueError("Start GRPO from a supervised checkpoint")
+    if prefixes is not None and via_routes is None:
+        raise ValueError("Paired prefixes require their parent directory")
     manifests = keypoint_epoch.setup_root(out)
     finish = manifests != out and (manifests / "finish-after-validation").exists()
     if (manifests / "long-routes.path").is_file():
         long_routes = Path((manifests / "long-routes.path").read_text().strip())
     with k.stage(manifests, "preflight"):
         c, net, maps, core, variants, tasks, held, stops, ev, seen_ev = setup(
-            manifests, folder, max_epochs, long_routes=long_routes, via_routes=via_routes)
+            manifests, folder, max_epochs, long_routes=long_routes, via_routes=via_routes, prefixes=prefixes)
         extra, focus = supplement(manifests, long_routes, core, variants, maps, stops)
         replacements = {}
         if via_routes is not None:
             replacements = load_via_routes(via_routes, folder, maps, tasks, stops)
             print("Checked multi-leg alternatives", len(replacements), flush=True)
+        pairs = {}
+        if prefixes is not None:
+            pairs = load_prefixes(prefixes, folder, via_routes, maps, replacements, stops)
+            print("Checked short and long instruction pairs", len(pairs), flush=True)
         rates = c["training"]["learning_rates"]
         rows, opt = [], None
         if manifests != out:
@@ -270,6 +280,8 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
                 pools = epoch_pools(core, variants, tasks, epoch, focus=focus, long_routes=extra)
                 plan = make_plan(pools, f"{k.SEED}/{tag}")
                 via = apply_via_routes(pools, plan, replacements) if replacements else None
+                if pairs:
+                    added = include_prefixes(pools, plan, pairs, f"{k.SEED}/{tag}")
                 if opt is None:
                     opt, lr = k.optimizer(net, maps, rates, len(plan) * DECAY_EPOCHS)
                 counts = source_counts(pools)
@@ -280,6 +292,8 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
                                 buildings={s: len(b) for s, b in manifest.items()})
                 if via is not None:
                     exposure["via_routes"] = via
+                if pairs:
+                    exposure["prefixes"] = added
                 if extra:
                     exposure["distant_rewrites"] = {
                         s: sum("rewrite/" + i in pools[s].demos for i in focus & p.demos.keys())
@@ -320,10 +334,12 @@ if __name__ == "__main__":
     parser.add_argument("--max-epochs", type=int, help="Optional hard limit independent of LR decay")
     parser.add_argument("--long-routes", type=Path)
     parser.add_argument("--via-routes", type=Path, help="Verified alternatives for synthetic expansion slots")
+    parser.add_argument("--prefixes", type=Path, help="Audit-verified prefix pairs in the expansion maps")
     parser.add_argument("--resume-from", type=Path, help="Resume the same architecture at an epoch boundary")
     parser.add_argument("--grpo", action="store_true", help="Add on-policy route groups to supervised continuation")
     args = parser.parse_args()
     run(args.out.resolve(), args.folder.resolve(), args.max_epochs,
         args.resume_from.resolve(strict=True) if args.resume_from else None,
         args.long_routes.resolve(strict=True) if args.long_routes else None,
-        args.via_routes.resolve(strict=True) if args.via_routes else None, grpo=args.grpo)
+        args.via_routes.resolve(strict=True) if args.via_routes else None, grpo=args.grpo,
+        prefixes=args.prefixes.resolve(strict=True) if args.prefixes else None)

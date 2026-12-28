@@ -181,8 +181,8 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops, replay, grpo=None
     for i, (src, (ids, _)) in enumerate(plan, 1):
         if src in ("geometry", "semantics"):
             for key in ids:
-                if key.endswith("/via"):
-                    group = src, pools[src].demos[key].cost[0]
+                if key.endswith(("/via", "/prefix")):
+                    group = src, key.rsplit("/", 1)[-1], pools[src].demos[key].cost[0]
                     if group not in sampled:
                         checks.add(i)
                         sampled.add(group)

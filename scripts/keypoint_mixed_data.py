@@ -307,6 +307,104 @@ def epoch_pools(core, variants, tasks, epoch, *, focus=frozenset(), long_routes=
 SCALE_BATCH = 16
 
 
+def load_prefixes(root, base, via, maps, replacements, stops):
+    """Bind only verified shorter demonstrations to the already loaded long ones."""
+    verified = read(root / "verified.json")
+    info = read(root / "coverage.json")
+    meta = read(root / "data/words/metadata.json")
+    source = read(via / "data/words/metadata.json")
+    if (info != verified["coverage"] or info["split"] != "train" or info["base"] != str(base)
+            or info["via"] != str(via) or info["reviewed"] != read(via / "coverage.json")["buildings"]
+            or any(meta[k] != source[k] for k in ("repo", "revision", "weights"))
+            or any((root / name).stat().st_mtime_ns > (root / "verified.json").stat().st_mtime_ns
+                   for name in ("commands.json", "coverage.json", "data/words/metadata.json"))):
+        raise ValueError("Unverified or changed prefix dataset")
+    pairs, counts = {}, Counter()
+    for scene, rows in read(root / "commands.json").items():
+        if scene not in maps.auxiliary or scene in maps.unseen or scene[6:] in maps.unseen:
+            raise ValueError("Not an approved expansion scene")
+        cache = {}
+        for row, words in training_words(root, scene, rows):
+            long = replacements[row["parent"].removesuffix("/via")]
+            short = scale_demo(scene, row, words, maps.graphs[scene], cache)
+            valid = set(row["stops"])
+            if (long.scene != scene or long.eid != row["parent"] or long.eid in pairs
+                    or short.eid != long.eid + "/prefix" or short.eid in stops
+                    or long.route[:len(short.route)] != short.route
+                    or long.samples[0]["initial_rotation"] != short.samples[0]["initial_rotation"]
+                    or short.cost[0] != row["cost"] or short.cost[0] >= long.cost[0]
+                    or not valid.isdisjoint(stops[long.eid])
+                    or not set(short.route).isdisjoint(stops[long.eid])):
+                raise ValueError("Ambiguous or mismatched STOP pair")
+            stops[short.eid] = valid
+            pairs[long.eid] = long, short
+            counts[long.eid.split("/")[0]] += 1
+    if (not pairs or counts != info["counts"] or len(pairs) != meta["count"]
+            or len({d.scene for d, _ in pairs.values()}) != info["buildings"]):
+        raise ValueError("Incomplete expansion pair coverage")
+    return pairs
+
+
+def include_prefixes(pools, plan, pairs, seed):
+    """Keep every scheduled demo. Add each absent parent and its new prefix once."""
+    sources = ("geometry", "semantics")
+    blocks, scene_source = defaultdict(list), {}
+    scheduled = set()
+    for src, (ids, groups) in plan:
+        if src not in sources:
+            continue
+        if groups:
+            raise ValueError("Synthetic commands cannot replace human text groups")
+        for i in ids:
+            scene = pools[src].demos[i].scene
+            if scene_source.setdefault(scene, src) != src or i in scheduled:
+                raise ValueError("Repeated expansion slot or inconsistent scene")
+            scheduled.add(i)
+            if i not in pairs:
+                blocks[scene].append([i])
+    reused = 0
+    for parent, (long, short) in pairs.items():
+        pool = pools[scene_source[long.scene]]
+        if parent != long.eid or long.scene != short.scene or short.eid in pool.demos:
+            raise ValueError("Invalid training pair")
+        if parent in scheduled:
+            if pool.demos[parent] is not long:
+                raise ValueError("Scheduled parent changed")
+            reused += 1
+        else:
+            pool.demos[parent] = long
+            pool.texts[parent] = long.words
+        pool.demos[short.eid] = short
+        pool.texts[short.eid] = short.words
+        blocks[long.scene].append([parent, short.eid])
+
+    # Repack only the two expansion sources. Distribute pairs first so even
+    # when a building fills several batches the two commands stay together.
+    rng = random.Random(f"{seed}/prefix")
+    grouped = defaultdict(list)
+    for scene, items in sorted(blocks.items()):
+        rng.shuffle(items)
+        n = math.ceil(sum(map(len, items)) / SCALE_BATCH)
+        batches = [[] for _ in range(n)]
+        for block in sorted(items, key=len, reverse=True):
+            min(batches, key=len).extend(block)
+        for ids in batches:
+            if not 0 < len(ids) <= SCALE_BATCH:
+                raise ValueError("Invalid paired batch size")
+            rng.shuffle(ids)
+            grouped[scene_source[scene]].append((ids, []))
+    for src in sources:
+        rng.shuffle(grouped[src])
+    for src, batch in plan:
+        if src not in sources:
+            grouped[src].append(batch)
+    ordered = sorted(((i+.5)/len(batches), src, batch) for src, batches in grouped.items()
+                     for i, batch in enumerate(batches))
+    plan[:] = [(src, batch) for _, src, batch in ordered]
+    return dict(new_prefixes=len(pairs), additional_parents=len(pairs)-reused,
+                already_scheduled=reused, buildings=len({d.scene for d, _ in pairs.values()}))
+
+
 def make_plan(pools, seed):
     ordered = []
     for src, pool in pools.items():
