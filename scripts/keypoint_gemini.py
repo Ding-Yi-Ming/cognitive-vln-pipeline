@@ -25,7 +25,7 @@ from cognitive_vln.map_policy.config import action_budget, read, write
 from cognitive_vln.map_policy.geometry_graph import GeometryGraph
 from cognitive_vln.map_policy.instruction_quality import stair_cue
 from cognitive_vln.map_policy.scale_navigation import MENTIONS, ROOMS, canonical, heading_ok
-from keypoint_augment import evidence, normalized, raw_ok
+from keypoint_augment import evidence, normalized
 from keypoint_long_routes import first_entry_cost
 from keypoint_model import GraphInputs, J2
 from keypoint_motion import signed
@@ -43,33 +43,39 @@ ATTRIBUTION = dict(
     changes="Decoded XLM-R text, filtered and aligned to training maps. Third-party terms apply.",
 )
 TURN = re.compile(
-    r"\b(?:(?:turn|go|walk|move|head|veer|bear|proceed) (?:slightly |to (?:the |your )?)?"
-    r"|(?:make|take) (?:a )?)(left|right|around|back)\b"
+    r"\b(?:(?:turn|go|walk|move|head|veer|bear|proceed) (?:to (?:the |your )?)?"
+    r"|(?:make|take) (?:a )?)(?:(slight(?:ly)?|sharp(?:ly)?) )?"
+    r"(left|right|around|back)\b(?! (?:side|of|hand)\b)"
 )
 OPEN = re.compile(r"^(?:go|walk|move|head|continue|proceed) (?:straight|forward)\b")
-UNSUPPORTED = re.compile(
-    r"\b(?:first|second|third|fourth|last|twice|before|between|opposite|facing|behind|"
-    r"gray|grey|yellow|purple|orange|brown|pink|gold|silver|beige|not|never|avoid|"
-    r"no|without|ignore|instead|except|unless|ceiling|overhead|always|maybe|probably|"
-    r"through (?:the |a )?(?:dining )?(?:table|sofa|couch|bed|wall|window)|"
-    r"two|three|four|five|six|seven|eight|nine|ten)\b|\d|"
-    r"n[' ]t\b|\b(?:right|left) (?:side|of|hand)\b"
+# Restrict rejection to broken commands and instructions which reverse a cue.
+# A missing colour, a relative position or an ordinal is not a contradiction.
+CONFLICT = re.compile(
+    r"\b(?:not|never|avoid|without|ignore|instead|except|unless|maybe|probably|"
+    r"through (?:the |a )?(?:dining )?(?:table|sofa|couch|bed|wall|window))\b|"
+    r"n['’ ]t\b|<unk>|\ufffd"
+)
+ARRIVE = re.compile(r"\b(?:enter|into|arrive at|stop (?:in|at)|end (?:in|at)|reach)"
+                    r" (?:a |an |the )?$")
+FROM = re.compile(r"\bfrom (?:a |an |the )?$")
+PAST = re.compile(r"\b(?:leave|exit|past|pass|passing|through|from|beyond) (?:a |an |the )?$")
+BEYOND = re.compile(
+    r"\b(?:and |then )(?:continue|proceed|go|walk|arrive at|move|head|enter|exit|reach)\b"
+)
+STAIR_DETAIL = re.compile(
+    r"\b(up|down) (?:the |a )?(?:wooden |curved |carpeted |spiral |stone |marble |"
+    r"colorful |long |short |wide |narrow )+(?:stairs|staircase|steps|stairway)\b"
 )
 
 
-def anchored_end(text, mark):
-    """Keep terminal language tied to an actual map term.
-
-    The last *recognized* noun can occur before a different, unknown target.
-    Only accept an empty or non-navigational suffix with no new referent.
-    """
-    tail = normalized(text[mark.end():])
-    if tail not in {"", "area", "space", "nearby", "is nearby", "on the wall", "in the room",
-                    "in this room", "in front", "in front of you", "at the end", "ahead",
-                    "in the center", "next to you", "beside you", "and stop", "and wait"}:
-        return False
-    return not re.search(r"\b(?:leave|leaving|exit|exiting|past|pass|passing|through|from|beyond)"
-                         r" (?:a |an |the )?(?:\w+ )?$", text[:mark.start()])
+def directed(match, degrees):
+    style, cue = match.groups()
+    if cue == "back":
+        cue = "around"
+    if cue in {"left", "right"} and style:
+        angle = degrees if cue == "right" else -degrees
+        return 5 <= angle <= 90 if style.startswith("slight") else 45 <= angle <= 180
+    return heading_ok(cue, degrees)
 
 
 def orientation(radians):
@@ -149,77 +155,97 @@ def transitions(heading, points):
     return angles
 
 
-def witness(text, heading, route, anchors, xyz, names):
-    """Return ordered landmark and turn witnesses, or reject an inconsistent description."""
+def assess(text, heading, route, anchors, xyz, names):
+    """Find positive route evidence. Unmapped incidental nouns do not veto a match."""
     low = text.lower()
-    nodes = route["nodes"]
-    if (not text.isascii() or not 6 <= len(text.split()) <= 180 or UNSUPPORTED.search(low)
-            or not raw_ok(low, nodes, names)):
-        return None
-    turns = list(TURN.finditer(low))
-    # Directional qualifiers such as "on your left" are not turn commands.
-    if re.search(r"\b(?:left|right|around|back)\b", TURN.sub("", low)):
-        return None
-    start = anchors[0]
-    initial = signed(bearing(start, anchors[1]) - heading)
-    first_point = next((xyz[u] for u in nodes[1:] if math.dist(xyz[nodes[0]], xyz[u]) >= .8), None)
-    if first_point is None:
-        return None
-    physical = signed(bearing(xyz[nodes[0]], first_point) - heading)
-    cue = "forward" if OPEN.match(low) else turns[0][1] if turns and not turns[0].start() else None
-    cue = "around" if cue == "back" else cue
-    if cue and not (heading_ok(cue, initial) and heading_ok(cue, physical)):
-        return None
-    stairs = stair_cue(low)
-    if stairs and (anchors[-1][1]-start[1]) * (1 if stairs == "up" else -1) < .75:
-        return None
+    if not 6 <= len(low.split()) <= 180 or CONFLICT.search(low):
+        return "language", None
+    nodes, steps = route["nodes"], route["anchors"]
+    if len(steps) != len(anchors) or len(set(steps)) != len(steps):
+        return "anchors", None
+    first = next((xyz[u] for u in nodes[1:] if math.dist(xyz[nodes[0]], xyz[u]) >= .8), None)
+    if first is None:
+        return "motion", None
+    turns = [m for m in TURN.finditer(low)
+             if m[2] != "around" or m[0].startswith("turn")]
+    opening = turns and turns[0].start() == 0
+    forward = OPEN.match(low)
+    points = [xyz[nodes[t]] for t in steps]
+    angles = list(zip(steps[:-1], transitions(heading, anchors), transitions(heading, points), strict=True))
+    initial = [*angles[0][1:], signed(bearing(xyz[nodes[0]], first) - heading)]
+    if ((opening and not all(directed(turns[0], a) for a in initial))
+            or (forward and not all(heading_ok("forward", a) for a in initial))):
+        return "heading", None
+    steering = []
+    last = 0 if forward else -1
+    for turn in turns:
+        t = next((t for t, angle, mapped in angles if t > last and directed(turn, angle)
+                  and directed(turn, mapped)), None)
+        if t is None:
+            return "turn", None
+        steering.append([turn.start(), t])
+        last = t
+
+    stairs = stair_cue(STAIR_DETAIL.sub(r"\1 stairs", low))
+    if stairs:
+        # An instruction can refer to an intermediate flight, not just net altitude.
+        sign = 1 if stairs == "up" else -1
+        for track in (anchors, points):
+            heights = [sign * pt[1] for pt in track]
+            if max(y - min(heights[:j+1]) for j, y in enumerate(heights)) < .75:
+                return "stairs", None
 
     marks = list(MENTIONS.finditer(low))
-    if not anchored_end(low, marks[-1]):
-        return None
-    steps = route["anchors"]
-    if len(steps) != len(anchors) or len(set(steps)) != len(steps):
-        return None
-    # Both the recorded anchors and their snapped graph positions must agree.
-    actual = [xyz[nodes[t]] for t in steps]
-    angles = list(zip(steps[:-1], transitions(heading, anchors),
-                      transitions(heading, actual), strict=True))
-    events = [(m.start(), False, canonical(m[0])) for m in marks]
-    events.extend((m.start(), True, "around" if m[1] == "back" else m[1]) for m in turns)
-    progress, last = 0, -1
-    proof, steering = [], []
-    for offset, turn, word in sorted(events):
-        if turn:
-            progress = next((t for t, angle, mapped in angles
-                             if t >= progress and t > last and heading_ok(word, angle)
-                             and heading_ok(word, mapped)), None)
-            if progress is None or progress >= len(nodes)-1:
-                return None
-            last = progress
-            steering.append([offset, progress])
-        else:
-            prefix = low[:offset]
-            entry = word in ROOMS and re.search(
-                r"\b(?:enter|into|entering) (?:a |the |an )?$", prefix)
-            at_start = not proof and re.search(r"\bfrom (?:a |the |an )?$", prefix)
-            final = offset == marks[-1].start()
-            if at_start and (progress or word not in names[nodes[0]]):
-                return None
-            if entry:
-                progress = next((t for t in range(max(1, progress), len(nodes))
-                                 if word in names[nodes[t]] and word not in names[nodes[t-1]]), None)
-            elif final:
-                progress = len(nodes)-1
-            else:
-                progress = next((t for t in range(progress, len(nodes)) if word in names[nodes[t]]), None)
-            if progress is None:
-                return None
-            proof.append([offset, progress])
-    end = canonical(marks[-1][0])
-    if not any(t < route["suffix"] and canonical(m[0]) != end
-               for m, (_, t) in zip(marks, proof, strict=True)):
-        return None
-    return dict(landmark_steps=proof, turn_steps=steering)
+    proof, matched = [], set()
+    end = False
+    finish = route["suffix"]
+    progress = 0
+    for j, mark in enumerate(marks):
+        word, prefix = canonical(mark[0]), low[:mark.start()]
+        where = [t for t, u in enumerate(nodes) if word in names[u]]
+        final = j == len(marks) - 1
+        near = any(t >= finish for t in where)
+        if not j and FROM.search(prefix) and where and where[0] != 0:
+            return "start", None
+        if final and ARRIVE.search(prefix) and not near:
+            return "destination", None
+        if final and where and where[0] >= finish and (
+                PAST.search(prefix) or BEYOND.search(low[mark.end():])):
+            return "past_goal", None
+        if word in ROOMS and ARRIVE.search(prefix) and where:
+            where = [t for t in where if t and word not in names[nodes[t-1]]]
+            if not where:
+                return "room", None
+        if not where:
+            continue
+        # Only a verified ordered subsequence counts. Other landmarks may be
+        # visible across a doorway or missing from the semantic annotation.
+        t = next((t for t in where if t >= progress), None)
+        if t is None:
+            continue
+        if final and near and not PAST.search(prefix):
+            t = where[-1]
+            end = True
+        proof.append([mark.start(), t])
+        matched.add(word)
+        progress = t
+
+    # Require positional support or independent turns, never repeated words.
+    spread = len(matched) >= 2 and proof[0][1] < proof[-1][1]
+    motion = len(steering) + int(bool(forward)) + int(bool(stairs))
+    if spread:
+        kind = "ordered"
+    elif (end and len(matched) == 1 and proof[-1][1] > 0
+          and matched - {"door", "window", "picture", "stairs"}):
+        kind = "terminal"
+    elif proof and motion and (progress > 0 or last > 0 or stairs):
+        kind = "motion_landmark"
+    elif motion >= 2 and (opening or forward or stairs) and (last > 0 or stairs):
+        kind = "motion"
+    else:
+        return "insufficient", None
+    return kind, dict(landmark_steps=proof, turn_steps=steering, evidence=kind,
+                      forward=bool(forward), stairs=stairs, terminal_match=end)
 
 
 def checked_route(e, route, graph):
@@ -318,8 +344,12 @@ def select(job):
         angle = x["heading"]
         heading = math.degrees(angle)
         text = tokenizer().decode(x["instr_encoding"])
-        proof = witness(text, heading, route, e["anchors"], graph.xyz, names)
-        if not proof or tokenizer().encode(text).ids != x["instr_encoding"]:
+        reason, proof = assess(text, heading, route, e["anchors"], graph.xyz, names)
+        if not proof:
+            counts["reject_" + reason] += 1
+            continue
+        if tokenizer().encode(text).ids != x["instr_encoding"]:
+            counts["reject_roundtrip"] += 1
             continue
         key = e["id"]
         if key not in meta_by_id:
@@ -396,7 +426,8 @@ def screened(base, workers):
                 used.add(i)
                 text = normalized(row["text"])
                 key = scene, tuple(row["nodes"])
-                if text in known or routes[key] >= 3:
+                if text in known:
+                    counts["duplicate_text"] += 1
                     continue
                 known.add(text)
                 routes[key] += 1
@@ -411,6 +442,8 @@ def screened(base, workers):
     coverage = dict(base=str(base), split="train", counts={"gemini": len(data)},
                     routes=len(routes), buildings=len(commands), new_buildings=0,
                     reviewed=len(tasks), source=dict(counts), eligible=len(used),
+                    evidence=dict(Counter(r["evidence"] for r in data)),
+                    terminal_match=sum(r["terminal_match"] for r in data),
                     attribution=ATTRIBUTION, multi=sum(r["cost"] >= 2 for r in data),
                     multi_entry=sum(r["entry_cost"] >= 2 for r in data),
                     long=sum(r["meters"] >= 12 for r in data),
@@ -424,7 +457,9 @@ def generate(base, out, workers):
     commands, coverage = screened(base, workers)
     out.mkdir()
     write(out / "config.json", dict(read(base / "config.json"), run=str(out)))
-    write(out / "commands.json", commands)
+    # Avoid building millions of indented fragments in memory for a full corpus.
+    with (out / "commands.json").open("x") as stream:
+        json.dump(commands, stream, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     write(out / "coverage.json", coverage)
     print("Selected", coverage, flush=True)
 

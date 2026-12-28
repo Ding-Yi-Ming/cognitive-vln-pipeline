@@ -29,8 +29,8 @@ def test_gemini_heading_is_clockwise_from_negative_z():
     graph, e, row, names = example()
     text = "Turn left through the kitchen and enter the bedroom."
     for h in (0., -90.):
-        assert g.witness(text, h, row, e["anchors"], graph.xyz, names) is None
-    proof = g.witness(text, 90., row, e["anchors"], graph.xyz, names)
+        assert g.assess(text, h, row, e["anchors"], graph.xyz, names)[1] is None
+    _, proof = g.assess(text, 90., row, e["anchors"], graph.xyz, names)
     assert proof["turn_steps"] == [[0, 0]]
     assert [p for _, p in proof["landmark_steps"]] == [0, 3]
 
@@ -39,14 +39,14 @@ def test_order_direction_and_terminal_object_require_actual_progress():
     graph, e, row, names = example()
 
     def test(text):
-        return g.witness(text, 0., row, e["anchors"], graph.xyz, names)
+        return g.assess(text, 0., row, e["anchors"], graph.xyz, names)[1]
 
     assert test("From the kitchen, turn right at the chair and enter the bedroom.")
     assert not test("From the kitchen, don't turn right at the chair and enter the bedroom.")
     assert not test("From the kitchen, pass through the dining table and enter the bedroom.")
-    assert not test("From the kitchen, the ceiling is overhead. Enter the bedroom.")
+    assert test("From the kitchen, pass the second light and enter the bedroom.")
     assert not test("From the kitchen, turn left at the chair and enter the bedroom.")
-    assert not test("From the kitchen, go to the right of the chair and enter the bedroom.")
+    assert test("From the kitchen, go to the right of the chair and enter the bedroom.")
     assert not test("From the kitchen, enter the bedroom and continue down the hall.")
     assert not test("From the kitchen, go to the bedroom and arrive at the balcony.")
     assert not test("From the kitchen, walk past the bedroom.")
@@ -54,11 +54,28 @@ def test_order_direction_and_terminal_object_require_actual_progress():
     assert not test("From the chair, go ahead and enter the bedroom.")
     assert not test("Enter the kitchen, then go to the bedroom.")
     assert not test("From the kitchen, turn right and enter the bathroom.")
-    assert not test("From the kitchen, turn right and enter the red bedroom.")
+    assert test("From the kitchen, turn right and enter the red bedroom.")
     assert not test("Turn right toward the chair, the kitchen, then the bedroom.")
     names[0].clear()
     names[-1]["kitchen"] = 0.
     assert not test("Walk past the kitchen to reach the bedroom.")
+
+
+def test_allow_partial_evidence_without_admitting_unverified_prose():
+    graph, e, row, names = example()
+
+    def why(text):
+        return g.assess(text, 0., row, e["anchors"], graph.xyz, names)[0]
+
+    assert why("Walk by the kitchen, past the brown rug and into the bedroom.") == "ordered"
+    assert why("Move to the bedroom with the blue curtains.") == "terminal"
+    assert why("Walk forward past the chair to the patio.") == "motion_landmark"
+    assert why("Go forward down the hall, then turn right into the playroom.") == "motion"
+    assert why("Go forward to the end of the hallway and stop.") == "insufficient"
+    assert why("Go up the curved stairs from the kitchen to the bedroom.") == "stairs"
+    assert why("Turn sharply left to pass the chair and enter the bedroom.") == "heading"
+    assert why("Turn left toward the chair, then go to the bedroom.") == "heading"
+    assert why("Move from the kitchen and enter the bathroom.") == "destination"
 
 
 def test_full_path_join_rejects_ambiguous_and_reordered_routes(tmp_path, monkeypatch):

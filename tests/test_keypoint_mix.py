@@ -98,7 +98,7 @@ def test_full_english_inputs_never_trade_for_extra_data():
             key = f"{src}/{i}"
             tasks[key] = demo(key, src)
     seen = Counter()
-    new = {"gemini/core/new": demo("gemini/core/new", "core")}
+    new = {i: demo(i, "core") for i in [f"gemini/core/{n}" for n in range(17)]}
     for epoch in range(1,9):
         current = epoch_pools(pools, variants, tasks, epoch, gemini=new)
         seq = make_plan(current, epoch)
@@ -113,9 +113,41 @@ def test_full_english_inputs_never_trade_for_extra_data():
                 assert set(pools[name].demos) <= set(rows)
         if epoch == 4:
             assert all(seen[i] == 1 for i in tasks if i.startswith("scale/"))
-    assert seen["gemini/core/new"] == 8
+    assert all(seen[i] == 2 for i in new)
     assert all(seen[i] == (2 if i.startswith("scale/") else 1) for i in tasks)
     assert all(seen[i] == 8 and seen[d.eid] == 2 for i,d in variants.items())
+
+
+def test_packing_frozen_words_keeps_each_token_and_label():
+    import torch
+    from keypoint_mixed_data import packed_words
+
+    data = [(i, torch.full((i % 7 + 1, 5), i / 32, dtype=torch.bfloat16)) for i in range(529)]
+    result = list(packed_words(iter(data), "cpu"))
+    assert len(data) == len(result)
+    for (i, before), (j, after) in zip(data, result, strict=True):
+        assert i == j and before.dtype == after.dtype and torch.equal(before, after)
+    with pytest.raises(ValueError, match="feature precision"):
+        list(packed_words([data[0], (1, data[1][1].float())], "cpu"))
+
+
+def test_gemini_rotation_is_complete_and_spreads_rewordings_across_the_boundary():
+    from keypoint_mixed_data import gemini_pass
+
+    demos = {}
+    for s in ("A", "B"):
+        for k, count in enumerate((1, 3, 4, 6, 9)):
+            for n in range(count):
+                i = f"gemini/{s}/{k}/{n}"
+                demos[i] = SimpleNamespace(eid=i, scene=s, route=(0, k+1))
+    parts = [gemini_pass(demos, e) for e in range(4, 8)]
+    assert Counter(i for p in parts for i in p) == Counter(demos.keys())
+    assert gemini_pass(dict(reversed(list(demos.items()))), 8) == parts[0]
+    for s in ("A", "B"):
+        counts = [Counter(d.route for d in p.values() if d.scene == s) for p in parts]
+        assert max(c.total() for c in counts) - min(c.total() for c in counts) <= 1
+        for r in set.union(*map(set, counts)):
+            assert max(c[r] for c in counts) - min(c[r] for c in counts) <= 1
 
 
 def test_wording_probe_is_paired():

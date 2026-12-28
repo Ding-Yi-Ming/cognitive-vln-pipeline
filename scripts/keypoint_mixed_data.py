@@ -4,6 +4,7 @@ import random
 import re
 from collections import Counter, defaultdict
 from dataclasses import replace
+from itertools import islice
 from types import SimpleNamespace
 
 import torch
@@ -20,6 +21,7 @@ from keypoint_supervision import prepare
 from rxr_scratch_batches import BATCH, Pool, schedule
 
 LONG_SOURCES = {"composed", "envdrop_geometry"}
+GEMINI_CYCLE = 4
 
 
 class ExpandedMaps(KeypointMaps):
@@ -93,6 +95,18 @@ def training_words(root, scene, rows):
         yield row, w
 
 
+def packed_words(pairs, device):
+    """Transfer frozen features sequentially once, without padding or changing dtype."""
+    stream = iter(pairs)
+    while batch := list(islice(stream, 512)):
+        rows, vectors = zip(*batch, strict=True)
+        lengths = [len(w) for w in vectors]
+        if len({w.dtype for w in vectors}) != 1:
+            raise ValueError("Mixed frozen feature precision")
+        packed = torch.cat(vectors).to(device)
+        yield from zip(rows, packed.split(lengths), strict=True)
+
+
 def load_gemini(root, base, maps, stops):
     """Bind the independently screened text, yaw and ordered path as one example."""
     verified = read(root / "verified.json")
@@ -108,27 +122,65 @@ def load_gemini(root, base, maps, stops):
     result, routes = {}, set()
     commands = read(root / "commands.json")
     totals = Counter()
-    for scene, rows in commands.items():
+    buildings = len(commands)
+    for scene in list(commands):
+        rows = commands.pop(scene)
         if scene not in maps.allowed or scene in maps.unseen or scene in maps.auxiliary:
             raise ValueError("Gemini route outside the reviewed MP3D training split")
-        cache = {}
-        for row, words in training_words(root, scene, rows):
+        cache, traces = {}, {}
+        for row, words in packed_words(training_words(root, scene, rows), maps.device):
             i = row["id"]
-            demo = scale_demo(scene, row, words, maps.graphs[scene], cache)
-            valid = set(row["stops"])
+            # Paraphrases often share the exact motion. Share only immutable
+            # physical supervision, never their text or their example IDs.
+            key = tuple(row["nodes"]), row["heading"], tuple(row["stops"])
+            if key not in traces:
+                demo = scale_demo(scene, row, words, maps.graphs[scene], cache)
+                valid = set(row["stops"])
+                traces[key] = demo, valid
+            else:
+                original, valid = traces[key]
+                demo = replace(original, eid=i, words=words)
+            angle = math.radians(row["heading"]) / 2
+            expected_rotation = [0., -math.sin(angle), 0., math.cos(angle)]
             if (row["source"] != "gemini" or row["scene"] != scene or i in stops
                     or not i.startswith(f"gemini/{scene}/") or demo.cost[0] != row["cost"]
                     or first_entry_cost(demo.route, demo.end, valid) != row["entry_cost"]
-                    or math.dist(demo.samples[0]["initial_rotation"], row["rotation"]) > 1.e-6):
+                    or math.dist(demo.samples[0]["initial_rotation"], row["rotation"]) > 1.e-6
+                    or math.dist(expected_rotation, row["rotation"]) > 1.e-6):
                 raise ValueError("Mismatched Gemini demonstration")
             result[i], stops[i] = demo, valid
             routes.add((scene, demo.route))
             totals.update(gemini=1, points=demo.cost[0], edges=len(demo.route)-1)
     if (not result or len(result) != meta["count"] or totals != verified["totals"]
             or coverage["counts"] != {"gemini": len(result)}
-            or len(routes) != coverage["routes"] or len(commands) != coverage["buildings"]):
+            or len(routes) != coverage["routes"] or buildings != coverage["buildings"]):
         raise ValueError("Incomplete Gemini training data")
     return result
+
+
+def gemini_pass(demos, epoch):
+    """Distribute each physical route's variants across a full four-epoch rotation."""
+    if epoch < 1:
+        raise ValueError("Expected a positive training epoch")
+    by_scene = defaultdict(lambda: defaultdict(list))
+    for i, demo in demos.items():
+        by_scene[demo.scene][demo.route].append(i)
+    part = (epoch - 1) % GEMINI_CYCLE
+    selected = {}
+    for scene, groups in sorted(by_scene.items()):
+        rng = random.Random("gemini/" + scene)
+        # Contiguous groups + striding balances both scene totals and each
+        # route's multiplicity, even for several headings of one physical path.
+        routes = sorted(groups)
+        rng.shuffle(routes)
+        ids = []
+        for route in routes:
+            variants = sorted(groups[route])
+            rng.shuffle(variants)
+            ids.extend(variants)
+        for i in ids[part::GEMINI_CYCLE]:
+            selected[i] = demos[i]
+    return selected
 
 
 def shards(items, count, seed):
@@ -342,7 +394,9 @@ def epoch_pools(core, variants, tasks, epoch, *, focus=frozenset(), long_routes=
             raise ValueError("Unknown or empty long-route source")
         selected[name] = demos
     if gemini:
-        selected["gemini"] = gemini
+        portion = gemini_pass(gemini, epoch)
+        if portion:
+            selected["gemini"] = portion
     for name, demos in selected.items():
         result[name] = Pool(demos, {i: d.words for i, d in demos.items()}, {}, {})
     return result

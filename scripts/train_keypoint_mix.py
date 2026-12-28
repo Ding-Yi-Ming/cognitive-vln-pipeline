@@ -18,7 +18,7 @@ from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.static_map.common import save
 from keypoint_long_routes import distant_variants
 from keypoint_mixed_data import (
-    ExpandedMaps, LONG_SOURCES, SCALE_BATCH, apply_via_routes, epoch_pools, expansion,
+    ExpandedMaps, GEMINI_CYCLE, LONG_SOURCES, SCALE_BATCH, apply_via_routes, epoch_pools, expansion,
     include_prefixes, load_gemini, load_long_routes, load_prefixes, load_via_routes, make_plan,
 )
 from keypoint_plan import AGREEMENT_WEIGHT, PlanEvaluation, RoutePolicy
@@ -105,7 +105,8 @@ def setup(out, folder, max_epochs, *, long_routes=None, via_routes=None, prefixe
         settings["prefixes"] = dict(directory=str(prefixes), coverage=read(prefixes / "coverage.json"),
                                     commands=k.file_info(prefixes / "commands.json"))
     if gemini is not None:
-        settings["gemini"] = dict(directory=str(gemini), coverage=read(gemini / "coverage.json"),
+        settings["gemini"] = dict(directory=str(gemini), cycle=GEMINI_CYCLE,
+                                  coverage=read(gemini / "coverage.json"),
                                   commands=k.file_info(gemini / "commands.json"))
     c = k.configure(out, settings)
     c.update(name="flat-graph-ranked-diffusion", history=dict(type="start_only"),
@@ -243,6 +244,8 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
     finish = manifests != out and (manifests / "finish-after-validation").exists()
     if (manifests / "long-routes.path").is_file():
         long_routes = Path((manifests / "long-routes.path").read_text().strip())
+    if (manifests / "gemini.path").is_file():
+        gemini = Path((manifests / "gemini.path").read_text().strip()).resolve(strict=True)
     with k.stage(manifests, "preflight"):
         c, net, maps, core, variants, tasks, held, stops, ev, seen_ev = setup(
             manifests, folder, max_epochs, long_routes=long_routes, via_routes=via_routes, prefixes=prefixes, gemini=gemini)
@@ -304,6 +307,11 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
                     raise ValueError("Training building coverage incomplete")
                 exposure = dict(counts=counts, steps=len(plan), total=sum(counts.values()),
                                 buildings={s: len(b) for s, b in manifest.items()})
+                if gemini_tasks:
+                    exposure["gemini"] = dict(
+                        directory=str(gemini), cycle=GEMINI_CYCLE, part=(epoch-1) % GEMINI_CYCLE + 1,
+                        available=len(gemini_tasks), scheduled=counts.get("gemini", 0),
+                        routes=len({(d.scene, d.route) for d in pools["gemini"].demos.values()}))
                 if via is not None:
                     exposure["via_routes"] = via
                 if pairs:

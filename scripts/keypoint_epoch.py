@@ -11,12 +11,12 @@ import sys
 import tempfile
 
 
-def prepare_update(out, after, reason, *, long_routes=None, finish=False):
+def prepare_update(out, after, reason, *, long_routes=None, gemini=None, finish=False):
     """Publish a complete, committed snapshot. The active worker never reads a checkout."""
     if not re.fullmatch(r"(joint|r2r)-[0-9]{2,}", after) or not reason.strip():
         raise ValueError("Specify the current epoch and a reason")
     phase = "joint" if (out / "expanded.path").exists() else "r2r"
-    if finish and (phase != "joint" or long_routes is not None):
+    if finish and (phase != "joint" or long_routes is not None or gemini is not None):
         raise ValueError("Only a mixed run can finish at a boundary without new data")
     if not after.startswith(phase + "-") or not (out / after).is_dir():
         raise ValueError("Specify the active training epoch")
@@ -42,7 +42,15 @@ def prepare_update(out, after, reason, *, long_routes=None, finish=False):
     for applied in sorted(updates.glob("joint-*/resumed.json"), reverse=True):
         if long_routes is None and (applied.parent / "long-routes.path").is_file():
             long_routes = Path((applied.parent / "long-routes.path").read_text().strip())
-            break
+        if gemini is None and (applied.parent / "gemini.path").is_file():
+            gemini = Path((applied.parent / "gemini.path").read_text().strip())
+    if gemini is not None:
+        gemini = gemini.resolve(strict=True)
+        if phase != "joint":
+            raise ValueError("Gemini requires mixed training")
+        info = gemini_manifest(gemini, out)
+        if not json.loads((out / "data/config.json").read_text())["training"].get("gemini"):
+            raise ValueError("Cannot change the set of active training sources")
     if long_routes is not None:
         long_routes = long_routes.resolve(strict=True)
         coverage = json.loads((long_routes / "coverage.json").read_text())
@@ -65,11 +73,36 @@ def prepare_update(out, after, reason, *, long_routes=None, finish=False):
             (staging / "finish-after-validation").touch()
         if long_routes is not None:
             (staging / "long-routes.path").write_text(str(long_routes) + "\n")
+        if gemini is not None:
+            (staging / "gemini.path").write_text(str(gemini) + "\n")
+            (staging / "gemini.json").write_text(json.dumps(info, indent=2))
         (staging / "change.json").write_text(json.dumps(
             dict(after=after, revision=revision, reason=reason, finish=finish), ensure_ascii=False, indent=2))
         active()
         staging.rename(dest)
     return dest
+
+
+def gemini_manifest(root, out):
+    """Pin the independently verified corpus before publishing a boundary update."""
+    base = Path((out / "expanded.path").read_text().strip()).resolve(strict=True)
+    verified = root / "verified.json"
+    report = json.loads(verified.read_text())
+    coverage = json.loads((root / "coverage.json").read_text())
+    words = json.loads((root / "data/words/metadata.json").read_text())
+    expected = json.loads((base / "data/words/metadata.json").read_text())
+    commands = root / "commands.json"
+    n = coverage["counts"]["gemini"]
+    if (coverage != report["coverage"] or coverage["base"] != str(base)
+            or coverage["split"] != "train" or coverage["new_buildings"] != 0
+            or n < 1 or n != report["totals"]["gemini"] or n != words["count"]
+            or any(words[k] != expected[k] for k in ("repo", "revision", "weights"))
+            or any(p.stat().st_mtime_ns > verified.stat().st_mtime_ns
+                   for p in (commands, root / "coverage.json", root / "data/words/metadata.json"))):
+        raise ValueError("Expected a verified training-only Gemini corpus")
+    stat = commands.stat()
+    return dict(directory=str(root), coverage=coverage,
+                commands=dict(path=str(commands.resolve()), bytes=stat.st_size, mtime_ns=stat.st_mtime_ns))
 
 
 def setup_root(out):
@@ -148,10 +181,19 @@ def resume_epoch(out, folder, net, maps, rates, decay_epochs):
             raise ValueError(f"Architecture migration required for {key}")
     for key in ("seed", "sources", "freeze_text_backbone", "selection", "data", "max_epochs",
                 "precision", "phases", "learning_rates", "batch", "training_references", "prefixes",
-                "gemini", "scale_cycle", "auxiliary_cycle", "ranking"):
+                "scale_cycle", "auxiliary_cycle", "ranking"):
         if before["training"].get(key) != after["training"].get(key):
             raise ValueError(f"Training contract changed for {key}")
     checkpoint = load(out / "optimizer.pt")
+    if (folder / "gemini.path").is_file():
+        from keypoint_mixed_data import GEMINI_CYCLE
+        root = Path((folder / "gemini.path").read_text().strip()).resolve(strict=True)
+        approved = k.read(folder / "gemini.json")
+        if (approved != gemini_manifest(root, out)
+                or after["training"].get("gemini") != dict(approved, cycle=GEMINI_CYCLE)):
+            raise ValueError("Gemini training data changed after staging")
+    elif before["training"].get("gemini") != after["training"].get("gemini"):
+        raise ValueError("Gemini expansion needs an explicitly staged directory")
     boundary = load(folder / "boundary.pt")
     opt, lr, steps = restore_boundary(out, tag, rows, net, maps, rates, decay_epochs, checkpoint, boundary)
     k.write(out / "r2r-status.json", status)
@@ -192,6 +234,7 @@ if __name__ == "__main__":
     parser.add_argument("--reason", required=True)
     parser.add_argument("--finish", action="store_true", help="Verify the best checkpoint after this epoch")
     parser.add_argument("--long-routes", type=Path, help="Additional verified training directory")
+    parser.add_argument("--gemini", type=Path, help="Replace the active verified Gemini training pool")
     args = parser.parse_args()
     print(prepare_update(args.run.resolve(strict=True), args.after, args.reason,
-                         long_routes=args.long_routes, finish=args.finish))
+                         long_routes=args.long_routes, gemini=args.gemini, finish=args.finish))

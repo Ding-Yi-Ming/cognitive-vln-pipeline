@@ -92,6 +92,14 @@ def test_update_uses_same_weights_moments_schedule_and_rng(tmp_path, monkeypatch
             k.write(root / (name+".json"), {})
     for stage in ("fit", "r2r"):
         k.write(tmp_path / f"{stage}-{tag}.exit", 0)
+    if phase == "joint":
+        from keypoint_mixed_data import GEMINI_CYCLE
+        supplement = gemini_example(tmp_path, tmp_path)
+        approved = e.gemini_manifest(supplement, tmp_path)
+        (folder / "gemini.path").write_text(str(supplement))
+        k.write(folder / "gemini.json", approved)
+        config["training"]["gemini"] = dict(approved, cycle=GEMINI_CYCLE)
+        k.write(folder / "data/config.json", config)
     (tmp_path / tag).mkdir()
 
     def model():
@@ -128,9 +136,31 @@ def test_update_uses_same_weights_moments_schedule_and_rng(tmp_path, monkeypatch
         for a, b in zip(old["params"], new["params"], strict=True):
             assert torch.equal(a, b)
             assert torch.equal(opt.state[a]["exp_avg"], new_opt.state[b]["exp_avg"])
+    if phase == "joint":
+        k.write(folder / "gemini.json", {})
+        with pytest.raises(ValueError, match="changed after staging"):
+            e.resume_epoch(tmp_path, folder, n, m, rates, 10)
+        (folder / "gemini.path").unlink()
+        with pytest.raises(ValueError, match="explicitly staged"):
+            e.resume_epoch(tmp_path, folder, n, m, rates, 10)
     k.write(folder / "english.json", {"unexpected": True})
     with pytest.raises(ValueError, match="manifest"):
         e.resume_epoch(tmp_path, folder, n, m, rates, 10)
+
+
+def gemini_example(out, work):
+    base = work / "base"
+    corpus = work / "verified"
+    (out / "expanded.path").write_text(str(base))
+    for root in (base, corpus):
+        (root / "data/words").mkdir(parents=True)
+        (root / "data/words/metadata.json").write_text(json.dumps(
+            dict(count=12, repo="frozen", revision="rev", weights="fixed")))
+    coverage = dict(counts=dict(gemini=12), base=str(base), split="train", new_buildings=0)
+    (corpus / "commands.json").write_text("[]")
+    (corpus / "coverage.json").write_text(json.dumps(coverage))
+    (corpus / "verified.json").write_text(json.dumps(dict(coverage=coverage, totals=dict(gemini=12))))
+    return corpus
 
 
 def test_staged_code_stays_fixed_and_does_not_overwrite_the_next_epoch(tmp_path, monkeypatch):
@@ -169,3 +199,18 @@ def test_staged_code_stays_fixed_and_does_not_overwrite_the_next_epoch(tmp_path,
     control = e.prepare_update(out, "joint-04", "control complete", finish=True)
     assert (control / "finish-after-validation").is_file()
     assert json.loads((control / "change.json").read_text())["finish"]
+    supplement = gemini_example(out, tmp_path)
+    (out / "data").mkdir()
+    (out / "data/config.json").write_text(json.dumps(dict(training=dict(gemini={"directory":"old"}))))
+    (out / "joint-05").mkdir()
+    approval = e.prepare_update(out, "joint-05", "more training routes", gemini=supplement)
+    (approval / "resumed.json").touch()
+    (out / "joint-06").mkdir()
+    updated = e.prepare_update(out, "joint-06", "code only")
+    assert (updated / "gemini.path").read_text().strip() == str(supplement)
+    assert (approval / "gemini.json").read_bytes() == (updated / "gemini.json").read_bytes()
+    report = json.loads((supplement / "verified.json").read_text())
+    report["coverage"]["split"] = "val_seen"
+    (supplement / "verified.json").write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="training-only"):
+        e.gemini_manifest(supplement, out)
