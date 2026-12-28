@@ -21,6 +21,7 @@ from keypoint_mixed_data import (
 )
 from keypoint_plan import PlanEvaluation, RoutePolicy
 from keypoint_plan_train import train as fit_plans
+from keypoint_route_graphs import RouteGraphs
 
 RATES = dict(navigation_lr=1e-4, front_lr=1e-4, map_lr=6e-5)
 FEEDBACK_ROLLOUTS = 4
@@ -239,6 +240,7 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
             from keypoint_joint_resume import resume
             rows, opt, lr = resume(out, resume_from, net, maps, core, variants, tasks, rates, DECAY_EPOCHS)
     with k.stage(out, "joint"):
+        replay = None
         while not finish and (max_epochs is None or len(rows) < max_epochs):
             epoch = len(rows) + 1
             status = k.phase_status(rows, "joint")
@@ -275,7 +277,10 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
                 print("epoch budget", tag, exposure, flush=True)
                 write(dest / "exposure.json", exposure)
                 write(dest / "schedule.json", [(s, ids) for s, (ids, _) in plan])
-                stats = fit_plans(out, net, maps, pools, plan, opt, lr, tag, stops=stops)
+                if replay is None:
+                    replay = RouteGraphs(net, maps)
+                stats = fit_plans(out, net, maps, pools, plan, opt, lr, tag, stops=stops,
+                                  replay=replay)
                 if stats["demos"] != exposure["total"] or not math.isfinite(stats["loss"]):
                     raise ValueError("Invalid departure updates")
                 stats["exposure"] = exposure
@@ -286,6 +291,7 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
                                                 cpu_rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state()))
                 write(dest / "fit.json", stats)
             k.evaluate_epoch(out, c, net, maps, ev, seen_ev, core, rows, tag, phase="joint")
+        del replay
     with k.stage(out, "verify"):
         final_evaluation(out, c, net, maps, ev, seen_ev, core, held, rows, finish=finish)
 

@@ -87,7 +87,7 @@ def departures(demos, base, check, stops, budget):
             choices.to(base.xyz.device, non_blocking=True), sites.to(base.xyz.device, non_blocking=True))
 
 
-def update(net, maps, pool, batch, opt, check, *, stops):
+def update(net, maps, pool, batch, opt, check, *, stops, replay=None):
     ids, groups = batch
     demos = [pool.demos[i] for i in ids]
     base = maps.memories[demos[0].scene]
@@ -95,12 +95,19 @@ def update(net, maps, pool, batch, opt, check, *, stops):
         raise ValueError("Invalid training building")
     starts, targets, choices, sites = departures(demos, base, check, stops, net.budget)
     opt.zero_grad(set_to_none=True)
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        state = net(net.encode(maps(base)), starts)
-        loss, metrics, evidence = net.objective(state, targets, choices, sites, audit=check)
+    metrics = (replay.run(base, starts, targets, choices, sites)
+               if replay is not None and groups and not check else None)
+    if metrics is not None:
+        loss, evidence = metrics[0], {}
+    else:
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            state = net(net.encode(maps(base)), starts)
+            loss, metrics, evidence = net.objective(state, targets, choices, sites, audit=check)
     text = (text_alignment(net, pool, groups, base.xyz.device)
             if groups else loss.new_zeros(()))
     total = loss + TEXT_WEIGHT * text
+    # The route gradients have already been written by a graph replay.
+    # Backward on the independent paraphrase term adds into the same buffers.
     total.backward()
     # Check both unclipped norms with the other metrics in one transfer before
     # the optimizer can consume the gradients.
@@ -135,7 +142,7 @@ def update(net, maps, pool, batch, opt, check, *, stops):
     return stats, evidence
 
 
-def train(out, net, maps, pools, plan, opt, lr, tag, *, stops):
+def train(out, net, maps, pools, plan, opt, lr, tag, *, stops, replay):
     net.train()
     maps.train()
     seen = {s: set() for s in pools}
@@ -158,6 +165,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops):
                         sampled.add(group)
     tic = time.perf_counter()
     torch.cuda.reset_peak_memory_stats()
+    previous_hits = replay.hits
     sums = Counter()
     for step, (src, batch) in enumerate(plan, 1):
         exit_if_paused(out)
@@ -168,7 +176,8 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops):
                 raise ValueError("Repeated training example")
             roster.update(entries)
         started = time.perf_counter()
-        stats, audit = update(net, maps, pools[src], batch, opt, step in checks, stops=stops)
+        stats, audit = update(net, maps, pools[src], batch, opt, step in checks,
+                              stops=stops, replay=replay)
         duration = time.perf_counter() - started
         stats.update(demos=len(ids), steps=1, seconds=duration)
         sums.update(stats)
@@ -187,6 +196,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops):
                   "count_top1", round(sums["length_hits"]/sums["demos"], 4),
                   "blank_top1", round(sums["blank_hits"]/sums["points"], 4),
                   "peak_GiB", round(torch.cuda.max_memory_allocated()/2**30, 2),
+                  "graph_steps", replay.hits - previous_hits, "graphs", len(replay.graphs),
                   "seconds", round(time.perf_counter()-tic, 1), flush=True)
     for src, pool in pools.items():
         if seen[src] != pool.demos.keys() or words[src] != pool.texts.keys():
@@ -201,4 +211,5 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops):
                     blank_top1=data["blank_hits"]/data["points"])
     return dict(summary(sums), by_source={s: summary(v) for s, v in totals.items()},
                 elapsed=time.perf_counter()-tic, checks=len(checks),
+                graph_steps=replay.hits - previous_hits, captured_graphs=len(replay.graphs),
                 peak_gib=torch.cuda.max_memory_allocated()/2**30)

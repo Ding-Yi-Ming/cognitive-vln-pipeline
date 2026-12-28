@@ -155,7 +155,10 @@ class RoutePolicy(nn.Module):
 
     def forward(self, encoded, starts):
         m = encoded.memory
-        here, distance, depth, text, mask, rotation = departure(m.index, starts, m.xyz.device, self.budget)
+        return self.read_departure(m, departure(m.index, starts, m.xyz.device, self.budget))
+
+    def read_departure(self, m, inputs):
+        here, distance, depth, text, mask, rotation = inputs
         words, _ = self.reader.language(text, mask)
         # The deployment input contains no history, terminal pose or reference path.
         empty = words[:, :0]

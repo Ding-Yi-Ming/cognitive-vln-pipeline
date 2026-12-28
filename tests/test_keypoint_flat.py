@@ -651,6 +651,42 @@ def test_plan_trains_from_empty_and_random_masks_with_only_departure_input(case)
         assert any(p.grad is not None and p.grad.norm() > 0 for p in layer.parameters())
 
 
+def test_padded_departure_keeps_route_losses_and_gradients(case, monkeypatch):
+    import keypoint_plan
+    from cognitive_vln.map_policy.rollout import Start
+    from keypoint_route_graphs import fill, padded_shapes
+    _, maps, m = case
+    model = make_plan_model()
+    starts = [Start("a", 0, [0., 0., 0., 1.], torch.randn(5, 768)),
+              Start("b", 1, [0., 0., 0., 1.], torch.randn(3, 768))]
+    inp = keypoint_plan.departure(m.index, starts, "cpu", 117)
+    labels = torch.tensor([[2, 3, 4], [2, -1, -1]])
+    sites = torch.tensor([[3, 4], [1, 2]])
+    batch = (*inp, labels, labels[..., None], sites)
+    assert padded_shapes(batch, words=4, slots=6, choices=4) is None
+    assert padded_shapes(batch, words=9, slots=2, choices=4) is None
+    assert padded_shapes(batch, words=9, slots=6, choices=1) is None
+    shapes = padded_shapes(batch, words=9, slots=6, choices=4)
+    buffers = tuple(t.new_full(shape, 1) for t, shape in zip(batch, shapes, strict=True))
+    fill(buffers, batch)
+    assert not buffers[4][:, 5:].any() and (buffers[6][:, 3:] == -1).all()
+    assert (buffers[7][..., 1:] == -1).all() and (buffers[8][:, 2:] == -1).all()
+
+    def fixed_mask(t, count):
+        h = (t >= 0) & (torch.arange(t.size(1)) % 2 == 0)
+        return t.masked_fill(h, -1), h
+
+    monkeypatch.setattr(keypoint_plan, "corrupt", fixed_mask)
+
+    def run(args):
+        state = model.read_departure(maps(m), args[:6])
+        loss, metrics, _ = model.objective(state, *args[6:], audit=True)
+        grads = torch.autograd.grad(loss, (*model.parameters(), *maps.parameters()))
+        return metrics, grads
+
+    torch.testing.assert_close(run(buffers), run(batch), rtol=1e-4, atol=1e-5)
+
+
 def test_single_departure_executes_all_legs_before_stop(case, monkeypatch):
     from cognitive_vln.map_policy.rollout import Start
     from keypoint_plan import run_plan
