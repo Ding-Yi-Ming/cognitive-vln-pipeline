@@ -54,7 +54,7 @@ phase=r2r
 detail="该进程为 R2R 对照，允许直接并行扩量。"
 if [[ -e expanded.path ]]; then
   phase=joint
-  detail="起点生成主路线和 4 条采样路线，评分选 1 条走完即停，途中不重选。核对候选覆盖、实选效果、同路不同表述及实际新增训练量。混合训练每轮只评完整 R2R 未见楼。训练结束选出同一最佳权重，再统一检查同楼新路线、英语 RxR、训练抽样和 512 对改写。"
+  detail="单轨迹扩散模型从起点一次生成完整路线，走完即停，途中不重选。核对扩量后的实际曝光、监督、速度、同路不同表述与长途效果。混合训练每轮只评完整 R2R 未见楼。训练结束选出同一最佳权重，再统一检查同楼新路线、英语 RxR、训练抽样和 512 对改写。"
 fi
 exec "$HOME/.local/share/research-tools/codex_wake_on_result.py" \
   --thread "$(cat codex-thread.txt)" --directory "$PWD" --progress-interval 3600 \

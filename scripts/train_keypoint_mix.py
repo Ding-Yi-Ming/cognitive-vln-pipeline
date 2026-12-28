@@ -13,7 +13,6 @@ import train_k4 as k
 import keypoint_dagger
 import keypoint_epoch
 import keypoint_grpo
-import keypoint_ranking
 from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.static_map.common import save
 from keypoint_long_routes import distant_variants
@@ -21,7 +20,7 @@ from keypoint_mixed_data import (
     ExpandedMaps, GEMINI_CYCLE, LONG_SOURCES, SCALE_BATCH, apply_via_routes, epoch_pools, expansion,
     include_prefixes, load_gemini, load_long_routes, load_prefixes, load_via_routes, make_plan,
 )
-from keypoint_plan import AGREEMENT_WEIGHT, PlanEvaluation, RoutePolicy
+from keypoint_plan import PlanEvaluation, RoutePolicy
 from keypoint_plan_train import train as fit_plans
 from keypoint_route_graphs import RouteGraphs
 
@@ -71,12 +70,9 @@ def setup(out, folder, max_epochs, *, long_routes=None, via_routes=None, prefixe
     if max_epochs is not None and max_epochs < 1:
         raise ValueError("Epoch budget must be positive")
     settings = dict(
-        experiment="ranked_map_diffusion", seed=k.SEED, max_epochs=max_epochs,
+        experiment="destination_conditioned_diffusion", seed=k.SEED, max_epochs=max_epochs,
         sources=SOURCES + (["gemini"] if gemini else []),
         scale_cycle=4, auxiliary_cycle=8,
-        ranking=dict(draws=keypoint_ranking.DRAWS, anchor=1, eval_seed=keypoint_ranking.EVAL_SEED,
-                     interval=keypoint_ranking.INTERVAL, tracking=keypoint_ranking.TRACKING,
-                     reference="one positive during training only", warmup=keypoint_ranking.WARMUP),
         decay_epochs=DECAY_EPOCHS, stages=["departure"],
         training_references=k.file_info(k.rxr_fit_pool.REFERENCES),
         **k.R2R_STOPPING, batch=k.BATCH, precision="bf16",
@@ -85,11 +81,10 @@ def setup(out, folder, max_epochs, *, long_routes=None, via_routes=None, prefixe
         scale_batch=SCALE_BATCH, data=str(folder),
         budget="all verified English demos + rotated rewrites and expansion per building",
         selection="R2R val_unseen success, SPL, nDTW", train_probe_samples=1024,
-        evaluation=dict(each_epoch=["r2r_val_unseen"], plans_per_start=1+keypoint_ranking.DRAWS,
-                        executed_per_start=1, replanning=False,
+        evaluation=dict(each_epoch=["r2r_val_unseen"], plans_per_start=1, replanning=False,
                         best_only=["val_seen", "rxr_en", "train_probes", "paired_wording"]),
         weights=dict(length=1., all_masked=1/3, random_masked=1/3, destination=1/3,
-                     paraphrase=k.TEXT_WEIGHT, agreement=AGREEMENT_WEIGHT, ranking=keypoint_ranking.WEIGHT,
+                     paraphrase=k.TEXT_WEIGHT,
                      per_view=dict(exact=.5, spatial=.5, spatial_groups="turns_and_goal_equal_if_masked")),
     )
     if long_routes is not None:
@@ -109,12 +104,12 @@ def setup(out, folder, max_epochs, *, long_routes=None, via_routes=None, prefixe
                                   coverage=read(gemini / "coverage.json"),
                                   commands=k.file_info(gemini / "commands.json"))
     c = k.configure(out, settings)
-    c.update(name="flat-graph-ranked-diffusion", history=dict(type="start_only"),
+    c.update(name="flat-graph-destination-diffusion", history=dict(type="start_only"),
              labels=dict(route="full_trace_with_equivalent_boundaries", stop="feasible_training_sites",
                          destination="all_training_stops_before_route_conditioning"),
              candidates=dict(mode="reachable_geometry", normalization="per_masked_slot", allow_revisit=True))
     c["policy"].update(actions="execute_departure_plan", decoder="masked_node_diffusion",
-                       draws=1+keypoint_ranking.DRAWS, decode="rank_feasible_expanded_routes", replan=False)
+                       draws=1, decode="confidence_order_and_terminal_graph_mass", replan=False)
     write(out / "data/config.json", c)
     write(out / "english-original.json", info)
     k.seed_all(k.SEED)
@@ -279,7 +274,6 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
             print("On-policy GRPO", spec, flush=True)
     with k.stage(out, "joint"):
         replay = None
-        ranking = keypoint_ranking.Ranking()
         while not finish and (max_epochs is None or len(rows) < max_epochs):
             epoch = len(rows) + 1
             status = k.phase_status(rows, "joint")
@@ -291,7 +285,7 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
                 keypoint_epoch.apply_if_ready(out, rows[-1]["tag"], net, maps, opt)
             tag = f"joint-{epoch:02d}"
             dest = out / tag
-            print("Starting", tag, "rank at departure, execute once", status, flush=True)
+            print("Starting", tag, "one plan from departure", status, flush=True)
             with k.stage(out, "fit-" + tag):
                 dest.mkdir()
                 pools = epoch_pools(core, variants, tasks, epoch, focus=focus, long_routes=extra, gemini=gemini_tasks)
@@ -330,9 +324,7 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
                 if replay is None:
                     replay = RouteGraphs(net, maps)
                 stats = fit_plans(out, net, maps, pools, plan, opt, lr, tag, stops=stops,
-                                  replay=replay, grpo=group, ranking=ranking)
-                if not stats.get("rank_groups") or not stats.get("rank_batches"):
-                    raise ValueError("Missing generated candidate groups")
+                                  replay=replay, grpo=group)
                 if group and (stats["rl_rollouts"] != keypoint_grpo.DRAWS * stats["rl_groups"]
                               or not stats["rl_signal"]):
                     raise ValueError("Invalid on-policy exposure")

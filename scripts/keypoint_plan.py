@@ -1,4 +1,4 @@
-"""Rank masked-diffusion proposals at departure, then execute one complete plan."""
+"""A single masked-diffusion plan at departure. No visual or intermediate feedback."""
 
 from dataclasses import dataclass
 from functools import lru_cache
@@ -14,15 +14,11 @@ from torch.nn.utils.rnn import pad_sequence
 
 from cognitive_vln.map_policy.policy import Timer
 from cognitive_vln.map_policy.rollout import initialize
-from keypoint_agreement import agreement_loss
-from keypoint_ranking import RouteCritic, choose
 from keypoint_diffusion import NodeDiffusion, RouteContext, corrupt
 from keypoint_layers import Block
 from keypoint_policy import Encoded, FullReader
 from keypoint_plan_audit import plan_outcomes, verify_plan
 from keypoint_rollout import Evaluation, execute
-
-AGREEMENT_WEIGHT = .5
 
 
 def departure(index, starts, device, budget):
@@ -140,7 +136,6 @@ class RoutePolicy(nn.Module):
         self.empty = nn.Linear(d, 1)
         self.intent = Block(d, m["attention_heads"], m["dropout"])
         self.condition = nn.Linear(d, d, bias=False)
-        self.critic = RouteCritic(m)
 
     def encode(self, memory):
         return Encoded(memory)
@@ -149,7 +144,7 @@ class RoutePolicy(nn.Module):
         r = self.reader
         return {"language": (r.language,), "map_read": (r.rounds, r.spatial, r.pose, r.norm),
                 "diffusion": (self.navigation,), "empty": (self.empty,),
-                "intent": (self.intent,), "condition": (self.condition,), "critic": (self.critic,)}
+                "intent": (self.intent,), "condition": (self.condition,)}
 
     def parameter_counts(self):
         modules = {name: sum(p.numel() for m in layers for p in m.parameters())
@@ -192,7 +187,7 @@ class RoutePolicy(nn.Module):
         # Zero = an empty plan. Positive lengths include the final destination.
         return torch.cat((state.stop[:, None], self.navigation.lengths(state)), 1)
 
-    def objective(self, state, targets, choices, sites, pairs=None, *, audit=False):
+    def objective(self, state, targets, choices, sites, *, audit=False):
         count = (targets >= 0).sum(1)
         if len(count) != len(state.here):
             raise ValueError("Expected one target sequence per departure")
@@ -211,9 +206,7 @@ class RoutePolicy(nn.Module):
         exact, spatial, goal = plan_losses(scores, targets, choices, supervision)
         losses = .5 * (exact + spatial)
         blank, masked = losses.mean(0).unbind()
-        agreement = (agreement_loss(state.destination, logits, pairs)
-                     if pairs is not None else lengths.new_zeros(()))
-        total = lengths + (blank + masked + destination) / 3 + AGREEMENT_WEIGHT * agreement
+        total = lengths + (blank + masked + destination) / 3
         with torch.no_grad():
             guess = scores[::2].argmax(-1)
             predicted = state.destination.argmax(1)
@@ -221,7 +214,7 @@ class RoutePolicy(nn.Module):
             stats = torch.stack((total.detach(), lengths.detach(), blank.detach(), masked.detach(),
                                  (logits.argmax(1) == count).sum(), (guess == targets).sum(),
                                  count.sum(), hidden.sum(), exact.mean(), spatial.mean(), goal.mean(),
-                                 destination.detach(), hits.sum(), agreement.detach()))
+                                 destination.detach(), hits.sum()))
             evidence = {}
             if audit:
                 if not torch.equal(tokens[:, 0], torch.full_like(targets, -1)) or not torch.equal(
@@ -232,8 +225,7 @@ class RoutePolicy(nn.Module):
                 final = targets.gather(1, count[:, None]-1)
                 if not (sites == final).any(1).all():
                     raise ValueError("Reference endpoint missing from departure destinations")
-                evidence = dict(agreement_pairs=[] if pairs is None else pairs.triu(1).nonzero().tolist(),
-                                masked_tokens=noisy.tolist(), clean=targets.tolist(), here=state.here.tolist(),
+                evidence = dict(masked_tokens=noisy.tolist(), clean=targets.tolist(), here=state.here.tolist(),
                                 eligible=[[list(filter(lambda x: x >= 0, group)) for group in groups]
                                           for groups in choices.tolist()],
                                 destination_sites=[[u for u in row if u >= 0] for row in sites.tolist()],
@@ -242,8 +234,8 @@ class RoutePolicy(nn.Module):
         return total, stats, evidence
 
     @torch.no_grad()
-    def plan(self, state, *, geometry=None):
-        """Decode the highest-confidence proposal included in every group."""
+    def plan(self, state):
+        """Decode exactly one sequence per start, without sampling or reranking."""
         if self.training:
             raise ValueError("Dropout must be disabled before generating a plan")
         logits = self.count_logits(state)
@@ -258,8 +250,7 @@ class RoutePolicy(nn.Module):
         size = int(count.max())
         slots = torch.arange(size, device=count.device)
         tokens = count.new_full((len(owners), size), -1)
-        reach, nearby = (decision_geometry(state.index, count.device, self.radius)
-                         if geometry is None else geometry)
+        reach, nearby = decision_geometry(state.index, count.device, self.radius)
         row = torch.arange(len(count), device=count.device)
         keys = state.keys[owners]
         # Each iteration sees all slots in both directions. Commit only the
@@ -300,13 +291,12 @@ def run_plan(net, encoded, graph, starts, budget, wait=None):
     with torch.autocast(m.xyz.device.type, enabled=m.xyz.is_cuda, dtype=torch.bfloat16):
         context = net(encoded, [starts[i] for i in active])
         timer.mark("map_read")
-        plans = choose(net, context, [starts[i] for i in active])
+        plans = net.plan(context)
         timer.mark("denoise")
-    for i, (raw, evidence) in zip(active, plans, strict=True):
+    for i, raw in zip(active, plans, strict=True):
         state, run = states[i], runs[i]
         points = [u for u, _ in groupby(raw)]
         run["departure_plan"] = [graph.ids[u] for u in raw]
-        run["ranking"] = evidence
         run["policy_calls"] = 1
         for j, target in enumerate([*points, None]):
             before = perf_counter()
@@ -333,4 +323,4 @@ def run_plan(net, encoded, graph, starts, budget, wait=None):
 class PlanEvaluation(Evaluation):
     rollout = staticmethod(run_plan)
     outcomes = staticmethod(plan_outcomes)
-    decision = "rank_diffusion_routes_at_departure_then_follow_one_to_stop"
+    decision = "one_diffusion_plan_from_start_then_follow_to_stop"

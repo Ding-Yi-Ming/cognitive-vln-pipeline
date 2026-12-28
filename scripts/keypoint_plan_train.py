@@ -9,8 +9,6 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 from cognitive_vln.map_policy.rollout import Start
-import keypoint_ranking
-from keypoint_agreement import agreement_pairs
 from keypoint_grpo import INTERVAL
 from keypoint_supervision import training_decisions
 from keypoint_wait import exit_if_paused
@@ -19,7 +17,7 @@ from rxr_scratch_batches import TEXT_WEIGHT, text_alignment
 from train_c8_joint import record
 
 METRICS = ("sequence", "length", "blank", "denoise", "length_hits", "blank_hits",
-           "points", "masked_points", "exact", "spatial", "goal", "destination", "destination_hits", "agreement", "text", "loss",
+           "points", "masked_points", "exact", "spatial", "goal", "destination", "destination_hits", "text", "loss",
            "policy_norm", "map_norm")
 
 
@@ -90,7 +88,7 @@ def departures(demos, base, check, stops, budget):
             choices.to(base.xyz.device, non_blocking=True), sites.to(base.xyz.device, non_blocking=True))
 
 
-def update(net, maps, pool, batch, opt, check, *, stops, replay=None, grpo=None, seed=None, ranking=None):
+def update(net, maps, pool, batch, opt, check, *, stops, replay=None, grpo=None, seed=None):
     ids, groups = batch
     demos = [pool.demos[i] for i in ids]
     base = maps.memories[demos[0].scene]
@@ -98,33 +96,27 @@ def update(net, maps, pool, batch, opt, check, *, stops, replay=None, grpo=None,
         raise ValueError("Invalid training building")
     starts, targets, choices, sites = departures(demos, base, check, stops, net.budget)
     opt.zero_grad(set_to_none=True)
-    # groups are a separately sampled language contrastive batch. Only the
-    # actual navigation demonstrations describe rows in the policy logits.
-    pairs = agreement_pairs(demos, stops, base.xyz.device) if groups else None
-    metrics = (replay.run(base, starts, targets, choices, sites, pairs)
-               if replay is not None and groups and not check and ranking is None else None)
-    if metrics is not None:
+    # Human and Gemini batches share the same full-map departure computation.
+    # Auxiliary maps usually occur too rarely to amortize graph capture.
+    reusable = bool(groups) or all(i.startswith("gemini/") for i in ids)
+    replayed = (replay.run(base, starts, targets, choices, sites)
+                if replay is not None and reusable and not check else None)
+    if replayed is not None:
+        metrics = replayed
         loss, evidence = metrics[0], {}
     else:
         with torch.autocast("cuda", dtype=torch.bfloat16):
             state = net(net.encode(maps(base)), starts)
-            loss, metrics, evidence = net.objective(state, targets, choices, sites, pairs, audit=check)
+            loss, metrics, evidence = net.objective(state, targets, choices, sites, audit=check)
     text = (text_alignment(net, pool, groups, base.xyz.device)
             if groups else loss.new_zeros(()))
     total = loss + TEXT_WEIGHT * text
-    rank_stats = {}
-    if ranking is not None:
-        if base.scene in maps.unseen or base.scene in maps.auxiliary:
-            raise ValueError("Only verified primary training scenes can supply ranking labels")
-        # The shared decoder and map reader learn from grouped trajectory scores.
-        critic, rank_stats, rank_audit = ranking.criterion(
-            net, state, base, starts, demos, stops, seed, check)
-        total = total + keypoint_ranking.WEIGHT * critic
-        if check:
-            evidence["ranking"] = rank_audit
     # The route gradients have already been written by a graph replay.
     # Backward on the independent paraphrase term adds into the same buffers.
-    total.backward()
+    if replayed is None:
+        total.backward()
+    elif groups:
+        (TEXT_WEIGHT * text).backward()
     rl = {}
     if grpo is not None:
         # Same parameter version, single Adam step. Preserve the demonstration
@@ -155,7 +147,6 @@ def update(net, maps, pool, batch, opt, check, *, stops, replay=None, grpo=None,
         raise ValueError("Non-finite diffusion batch")
     stats = dict(zip(METRICS, values, strict=True))
     stats.update(rl)
-    stats.update(rank_stats)
     if check:
         if evidence["here"] != [base.index.column[x.node] for x in starts]:
             raise ValueError("Start row differs from demonstrated departure")
@@ -164,8 +155,6 @@ def update(net, maps, pool, batch, opt, check, *, stops, replay=None, grpo=None,
         # Check the pointer and length classifier independently on real data.
         audit = {**net.groups(), **maps.audit_groups(), "count": (net.navigation.count,),
                  "keys": (net.navigation.key,), "query": (net.navigation.query,)}
-        if ranking is None:
-            del audit['critic']
         before = {}
         for name, components in audit.items():
             params = [p for layer in components for p in layer.parameters() if p.grad is not None]
@@ -183,7 +172,7 @@ def update(net, maps, pool, batch, opt, check, *, stops, replay=None, grpo=None,
     return stats, evidence
 
 
-def train(out, net, maps, pools, plan, opt, lr, tag, *, stops, replay, grpo=None, ranking=None):
+def train(out, net, maps, pools, plan, opt, lr, tag, *, stops, replay, grpo=None):
     net.train()
     maps.train()
     seen = {s: set() for s in pools}
@@ -219,16 +208,9 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops, replay, grpo=None
         started = time.perf_counter()
         policy = (grpo if src in ("r2r", "rxr") and totals[src]["steps"] % INTERVAL == 0
                   else None)
-        # Keep the first few hundred updates cheap while the length distribution
-        # is still close to random. Train the critic on a fixed stride thereafter.
-        ready = tag != "joint-01" or step >= keypoint_ranking.WARMUP
-        rank = ranking if (ready and src in ("r2r", "rxr", "gemini", "composed", "envdrop_geometry")
-                           and (step in checks or totals[src]["steps"] % keypoint_ranking.INTERVAL == 0)) else None
-        seed = SEED + 1000000 * int(tag.split("-")[-1]) + step if policy or rank else None
-        if rank and not totals[src]["rank_batches"]:
-            checks.add(step)
+        seed = SEED + 1000000 * int(tag.split("-")[-1]) + step if policy else None
         stats, audit = update(net, maps, pools[src], batch, opt, step in checks,
-                              stops=stops, replay=replay, grpo=policy, seed=seed, ranking=rank)
+                              stops=stops, replay=replay, grpo=policy, seed=seed)
         duration = time.perf_counter() - started
         stats.update(demos=len(ids), steps=1, seconds=duration)
         sums.update(stats)
@@ -246,8 +228,6 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops, replay, grpo=None
                   "destination_top1", round(sums["destination_hits"]/sums["demos"], 4),
                   "count_top1", round(sums["length_hits"]/sums["demos"], 4),
                   "blank_top1", round(sums["blank_hits"]/sums["points"], 4),
-                  "rank_groups", sums["rank_groups"], "rank_selected", sums["rank_selected"],
-                  "rank_anchor", sums["rank_anchor"], "agreement", round(sums["agreement"]/step, 4),
                   "peak_GiB", round(torch.cuda.max_memory_allocated()/2**30, 2),
                   "graph_steps", replay.hits - previous_hits, "graphs", len(replay.graphs),
                   *(("rl_rollouts", sums["rl_rollouts"], "rl_mixed", sums["rl_mixed"],
@@ -260,9 +240,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops, replay, grpo=None
     def summary(data):
         means = {k: data[k]/data["steps"] for k in
                  ("loss", "sequence", "length", "blank", "denoise", "exact", "spatial", "goal",
-                  "destination", "agreement", "text")}
-        if data["rank_batches"]:
-            means["ranking_loss"] = data["ranking_loss"]/data["rank_batches"]
+                  "destination", "text")}
         return dict(data, **means, count_top1=data["length_hits"]/data["demos"],
                     destination_top1=data["destination_hits"]/data["demos"],
                     blank_top1=data["blank_hits"]/data["points"])
