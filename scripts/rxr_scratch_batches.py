@@ -265,13 +265,13 @@ def training_probes(info, roster, pools, count):
     return result
 
 
-def contrastive(summary, labels):
+def contrastive(summary, labels, *, checked=False):
     """Other English instructions on the same trajectory are the positives."""
     features = F.normalize(summary.float(), dim=-1)
     logits = features @ features.T / TEMPERATURE
     diag = torch.eye(len(labels), device=labels.device, dtype=torch.bool)
     same = labels[:, None] == labels[None, :]
-    if not (same & ~diag).any(1).all() or not (~same).any(1).all():
+    if not checked and (not (same & ~diag).any(1).all() or not (~same).any(1).all()):
         raise ValueError("Missing positive or negative route")
     scores = logits.masked_fill(diag, -torch.inf)
     return (
@@ -280,16 +280,21 @@ def contrastive(summary, labels):
 
 
 def text_alignment(net, pool, groups, device):
+    # Group membership is already known on the host. Do not synchronize
+    # the language and map streams to check it again on the accelerator.
+    counts = [len(g) for g in groups if g]
+    if len(counts) < 2 or min(counts) < 2:
+        raise ValueError("Missing positive or negative route")
     rows = [(k, pool.texts[i]) for k, g in enumerate(groups) for i in g]
-    labels = torch.tensor([k for k, _ in rows], device=device)
-    tokens = pad_sequence([t for _, t in rows], batch_first=True).to(device)
+    labels = torch.tensor([k for k, _ in rows]).to(device, non_blocking=True)
+    tokens = pad_sequence([t for _, t in rows], batch_first=True).to(device, non_blocking=True)
     mask = (
-        torch.arange(tokens.size(1), device=device)[None, :]
-        < torch.tensor([len(t) for _, t in rows], device=device)[:, None]
-    )
+        torch.arange(tokens.size(1))[None, :]
+        < torch.tensor([len(t) for _, t in rows])[:, None]
+    ).to(device, non_blocking=True)
     with torch.autocast("cuda", dtype=torch.bfloat16):
         _, summary = net.reader.language(tokens, mask)
-    alignment = contrastive(summary, labels)
+    alignment = contrastive(summary, labels, checked=True)
     return alignment
 
 

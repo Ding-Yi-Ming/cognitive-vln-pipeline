@@ -102,7 +102,9 @@ def update(net, maps, pool, batch, opt, check, *, stops):
             if groups else loss.new_zeros(()))
     total = loss + TEXT_WEIGHT * text
     total.backward()
-    norms = [torch.nn.utils.clip_grad_norm_(m.parameters(), 1., error_if_nonfinite=True)
+    # Check both unclipped norms with the other metrics in one transfer before
+    # the optimizer can consume the gradients.
+    norms = [torch.nn.utils.clip_grad_norm_(m.parameters(), 1., error_if_nonfinite=False)
              for m in (net, maps)]
     values = torch.cat((metrics, torch.stack([text.detach(), total.detach(), *norms]))).tolist()
     if not all(map(math.isfinite, values)):

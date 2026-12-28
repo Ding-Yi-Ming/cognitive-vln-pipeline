@@ -83,9 +83,11 @@ class GraphLayer(nn.Module):
         peaks = score.new_full((len(x), self.heads), -torch.inf)
         peaks.scatter_reduce_(0, idx, score.detach(), reduce="amax")
         w = (score - peaks[v]).exp()
-        den = torch.segment_reduce(w, "sum", lengths=counts)
+        # relations() builds lengths by counting the same sorted destinations.
+        # Their sum and non-negativity are guaranteed, no device readback needed.
+        den = torch.segment_reduce(w, "sum", lengths=counts, unsafe=True)
         msg = (value[u]+attr).float() * (w / den[v].clamp_min(1e-12))[..., None]
-        result = torch.segment_reduce(msg, "sum", lengths=counts)
+        result = torch.segment_reduce(msg, "sum", lengths=counts, unsafe=True)
         return self.block((x + self.merge(result.flatten(1)))[None])[0]
 
 
@@ -101,13 +103,33 @@ class FlatGraph(nn.Module):
         self.edge = mlp(12, d//2, d)
         self.layers = nn.ModuleList(GraphLayer(d, h, p) for _ in range(config["map_architecture"]["layers"]))
         self.norm = nn.LayerNorm(d)
+        self._structure = {}
 
-    def forward(self, m):
+    @staticmethod
+    def raw_structure(m):
         offset = (m.xyz - m.xyz[m.rows].mean(0)).masked_fill(~m.valid[:, None], 0)
         geometry = torch.cat((offset / (1 + offset.norm(dim=1, keepdim=True)),
                               m.valid[:, None], m.flags), 1)
+        return geometry, relations(m)
+
+    def structure(self, m):
+        # Only immutable training inputs are shared. The learned graph features
+        # and all dropout masks are recomputed after every optimizer step.
+        if not self.training or torch.is_inference_mode_enabled():
+            return self.raw_structure(m)
+        inputs = (m.xyz, m.rows, m.valid, m.flags, m.links, m.link_features,
+                  m.members, m.regions, m.passages)
+        if any(t.requires_grad or t.is_inference() for t in inputs):
+            return self.raw_structure(m)
+        versions = tuple(t._version for t in inputs)
+        entry = self._structure.get(m.scene)
+        if entry is None or entry[0] is not m or entry[1] != versions:
+            entry = self._structure[m.scene] = (m, versions, self.raw_structure(m))
+        return entry[2]
+
+    def forward(self, m):
+        geometry, (u, v, types, features, counts) = self.structure(m)
         native = self.text(m.descriptions.float()) + self.kind(m.kind.long()) + self.geometry(geometry)
-        u, v, types, features, counts = relations(m)
         edge = self.edge_type(types) + self.edge(features.float())
         x = native
         for layer in self.layers:

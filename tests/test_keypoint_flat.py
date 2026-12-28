@@ -57,6 +57,40 @@ def case():
     return net,maps,m
 
 
+def test_cached_map_inputs_follow_edits_and_leave_learning_live(case):
+    _, maps, m = case
+    graph = maps.model
+    initial = graph.structure(m)
+    assert initial is graph.structure(m)
+    expected_keys = set(graph.state_dict())
+    opt = torch.optim.SGD(graph.parameters(), lr=0.01)
+    for _ in range(2):
+        opt.zero_grad(set_to_none=True)
+        encoded = maps(m)
+        with torch.no_grad():
+            reference = graph.eval()(m)
+            assert graph.structure(m) is not initial
+            graph.train()
+        torch.testing.assert_close((encoded.native, encoded.local), reference)
+        encoded.local[:, 0].sum().backward()
+        assert graph.geometry.weight.grad.abs().max() > 0
+        assert graph.edge[0].weight.grad.abs().max() > 0
+        opt.step()
+        assert graph.structure(m) is initial
+    assert set(graph.state_dict()) == expected_keys
+    m.xyz[1, 2].add_(1)
+    edited = graph.structure(m)
+    assert edited is not initial
+    torch.testing.assert_close(edited, graph.raw_structure(m))
+    other = replace(m, links=m.links.flip(0))
+    assert graph.structure(other) is not edited
+    torch.testing.assert_close(graph.structure(other), graph.raw_structure(other))
+    with torch.inference_mode():
+        assert graph.structure(other) is not graph._structure[m.scene][2]
+    m.xyz.requires_grad_()
+    assert graph.structure(m)[0].requires_grad
+
+
 def segment(m, seq, choices, words=None):
     state = RouteState(m.index.graph, seq[0], [0.,0.,0.,1.])
     samples,events = [],[]

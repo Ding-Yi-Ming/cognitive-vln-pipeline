@@ -18,6 +18,29 @@ def modules(monkeypatch):
     return rxr_fit_pool, rxr_scratch_batches
 
 
+def test_alignment_checks_groups_before_transfers_and_keeps_labels(modules, monkeypatch):
+    _, batches = modules
+    for groups in ([["a", "b"]], [["a", "b"], ["c"]], [[], ["a", "b"]]):
+        with pytest.raises(ValueError, match="Missing positive or negative"):
+            batches.text_alignment(None, None, groups, "cpu")
+    tokens = {k: torch.randn(n, 4, requires_grad=True) for n, k in enumerate("abcd", 1)}
+
+    def language(values, mask):
+        assert mask.sum(1).tolist() == [1, 2, 3, 4]
+        return None, (values * mask.unsqueeze(-1)).sum(1)
+
+    from contextlib import nullcontext
+    monkeypatch.setattr(torch, "autocast", lambda *args, **kwargs: nullcontext())
+    net = SimpleNamespace(reader=SimpleNamespace(language=language))
+    actual = batches.text_alignment(net, SimpleNamespace(texts=tokens),
+                                    [["a", "b"], [], ["c", "d"]], "cpu")
+    expected = batches.contrastive(torch.stack([x.sum(0) for x in tokens.values()]),
+                                   torch.tensor([0, 0, 2, 2]))
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(torch.autograd.grad(actual, tuple(tokens.values())),
+                               torch.autograd.grad(expected, tuple(tokens.values())))
+
+
 def test_english_only(modules):
     pool, _ = modules
     raw = [
