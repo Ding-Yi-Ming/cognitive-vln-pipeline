@@ -67,7 +67,7 @@ def setup(out, folder, max_epochs, *, long_routes=None):
     if max_epochs is not None and max_epochs < 1:
         raise ValueError("Epoch budget must be positive")
     settings = dict(
-        experiment="one_departure_spatial_diffusion", sources=SOURCES, seed=k.SEED, max_epochs=max_epochs,
+        experiment="destination_conditioned_diffusion", sources=SOURCES, seed=k.SEED, max_epochs=max_epochs,
         decay_epochs=DECAY_EPOCHS, stages=["departure"],
         training_references=k.file_info(k.rxr_fit_pool.REFERENCES),
         **k.R2R_STOPPING, batch=k.BATCH, precision="bf16",
@@ -78,7 +78,8 @@ def setup(out, folder, max_epochs, *, long_routes=None):
         selection="R2R val_unseen success, SPL, nDTW", train_probe_samples=1024,
         evaluation=dict(each_epoch=["r2r_val_unseen"], plans_per_start=1, replanning=False,
                         best_only=["val_seen", "rxr_en", "train_probes", "paired_wording"]),
-        weights=dict(length=1., all_masked=.5, random_masked=.5, paraphrase=k.TEXT_WEIGHT,
+        weights=dict(length=1., all_masked=1/3, random_masked=1/3, destination=1/3,
+                     paraphrase=k.TEXT_WEIGHT,
                      per_view=dict(exact=.5, spatial=.5, spatial_groups="turns_and_goal_equal_if_masked")),
     )
     if long_routes is not None:
@@ -88,8 +89,9 @@ def setup(out, folder, max_epochs, *, long_routes=None):
             exposure="all verified supplements plus a second rotation of distant English rewrites",
         )
     c = k.configure(out, settings)
-    c.update(name="flat-graph-single-departure-diffusion", history=dict(type="start_only"),
-             labels=dict(route="full_trace_with_equivalent_boundaries", stop="feasible_training_sites"),
+    c.update(name="flat-graph-destination-diffusion", history=dict(type="start_only"),
+             labels=dict(route="full_trace_with_equivalent_boundaries", stop="feasible_training_sites",
+                         destination="all_training_stops_before_route_conditioning"),
              candidates=dict(mode="reachable_geometry", normalization="per_masked_slot", allow_revisit=True))
     c["policy"].update(actions="execute_departure_plan", decoder="masked_node_diffusion",
                        draws=1, decode="confidence_order_and_terminal_graph_mass", replan=False)

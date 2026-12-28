@@ -16,7 +16,7 @@ from rxr_scratch_batches import TEXT_WEIGHT, text_alignment
 from train_c8_joint import record
 
 METRICS = ("sequence", "length", "blank", "denoise", "length_hits", "blank_hits",
-           "points", "masked_points", "exact", "spatial", "goal", "text", "loss",
+           "points", "masked_points", "exact", "spatial", "goal", "destination", "destination_hits", "text", "loss",
            "policy_norm", "map_norm")
 
 
@@ -48,7 +48,7 @@ def waypoint_sets(demo, boundaries, index, stops, budget):
 
 
 def departures(demos, base, check, stops, budget):
-    starts, labels, groups = [], [], []
+    starts, labels, groups, destinations = [], [], [], []
     for demo in demos:
         if demo.scene != base.scene:
             raise ValueError("Batch crosses scenes")
@@ -70,14 +70,21 @@ def departures(demos, base, check, stops, budget):
             raise ValueError("Decoded labels would bypass a required arrival")
         labels.append(torch.tensor([base.index.column[p] for p in points], dtype=torch.long))
         boundaries = [s["t"] for s in seg.samples]
-        groups.append(waypoint_sets(demo, boundaries, base.index, stops[demo.eid], budget))
+        # A valid destination may coincide with the penultimate demonstration
+        # point. Only the supervised last movement must exclude that point.
+        valid = stops[demo.eid]
+        destinations.append([base.index.column[u] for u in sorted(set(valid))])
+        groups.append(waypoint_sets(demo, boundaries, base.index, valid, budget))
     targets = pad_sequence(labels, batch_first=True, padding_value=-1)
     width = max(len(cols) for row in groups for cols in row)
     padded = [[cols + [-1] * (width-len(cols)) for cols in row]
               + [[-1] * width] * (targets.size(1)-len(row)) for row in groups]
     choices = torch.tensor(padded, dtype=torch.long)
+    site_width = max(map(len, destinations))
+    sites = torch.tensor([row + [-1] * (site_width-len(row)) for row in destinations],
+                         dtype=torch.long)
     return (starts, targets.to(base.xyz.device, non_blocking=True),
-            choices.to(base.xyz.device, non_blocking=True))
+            choices.to(base.xyz.device, non_blocking=True), sites.to(base.xyz.device, non_blocking=True))
 
 
 def update(net, maps, pool, batch, opt, check, *, stops):
@@ -86,11 +93,11 @@ def update(net, maps, pool, batch, opt, check, *, stops):
     base = maps.memories[demos[0].scene]
     if base.scene not in maps.allowed:
         raise ValueError("Invalid training building")
-    starts, targets, choices = departures(demos, base, check, stops, net.budget)
+    starts, targets, choices, sites = departures(demos, base, check, stops, net.budget)
     opt.zero_grad(set_to_none=True)
     with torch.autocast("cuda", dtype=torch.bfloat16):
         state = net(net.encode(maps(base)), starts)
-        loss, metrics, evidence = net.objective(state, targets, choices, audit=check)
+        loss, metrics, evidence = net.objective(state, targets, choices, sites, audit=check)
     text = (text_alignment(net, pool, groups, base.xyz.device)
             if groups else loss.new_zeros(()))
     total = loss + TEXT_WEIGHT * text
@@ -164,6 +171,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops):
                   "keypoints", int(sums["points"]), "loss", round(sums["loss"]/step, 4),
                   "blank", round(sums["blank"]/step, 4), "denoise", round(sums["denoise"]/step, 4),
                   "goal", round(sums["goal"]/step, 4),
+                  "destination_top1", round(sums["destination_hits"]/sums["demos"], 4),
                   "count_top1", round(sums["length_hits"]/sums["demos"], 4),
                   "blank_top1", round(sums["blank_hits"]/sums["points"], 4),
                   "peak_GiB", round(torch.cuda.max_memory_allocated()/2**30, 2),
@@ -174,8 +182,10 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops):
 
     def summary(data):
         means = {k: data[k]/data["steps"] for k in
-                 ("loss", "sequence", "length", "blank", "denoise", "exact", "spatial", "goal", "text")}
+                 ("loss", "sequence", "length", "blank", "denoise", "exact", "spatial", "goal",
+                  "destination", "text")}
         return dict(data, **means, count_top1=data["length_hits"]/data["demos"],
+                    destination_top1=data["destination_hits"]/data["demos"],
                     blank_top1=data["blank_hits"]/data["points"])
     return dict(summary(sums), by_source={s: summary(v) for s, v in totals.items()},
                 elapsed=time.perf_counter()-tic, checks=len(checks),

@@ -1,5 +1,6 @@
 """A single masked-diffusion plan at departure. No visual or intermediate feedback."""
 
+from dataclasses import dataclass
 from functools import lru_cache
 from itertools import groupby
 from time import perf_counter
@@ -14,6 +15,7 @@ from torch.nn.utils.rnn import pad_sequence
 from cognitive_vln.map_policy.policy import Timer
 from cognitive_vln.map_policy.rollout import initialize
 from keypoint_diffusion import NodeDiffusion, RouteContext, corrupt
+from keypoint_layers import Block
 from keypoint_policy import Encoded, FullReader
 from keypoint_plan_audit import plan_outcomes, verify_plan
 from keypoint_rollout import Evaluation, execute
@@ -58,6 +60,19 @@ def destination_choice(logits, nearby):
         mass = (prob @ nearby.T).masked_fill(~legal, -torch.inf)
         winners = mass == mass.amax(1, keepdim=True)
         return logits.masked_fill(~winners, -torch.inf).argmax(1)
+
+
+def destination_loss(logits, sites):
+    """Likelihood of the full set of stops, before any segment has been chosen."""
+    logp = logits.float().log_softmax(-1)
+    accepted = logp.gather(1, sites.clamp_min(0)).masked_fill(sites < 0, -torch.inf)
+    return -accepted.logsumexp(1)
+
+
+@dataclass
+class PlanContext(RouteContext):
+    keys: torch.Tensor
+    destination: torch.Tensor
 
 
 def plan_losses(scores, targets, choices, supervision):
@@ -116,7 +131,11 @@ class RoutePolicy(nn.Module):
         self.navigation = NodeDiffusion(config)
         self.budget = config["policy"]["edge_budget"]
         self.radius = config["navigation"]["success_m"]
-        self.empty = nn.Linear(config["model"]["hidden_dim"], 1)
+        m = config["model"]
+        d = m["hidden_dim"]
+        self.empty = nn.Linear(d, 1)
+        self.intent = Block(d, m["attention_heads"], m["dropout"])
+        self.condition = nn.Linear(d, d, bias=False)
 
     def encode(self, memory):
         return Encoded(memory)
@@ -124,7 +143,8 @@ class RoutePolicy(nn.Module):
     def groups(self):
         r = self.reader
         return {"language": (r.language,), "map_read": (r.rounds, r.spatial, r.pose, r.norm),
-                "diffusion": (self.navigation,), "empty": (self.empty,)}
+                "diffusion": (self.navigation,), "empty": (self.empty,),
+                "intent": (self.intent,), "condition": (self.condition,)}
 
     def parameter_counts(self):
         modules = {name: sum(p.numel() for m in layers for p in m.parameters())
@@ -145,19 +165,32 @@ class RoutePolicy(nn.Module):
         task, valid, nodes = self.reader(
             m, words, mask, empty, mask[:, :0], current, m.xyz[current], rotation,
             distance, visits, remaining)
-        return RouteContext(m.index, task, valid, nodes, here, depth, distance.isfinite(),
-                            remaining, self.empty(task[:, 0]).flatten().float())
+        # Read the goal before choosing a length. Both denoising views reuse these keys.
+        reachable = distance.isfinite()
+        keys = self.navigation.key(nodes)
+        intent = self.intent(task[:, :1], task, valid[:, None])
+        query = self.navigation.query(intent)
+        scores = torch.bmm(query, keys.transpose(1, 2)).squeeze(1).float() / query.size(-1)**.5
+        # A segmented route can use fewer edges than the distance-shortest
+        # direct leg. Check its edge budget at the movement, not at this read.
+        scores = scores.masked_fill(~reachable, -torch.inf)
+        expected = torch.bmm(scores.softmax(1)[:, None], nodes)
+        # The count and trajectory losses can both correct this soft map read.
+        task = torch.cat((intent + self.condition(expected), task[:, 1:]), 1)
+        return PlanContext(m.index, task, valid, nodes, here, depth, reachable,
+                           remaining, self.empty(task[:, 0]).flatten().float(), keys, scores)
 
     def count_logits(self, state):
         # Zero = an empty plan. Positive lengths include the final destination.
         return torch.cat((state.stop[:, None], self.navigation.lengths(state)), 1)
 
-    def objective(self, state, targets, choices, *, audit=False):
+    def objective(self, state, targets, choices, sites, *, audit=False):
         count = (targets >= 0).sum(1)
         if len(count) != len(state.here):
             raise ValueError("Expected one target sequence per departure")
         logits = self.count_logits(state)
         lengths = F.cross_entropy(logits, count)
+        destination = destination_loss(state.destination, sites).mean()
         # Both denoising tasks share a single map read. Every instruction is
         # trained from a fully blank route as well as a random mask pattern.
         noisy, hidden = corrupt(targets, count)
@@ -165,16 +198,20 @@ class RoutePolicy(nn.Module):
         tokens = torch.stack((torch.full_like(targets, -1), noisy), 1)
         supervision = torch.stack((legitimate, hidden), 1)
         owners = torch.arange(len(count), device=count.device).repeat_interleave(2)
-        scores = self.navigation(state, tokens.flatten(0, 1), count[owners], owners, draws=2)
+        scores = self.navigation(state, tokens.flatten(0, 1), count[owners], owners,
+                                 keys=state.keys, draws=2)
         exact, spatial, goal = plan_losses(scores, targets, choices, supervision)
         losses = .5 * (exact + spatial)
         blank, masked = losses.mean(0).unbind()
-        total = lengths + (blank + masked) * .5
+        total = lengths + (blank + masked + destination) / 3
         with torch.no_grad():
             guess = scores[::2].argmax(-1)
+            predicted = state.destination.argmax(1)
+            hits = (sites == predicted[:, None]).any(1)
             stats = torch.stack((total.detach(), lengths.detach(), blank.detach(), masked.detach(),
                                  (logits.argmax(1) == count).sum(), (guess == targets).sum(),
-                                 count.sum(), hidden.sum(), exact.mean(), spatial.mean(), goal.mean()))
+                                 count.sum(), hidden.sum(), exact.mean(), spatial.mean(), goal.mean(),
+                                 destination.detach(), hits.sum()))
             evidence = {}
             if audit:
                 if not torch.equal(tokens[:, 0], torch.full_like(targets, -1)) or not torch.equal(
@@ -182,9 +219,14 @@ class RoutePolicy(nn.Module):
                     raise ValueError("Invalid corruption mask")
                 if not torch.equal(((choices == targets[..., None]) & (choices >= 0)).any(-1), legitimate):
                     raise ValueError("Reference label missing from waypoint set")
+                final = targets.gather(1, count[:, None]-1)
+                if not (sites == final).any(1).all():
+                    raise ValueError("Reference endpoint missing from departure destinations")
                 evidence = dict(masked_tokens=noisy.tolist(), clean=targets.tolist(), here=state.here.tolist(),
                                 eligible=[[list(filter(lambda x: x >= 0, group)) for group in groups]
                                           for groups in choices.tolist()],
+                                destination_sites=[[u for u in row if u >= 0] for row in sites.tolist()],
+                                destination_prediction=predicted.tolist(),
                                 length_prediction=logits.argmax(1).tolist(), blank_guess=guess.tolist())
         return total, stats, evidence
 
@@ -207,7 +249,7 @@ class RoutePolicy(nn.Module):
         tokens = count.new_full((len(owners), size), -1)
         reach, nearby = decision_geometry(state.index, count.device, self.radius)
         row = torch.arange(len(count), device=count.device)
-        keys = self.navigation.key(state.nodes[owners])
+        keys = state.keys[owners]
         # Each iteration sees all slots in both directions. Commit only the
         # most confident remaining position, which need not be the first.
         for _ in range(size):

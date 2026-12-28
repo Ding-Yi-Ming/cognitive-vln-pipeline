@@ -544,6 +544,56 @@ def test_plan_loss_balances_goal_and_turns_skipping_visible_slots_and_padding():
     assert scores.grad[0,2,2] < scores.grad[0,2,3] < 0 < scores.grad[0,2,0]
 
 
+def test_departure_sites_include_a_valid_previous_point_but_last_action_excludes_it(case):
+    from keypoint_paths import teaching_plan
+    from keypoint_plan_train import departures
+    from keypoint_supervision import Demo
+    _, _, m = case
+    route, end, cost = teaching_plan(m.index.graph, (0, 1, 2, 1, 3, 4))
+    seg = segment(m, route, range(len(route)))
+    demo = Demo(m.scene, seg.eid, seg.words, seg.events, seg.samples, route, end, cost, 5)
+    starts, labels, choices, sites = departures([demo], m, True, {seg.eid: {2, 4}}, 117)
+    assert len(starts) == 1 and starts[0].node == 0
+    assert labels.tolist() == [[2, 4]]
+    assert sites.tolist() == [[2, 4]]
+    assert choices[0, -1].tolist() == [4]
+
+
+def test_departure_set_likelihood_handles_padding_and_unreachable_columns():
+    from keypoint_plan import destination_loss
+    scores = torch.tensor([[0., 0., 0., -torch.inf], [0., 0., 0., 0.]], requires_grad=True)
+    sites = torch.tensor([[1, 2, 3], [3, -1, -1]])
+    loss = destination_loss(scores, sites)
+    torch.testing.assert_close(loss, torch.tensor([1.5, 4.]).log())
+    loss.sum().backward()
+    assert scores.grad.isfinite().all() and scores.grad[0, 3] == 0
+    assert scores.grad[0, 1] < 0 and scores.grad[0, 2] < 0 < scores.grad[0, 0]
+    assert scores.grad[1, 0] > 0 > scores.grad[1, 3]
+
+
+def test_destination_is_computed_before_count_and_receives_both_downstream_gradients(case):
+    from cognitive_vln.map_policy.rollout import Start
+    _, maps, m = case
+    net = make_plan_model().eval()
+    batch = [Start(str(i), i, [0., 0., 0., 1.], torch.randn(5+i, 768)) for i in [0, 1]]
+    state = net(net.encode(maps(m)), batch)
+    assert state.destination.shape == (2, 6)
+    assert torch.isneginf(state.destination[:, 5]).all()
+    assert state.destination[:, :5].isfinite().all()
+    count = net.count_logits(state)
+    tokens = torch.full((2, 2), -1)
+    result = net.navigation(state, tokens, torch.tensor([2, 1]), torch.arange(2), keys=state.keys)
+    for value in (count[:, 2].sum(), result[:, 0, 3].sum()):
+        grad, = torch.autograd.grad(value, state.destination, retain_graph=True)
+        assert grad.isfinite().all() and (grad.abs().sum(1) > 0).all()
+        assert not grad[:, 5].any()
+    with torch.no_grad():
+        net.navigation.count.bias[0] += 50.
+        again = net(net.encode(maps(m)), batch)
+        torch.testing.assert_close(again.destination, state.destination)
+        assert (net.count_logits(again)[:, 1] > count[:, 1]).all()
+
+
 def test_plan_trains_from_empty_and_random_masks_with_only_departure_input(case):
     from cognitive_vln.map_policy.rollout import Start
     _, maps, m = case
@@ -553,13 +603,17 @@ def test_plan_trains_from_empty_and_random_masks_with_only_departure_input(case)
     assert state.here.item() == 0 and state.depth[0, 4].item() == 3
     assert state.nodes.size(1) == len(m.rows)
     labels = torch.tensor([[2, 3, 4]])
-    loss, metrics, audit = model.objective(state, labels, labels[..., None], audit=True)
+    sites = torch.tensor([[3, 4]])
+    loss, metrics, audit = model.objective(state, labels, labels[..., None], sites, audit=True)
     assert metrics[6].item() == 3 and 1 <= metrics[7].item() <= 3
     assert -1 in audit["masked_tokens"][0]
-    torch.testing.assert_close(metrics[0], metrics[1] + (metrics[2]+metrics[3])*.5)
+    assert audit["destination_sites"] == [[3, 4]]
+    torch.testing.assert_close(metrics[0], metrics[1] + (metrics[2]+metrics[3]+metrics[11])/3)
+    assert metrics[12].item() == int(audit["destination_prediction"][0] in (3, 4))
     loss.backward()
     for layer in (maps.model.text, model.reader.language, model.navigation.count,
-                  model.navigation.key, model.navigation.query, model.navigation.mix):
+                  model.navigation.key, model.navigation.query, model.navigation.mix,
+                  model.intent, model.condition):
         assert any(p.grad is not None and p.grad.norm() > 0 for p in layer.parameters())
 
 
