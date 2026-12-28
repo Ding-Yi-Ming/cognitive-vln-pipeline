@@ -93,6 +93,44 @@ def training_words(root, scene, rows):
         yield row, w
 
 
+def load_gemini(root, base, maps, stops):
+    """Bind the independently screened text, yaw and ordered path as one example."""
+    verified = read(root / "verified.json")
+    coverage = read(root / "coverage.json")
+    meta = read(root / "data/words/metadata.json")
+    expected = read(base / "data/words/metadata.json")
+    if (coverage != verified["coverage"] or coverage["base"] != str(base)
+            or coverage["split"] != "train" or coverage["new_buildings"] != 0
+            or any(meta[k] != expected[k] for k in ("repo", "revision", "weights"))
+            or any((root / name).stat().st_mtime_ns > (root / "verified.json").stat().st_mtime_ns
+                   for name in ("commands.json", "coverage.json", "data/words/metadata.json"))):
+        raise ValueError("Unverified or changed Gemini dataset")
+    result, routes = {}, set()
+    commands = read(root / "commands.json")
+    totals = Counter()
+    for scene, rows in commands.items():
+        if scene not in maps.allowed or scene in maps.unseen or scene in maps.auxiliary:
+            raise ValueError("Gemini route outside the reviewed MP3D training split")
+        cache = {}
+        for row, words in training_words(root, scene, rows):
+            i = row["id"]
+            demo = scale_demo(scene, row, words, maps.graphs[scene], cache)
+            valid = set(row["stops"])
+            if (row["source"] != "gemini" or row["scene"] != scene or i in stops
+                    or not i.startswith(f"gemini/{scene}/") or demo.cost[0] != row["cost"]
+                    or first_entry_cost(demo.route, demo.end, valid) != row["entry_cost"]
+                    or math.dist(demo.samples[0]["initial_rotation"], row["rotation"]) > 1.e-6):
+                raise ValueError("Mismatched Gemini demonstration")
+            result[i], stops[i] = demo, valid
+            routes.add((scene, demo.route))
+            totals.update(gemini=1, points=demo.cost[0], edges=len(demo.route)-1)
+    if (not result or len(result) != meta["count"] or totals != verified["totals"]
+            or coverage["counts"] != {"gemini": len(result)}
+            or len(routes) != coverage["routes"] or len(commands) != coverage["buildings"]):
+        raise ValueError("Incomplete Gemini training data")
+    return result
+
+
 def shards(items, count, seed):
     """A building contributes each epoch. No repeats until a complete cycle."""
     items = sorted(items)
@@ -273,7 +311,7 @@ def apply_via_routes(pools, plan, replacements):
     return dict(counts=dict(counts), keypoints=dict(points), buildings=len(scenes))
 
 
-def epoch_pools(core, variants, tasks, epoch, *, focus=frozenset(), long_routes=None):
+def epoch_pools(core, variants, tasks, epoch, *, focus=frozenset(), long_routes=None, gemini=None):
     result = {}
     for source, pool in core.items():
         # Preserve every original and its existing rotation. Long, multi-move
@@ -293,12 +331,18 @@ def epoch_pools(core, variants, tasks, epoch, *, focus=frozenset(), long_routes=
         if len(ids) < 8:
             raise ValueError("Insufficient grounded routes for rotation")
         name = "geometry" if all(i.startswith("geometry/") for i in ids) else "semantics"
-        for i in shards(ids, 8, scene)[(epoch-1) % 8]:
+        # Keep the original eight-way schedule intact. Cover every audited
+        # ScaleVLN instruction in four epochs without doubling geometry templates.
+        parts = shards(ids, 8, scene)
+        j = (epoch-1) % 8
+        for i in parts[j] + [u for u in parts[(j+4) % 8] if u.startswith("scale/")]:
             selected[name][i] = tasks[i]
     for name, demos in (long_routes or {}).items():
         if name not in LONG_SOURCES or not demos:
             raise ValueError("Unknown or empty long-route source")
         selected[name] = demos
+    if gemini:
+        selected["gemini"] = gemini
     for name, demos in selected.items():
         result[name] = Pool(demos, {i: d.words for i, d in demos.items()}, {}, {})
     return result
@@ -418,7 +462,7 @@ def make_plan(pools, seed):
             raw = []
             for ids in by_scene.values():
                 # Use the natural batch size for multi-decision commands.
-                n = math.ceil(len(ids) / (BATCH if src in LONG_SOURCES else SCALE_BATCH))
+                n = math.ceil(len(ids) / (BATCH if src in LONG_SOURCES or src == "gemini" else SCALE_BATCH))
                 raw.extend((ids[j::n], []) for j in range(n))
             random.Random(key).shuffle(raw)
         batches = match_batches(pool, [(src, b) for b in raw], key + "/poses", source=src)

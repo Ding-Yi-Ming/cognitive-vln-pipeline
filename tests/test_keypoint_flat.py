@@ -681,7 +681,8 @@ def test_padded_departure_keeps_route_losses_and_gradients(case, monkeypatch):
     def run(args):
         state = model.read_departure(maps(m), args[:6])
         loss, metrics, _ = model.objective(state, *args[6:], audit=True)
-        grads = torch.autograd.grad(loss, (*model.parameters(), *maps.parameters()))
+        trained = [p for name, p in model.named_parameters() if not name.startswith("critic.")]
+        grads = torch.autograd.grad(loss, (*trained, *maps.parameters()))
         return metrics, grads
 
     torch.testing.assert_close(run(buffers), run(batch), rtol=1e-4, atol=1e-5)
@@ -699,11 +700,13 @@ def test_single_departure_executes_all_legs_before_stop(case, monkeypatch):
     net.register_forward_hook(lambda *args: events.append("read"))
     starts = [Start(str(i), u, [0., 0., 0., 1.], torch.randn(5,768))
               for i, u in enumerate([0, None, 1])]
-    def plan(context):
+    def plan(model, context, rows):
+        assert model is net and len(rows) == 2
         assert context.here.tolist() == [0, 1]
         events.append("plan")
-        return [(2, 3, 4), ()]
-    monkeypatch.setattr(net, "plan", plan)
+        return [(p, dict(chosen=0, scores=[1.]*5, complete=[True]*5,
+                         options=[[g.ids[u] for u in p]]*5)) for p in [(2, 3, 4), ()]]
+    monkeypatch.setattr("keypoint_plan.choose", plan)
     drive, missing, stop = run_plan(net, net.encode(maps(m)), g, starts, 117)
     assert events == ["read", "plan"]
     assert drive["departure_plan"] == [m.ids[2], m.ids[3], m.ids[4]]
@@ -714,6 +717,66 @@ def test_single_departure_executes_all_legs_before_stop(case, monkeypatch):
     drive["decisions"][1]["selected"] = m.ids[4]
     with pytest.raises(ValueError, match="deviated"):
         verify_plan(drive)
+
+
+def test_route_ranking_targets_follow_actual_motion_and_preserve_order(case):
+    from cognitive_vln.map_policy.rollout import Start
+    from keypoint_plan import decision_geometry
+    from keypoint_ranking import expand, ranking_loss, targets, winners
+    _, maps, m = case
+    net = make_plan_model().eval()
+    x = m.index
+    proposals = [expand(x, 0, p, budget) for p, budget in (
+        ((2, 2, 3, 4), 5), ((2, 3, 4), 4), ((4,), 3), ((), 3), (None, 117))]
+    assert proposals[0].route == (0, 1, 2, 1, 3, 4) and proposals[0].complete
+    assert proposals[1].route == proposals[0].route[:-1] and not proposals[1].complete
+    assert proposals[2].route == (0, 1, 3, 4)
+    assert proposals[3].complete and not proposals[4].complete
+    start = Start("a", 0, [0., 0., 0., 1.], torch.randn(5, 768))
+    state = net(net.encode(maps(m)), [start])
+    demo = SimpleNamespace(eid="a", route=proposals[0].route)
+    labels = torch.tensor(targets(x, [proposals], [demo], {"a": {3, 4}}, 3.))
+    assert labels[0, :, 0].tolist() == [1, 0, 1, 0, 0]
+    assert labels[0, 4, 1] == 0
+    assert labels[0, 0, 1] == 1 > labels[0, 2, 1]
+    nearby = decision_geometry(x, "cpu", 3.)[1]
+    logits = net.critic(state, net.navigation.mix, [proposals], nearby)
+    other = net.critic(state, net.navigation.mix, [proposals[::-1]], nearby)
+    torch.testing.assert_close(logits, other.flip(1))
+    ranking_loss(logits, labels).backward()
+    for layer in (net.critic, net.navigation.mix, net.reader.language, maps.model):
+        assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in layer.parameters())
+        assert any(p.grad.abs().sum() for p in layer.parameters())
+    values = torch.tensor([[.3, 1., .8, .8, .4]])
+    assert winners(values, [proposals]).item() == 2
+    assert winners(values, [[proposals[1]]*5]).item() == 0
+    with pytest.raises(ValueError):
+        winners(values * torch.nan, [proposals])
+
+
+def test_ranked_departure_is_reproducible_without_reference_or_ids(case, monkeypatch):
+    from cognitive_vln.map_policy.rollout import Start
+    from keypoint_plan import run_plan
+    from keypoint_plan_audit import verify_plan
+    _, maps, m = case
+    g = m.index.graph
+    g.ids = m.ids
+    net = make_plan_model().eval()
+    monkeypatch.setattr(net, "count_logits", lambda ctx: torch.ones(len(ctx.here), 4))
+    encoded = net.encode(maps(m))
+    start = Start("a", 0, [0., 0., 0., 1.], torch.randn(5, 768))
+    other = Start("b", 0, start.rotation, start.words)
+    first, = run_plan(net, encoded, g, [start], 117)
+    torch.rand(73)
+    second, = run_plan(net, encoded, g, [other], 117)
+    assert first["ranking"] == second["ranking"] and first["policy_calls"] == 1
+    rank = first.pop("ranking")
+    with pytest.raises(ValueError, match="Missing route ranking"):
+        verify_plan(first)
+    first["ranking"] = rank
+    rank["chosen"] = (rank["chosen"] + 1) % 5
+    with pytest.raises(ValueError, match="highest feasible"):
+        verify_plan(first)
 
 
 def test_one_route_denoising_freezes_confident_slots_and_never_resamples(case, monkeypatch):

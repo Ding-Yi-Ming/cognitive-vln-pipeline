@@ -82,5 +82,6 @@ def test_overlay_keeps_batch_schedule_and_old_pool_across_eight_epochs():
             for i in ids:
                 assert pools[s].texts[i] == i == pools[s].demos[i].eid
         assert sum(info["counts"].values()) == sum(i in replacements for _, group in before for i in group)
-    assert len(seen) == len(original) and set(seen.values()) == {1}
+    assert seen == Counter({d.eid: 1 for d in replacements.values()} |
+                           {i: 2 for i in original if i.startswith("scale/")})
     assert not any(i.endswith("/via") for i in original)

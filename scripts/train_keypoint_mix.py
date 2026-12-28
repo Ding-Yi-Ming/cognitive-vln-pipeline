@@ -13,14 +13,15 @@ import train_k4 as k
 import keypoint_dagger
 import keypoint_epoch
 import keypoint_grpo
+import keypoint_ranking
 from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.static_map.common import save
 from keypoint_long_routes import distant_variants
 from keypoint_mixed_data import (
     ExpandedMaps, LONG_SOURCES, SCALE_BATCH, apply_via_routes, epoch_pools, expansion,
-    include_prefixes, load_long_routes, load_prefixes, load_via_routes, make_plan,
+    include_prefixes, load_gemini, load_long_routes, load_prefixes, load_via_routes, make_plan,
 )
-from keypoint_plan import PlanEvaluation, RoutePolicy
+from keypoint_plan import AGREEMENT_WEIGHT, PlanEvaluation, RoutePolicy
 from keypoint_plan_train import train as fit_plans
 from keypoint_route_graphs import RouteGraphs
 
@@ -58,19 +59,24 @@ def source_counts(pools):
         return i.split("/")[0] if "/" in i else name
 
     counts = Counter(source(s, i) for s, p in pools.items() for i in p.demos)
-    if set(counts) != set(SOURCES) | (LONG_SOURCES & pools.keys()):
+    if set(counts) != set(SOURCES) | ((LONG_SOURCES | {"gemini"}) & pools.keys()):
         raise ValueError("Missing training source")
     return dict(counts)
 
 
-def setup(out, folder, max_epochs, *, long_routes=None, via_routes=None, prefixes=None):
+def setup(out, folder, max_epochs, *, long_routes=None, via_routes=None, prefixes=None, gemini=None):
     info = read(out / "english-pool/english.json")
     if info != read(k.FOLDER / "english.json") or info != read(folder / "english-pool/english.json"):
         raise ValueError("English split or training roles changed")
     if max_epochs is not None and max_epochs < 1:
         raise ValueError("Epoch budget must be positive")
     settings = dict(
-        experiment="destination_conditioned_diffusion", sources=SOURCES, seed=k.SEED, max_epochs=max_epochs,
+        experiment="ranked_map_diffusion", seed=k.SEED, max_epochs=max_epochs,
+        sources=SOURCES + (["gemini"] if gemini else []),
+        scale_cycle=4, auxiliary_cycle=8,
+        ranking=dict(draws=keypoint_ranking.DRAWS, anchor=1, eval_seed=keypoint_ranking.EVAL_SEED,
+                     interval=keypoint_ranking.INTERVAL, tracking=keypoint_ranking.TRACKING,
+                     reference="one positive during training only", warmup=keypoint_ranking.WARMUP),
         decay_epochs=DECAY_EPOCHS, stages=["departure"],
         training_references=k.file_info(k.rxr_fit_pool.REFERENCES),
         **k.R2R_STOPPING, batch=k.BATCH, precision="bf16",
@@ -79,10 +85,11 @@ def setup(out, folder, max_epochs, *, long_routes=None, via_routes=None, prefixe
         scale_batch=SCALE_BATCH, data=str(folder),
         budget="all verified English demos + rotated rewrites and expansion per building",
         selection="R2R val_unseen success, SPL, nDTW", train_probe_samples=1024,
-        evaluation=dict(each_epoch=["r2r_val_unseen"], plans_per_start=1, replanning=False,
+        evaluation=dict(each_epoch=["r2r_val_unseen"], plans_per_start=1+keypoint_ranking.DRAWS,
+                        executed_per_start=1, replanning=False,
                         best_only=["val_seen", "rxr_en", "train_probes", "paired_wording"]),
         weights=dict(length=1., all_masked=1/3, random_masked=1/3, destination=1/3,
-                     paraphrase=k.TEXT_WEIGHT,
+                     paraphrase=k.TEXT_WEIGHT, agreement=AGREEMENT_WEIGHT, ranking=keypoint_ranking.WEIGHT,
                      per_view=dict(exact=.5, spatial=.5, spatial_groups="turns_and_goal_equal_if_masked")),
     )
     if long_routes is not None:
@@ -97,13 +104,16 @@ def setup(out, folder, max_epochs, *, long_routes=None, via_routes=None, prefixe
     if prefixes is not None:
         settings["prefixes"] = dict(directory=str(prefixes), coverage=read(prefixes / "coverage.json"),
                                     commands=k.file_info(prefixes / "commands.json"))
+    if gemini is not None:
+        settings["gemini"] = dict(directory=str(gemini), coverage=read(gemini / "coverage.json"),
+                                  commands=k.file_info(gemini / "commands.json"))
     c = k.configure(out, settings)
-    c.update(name="flat-graph-destination-diffusion", history=dict(type="start_only"),
+    c.update(name="flat-graph-ranked-diffusion", history=dict(type="start_only"),
              labels=dict(route="full_trace_with_equivalent_boundaries", stop="feasible_training_sites",
                          destination="all_training_stops_before_route_conditioning"),
              candidates=dict(mode="reachable_geometry", normalization="per_masked_slot", allow_revisit=True))
     c["policy"].update(actions="execute_departure_plan", decoder="masked_node_diffusion",
-                       draws=1, decode="confidence_order_and_terminal_graph_mass", replan=False)
+                       draws=1+keypoint_ranking.DRAWS, decode="rank_feasible_expanded_routes", replan=False)
     write(out / "data/config.json", c)
     write(out / "english-original.json", info)
     k.seed_all(k.SEED)
@@ -166,7 +176,7 @@ def final_evaluation(out, c, net, maps, ev, seen_ev, core, held, rows, *, finish
     status = k.phase_status(rows, "joint") if not finish else None
     write(out / "summary.json", dict(best_r2r=full, final=rows[-1], replay_verified=True,
           stop_reason="requested_boundary" if finish else "plateau" if status["stop"] else "epoch_budget",
-          scale_rotation_complete=len(rows) >= 8,
+          scale_rotation_complete=len(rows) >= 4, auxiliary_rotation_complete=len(rows) >= 8,
           wording=full["wording"], target_met=k.meets_target(full)
           and full["rxr"]["counts"]["success"] >= k.RXR_TARGET))
     print("Verified joint evaluation", tag, full["r2r"]["success"], full["rxr"]["sr"], flush=True)
@@ -223,7 +233,7 @@ def check_supervision(exposure, stats):
 
 
 def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=None, *,
-        grpo=False, prefixes=None):
+        grpo=False, prefixes=None, gemini=None):
     k.exit_if_paused(out)
     if grpo and resume_from is None:
         raise ValueError("Start GRPO from a supervised checkpoint")
@@ -235,7 +245,7 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
         long_routes = Path((manifests / "long-routes.path").read_text().strip())
     with k.stage(manifests, "preflight"):
         c, net, maps, core, variants, tasks, held, stops, ev, seen_ev = setup(
-            manifests, folder, max_epochs, long_routes=long_routes, via_routes=via_routes, prefixes=prefixes)
+            manifests, folder, max_epochs, long_routes=long_routes, via_routes=via_routes, prefixes=prefixes, gemini=gemini)
         extra, focus = supplement(manifests, long_routes, core, variants, maps, stops)
         replacements = {}
         if via_routes is not None:
@@ -245,6 +255,9 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
         if prefixes is not None:
             pairs = load_prefixes(prefixes, folder, via_routes, maps, replacements, stops)
             print("Checked short and long instruction pairs", len(pairs), flush=True)
+        gemini_tasks = load_gemini(gemini, folder, maps, stops) if gemini else None
+        if gemini_tasks:
+            print("Checked Gemini training demonstrations", len(gemini_tasks), flush=True)
         rates = c["training"]["learning_rates"]
         rows, opt = [], None
         if manifests != out:
@@ -263,6 +276,7 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
             print("On-policy GRPO", spec, flush=True)
     with k.stage(out, "joint"):
         replay = None
+        ranking = keypoint_ranking.Ranking()
         while not finish and (max_epochs is None or len(rows) < max_epochs):
             epoch = len(rows) + 1
             status = k.phase_status(rows, "joint")
@@ -274,10 +288,10 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
                 keypoint_epoch.apply_if_ready(out, rows[-1]["tag"], net, maps, opt)
             tag = f"joint-{epoch:02d}"
             dest = out / tag
-            print("Starting", tag, "one plan from departure", status, flush=True)
+            print("Starting", tag, "rank at departure, execute once", status, flush=True)
             with k.stage(out, "fit-" + tag):
                 dest.mkdir()
-                pools = epoch_pools(core, variants, tasks, epoch, focus=focus, long_routes=extra)
+                pools = epoch_pools(core, variants, tasks, epoch, focus=focus, long_routes=extra, gemini=gemini_tasks)
                 plan = make_plan(pools, f"{k.SEED}/{tag}")
                 via = apply_via_routes(pools, plan, replacements) if replacements else None
                 if pairs:
@@ -308,7 +322,9 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
                 if replay is None:
                     replay = RouteGraphs(net, maps)
                 stats = fit_plans(out, net, maps, pools, plan, opt, lr, tag, stops=stops,
-                                  replay=replay, grpo=group)
+                                  replay=replay, grpo=group, ranking=ranking)
+                if not stats.get("rank_groups") or not stats.get("rank_batches"):
+                    raise ValueError("Missing generated candidate groups")
                 if group and (stats["rl_rollouts"] != keypoint_grpo.DRAWS * stats["rl_groups"]
                               or not stats["rl_signal"]):
                     raise ValueError("Invalid on-policy exposure")
@@ -336,10 +352,12 @@ if __name__ == "__main__":
     parser.add_argument("--via-routes", type=Path, help="Verified alternatives for synthetic expansion slots")
     parser.add_argument("--prefixes", type=Path, help="Audit-verified prefix pairs in the expansion maps")
     parser.add_argument("--resume-from", type=Path, help="Resume the same architecture at an epoch boundary")
+    parser.add_argument("--gemini", type=Path, help="Replay-verified additional English instructions")
     parser.add_argument("--grpo", action="store_true", help="Add on-policy route groups to supervised continuation")
     args = parser.parse_args()
     run(args.out.resolve(), args.folder.resolve(), args.max_epochs,
         args.resume_from.resolve(strict=True) if args.resume_from else None,
         args.long_routes.resolve(strict=True) if args.long_routes else None,
         args.via_routes.resolve(strict=True) if args.via_routes else None, grpo=args.grpo,
-        prefixes=args.prefixes.resolve(strict=True) if args.prefixes else None)
+        prefixes=args.prefixes.resolve(strict=True) if args.prefixes else None,
+        gemini=args.gemini.resolve(strict=True) if args.gemini else None)

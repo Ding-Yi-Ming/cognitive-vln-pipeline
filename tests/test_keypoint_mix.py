@@ -98,8 +98,9 @@ def test_full_english_inputs_never_trade_for_extra_data():
             key = f"{src}/{i}"
             tasks[key] = demo(key, src)
     seen = Counter()
+    new = {"gemini/core/new": demo("gemini/core/new", "core")}
     for epoch in range(1,9):
-        current = epoch_pools(pools, variants, tasks, epoch)
+        current = epoch_pools(pools, variants, tasks, epoch, gemini=new)
         seq = make_plan(current, epoch)
         for src, (ids, groups) in seq:
             seen.update(ids)
@@ -110,7 +111,10 @@ def test_full_english_inputs_never_trade_for_extra_data():
                 texts = [i for src,(_,groups) in seq if src == name for g in groups for i in g]
                 assert sorted(texts) == sorted(p.texts)
                 assert set(pools[name].demos) <= set(rows)
-    assert all(seen[i] == 1 for i in tasks)
+        if epoch == 4:
+            assert all(seen[i] == 1 for i in tasks if i.startswith("scale/"))
+    assert seen["gemini/core/new"] == 8
+    assert all(seen[i] == (2 if i.startswith("scale/") else 1) for i in tasks)
     assert all(seen[i] == 8 and seen[d.eid] == 2 for i,d in variants.items())
 
 

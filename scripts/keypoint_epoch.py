@@ -147,7 +147,8 @@ def resume_epoch(out, folder, net, maps, rates, decay_epochs):
         if before[key] != after[key]:
             raise ValueError(f"Architecture migration required for {key}")
     for key in ("seed", "sources", "freeze_text_backbone", "selection", "data", "max_epochs",
-                "precision", "phases", "learning_rates", "batch", "training_references", "prefixes"):
+                "precision", "phases", "learning_rates", "batch", "training_references", "prefixes",
+                "gemini", "scale_cycle", "auxiliary_cycle", "ranking"):
         if before["training"].get(key) != after["training"].get(key):
             raise ValueError(f"Training contract changed for {key}")
     checkpoint = load(out / "optimizer.pt")

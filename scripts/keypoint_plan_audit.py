@@ -2,6 +2,7 @@
 
 import gzip
 import json
+import math
 from itertools import groupby
 
 
@@ -13,6 +14,17 @@ def verify_plan(run):
         return
     if not nodes or not decisions or run["policy_calls"] != 1:
         raise ValueError("Expected exactly one departure plan")
+    rank = run.get("ranking")
+    if not rank:
+        raise ValueError("Missing route ranking")
+    scores, flags, options = rank["scores"], rank["complete"], rank["options"]
+    if (len(scores) != 5 or len(options) != len(scores) or len(flags) != len(scores)
+            or not all(map(math.isfinite, scores)) or not all(type(c) is bool for c in flags)):
+        raise ValueError("Incomplete route ranking")
+    chosen = max((i for i, ok in enumerate(flags) if ok), key=scores.__getitem__, default=0)
+    if (rank["chosen"] != chosen or options[chosen] != run["departure_plan"]
+            or flags[chosen] != (run["status"] == "STOP")):
+        raise ValueError("Executed route differs from highest feasible score")
     points = [u for u, _ in groupby(run["departure_plan"])]
     cursor = 0
     if run["status"] == "STOP":

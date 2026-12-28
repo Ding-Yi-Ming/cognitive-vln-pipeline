@@ -33,7 +33,10 @@ class RouteGraphs:
 
     def __init__(self, net, maps):
         self.net, self.maps = net, maps
-        self.parameters = tuple(p for m in (net, maps) for p in m.parameters() if p.requires_grad)
+        # The trajectory critic runs only on eager, sampled batches.
+        self.parameters = tuple(p for name, p in net.named_parameters()
+                                if p.requires_grad and not name.startswith("critic.")) + tuple(
+                                    p for p in maps.parameters() if p.requires_grad)
         self.gradients = [torch.empty_like(p) for p in self.parameters]
         self.pool = torch.cuda.graph_pool_handle()
         self.stream = torch.cuda.Stream()
@@ -61,7 +64,7 @@ class RouteGraphs:
         current.wait_stream(self.stream)
         return graph, metrics
 
-    def run(self, base, starts, targets, choices, sites):
+    def run(self, base, starts, targets, choices, sites, pairs):
         # Large maps already saturate the device. Avoid paying for extra
         # attention over padded instructions on those maps.
         if len(starts) != BATCH or len(base.ids) > 4096:
@@ -75,6 +78,10 @@ class RouteGraphs:
         shapes = padded_shapes(batch, words=capacity, slots=16, choices=256)
         if shapes is None:
             return None
+        if pairs.shape != (len(starts), len(starts)) or pairs.dtype != torch.bool:
+            raise ValueError("Missing same-route mask for CUDA replay")
+        batch = (*batch, pairs)
+        shapes = (*shapes, pairs.shape)
         key = (base.scene, capacity)
         if key not in self.graphs:
             # Cache the unchanging raw topology outside the capture. Learned
