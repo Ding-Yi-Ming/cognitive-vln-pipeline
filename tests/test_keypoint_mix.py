@@ -157,13 +157,66 @@ def unseen_rollout(success):
                 counts={"success": success}, spl=0.4, ndtw=0.5)
 
 
-def test_staged_plateau_skips_next_fit_and_still_verifies(tmp_path, monkeypatch):
+def test_joint_plateaus_advance_training_without_resetting_selection():
+    import train_k4 as k
+
+    rows = []
+    def complete(n):
+        status = k.training_status(rows, "joint")
+        assert not status["stop"]
+        rows.append(dict(phase="joint", tag=f"joint-{len(rows)+1:02d}", r2r=unseen_rollout(n),
+                         training={"exposure": {"stage": status["next_stage"]}}))
+        return k.training_status(rows, "joint")
+
+    for score in (454, 674, 764, 790, 790, 795):
+        assert complete(score)["next_stage"] == "demonstration"
+    assert complete(799)["next_stage"] == "recovery"  # only nine gains over 790
+    for score in (791, 793):
+        assert complete(score)["next_stage"] == "recovery"
+    assert complete(798)["next_stage"] == "feedback"
+    for score in (790, 795, 809, 800, 808):
+        assert not complete(score)["stop"]
+    state = complete(809)
+    assert state["stop"] and state["stage_epochs"] == 6 and state["best"] == "joint-13"
+    rows[-1]["training"]["exposure"]["stage"] = "recovery"
+    with pytest.raises(ValueError, match="transition"):
+        k.training_status(rows, "joint")
+
+
+@pytest.mark.parametrize("stage", ["demonstration", "recovery", "feedback"])
+def test_supervision_for_each_joint_stage(stage, monkeypatch):
     import train_keypoint_mix as mix
 
-    folder = tmp_path / "epoch-updates" / "joint-03"
+    feedback = dict(sources=["r2r", "rxr"], rollouts=4)
+    pools = {s: SimpleNamespace() for s in ("r2r", "rxr", "geometry")}
+    calls = []
+    def collect(*args, sample_continuations):
+        calls.append(sample_continuations)
+        return {"collected": 3}
+    monkeypatch.setattr(mix.keypoint_dagger, "aggregate", collect)
+    exposure = {}
+    sources = mix.prepare_supervision(stage, feedback, exposure, None, None, [{}], 4,
+                                      None, None, {}, pools, None)
+    assert exposure["stage"] == stage
+    assert calls == {"demonstration": [], "recovery": [False], "feedback": [True]}[stage]
+    assert ("dagger" in exposure) == (stage != "demonstration")
+    assert ("collection_seconds" in exposure) == (stage != "demonstration")
+    assert sources == ({"r2r", "rxr"} if stage == "feedback" else set())
+    assert {s for s, p in pools.items() if getattr(p, "feedback_rollouts", None) == 4} == sources
+
+
+@pytest.mark.parametrize("finish", [False, True])
+def test_staged_plateau_skips_next_fit_and_still_verifies(tmp_path, monkeypatch, finish):
+    import train_keypoint_mix as mix
+
+    stages = ("demonstration",) if finish else mix.k.JOINT_STAGES
+    folder = tmp_path / "epoch-updates" / f"joint-{3*len(stages):02d}"
     folder.mkdir(parents=True)
-    rows = [dict(phase="joint", tag=f"joint-{i:02d}", r2r=unseen_rollout(n))
-            for i, n in enumerate((991, 978, 990), 1)]
+    if finish:
+        (folder / "finish-after-validation").touch()
+    rows = [dict(phase="joint", tag=f"joint-{i:02d}", r2r=unseen_rollout(n),
+                 training={"exposure": {"stage": stages[(i-1)//3]}})
+            for i, n in enumerate((991, 978, 990)*len(stages), 1)]
     config = dict(training=dict(learning_rates={}, feedback={}))
     monkeypatch.setattr(mix.keypoint_epoch, "setup_root", lambda root: folder)
     monkeypatch.setattr(mix, "setup", lambda *a, **kw: (config,) + (None,)*9)
@@ -171,10 +224,30 @@ def test_staged_plateau_skips_next_fit_and_still_verifies(tmp_path, monkeypatch)
     monkeypatch.setattr(mix.keypoint_epoch, "resume_epoch", lambda *a: (rows, None, None))
     monkeypatch.setattr(mix, "epoch_pools", lambda *a, **kw: pytest.fail("unexpected extra epoch"))
     calls = []
-    monkeypatch.setattr(mix, "final_evaluation", lambda *args: calls.append(args[-1]))
-    mix.run(tmp_path, None, 12)
-    assert calls == [rows] and not (tmp_path / "joint-04").exists()
+    monkeypatch.setattr(mix, "final_evaluation", lambda *args, finish: calls.append((args[-1], finish)))
+    mix.run(tmp_path, None, None)
+    assert calls == [(rows, finish)] and not (tmp_path / f"joint-{len(rows)+1:02d}").exists()
     assert mix.read(tmp_path / "joint.exit") == mix.read(tmp_path / "verify.exit") == 0
+
+
+def test_joint_rejects_unintended_feedback_and_incomplete_corrections():
+    from train_keypoint_mix import check_supervision
+
+    stats = dict(by_source={"r2r": {}}, feedback={}, paired_starts={})
+    check_supervision(dict(stage="demonstration"), stats)
+    exposure = dict(stage="recovery", dagger={"states": 7})
+    with pytest.raises(ValueError, match="count"):
+        check_supervision(exposure, stats)
+    stats["by_source"]["r2r"]["dagger_states"] = 7
+    check_supervision(exposure, stats)
+    stats["feedback"]["attempts"] = 32
+    with pytest.raises(ValueError, match="before feedback"):
+        check_supervision(exposure, stats)
+    exposure["stage"] = "feedback"
+    with pytest.raises(ValueError, match="Missing"):
+        check_supervision(exposure, stats)
+    stats["paired_starts"]["near"] = 4
+    check_supervision(exposure, stats)
 
 
 def test_joint_intermediate_only_validates_complete_unseen(tmp_path, monkeypatch):

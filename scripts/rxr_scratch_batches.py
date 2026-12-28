@@ -2,6 +2,7 @@
 
 import math
 import random
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -321,12 +322,18 @@ def update(net, maps, pool, batch, opt, check, *, trials=None, stops=None, onlin
     opt.zero_grad(set_to_none=True)
     extra = {"replan_states": sum(len(s.samples) - 1 - pool.demos[s.eid].cost[0]
                                    for s in segments)}
+    timings = {}
     if online:
         from keypoint_feedback import grouped_feedback
+        started = time.perf_counter()
         extra["feedback"] = grouped_feedback(net, maps, pool, ids, stops, check)
+        timings["feedback"] = time.perf_counter() - started
     if pool.corrections and any(i in pool.corrections for i in ids):
         from keypoint_dagger import train_corrections
+        started = time.perf_counter()
         extra.update(train_corrections(net, maps, base, ids, pool, stops, check))
+        timings["correction"] = time.perf_counter() - started
+    extra["timing_seconds"] = timings
     stats = torch.zeros(14, device=device)
     same_count = distinct_count = heading_count = 0
     pair_count = paired_states = shared_arrivals = 0

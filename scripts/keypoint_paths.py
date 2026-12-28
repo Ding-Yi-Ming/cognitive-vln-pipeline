@@ -1,5 +1,6 @@
 """Conventional routing, independent of network scores or reference annotations."""
 
+from functools import lru_cache
 from heapq import heappop, heappush
 
 
@@ -86,12 +87,32 @@ def teaching_plan(graph, route):
     return route, end, cost
 
 
+@lru_cache(maxsize=1)
+def _routes():
+    """Build the companion CPU kernel once from the running worker's snapshot."""
+    import ctypes
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    import numpy as np
+
+    with tempfile.TemporaryDirectory() as build:
+        lib = Path(build) / "routes.so"
+        subprocess.run(["g++", "-std=c++17", "-O3", "-ffp-contract=off", "-fPIC", "-shared",
+                        str(Path(__file__).with_suffix(".cpp")), "-o", str(lib)], check=True)
+        run = ctypes.CDLL(str(lib)).routes
+    columns = np.ctypeslib.ndpointer(np.int64, ndim=1, flags="C_CONTIGUOUS")
+    costs = np.ctypeslib.ndpointer(np.float64, ndim=1, flags="C_CONTIGUOUS")
+    run.argtypes = [ctypes.c_int64] * 3 + [columns, columns, costs] + [ctypes.c_void_p] * 4
+    run.restype = ctypes.c_int
+    return run
+
+
 class PointIndex:
     """All physical points, in node order. Only directed reachability restricts GO."""
 
     def __init__(self, graph):
-        from functools import lru_cache
-
         import numpy as np
 
         if not graph.links:
@@ -100,40 +121,55 @@ class PointIndex:
         self.rows = np.asarray(sorted(graph.links), dtype=np.int64)
         self.column = {u: i for i, u in enumerate(self.rows)}
         column = self.column
-        # Dense columns are in original node order, so heap ties break exactly
-        # as in _settled. Keep recorded edge lengths at their original precision.
-        neighbors = [
-            [(column[v], e.length) for v, e in graph.links[u].items()]
-            for u in self.rows
-        ]
+        n = len(column)
+        offsets = [0]
+        edges, lengths = [], []
+        for row in self.rows:
+            for v, edge in graph.links[row].items():
+                edges.append(column[v])
+                lengths.append(edge.length)
+            offsets.append(len(edges))
+        csr = (np.asarray(offsets, dtype=np.int64), np.asarray(edges, dtype=np.int64),
+               np.asarray(lengths, dtype=np.float64))
+        if not np.isfinite(csr[2]).all() or (csr[2] < 0).any():
+            raise ValueError("Expected finite nonnegative edge lengths")
+        self._csr = csr
 
         @lru_cache(maxsize=256)
         def tree(node):
-            # One tree per current position, with the executor's exact tie break.
-            # Entries use point columns, which need not be raw graph node IDs.
             start = column[node]
-            n = len(column)
-            distance = [float("inf")] * n
-            departure = [start] * n
-            predecessor = [start] * n
-            distance[start] = 0.0
-            queue = [(0.0, start)]
-            while queue:
-                cost, u = heappop(queue)
-                if cost != distance[u]:
-                    continue
-                for v, length in neighbors[u]:
-                    new = cost + length
-                    if new < distance[v]:
-                        distance[v] = new
-                        predecessor[v] = u
-                        departure[v] = v if u == start else departure[u]
-                        heappush(queue, (new, v))
-            return (np.asarray(distance, dtype=np.float32),
-                    np.asarray(departure, dtype=np.int64),
-                    np.asarray(predecessor, dtype=np.int64))
+            distance = np.empty(n, np.float32)
+            departure = np.empty(n, np.int64)
+            predecessor = np.empty(n, np.int64)
+            if _routes()(n, start, start+1, *csr, distance.ctypes.data, departure.ctypes.data,
+                         predecessor.ctypes.data, None):
+                raise MemoryError("Could not build a route tree")
+            return distance, departure, predecessor
 
         self.tree = tree
+
+    def distances(self):
+        """Compute both all-pairs tables once per map, in disjoint blocks of rows."""
+        from concurrent.futures import ThreadPoolExecutor
+        import numpy as np
+
+        n = len(self.rows)
+        meters = np.empty((n, n), np.float32)
+        hops = np.empty((n, n), np.uint8)
+        run = _routes()
+        block = max(512, (n + 3) // 4)
+
+        def fill(start):
+            if run(n, start, min(n, start + block), *self._csr, meters[start].ctypes.data,
+                   None, None, hops[start].ctypes.data):
+                raise MemoryError("Could not build navigation distances")
+
+        if n <= block:
+            fill(0)
+        else:
+            with ThreadPoolExecutor(max_workers=4) as workers:
+                list(workers.map(fill, range(0, n, block)))
+        return meters, hops
 
     def path(self, source, target):
         """Follow the same predecessors used to score points at this pose."""

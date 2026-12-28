@@ -30,6 +30,26 @@ def test_recovery_matches_ordered_labels_including_ties_and_backtracking():
                     assert recovery_columns(index, route, cursor, node, budget) == expected
 
 
+def test_parallel_distances_keep_directed_reachability_and_hop_limits():
+    from keypoint_paths import PointIndex
+
+    # Cross a parallel block boundary, with zero-length arcs and isolated roots.
+    n = 520
+    edges = {i: {i+1: SimpleNamespace(length=1.)} for i in range(n-1)}
+    edges[n-1] = {}
+    edges[1][3] = SimpleNamespace(length=10.)
+    edges[3][4].length = 0.
+    index = PointIndex(SimpleNamespace(links=edges))
+    meters, hops = index.distances()
+    assert meters.dtype == np.float32 and hops.dtype == np.uint8
+    assert meters[0,4] == 3 and hops[0,4] == 3
+    assert meters[1,3] == 2 and hops[1,3] == 1
+    assert np.isinf(meters[517,1]) and hops[517,1] == 255
+    assert hops[10,264] == 254 and hops[10,265] == hops[10,519] == 255
+    for i in (0, 1, 3, 510, 511, 512, 519):
+        np.testing.assert_array_equal(meters[i], index.tree(i)[0])
+
+
 def test_feedback_only_for_audited_natural_sources():
     from keypoint_feedback import feedback_source
     for prefix in ("", "rewrite/"):
@@ -125,6 +145,7 @@ def test_staged_code_stays_fixed_and_does_not_overwrite_the_next_epoch(tmp_path,
     scripts.mkdir()
     worker = scripts / "train_k4.py"
     worker.write_text("x = 1\n")
+    (scripts / "keypoint_paths.cpp").write_text("// source\n")
     git("add", "scripts")
     git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "setup")
     monkeypatch.setattr(e, "__file__", str(scripts / "keypoint_epoch.py"))
@@ -138,6 +159,13 @@ def test_staged_code_stays_fixed_and_does_not_overwrite_the_next_epoch(tmp_path,
     assert json.loads((staged / "change.json").read_text())["reason"] == "test"
     worker.write_text("x = 3\n")
     assert (staged / "code/train_k4.py").read_text() == "x = 1\n"
+    assert (staged / "code/keypoint_paths.cpp").read_text() == "// source\n"
     (out / "r2r-02").mkdir()
     with pytest.raises(ValueError, match="already started"):
         e.prepare_update(out, "r2r-01", "too late")
+    worker.write_text("x = 1\n")
+    (out / "expanded.path").touch()
+    (out / "joint-04").mkdir()
+    control = e.prepare_update(out, "joint-04", "control complete", finish=True)
+    assert (control / "finish-after-validation").is_file()
+    assert json.loads((control / "change.json").read_text())["finish"]

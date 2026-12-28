@@ -1,0 +1,73 @@
+// Directed traversal of dense columns sorted by the original graph node id.
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <queue>
+#include <utility>
+#include <vector>
+
+using Column = int64_t;
+using Entry = std::pair<double, Column>;
+
+// For a single pose return the executor's tree. For a range of origins return
+// metric distances and minimum edge counts for the static policy features.
+extern "C" int routes(Column n, Column begin, Column end, const Column* offsets,
+                      const Column* edges, const double* lengths, float* meters,
+                      Column* first, Column* parent, uint8_t* hops) noexcept {
+    try {
+        std::vector<double> distance(n);
+        std::vector<Column> bfs(n);
+        std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> heap;
+        for (Column root = begin; root < end; ++root) {
+            std::fill(distance.begin(), distance.end(), std::numeric_limits<double>::infinity());
+            distance[root] = 0;
+            if (parent) {
+                std::fill_n(parent, n, root);
+                std::fill_n(first, n, root);
+            }
+            heap.emplace(0., root);
+            while (!heap.empty()) {
+                const auto [cost, u] = heap.top();
+                heap.pop();
+                if (cost != distance[u]) continue;
+                for (Column j = offsets[u]; j < offsets[u + 1]; ++j) {
+                    const Column v = edges[j];
+                    const double proposed = cost + lengths[j];
+                    // Equal distances leave the first settled predecessor in place.
+                    if (proposed < distance[v]) {
+                        distance[v] = proposed;
+                        if (parent) {
+                            parent[v] = u;
+                            first[v] = u == root ? v : first[u];
+                        }
+                        heap.emplace(proposed, v);
+                    }
+                }
+            }
+            std::copy(distance.begin(), distance.end(), meters);
+            meters += n;
+            if (!hops) continue;
+            // A shortest metric route need not use the fewest edges. Keep the
+            // original saturation at 255 for unreachable or very distant pairs.
+            std::fill_n(hops, n, 255);
+            hops[root] = 0;
+            bfs[0] = root;
+            Column count = 1;
+            for (Column i = 0; i < count; ++i) {
+                const Column u = bfs[i];
+                if (hops[u] >= 254) continue;
+                for (Column j = offsets[u]; j < offsets[u + 1]; ++j) {
+                    const Column v = edges[j];
+                    if (hops[v] != 255) continue;
+                    hops[v] = hops[u] + 1;
+                    bfs[count++] = v;
+                }
+            }
+            hops += n;
+        }
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}

@@ -145,7 +145,7 @@ def alternatives(out, ids, demos, net, maps, stops, encoded):
 
 
 @torch.inference_mode()
-def collect_shard(out, selected, demos, net, maps, stops, epoch):
+def collect_shard(out, selected, demos, net, maps, stops, epoch, sample_continuations):
     """Use the same deterministic rollout and STOP as validation on train maps only."""
     training = net.training, maps.training
     net.eval()
@@ -179,7 +179,7 @@ def collect_shard(out, selected, demos, net, maps, stops, epoch):
                         actions=[reverse[q["selected"]] if q["selected"] is not None else None
                                  for q in decisions])
             missed = [i for i in ids if i in failed]
-            if missed:
+            if missed and sample_continuations:
                 # Sampling must not perturb later dropout or online rollout seeds.
                 device = encoded.memory.rows.device
                 with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
@@ -195,7 +195,7 @@ def collect_shard(out, selected, demos, net, maps, stops, epoch):
             del encoded
         candidates = {s: {i: [r["nodes"] for r in traces] for i, traces in options.items()}
                       for s, options in choices.items()}
-        for i, rank in verify(out, candidates).items():
+        for i, rank in (verify(out, candidates) if candidates else {}).items():
             trace = failed[i]
             trace["continuation"] = choices[trace["scene"]][i][rank]
             counts["verified"] += 1
@@ -205,7 +205,7 @@ def collect_shard(out, selected, demos, net, maps, stops, epoch):
     return failed, counts
 
 
-def aggregate(out, dest, previous, epoch, seed, net, maps, core, pools, stops):
+def aggregate(out, dest, previous, epoch, seed, net, maps, core, pools, stops, *, sample_continuations):
     """Replace refreshed episodes even when the policy has since learned them."""
     selected = shard(core, epoch, seed)
     demos = {i: d for pool in core.values() for i, d in pool.demos.items()}
@@ -215,7 +215,7 @@ def aggregate(out, dest, previous, epoch, seed, net, maps, core, pools, stops):
         if prior["epoch"] != epoch - 1 or prior["summary"] != previous["training"]["exposure"]["dagger"]:
             raise ValueError("Incorrect aggregation boundary")
         old = prior["traces"]
-    failed, counts = collect_shard(out, selected, demos, net, maps, stops, epoch)
+    failed, counts = collect_shard(out, selected, demos, net, maps, stops, epoch, sample_continuations)
     refreshed = {i for ids in selected.values() for i in ids}
     if (counts["collected"] != len(refreshed)
             or counts["success"] + len(failed) != len(refreshed)):

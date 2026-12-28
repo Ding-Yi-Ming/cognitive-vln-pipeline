@@ -4,8 +4,6 @@ from functools import lru_cache
 
 import numpy as np
 import torch
-from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import dijkstra
 
 
 @lru_cache(maxsize=768)
@@ -34,11 +32,7 @@ def roads(index):
     for i, values in enumerate(exits):
         if values:
             turns[i, :len(values)] = values
-    matrix = csr_matrix((length, (src, dst)), shape=(n, n))
-    # Never confuse the edge count on the metric shortest path with a lower
-    # bound on the number of edges on ANY possible continuation.
-    meters = dijkstra(matrix, directed=True).astype(np.float32)
-    hops = dijkstra(matrix, directed=True, unweighted=True).clip(max=255).astype(np.uint8)
+    meters, hops = index.distances()
     ids = np.asarray(src, dtype=np.int64) * n + np.asarray(dst, dtype=np.int64)
     order = ids.argsort()
     attrs = np.zeros((len(ids)+1, 3), np.float32)

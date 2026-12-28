@@ -11,11 +11,13 @@ import sys
 import tempfile
 
 
-def prepare_update(out, after, reason, *, long_routes=None):
+def prepare_update(out, after, reason, *, long_routes=None, finish=False):
     """Publish a complete, committed snapshot. The active worker never reads a checkout."""
     if not re.fullmatch(r"(joint|r2r)-[0-9]{2,}", after) or not reason.strip():
         raise ValueError("Specify the current epoch and a reason")
     phase = "joint" if (out / "expanded.path").exists() else "r2r"
+    if finish and (phase != "joint" or long_routes is not None):
+        raise ValueError("Only a mixed run can finish at a boundary without new data")
     if not after.startswith(phase + "-") or not (out / after).is_dir():
         raise ValueError("Specify the active training epoch")
     root = Path(__file__).resolve().parents[1]
@@ -53,15 +55,18 @@ def prepare_update(out, after, reason, *, long_routes=None):
         code = staging / "code"
         code.mkdir(parents=True)
         for name in git("ls-tree", "--name-only", revision + ":scripts").splitlines():
-            if name.endswith(".py"):
+            if name.endswith((".py", ".cpp")):
                 source = subprocess.check_output(["git", "show", f"{revision}:scripts/{name}"], cwd=root)
-                compile(source, name, "exec")
+                if name.endswith(".py"):
+                    compile(source, name, "exec")
                 (code / name).write_bytes(source)
         (staging / "revision.txt").write_text(revision + "\n")
+        if finish:
+            (staging / "finish-after-validation").touch()
         if long_routes is not None:
             (staging / "long-routes.path").write_text(str(long_routes) + "\n")
         (staging / "change.json").write_text(json.dumps(
-            dict(after=after, revision=revision, reason=reason), ensure_ascii=False, indent=2))
+            dict(after=after, revision=revision, reason=reason, finish=finish), ensure_ascii=False, indent=2))
         active()
         staging.rename(dest)
     return dest
@@ -118,8 +123,6 @@ def apply_if_ready(out, tag, net, maps, opt):
 
 
 def resume_epoch(out, folder, net, maps, rates, decay_epochs):
-    import numpy as np
-    import torch
     import train_k4 as k
     from cognitive_vln.static_map.common import load
 
@@ -127,7 +130,8 @@ def resume_epoch(out, folder, net, maps, rates, decay_epochs):
     phase = tag.split("-")[0]
     with (out / "epochs.jsonl").open() as stream:
         rows = list(map(json.loads, stream))
-    status = k.phase_status(rows, phase)
+    status = (k.phase_status if (folder / "finish-after-validation").exists()
+              else k.training_status)(rows, phase)
     if not rows or rows[-1]["tag"] != tag or status["epochs"] != len(rows):
         raise ValueError("Epoch history does not match the requested boundary")
     for row in rows:
@@ -148,6 +152,20 @@ def resume_epoch(out, folder, net, maps, rates, decay_epochs):
             raise ValueError(f"Training contract changed for {key}")
     checkpoint = load(out / "optimizer.pt")
     boundary = load(folder / "boundary.pt")
+    opt, lr, steps = restore_boundary(out, tag, rows, net, maps, rates, decay_epochs, checkpoint, boundary)
+    k.write(out / "r2r-status.json", status)
+    k.write(folder / "resumed.json", dict(through=tag, steps=steps, lr=lr.get_last_lr(),
+                                         validation=status))
+    print("Resumed training", tag, steps, lr.get_last_lr(), flush=True)
+    return rows, opt, lr
+
+
+def restore_boundary(out, tag, rows, net, maps, rates, decay_epochs, checkpoint, boundary):
+    """Restore the post-validation state, including the ordering of optimizer parameters."""
+    import numpy as np
+    import torch
+    import train_k4 as k
+
     if checkpoint["tag"] != tag or boundary["tag"] != tag:
         raise ValueError("Optimizer and weights are from different epochs")
     k.restore(out, tag, net, maps)
@@ -163,12 +181,7 @@ def resume_epoch(out, folder, net, maps, rates, decay_epochs):
     np.random.set_state(boundary["numpy"])
     torch.set_rng_state(boundary["cpu"])
     torch.cuda.set_rng_state(boundary["cuda"])
-    # A new stopping policy can take effect immediately, before any more updates.
-    k.write(out / "r2r-status.json", status)
-    k.write(folder / "resumed.json", dict(through=tag, steps=steps, lr=lr.get_last_lr(),
-                                         validation=status))
-    print("Resumed training", tag, steps, lr.get_last_lr(), flush=True)
-    return rows, opt, lr
+    return opt, lr, steps
 
 
 if __name__ == "__main__":
@@ -176,7 +189,8 @@ if __name__ == "__main__":
     parser.add_argument("run", type=Path)
     parser.add_argument("--after", required=True)
     parser.add_argument("--reason", required=True)
+    parser.add_argument("--finish", action="store_true", help="Verify the best checkpoint after this epoch")
     parser.add_argument("--long-routes", type=Path, help="Additional verified training directory")
     args = parser.parse_args()
     print(prepare_update(args.run.resolve(strict=True), args.after, args.reason,
-                         long_routes=args.long_routes))
+                         long_routes=args.long_routes, finish=args.finish))

@@ -3,6 +3,7 @@ import argparse
 import json
 import math
 import random
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from keypoint_policy import KeypointPolicy
 
 RATES = dict(navigation_lr=1e-4, front_lr=1e-4, map_lr=6e-5)
 FEEDBACK_ROLLOUTS = 4
+DECAY_EPOCHS = 12
 SOURCES = ["r2r", "rxr", "rewrite", "scale", "landmarks", "geometry"]
 
 
@@ -61,10 +63,11 @@ def setup(out, folder, max_epochs, *, long_routes=None):
     info = read(out / "english-pool/english.json")
     if info != read(k.FOLDER / "english.json") or info != read(folder / "english-pool/english.json"):
         raise ValueError("English split or training roles changed")
-    if max_epochs < 1:
+    if max_epochs is not None and max_epochs < 1:
         raise ValueError("Epoch budget must be positive")
     settings = dict(
         experiment="flat_joint_route_goal", sources=SOURCES, seed=k.SEED, max_epochs=max_epochs,
+        decay_epochs=DECAY_EPOCHS, stages=list(k.JOINT_STAGES),
         training_references=k.file_info(k.rxr_fit_pool.REFERENCES),
         **k.R2R_STOPPING, batch=k.BATCH, precision="bf16",
         initialization="random policy and flat graph",
@@ -85,7 +88,7 @@ def setup(out, folder, max_epochs, *, long_routes=None):
         selection="R2R val_unseen success, SPL, nDTW", train_probe_samples=1024,
         evaluation=dict(each_epoch=["r2r_val_unseen"],
                         best_only=["val_seen", "rxr_en", "train_probes", "paired_wording"]),
-        feedback=dict(start_epoch=4, sources=["r2r", "rxr"], interval=k.FEEDBACK_INTERVAL,
+        feedback=dict(sources=["r2r", "rxr"], interval=k.FEEDBACK_INTERVAL,
                       trial_interval=k.TRIAL_INTERVAL, rollouts=FEEDBACK_ROLLOUTS,
                       reward="train STOP success", baseline="mean of the other attempts on the same instruction",
                       outcome_weight=k.OUTCOME_WEIGHT, recovery_weight=k.RECOVERY_WEIGHT),
@@ -136,7 +139,7 @@ def setup(out, folder, max_epochs, *, long_routes=None):
     return c, net, maps, core, variants, tasks, held, stops, ev, seen_ev
 
 
-def final_evaluation(out, c, net, maps, ev, seen_ev, core, held, rows):
+def final_evaluation(out, c, net, maps, ev, seen_ev, core, held, rows, *, finish=False):
     """All reported validation splits and paired probes use one selected checkpoint."""
     best = max(rows, key=lambda row: k.validation_rank(row["r2r"]))
     tag = best["tag"]
@@ -157,9 +160,9 @@ def final_evaluation(out, c, net, maps, ev, seen_ev, core, held, rows):
     for key, candidate in (("best_r2r", best), ("final", rows[-1])):
         (out / (key + ".pt")).symlink_to(Path(candidate["tag"]) / "weights.pt")
     write(out / "best.json", full)
-    status = k.phase_status(rows, "joint")
+    status = k.training_status(rows, "joint") if not finish else None
     write(out / "summary.json", dict(best_r2r=full, final=rows[-1], replay_verified=True,
-          stop_reason="plateau" if status["stop"] else "epoch_budget",
+          stop_reason="requested_boundary" if finish else "plateau" if status["stop"] else "epoch_budget",
           scale_rotation_complete=len(rows) >= 8,
           wording=full["wording"], target_met=k.meets_target(full)
           and full["rxr"]["counts"]["success"] >= k.RXR_TARGET))
@@ -178,9 +181,48 @@ def supplement(manifests, root, core, variants, maps, stops):
     return extra, focus
 
 
+def prepare_supervision(stage, feedback, exposure, out, dest, rows, epoch, net, maps, core, pools, stops):
+    """Keep demonstrations in every stage. Sample alternate paths only in the last one."""
+    if stage not in k.JOINT_STAGES:
+        raise ValueError("Unknown mixed training stage")
+    exposure["stage"] = stage
+    if stage == "demonstration":
+        return set()
+    online = stage == "feedback"
+    started = time.perf_counter()
+    exposure["dagger"] = keypoint_dagger.aggregate(
+        out, dest, rows[-1], epoch, k.SEED, net, maps, core, pools, stops,
+        sample_continuations=online)
+    exposure["collection_seconds"] = time.perf_counter() - started
+    if not online:
+        return set()
+    for src in feedback["sources"]:
+        pools[src].feedback_rollouts = feedback["rollouts"]
+    exposure["rollouts_per_instruction"] = feedback["rollouts"]
+    return set(feedback["sources"])
+
+
+def check_supervision(exposure, stats):
+    """The recorded training work must agree with the selected stage."""
+    stage = exposure["stage"]
+    count = sum(source.get("dagger_states", 0) for source in stats["by_source"].values())
+    if count != exposure.get("dagger", {}).get("states", 0):
+        raise ValueError("DAgger supervision count differs from collection")
+    if (stage != "demonstration") != ("dagger" in exposure):
+        raise ValueError("Wrong stage for DAgger collection")
+    if stage == "feedback":
+        if not stats["feedback"].get("attempts") or not stats["paired_starts"]:
+            raise ValueError("Missing online trials or feedback")
+    elif (stats["feedback"].get("attempts") or stats["paired_starts"]
+          or exposure.get("dagger", {}).get("sampled")
+          or any(s.get("continuation_states") for s in stats["by_source"].values())):
+        raise ValueError("Online sampling before feedback stage")
+
+
 def run(out, folder, max_epochs, resume_from=None, long_routes=None):
     k.exit_if_paused(out)
     manifests = keypoint_epoch.setup_root(out)
+    finish = manifests != out and (manifests / "finish-after-validation").exists()
     if (manifests / "long-routes.path").is_file():
         long_routes = Path((manifests / "long-routes.path").read_text().strip())
     with k.stage(manifests, "preflight"):
@@ -191,13 +233,14 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None):
         feedback = c["training"]["feedback"]
         rows, opt = [], None
         if manifests != out:
-            rows, opt, lr = keypoint_epoch.resume_epoch(out, manifests, net, maps, rates, max_epochs)
+            rows, opt, lr = keypoint_epoch.resume_epoch(out, manifests, net, maps, rates, DECAY_EPOCHS)
         elif resume_from is not None:
             from keypoint_joint_resume import resume
-            rows, opt, lr = resume(out, resume_from, net, maps, core, variants, tasks, rates, max_epochs)
+            rows, opt, lr = resume(out, resume_from, net, maps, core, variants, tasks, rates, DECAY_EPOCHS)
     with k.stage(out, "joint"):
-        for epoch in range(len(rows) + 1, max_epochs+1):
-            status = k.phase_status(rows, "joint")
+        while not finish and (max_epochs is None or len(rows) < max_epochs):
+            epoch = len(rows) + 1
+            status = k.training_status(rows, "joint")
             if status["stop"]:
                 print("Stopping joint training after full R2R validation", status, flush=True)
                 break
@@ -206,12 +249,13 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None):
                 keypoint_epoch.apply_if_ready(out, rows[-1]["tag"], net, maps, opt)
             tag = f"joint-{epoch:02d}"
             dest = out / tag
+            print("Starting", tag, status["next_stage"], status, flush=True)
             with k.stage(out, "fit-" + tag):
                 dest.mkdir()
                 pools = epoch_pools(core, variants, tasks, epoch, focus=focus, long_routes=extra)
                 plan = make_plan(pools, f"{k.SEED}/{tag}")
                 if opt is None:
-                    opt, lr = k.optimizer(net, maps, rates, len(plan) * max_epochs)
+                    opt, lr = k.optimizer(net, maps, rates, len(plan) * DECAY_EPOCHS)
                 counts = source_counts(pools)
                 manifest = {s: {d.scene for d in p.demos.values()} for s, p in pools.items()}
                 if set.union(*manifest.values()) != maps.allowed:
@@ -223,13 +267,8 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None):
                         s: sum("rewrite/" + i in pools[s].demos for i in focus & p.demos.keys())
                         for s, p in core.items()
                     }
-                active = set(feedback["sources"]) if epoch >= feedback["start_epoch"] else set()
-                if active:
-                    for src in active:
-                        pools[src].feedback_rollouts = feedback["rollouts"]
-                    exposure["rollouts_per_instruction"] = feedback["rollouts"]
-                    exposure["dagger"] = keypoint_dagger.aggregate(
-                        out, dest, rows[-1] if rows else None, epoch, k.SEED, net, maps, core, pools, stops)
+                active = prepare_supervision(status["next_stage"], feedback, exposure, out, dest, rows,
+                                             epoch, net, maps, core, pools, stops)
                 print("epoch budget", tag, exposure, flush=True)
                 write(dest / "exposure.json", exposure)
                 write(dest / "schedule.json", [(s, ids) for s, (ids, _) in plan])
@@ -237,6 +276,7 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None):
                                 feedback_sources=active)
                 if stats["demos"] != exposure["total"] or not math.isfinite(stats["action"]):
                     raise ValueError("Invalid epoch updates")
+                check_supervision(exposure, stats)
                 stats["exposure"] = exposure
                 opt.zero_grad(set_to_none=True)
                 save(dest / "weights.pt", dict(tag=tag, policy=net.state_dict(), map=maps.state_dict()))
@@ -246,14 +286,14 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None):
                 write(dest / "fit.json", stats)
             k.evaluate_epoch(out, c, net, maps, ev, seen_ev, core, rows, tag, phase="joint")
     with k.stage(out, "verify"):
-        final_evaluation(out, c, net, maps, ev, seen_ev, core, held, rows)
+        final_evaluation(out, c, net, maps, ev, seen_ev, core, held, rows, finish=finish)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("folder", type=Path)
-    parser.add_argument("--max-epochs", type=int, default=12)
+    parser.add_argument("--max-epochs", type=int, help="Optional hard limit independent of LR decay")
     parser.add_argument("--long-routes", type=Path)
     parser.add_argument("--resume-from", type=Path, help="Resume the same architecture at an epoch boundary")
     args = parser.parse_args()

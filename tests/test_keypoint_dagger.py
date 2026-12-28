@@ -203,7 +203,8 @@ def test_dagger_replaces_learned_failures_and_preserves_other_shards(tiny, tmp_p
         dest = tmp_path / str(epoch)
         dest.mkdir()
         pools = {"r2r":empty(), "rxr":empty()}
-        summary = dd.aggregate(tmp_path, dest, previous, epoch, 173, None, maps, core, pools, stops)
+        summary = dd.aggregate(tmp_path, dest, previous, epoch, 173, None, maps, core, pools, stops,
+                               sample_continuations=False)
         return dict(tag=str(epoch), training=dict(exposure=dict(dagger=summary))), pools["rxr"].corrections
     monkeypatch.setattr(dd, "shard", lambda c,e,s: {"s":[a.eid if e==1 or e==5 else b.eid]})
     monkeypatch.setattr(dd,"collect_shard",lambda *args: ({a.eid:dict(trace(),epoch=1)},Counter(collected=1)))
@@ -218,6 +219,25 @@ def test_dagger_replaces_learned_failures_and_preserves_other_shards(tiny, tmp_p
     assert not bank
 
 
+def test_recovery_collects_greedy_errors_without_alternatives(tiny, tmp_path, monkeypatch):
+    import keypoint_dagger as dd
+
+    graph, _, demo, _, _ = tiny
+    net, maps = torch.nn.Identity(), torch.nn.Identity()
+    net.encode = lambda m: m
+    maps.allowed, maps.unseen, maps.auxiliary = {"s"}, set(), {}
+    maps.graphs, maps.memories = {"s": graph}, {"s": None}
+    run = dict(episode=demo.eid, status="STOP", nodes=["1", "2"],
+               decisions=[dict(edge_index=0, selected="2"), dict(edge_index=1, selected=None)])
+    monkeypatch.setattr(dd, "navigate", lambda *args: [run])
+    monkeypatch.setattr(dd, "alternatives", lambda *args: pytest.fail("sampled alternatives"))
+    monkeypatch.setattr(dd, "verify", lambda *args: pytest.fail("started simulator"))
+    failed, counts = dd.collect_shard(tmp_path, {"s": [demo.eid]}, {demo.eid: demo},
+                                      net, maps, {demo.eid: {3}}, 6, False)
+    assert counts == {"collected": 1} and failed[demo.eid]["nodes"] == [1, 2]
+    assert net.training and maps.training
+
+
 def test_no_augmented_sources_or_validation_maps_in_dagger(tiny, tmp_path):
     import keypoint_dagger as dd
 
@@ -228,5 +248,5 @@ def test_no_augmented_sources_or_validation_maps_in_dagger(tiny, tmp_path):
     maps = torch.nn.Linear(2,2)
     maps.allowed, maps.unseen = {"s"}, {"s"}
     with pytest.raises(ValueError, match="map"):
-        dd.collect_shard(tmp_path, {"s":[a.eid]}, {a.eid:a}, module, maps, {}, 1)
+        dd.collect_shard(tmp_path, {"s":[a.eid]}, {a.eid:a}, module, maps, {}, 1, False)
     assert module.training and maps.training

@@ -61,17 +61,25 @@ fi""")
     name = "train_k4.sh" if kind in {"train", "expanded"} else "keypoint_experiment.sh"
     launcher = scripts / name
     shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts" / name, launcher)
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts/keypoint_paths.cpp", scripts / "keypoint_paths.cpp")
     out = runs / "regression"
     args = [out, "--initialize-from", data] if kind == "train" else [out.name, kind, data]
     if kind == "expanded":
         args = [out, "--expanded", data]
         if exit_code == 0:
             args.extend(["--max-epochs", "12", "--resume-from", data / "joint-02"])
+        else:
+            (scripts / "keypoint_wait.py").write_text(
+                'from pathlib import Path\nimport sys\n'
+                'assert sys.argv[2:]==["--markers","r2r-joint-04.exit","--pids","1"]\n'
+                'Path("waited").write_text(sys.argv[1])')
+            args.extend(["--wait-for-stage", data / "r2r-joint-04.exit", "--resume-from", data / "joint-03"])
     env = dict(os.environ, HOME=str(root), PATH=str(root / "bin") + os.pathsep + os.environ["PATH"],
                CODEX_THREAD_ID="test-thread")
     subprocess.run(["bash", launcher, *args], env=env, check=True, cwd=tmp_path)
     worker, wake = (root / "windows").read_text().splitlines()
     wake_script = (out / "wake.sh").read_text()
+    assert (out / "code/keypoint_paths.cpp").read_bytes() == (scripts / "keypoint_paths.cpp").read_bytes()
     assert "wake.sh" in wake and "--progress-interval 3600" in wake_script
     assert "reports/navigation/研究问题与证据.md" in wake_script
     assert "runs/v3_research/PLAN.md" in wake_script
@@ -83,6 +91,9 @@ fi""")
         path.write_text("exit 99\n")
     result = subprocess.run(["bash", "-c", worker], cwd=tmp_path, env=env)
     assert result.returncode == int((out / "runner.exit").read_text()) == exit_code
+    if kind == "expanded" and exit_code != 0:
+        assert (root / "waited").read_text() == str(data)
+        del args[3:5]
     extra = {"train": [out, "--initialize-from", data], "expanded": [out, data, *args[3:]], "review": [out, *dependencies],
              "diagnosis": [dependencies[0], data, out]}.get(kind, [data, out])
     assert json.loads((root / "called").read_text()) == [

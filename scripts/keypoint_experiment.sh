@@ -26,7 +26,7 @@ if [[ $1 != --worker ]]; then
   out="$root/runs/$tag"
   mkdir "$out"
   mkdir "$out/code"
-  cp scripts/*.py scripts/keypoint_experiment.sh "$out/code"
+  cp scripts/*.py scripts/keypoint_paths.cpp scripts/keypoint_experiment.sh "$out/code"
   git rev-parse HEAD > "$out/revision.txt"
   echo "$CODEX_THREAD_ID" > "$out/codex-thread.txt"
   # Bash reads more of its script after the child exits, potentially hours later.

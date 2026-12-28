@@ -14,6 +14,12 @@ if [[ ${1:-} != --worker ]]; then
     tag="mix-${tag#r2r-map_point_policy_joint_iteration_}"
     folder=$(realpath -e "${2:?supply the verified data folder}")
     shift 2
+    if [[ ${1:-} == --wait-for-stage ]]; then
+      marker=$(realpath -m "${2:?supply the prerequisite exit marker}")
+      test -f "$(dirname "$marker")/runner.pid"
+      shift 2
+      set -- --wait-for-stage "$marker" "$@"
+    fi
     set -- --expanded "$folder" "$@"
   fi
   [[ "$tag" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "Invalid tmux window name" >&2; exit 1; }
@@ -34,7 +40,7 @@ if [[ ${1:-} != --worker ]]; then
   fi
   # Snapshot the worker shell as well as Python before handing off to tmux.
   mkdir "$out/code"
-  cp scripts/*.py scripts/train_k4.sh "$out/code/"
+  cp scripts/*.py scripts/keypoint_paths.cpp scripts/train_k4.sh "$out/code/"
   git rev-parse HEAD > "$out/revision.txt"
   git diff HEAD -- scripts tests/test_rxr_scratch_keypoints.py tests/test_keypoint_learning.py > "$out/source.patch"
   printf "%s\n" "$CODEX_THREAD_ID" >"$out/codex-thread.txt"
@@ -87,6 +93,14 @@ cd "$src"
 date -u
 if [[ ${1:-} == --expanded ]]; then
   shift
+  if [[ ${2:-} == --wait-for-stage ]]; then
+    data=$1
+    previous=$(dirname "$3")
+    marker=$(basename "$3")
+    shift 3
+    "$root/.model/bin/python" "$out/code/keypoint_wait.py" "$previous" --markers "$marker" --pids "$(cat "$previous/runner.pid")"
+    set -- "$data" "$@"
+  fi
   "$root/.sim/bin/python" "$out/code/rxr_fit_pool.py" audit "$pool"
   "$root/.model/bin/python" "$out/code/train_keypoint_mix.py" "$out" "$@"
   date -u

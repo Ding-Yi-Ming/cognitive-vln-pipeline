@@ -50,6 +50,7 @@ FEEDBACK_INTERVAL = 8
 TRIAL_INTERVAL = 32
 R2R_TARGET = math.ceil(0.90 * 1839)
 RXR_TARGET = math.ceil(0.90 * c8_rxr_validation.SIZE)
+JOINT_STAGES = ("demonstration", "recovery", "feedback")
 PHASES = {
     "r2r": {"decay_epochs": 8, "navigation_lr": 3e-5, "front_lr": 3e-5, "map_lr": 1e-6},
 }
@@ -102,6 +103,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
     maps.train()
     tic = time.perf_counter()
     sums = Counter()
+    timing = Counter()
     paired = Counter()
     feedback = Counter()
     worst_replay = 0.
@@ -133,6 +135,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
                 continuation_checks.add(verified[0])
                 continuation_checks.add(random.Random(f"{SEED}/{tag}/{src}/suffix").choice(verified))
     for step, (src, batch) in enumerate(plan, 1):
+        batch_start = time.perf_counter()
         exit_if_paused(out)
         pool = pools[src]
         ids, groups = batch
@@ -153,9 +156,12 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
             and not totals[src]["shared_arrivals"]
         )
         trials = {}
+        trial_time = 0.
         feedback_enabled = stops is not None and (feedback_sources is None or src in feedback_sources)
         if feedback_enabled and (check or source_step % TRIAL_INTERVAL == 0):
+            trial_start = time.perf_counter()
             trials = distance_trials(net, maps, [pool.demos[i] for i in ids], stops)
+            trial_time = time.perf_counter() - trial_start
             for trial in trials.values():
                 paired[trial["prefer"] or "tie"] += 1
                 paired["near_success"] += int(trial["near"]["success"])
@@ -165,6 +171,12 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
         # Observing an extra continuation must not schedule another online update.
         check = check or step in continuation_checks
         stats = update(net, maps, pool, batch, opt, check, trials=trials, stops=stops, online=online)
+        # Wall times at existing synchronization points, without introducing
+        # another device barrier in every forward or backward pass.
+        durations = stats.setdefault("timing_seconds", {})
+        durations["trials"] = trial_time
+        durations["demonstration_and_step"] = time.perf_counter() - batch_start - sum(durations.values())
+        timing.update(durations)
         extra = stats["replan_states"]
         if not 0 <= extra <= len(ids) or stats["decisions"] != minimum + extra:
             raise ValueError("Incomplete demonstration or extra replan states")
@@ -234,6 +246,10 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
                 feedback["discordant"],
                 "point top1",
                 round(sums["point_hits"] / max(1, sums["go_labels"]), 4),
+                "peak_GiB",
+                round(torch.cuda.max_memory_allocated() / 2**30, 2),
+                "timing_s",
+                {k: round(v, 1) for k, v in timing.items()},
                 "seconds",
                 round(time.perf_counter() - tic, 1),
                 flush=True,
@@ -279,6 +295,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
         instructions=sum(map(len, text.values())),
         states=states,
         seconds=time.perf_counter() - tic,
+        timing_seconds=dict(timing),
         peak_bytes=torch.cuda.max_memory_allocated(),
         **{k: v / len(plan) for k, v in sums.items()},
     )
@@ -437,10 +454,34 @@ def selection_row(dest, tag, phase, r2r):
                 r2r=r2r, plan={"r2r": r2r_plan})
 
 
+def training_status(rows, phase):
+    """Keep one global validation ranking, but advance supervision before stopping."""
+    state = phase_status(rows, phase)
+    if phase != "joint":
+        return state
+    current = JOINT_STAGES[0]
+    consecutive = 0
+    for row in rows:
+        exposure = row.get("training", {}).get("exposure", {})
+        stage = exposure.get("stage", JOINT_STAGES[0])
+        if stage != current:
+            if JOINT_STAGES.index(stage) != JOINT_STAGES.index(current) + 1:
+                raise ValueError("Unexpected training stage transition")
+            current, consecutive = stage, 0
+        consecutive += 1
+    # Each stage gets a complete observation window. Once it has one, the
+    # rolling reference is at or after its entrance checkpoint.
+    plateau = state["stop"] and consecutive >= R2R_STOPPING["patience"]
+    last = current == JOINT_STAGES[-1]
+    following = JOINT_STAGES[JOINT_STAGES.index(current)+1] if plateau and not last else current
+    return dict(state, stage=current, stage_epochs=consecutive, plateau=plateau,
+                next_stage=following, stop=plateau and last)
+
+
 def record_epoch(out, rows, row):
     phase = row["phase"]
     rows.append(row)
-    state = phase_status(rows, phase)
+    state = training_status(rows, phase)
     record(out, "epochs.jsonl", row)
     best = (select_r2r(rows)["best_r2r"] if phase == "r2r"
             else max(rows, key=lambda item: validation_rank(item["r2r"])))

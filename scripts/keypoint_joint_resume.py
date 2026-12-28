@@ -13,17 +13,28 @@ from keypoint_supervision import training_decisions
 from keypoint_wait import exit_if_paused, wait
 
 
-def check_inputs(source, out):
-    """Only the output path and evaluation cadence may change."""
+def check_inputs(source, out, *, demonstration_boundary=False):
+    """At a verified imitation boundary only the future stage schedule may also change."""
     def contract(root):
         config = read(root / "data/config.json")
         config.pop("run")
         config["training"].pop("evaluation", None)
+        if demonstration_boundary:
+            training = config["training"]
+            limit = training.pop("max_epochs")
+            training["decay_epochs"] = training.get("decay_epochs", limit)
+            training.pop("stages", None)
+            training["feedback"].pop("start_epoch", None)
         return config
 
     if contract(source) != contract(out):
         raise ValueError("Training configuration changed during continuation")
-    for file in ("english.json", "paired/english.json", "initialization.json"):
+    files = ["english.json", "paired/english.json", "initialization.json"]
+    if demonstration_boundary:
+        files.extend(["english-original.json", "anchor-routes.json"])
+        if (source / "distant-rewrites.json").exists():
+            files.append("distant-rewrites.json")
+    for file in files:
         if read(source / file) != read(out / file):
             raise ValueError(f"Continuation data mismatch in {file}")
 
@@ -68,18 +79,20 @@ def restore_optimizer(opt, lr, checkpoint, expected):
     torch.cuda.set_rng_state(checkpoint["cuda_rng"])
 
 
-def resume(out, previous, net, maps, core, variants, tasks, rates, max_epochs):
+def resume(out, previous, net, maps, core, variants, tasks, rates, decay_epochs):
     source, tag = previous.parent, previous.name
-    check_inputs(source, out)
+    saved = previous / "optimizer.pt"
+    pinned = saved.is_file()
+    check_inputs(source, out, demonstration_boundary=pinned)
     count = int(tag.removeprefix("joint-"))
-    if not 1 <= count <= max_epochs or tag != f"joint-{count:02d}":
+    if count < 1 or tag != f"joint-{count:02d}":
         raise ValueError("Invalid continuation epoch")
     # Data preflight can overlap a running epoch. Never read the rolling
     # optimizer until both its checkpoint and its full validation are committed.
     markers = [f"{part}-{tag}.exit" for part in ("fit", "r2r")]
     wait(source, markers, [int(read(source / "runner.pid"))] * len(markers))
     exit_if_paused(out)
-    checkpoint = load(source / "optimizer.pt")
+    checkpoint = load(saved if pinned else source / "optimizer.pt")
     if checkpoint["tag"] != tag:
         raise ValueError("Require the epoch matching the saved optimizer")
     history = []
@@ -93,15 +106,26 @@ def resume(out, previous, net, maps, core, variants, tasks, rates, max_epochs):
         if row["training"]["steps"] != read(dest / "exposure.json")["steps"]:
             raise ValueError("Inconsistent epoch step counts")
         history.append(row)
-    k.restore(source, tag, net, maps)
-    opt, lr = k.optimizer(net, maps, rates, history[0]["training"]["steps"] * max_epochs)
     nsteps = sum(row["training"]["steps"] for row in history)
     checked = 0
-    if "python_rng" in checkpoint:
-        random.setstate(checkpoint["python_rng"])
+    if pinned:
+        from keypoint_epoch import restore_boundary
+        for row in history:
+            stats = row["training"]
+            if ("dagger" in stats["exposure"] or stats["feedback"].get("attempts")
+                    or stats.get("paired_starts") or stats["exposure"].get("stage", "demonstration") != "demonstration"):
+                raise ValueError("Expected a demonstration-only training history")
+        boundary = load(source / "epoch-updates" / tag / "boundary.pt")
+        opt, lr, nsteps = restore_boundary(source, tag, history, net, maps, rates, decay_epochs,
+                                          checkpoint, boundary)
     else:
-        checked = recover_choices(source, history, core, variants, tasks)
-    restore_optimizer(opt, lr, checkpoint, nsteps)
+        k.restore(source, tag, net, maps)
+        opt, lr = k.optimizer(net, maps, rates, history[0]["training"]["steps"] * decay_epochs)
+        if "python_rng" in checkpoint:
+            random.setstate(checkpoint["python_rng"])
+        else:
+            checked = recover_choices(source, history, core, variants, tasks)
+        restore_optimizer(opt, lr, checkpoint, nsteps)
     rows = []
     for row in history:
         name = row["tag"]
@@ -110,7 +134,7 @@ def resume(out, previous, net, maps, core, variants, tasks, rates, max_epochs):
             marker = f"{part}-{name}.exit"
             (out / marker).symlink_to(source / marker)
         k.record_epoch(out, rows, row)
-    receipt = dict(source=str(source), through=tag, steps=nsteps, lr=lr.get_last_lr(),
+    receipt = dict(source=str(source), through=tag, steps=nsteps, lr=lr.get_last_lr(), pinned=pinned,
                    segmentation_audits=checked, prior_revision=(source / "revision.txt").read_text().strip())
     write(out / "continuation.json", receipt)
     print("Resumed full training state", receipt, flush=True)
