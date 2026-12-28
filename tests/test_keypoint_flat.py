@@ -754,6 +754,39 @@ def test_route_ranking_targets_follow_actual_motion_and_preserve_order(case):
         winners(values * torch.nan, [proposals])
 
 
+def test_first_ranked_update_writes_loss_and_audited_options_together(case, monkeypatch, tmp_path):
+    import json
+    from cognitive_vln.map_policy.rollout import Start
+    import keypoint_ranking as rank
+    import keypoint_plan_train as trainer
+    _, maps, m = case
+    net = make_plan_model().train()
+    start = Start("a", 0, [0., 0., 0., 1.], torch.randn(5, 768))
+    demo = SimpleNamespace(eid="a", scene=m.scene, route=(0, 1, 3, 4))
+    state = net(net.encode(maps(m)), [start])
+    proposals = [rank.expand(m.index, 0, seq, 117) for seq in [(4,), (2,), (1,), (), (3,)]]
+    monkeypatch.setattr(rank, "propose", lambda *args: [proposals.copy()])
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 0)
+
+    def update(model, maps, pool, batch, optimizer, check, *, ranking, stops, seed, **kwargs):
+        assert check and ranking is not None
+        loss, stats, details = ranking.criterion(model, state, m, [start], [demo], stops, seed, check)
+        loss.backward()
+        return dict.fromkeys(trainer.METRICS, 1.) | stats, {"ranking": details}
+
+    monkeypatch.setattr(trainer, "update", update)
+    sched = SimpleNamespace(get_last_lr=lambda: [1.e-4], step=lambda: None)
+    pool = SimpleNamespace(demos={"a": demo}, texts={"a": start.words})
+    stats = trainer.train(tmp_path, net, maps, {"r2r": pool}, [("r2r", (["a"], []))], None,
+                          sched, "joint-02", stops={"a": {4}},
+                          replay=SimpleNamespace(hits=0, graphs={}), ranking=rank.Ranking())
+    row = json.loads((tmp_path / "audits.jsonl").read_text())
+    assert stats["ranking_loss"] == row["ranking_loss"] > 0
+    assert len(row["ranking"]["plans"][0]) == 5
+    assert row["ranking"]["labels"][0][-1] == [1., 1.]
+
+
 def test_ranked_departure_is_reproducible_without_reference_or_ids(case, monkeypatch):
     from cognitive_vln.map_policy.rollout import Start
     from keypoint_plan import run_plan

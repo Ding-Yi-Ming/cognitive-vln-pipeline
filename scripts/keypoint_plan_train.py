@@ -262,7 +262,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops, replay, grpo=None
                  ("loss", "sequence", "length", "blank", "denoise", "exact", "spatial", "goal",
                   "destination", "agreement", "text")}
         if data["rank_batches"]:
-            means["ranking"] = data["ranking"]/data["rank_batches"]
+            means["ranking_loss"] = data["ranking_loss"]/data["rank_batches"]
         return dict(data, **means, count_top1=data["length_hits"]/data["demos"],
                     destination_top1=data["destination_hits"]/data["demos"],
                     blank_top1=data["blank_hits"]/data["points"])

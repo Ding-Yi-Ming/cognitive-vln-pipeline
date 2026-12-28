@@ -209,5 +209,5 @@ class Ranking:
             stats = dict(rank_batches=1, rank_groups=len(demos),
                          rank_available=int(y.amax(1).sum()), rank_anchor=int(y[:, 0].sum()),
                          rank_selected=int(y.gather(1, best[:, None]).sum()),
-                         ranking=float(loss.detach()))
+                         ranking_loss=float(loss.detach()))
         return loss, stats, evidence
