@@ -160,10 +160,13 @@ class JointNavigation(nn.Module):
         self.stop = mlp(3*d, d, 1, p)
         self.gate = nn.Linear(d, 1)
 
+    def stop_logit(self, task, nodes, here, history):
+        row = torch.arange(len(here), device=here.device)
+        return self.stop(torch.cat((task[:, 0], nodes[row, here], history), 1)).squeeze(-1)
+
     def forward(self, xyz, task, valid, nodes, here, history, events, paths, heading):
         state = task[:, 0]
-        row = torch.arange(len(here), device=here.device)
-        stop = self.stop(torch.cat((state, nodes[row, here], history), 1)).squeeze(-1)
+        stop = self.stop_logit(task, nodes, here, history)
         # A destination queries the ordered events on each branch. Pool keys
         # of the causally contextualized arrivals before their bilinear product
         # with each goal. No [batch, N, N, width] tensor or region shortlist.
@@ -305,13 +308,21 @@ class KeypointPolicy(nn.Module):
             raise ValueError("Unaccounted parameter")
         return {"total": total, "modules": counts}
 
-    def features(self, m, x, words, start, end):
+    def read_map(self, m, x, words, start, end, *, prefix_only=False):
+        """Ground words and the physical history before choosing a route."""
         sl = slice(start, end)
         tree = {k: v[sl] if torch.is_tensor(v) else v for k, v in x["tree"].items()}
         parent = x["predecessor"][sl]
-        history, paths, heading = self.history(m, tree, parent, x["initial_rotation"][sl], x["visits"][sl])
         prefix = tree["valid"]
         t = prefix.size(1)
+        visits = x["visits"][sl]
+        if prefix_only:
+            # The real prefix cannot attend to hypothetical arrivals. A decoder
+            # consuming just the map read needs no quadratic preview mask.
+            for key in ("previous", "nodes", "back", "heading", "time", "lengths"):
+                tree[key] = tree[key][:, :t]
+            parent, visits = parent[:, :0], visits[:, :0]
+        history, paths, heading = self.history(m, tree, parent, x["initial_rotation"][sl], visits)
         row = torch.arange(end-start, device=m.rows.device)
         here = tree["nodes"][row, tree["prefix"]-1]
         episode = x["episode"][sl]
@@ -319,8 +330,11 @@ class KeypointPolicy(nn.Module):
             m, words[episode], x["mask"][episode], history[:, :t], prefix,
             m.rows[here], x["position"][sl], x["rotation"][sl],
             x["geodesic"][sl], x["visits"][sl], self.navigation.budget-x["edges"][sl])
-        return self.navigation(m.xyz[m.rows], task, valid, nodes, here,
-                               history[row, tree["prefix"]-1], history[:, t:], paths, heading)
+        return (task, valid, nodes, here, history[row, tree["prefix"]-1],
+                history[:, t:], paths, heading)
+
+    def features(self, m, x, words, start, end):
+        return self.navigation(m.xyz[m.rows], *self.read_map(m, x, words, start, end))
 
     def forward(self, encoded, x, memory=None):
         m = encoded.memory

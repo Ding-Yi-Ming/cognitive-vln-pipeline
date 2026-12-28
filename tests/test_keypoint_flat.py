@@ -9,6 +9,7 @@ import torch
 import keypoint_policy as policy
 from cognitive_vln.map_policy.candidates import RouteState
 from cognitive_vln.map_policy.dataset import Segment
+from keypoint_diffusion import NodeDiffusion, corrupt, executable, read_routes, route_labels
 from keypoint_layers import FlatGraph, relations
 from keypoint_model import KeypointMap, KeypointMaps
 from keypoint_paths import PointIndex, shortest_path
@@ -378,3 +379,107 @@ def test_previews_never_depend_on_which_other_branches_were_evaluated(case):
     after=net.history(mem,dict(tree,lengths=altered),*args)[0]
     torch.testing.assert_close(clean[0,[0,1+1,1+2]],after[0,[0,1+1,1+2]])
     assert not torch.equal(clean[0,1+4],after[0,1+4])
+
+
+def diffusion():
+    return NodeDiffusion(dict(
+        model=dict(hidden_dim=32, attention_heads=4, dropout=0., interaction_rounds=2),
+        policy=dict(edge_budget=117),
+    ))
+
+
+def test_denoising_uses_current_map_only_and_keeps_stop_and_semantic_gradients(case):
+    net, maps, m = case
+    net.eval()
+    head = diffusion()
+    desc = m.descriptions.requires_grad_()
+    mem = net.encode(maps(m))
+    a = segment(m, [0, 1, 3, 4], [0, 1, 3])
+    b = segment(m, [2, 1, 0], [0, 2])
+    x = inputs([a, b], m)
+    state = read_routes(net, mem, x)
+    assert state.nodes.shape == (5, 6, 32) and len(m.ids) == 8
+    torch.testing.assert_close(state.stop, net(mem, x).stop, atol=1e-5, rtol=1e-5)
+    other = segment(m, [0, 1, 2], [0, 2], a.words)
+    alt = read_routes(net, mem, inputs([other], m))
+    torch.testing.assert_close(state.nodes[0], alt.nodes[0], atol=1e-5, rtol=1e-5)
+    clean = route_labels(m.index, [a, b], m.rows.device)
+    assert clean.tolist() == [[1, 4], [4, -1], [-1, -1], [0, -1], [-1, -1]]
+    stop_mask = torch.tensor([True, False, True, True, True])
+    stop, length, denoise = head.loss(state, clean, stop_mask)
+    assert stop[1] == 0 and (stop[stop_mask] > 0).all()
+    assert (length[[2, 4]] == 0).all() and (denoise[[2, 4]] == 0).all()
+    assert (denoise[[0, 1, 3]] > 0).all()
+    (stop + length + denoise).mean().backward()
+    for module in (head.key, head.query, head.count, maps.model.text, net.reader.rounds, net.history):
+        assert any(p.grad is not None and torch.isfinite(p.grad).all() and p.grad.norm() > 0
+                   for p in module.parameters())
+    # Landmark and room participate in the read, but neither is an output column.
+    assert desc.grad[6].norm() > 0 and desc.grad[7].norm() > 0
+
+
+def test_diffusion_masks_never_learn_padding_and_short_routes_still_train():
+    lengths = torch.arange(1, 118)
+    visible = torch.arange(117) < lengths[:, None]
+    clean = torch.arange(117).expand(117, -1).masked_fill(~visible, -1)
+    noisy, hidden = corrupt(clean, lengths)
+    assert hidden.any(1).all() and not hidden[~visible].any()
+    assert (noisy[hidden] == -1).all()
+    torch.testing.assert_close(noisy[~hidden], clean[~hidden])
+
+
+def test_route_labels_reject_truncated_demos_and_shortcuts(case):
+    _, _, m = case
+    partial = segment(m, [0, 1, 3], [0, 1])
+    with pytest.raises(ValueError, match="complete demonstration"):
+        route_labels(m.index, [partial], "cpu")
+    shortcut = segment(m, [0, 1, 2, 1, 3], [0, 4])
+    with pytest.raises(ValueError, match="demonstrated path"):
+        route_labels(m.index, [shortcut], "cpu")
+    detour = segment(m, [0, 1, 2, 1, 3], [0, 2, 4])
+    assert route_labels(m.index, [detour], "cpu").tolist() == [[2, 3], [3, -1], [-1, -1]]
+
+
+def test_physical_routes_respect_directed_budget_and_noncontiguous_map_ids():
+    edge = SimpleNamespace(length=1.)
+    graph = SimpleNamespace(links={2: {8: edge}, 8: {2: edge, 10: edge}, 10: {}, 20: {}})
+    index = PointIndex(graph)
+    direct = executable(index, 2, [2], 2)
+    assert direct.points == (10,) and direct.arrivals == (8, 10)
+    assert executable(index, 2, [1, 2], 2).arrivals == direct.arrivals
+    assert executable(index, 2, [1, 0], 2).arrivals == (8, 2)
+    for columns in ([2, 1], [3], [0], [1, 1], [-1], [4], []):
+        assert executable(index, 2, columns, 10) is None
+    assert executable(index, 2, [2], 1) is None
+    assert executable(index, 2, [1, 2], 1) is None
+
+
+def test_proposal_rounds_deduplicate_paths_and_never_substitute_stop(case, monkeypatch):
+    net, maps, m = case
+    net.eval()
+    a = segment(m, [0, 1, 3, 4], [0, 3])
+    state = read_routes(net, net.encode(maps(m)), inputs([a], m))
+    state = replace(state, stop=torch.tensor([-1., 1.]), remaining=torch.tensor([3, 0]))
+    head = diffusion().eval()
+    with torch.no_grad():
+        head.count.weight.zero_()
+        head.count.bias.fill_(-1000)
+        head.count.bias[1] = 0
+    seen = []
+
+    def scores(state, tokens, lengths, owner, **kwargs):
+        seen.append(tokens.clone())
+        assert owner.tolist() == [0, 0, 0, 0]
+        result = torch.full((4, 2, 6), -torch.inf)
+        # The same route split two ways, one unreachable, one repeated point.
+        picks = torch.tensor([[1, 4], [3, 4], [1, 5], [3, 3]])
+        return result.scatter_(2, picks[..., None], 1.)
+
+    monkeypatch.setattr(head, "forward", scores)
+    move, stop = head.propose(state, draws=4, rounds=2)
+    assert (seen[0] == -1).all() and ((seen[1] >= 0).sum(1) == 1).all()
+    assert stop.stop and not stop.routes
+    assert not move.stop and len(move.routes) == 1
+    assert move.routes[0].arrivals == (1, 3, 4)
+    blocked, _ = head.propose(replace(state, remaining=torch.zeros(2).long()), 4, 2)
+    assert not blocked.stop and blocked.routes == ()
