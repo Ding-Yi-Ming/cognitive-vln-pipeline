@@ -144,6 +144,16 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops):
         indices = [i for i, (src, _) in enumerate(plan, 1) if src == name]
         checks.update((indices[0], indices[len(indices)//2], indices[-1],
                        random.Random(f"{SEED}/{tag}/{name}/diffusion").choice(indices)))
+    # Also audit the first real batch of every new type of multi-leg task.
+    sampled = set()
+    for i, (src, (ids, _)) in enumerate(plan, 1):
+        if src in ("geometry", "semantics"):
+            for key in ids:
+                if key.endswith("/via"):
+                    group = src, pools[src].demos[key].cost[0]
+                    if group not in sampled:
+                        checks.add(i)
+                        sampled.add(group)
     tic = time.perf_counter()
     torch.cuda.reset_peak_memory_stats()
     sums = Counter()

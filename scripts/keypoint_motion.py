@@ -25,7 +25,7 @@ def instruction(legs, variant):
     return " ".join(steps + ["Stop there."])
 
 
-def geometry(graph, nodes, heading):
+def geometry(graph, nodes, heading, *, max_legs=6):
     """Collapse near-straight runs, check that the rounded words retrace them."""
     xyz = graph.xyz
     if np.ptp(xyz[nodes, 1]) > 0.55:
@@ -63,4 +63,4 @@ def geometry(graph, nodes, heading):
             return None
         legs.append([turn, length])
         i = j
-    return legs if 1 <= len(legs) <= 6 else None
+    return legs if 1 <= len(legs) <= max_legs else None

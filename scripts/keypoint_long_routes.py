@@ -64,7 +64,7 @@ def misses_bend(points, shortcut, tolerance=.8):
     return bool((error.min(axis=1) > tolerance).any())
 
 
-def motion_filter(row, graph, index):
+def motion_filter(row, graph, index, *, max_legs=6):
     """Use the existing independent replay tolerances for rounded commands."""
     nodes, legs = row["nodes"], row["legs"]
     if not math.isfinite(row["geodesic"]) or row["geodesic"] < 12:
@@ -72,7 +72,7 @@ def motion_filter(row, graph, index):
     if row["minimum_to_entry"] < 2 or len(legs) < 2:
         return "single"
     start, goal = nodes[0], nodes[-1]
-    if (row["node"] != start or geometry(graph, nodes, row["heading"]) != legs
+    if (row["node"] != start or geometry(graph, nodes, row["heading"], max_legs=max_legs) != legs
             or row["text"] not in (instruction(legs, False), instruction(legs, True))):
         raise ValueError("Motion command changed since verification")
     path = command_path(graph.xyz[start], row["heading"], legs)

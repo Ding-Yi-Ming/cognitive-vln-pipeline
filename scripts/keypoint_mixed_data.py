@@ -205,6 +205,74 @@ def load_long_routes(root, core, maps, stops, weights):
     return dict(result)
 
 
+def load_via_routes(root, folder, maps, tasks, stops):
+    """Bind checked alternatives to existing training slots outside the model."""
+    coverage = read(root / "coverage.json")
+    verified = read(root / "verified.json")
+    meta = read(root / "data/words/metadata.json")
+    base = read(folder / "data/words/metadata.json")
+    newest = max((root / name).stat().st_mtime_ns for name in
+                 ("coverage.json", "commands.json", "data/words/metadata.json"))
+    if (verified["coverage"] != coverage or (root / "verified.json").stat().st_mtime_ns < newest
+            or coverage["split"] != "train" or coverage["sample"] or coverage["base"] != str(folder)
+            or coverage["reviewed"] != len(maps.auxiliary)
+            or any(meta[k] != base[k] for k in ("weights", "repo", "revision"))):
+        raise ValueError("Wrong training roster or text features for multi-leg tasks")
+    rows = read(root / "commands.json")
+    result, counts, costs = {}, Counter(), Counter()
+    for scene, entries in rows.items():
+        if scene not in maps.auxiliary or scene in maps.unseen or scene[6:] in maps.unseen:
+            raise ValueError("Expected an expansion training scene")
+        graph = maps.graphs[scene]
+        cache = {}
+        for row, words in training_words(root, scene, entries):
+            old, i, src = row["replaces"], row["id"], row["source"]
+            if (src not in ("landmarks", "geometry") or not old.startswith(f"{src}/{scene}/")
+                    or old not in tasks or old in result or i != old + "/via" or i in stops
+                    or tasks[old].scene != scene or tasks[old].cost[0] != 1
+                    or tasks[old].route[-1] != row["nodes"][-1] or set(row["stops"]) != stops[old]):
+                raise ValueError("Only a single-keypoint synthetic task with the same goal may change")
+            demo = scale_demo(scene, row, words, graph, cache)
+            needed = first_entry_cost(demo.route, demo.end, stops[old])
+            idx = maps.memories[scene].index
+            distance = float(idx.tree(demo.route[0])[0][idx.column[demo.route[-1]]])
+            if (needed < 2 or needed != row["entry_cost"] or row["cost"] != demo.cost[0]
+                    or distance < 12 or not math.isclose(distance, row["geodesic"], abs_tol=1.e-4)):
+                raise ValueError("Route distance or effective supervision mismatch")
+            stops[i] = stops[old]
+            result[old] = demo
+            counts[src] += 1
+            costs[str(demo.cost[0])] += 1
+    if (counts != coverage["counts"] or costs != coverage["costs"]
+            or sum(int(k)*n for k, n in costs.items()) != verified["totals"]["points"]
+            or len(result) != meta["count"] or len(rows) != coverage["buildings"]):
+        raise ValueError("Multi-leg task counts do not match the training manifest")
+    return result
+
+
+def apply_via_routes(pools, plan, replacements):
+    """Swap after sharding and batch matching. Preserve source, scene and all other slots."""
+    counts, points, scenes = Counter(), Counter(), set()
+    for src, (ids, groups) in plan:
+        if src not in ("semantics", "geometry"):
+            continue
+        pool = pools[src]
+        for j, old in enumerate(ids):
+            if old not in replacements:
+                continue
+            d = replacements[old]
+            if (groups or d.scene != pool.demos[old].scene or d.eid in pool.demos
+                    or d.eid != old + "/via" or d.cost[0] < 2):
+                raise ValueError("Replacement changed an unrelated training slot")
+            del pool.demos[old], pool.texts[old]
+            pool.demos[d.eid], pool.texts[d.eid] = d, d.words
+            ids[j] = d.eid
+            counts[old.split("/")[0]] += 1
+            points[str(d.cost[0])] += 1
+            scenes.add(d.scene)
+    return dict(counts=dict(counts), keypoints=dict(points), buildings=len(scenes))
+
+
 def epoch_pools(core, variants, tasks, epoch, *, focus=frozenset(), long_routes=None):
     result = {}
     for source, pool in core.items():
