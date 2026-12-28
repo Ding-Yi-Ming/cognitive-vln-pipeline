@@ -489,7 +489,59 @@ def make_plan_model():
     from keypoint_plan import RoutePolicy
     return RoutePolicy(dict(
         model=dict(hidden_dim=32, attention_heads=4, dropout=0., interaction_rounds=2,
-                   text_dim=768, language_ffn_dim=64), policy=dict(edge_budget=117)))
+                   text_dim=768, language_ffn_dim=64), policy=dict(edge_budget=117),
+        navigation=dict(success_m=3.)))
+
+
+def test_terminal_graph_mass_uses_directed_distances_strict_radius_and_legal_stops():
+    from keypoint_plan import decision_geometry, destination_choice
+    class Distances:
+        def distances(self):
+            return np.array([[0., 3., 4.], [5., 0., 1.], [7., 4., 0.]]), None
+    _, nearby = decision_geometry(Distances(), torch.device("cpu"), 3.)
+    scores = torch.tensor([[.45, .27, .28], [.7, 0., .3]]).log()
+    # Only stop 1 covers both 1 and 2. Point 0 cannot cover 1 at exactly 3m.
+    assert destination_choice(scores, nearby).tolist() == [1, 0]
+    # An impossible stop cannot win even if it covers every destination.
+    nearby[1].fill_(1.)
+    assert destination_choice(scores[1:], nearby).item() == 0
+    assert destination_choice(scores, torch.ones_like(nearby)).tolist() == [0, 0]
+
+
+def test_waypoint_sets_preserve_both_legs_and_restrict_last_leg_to_budget():
+    from keypoint_plan_train import waypoint_sets
+    from keypoint_paths import teaching_plan
+    g = SimpleNamespace(links={u: {} for u in [0,3,4,7,9,10]})
+    for u, v in [(0,3),(3,4),(4,7),(0,7),(7,9)]:
+        g.links[u][v] = SimpleNamespace(length=1.)
+    route, end, cost = teaching_plan(g, (0,3,4,7))
+    demo = SimpleNamespace(route=route, end=end)
+    index = PointIndex(g)
+    assert cost[0] == 2
+    # Both 3 and 4 reproduce 0-3-4-7. Previous node 3, disconnected node 10
+    # and over-budget node 9 cannot serve as the last movement.
+    valid = waypoint_sets(demo, [0,1,3], index, {3,4,7,9,10}, 3)
+    assert valid == [[1,2],[2,3]]
+    assert waypoint_sets(demo, [0,1,3], index, {7,9}, 4) == [[1,2],[3,4]]
+    with pytest.raises(ValueError, match="endpoint missing"):
+        waypoint_sets(demo, [0,1,3], index, {3,4,9}, 3)
+
+
+def test_plan_loss_balances_goal_and_turns_skipping_visible_slots_and_padding():
+    from keypoint_plan import plan_losses
+    targets = torch.tensor([[0, 1, 2], [3, -1, -1]])
+    choices = torch.tensor([[[0,-1], [1,-1], [2,3]], [[3,-1], [-1,-1], [-1,-1]]])
+    mask = torch.tensor([[[1,1,1],[1,0,0]], [[1,0,0],[1,0,0]]], dtype=torch.bool)
+    scores = torch.zeros(4,3,4, requires_grad=True)
+    exact, spatial, goal = plan_losses(scores, targets, choices, mask)
+    ln2 = torch.tensor(2.).log()
+    torch.testing.assert_close(exact, torch.full((2,2), 2*ln2))
+    torch.testing.assert_close(spatial, ln2 * torch.tensor([[1.5, 2.], [2., 2.]]))
+    torch.testing.assert_close(goal, ln2 * torch.tensor([1., 2.]))
+    (exact + spatial).mean().backward()
+    assert scores.grad.isfinite().all()
+    assert not scores.grad[~mask.flatten(0,1)].any()
+    assert scores.grad[0,2,2] < scores.grad[0,2,3] < 0 < scores.grad[0,2,0]
 
 
 def test_plan_trains_from_empty_and_random_masks_with_only_departure_input(case):
@@ -500,7 +552,8 @@ def test_plan_trains_from_empty_and_random_masks_with_only_departure_input(case)
     state = model(model.encode(maps(m)), [start])
     assert state.here.item() == 0 and state.depth[0, 4].item() == 3
     assert state.nodes.size(1) == len(m.rows)
-    loss, metrics, audit = model.objective(state, torch.tensor([[2, 3, 4]]), audit=True)
+    labels = torch.tensor([[2, 3, 4]])
+    loss, metrics, audit = model.objective(state, labels, labels[..., None], audit=True)
     assert metrics[6].item() == 3 and 1 <= metrics[7].item() <= 3
     assert -1 in audit["masked_tokens"][0]
     torch.testing.assert_close(metrics[0], metrics[1] + (metrics[2]+metrics[3])*.5)
@@ -551,6 +604,7 @@ def test_one_route_denoising_freezes_confident_slots_and_never_resamples(case, m
         calls.append(tokens.tolist()[0])
         assert len(owner) == 1
         logits = torch.zeros((1,3,6))
+        logits[0, 2] = -torch.inf
         logits[0,0,2], logits[0,1,3], logits[0,2,4] = 3., 6., 12.
         return logits
     monkeypatch.setattr(net.navigation, "forward", scores)

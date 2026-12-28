@@ -37,9 +37,55 @@ def departure(index, starts, device, budget):
 
 
 @lru_cache(maxsize=1)
-def connected(index, device):
-    """Only used while decoding. The static directed graph contains no episode labels."""
-    return torch.as_tensor(np.isfinite(index.distances()[0]), device=device)
+def decision_geometry(index, device, radius):
+    """Directed distances from each possible stop to each possible destination."""
+    distances = index.distances()[0]
+    reach = torch.as_tensor(np.isfinite(distances), device=device)
+    nearby = torch.as_tensor(distances < radius, dtype=torch.float32, device=device)
+    return reach, nearby
+
+
+def destination_choice(logits, nearby):
+    """Choose a legal stop covering the most predicted destination probability.
+
+    Equal coverage favours the more likely individual node. This uses only
+    graph distances and predictions, never episode goal or evaluation labels.
+    """
+    with torch.autocast(logits.device.type, enabled=False):
+        legal = logits.isfinite()
+        # Finished rows with no legal update are ignored by the caller.
+        prob = logits.masked_fill(~legal.any(1, keepdim=True), 0.).float().softmax(-1)
+        mass = (prob @ nearby.T).masked_fill(~legal, -torch.inf)
+        winners = mass == mass.amax(1, keepdim=True)
+        return logits.masked_fill(~winners, -torch.inf).argmax(1)
+
+
+def plan_losses(scores, targets, choices, supervision):
+    """Exact sequence likelihood and acceptable-set likelihood for both views.
+
+    The exact term retains the sampled executable sequence as a joint anchor.
+    The spatial term averages over supervised turns and the goal separately,
+    so a long route cannot dilute goal supervision to one of many slots.
+    """
+    batch, views, width = supervision.shape
+    logp = scores.float().log_softmax(-1).reshape(batch, views, width, -1)
+    labels = targets[:, None, :, None].expand(-1, views, -1, -1)
+    point = -logp.gather(-1, labels.clamp_min(0)).squeeze(-1)
+    exact = point.masked_fill(~supervision, 0.).sum(-1) / supervision.sum(-1).clamp_min(1)
+    cols = choices[:, None].expand(-1, views, -1, -1)
+    selected = logp.gather(-1, cols.clamp_min(0)).masked_fill(cols < 0, -torch.inf)
+    # Padded rows have no eligible nodes. Avoid logsumexp over all -inf,
+    # including in backward, even though the result is masked out.
+    selected = selected.masked_fill(~supervision[..., None], 0.)
+    nll = -selected.logsumexp(-1).masked_fill(~supervision, 0.)
+    last = (targets >= 0).sum(1) - 1
+    final = torch.arange(width, device=scores.device) == last[:, None, None]
+    turns = supervision & ~final
+    turn_loss = nll.masked_fill(~turns, 0.).sum(-1) / turns.sum(-1).clamp_min(1)
+    goal_loss = nll.masked_fill(~final, 0.).sum(-1)
+    groups = turns.any(-1).long() + (supervision & final).any(-1).long()
+    spatial = (turn_loss + goal_loss) / groups.clamp_min(1)
+    return exact, spatial, goal_loss[:, 0]
 
 
 def legal_slots(scores, tokens, reach, here):
@@ -69,6 +115,7 @@ class RoutePolicy(nn.Module):
         self.reader = FullReader(config["model"])
         self.navigation = NodeDiffusion(config)
         self.budget = config["policy"]["edge_budget"]
+        self.radius = config["navigation"]["success_m"]
         self.empty = nn.Linear(config["model"]["hidden_dim"], 1)
 
     def encode(self, memory):
@@ -105,7 +152,7 @@ class RoutePolicy(nn.Module):
         # Zero = an empty plan. Positive lengths include the final destination.
         return torch.cat((state.stop[:, None], self.navigation.lengths(state)), 1)
 
-    def objective(self, state, targets, *, audit=False):
+    def objective(self, state, targets, choices, *, audit=False):
         count = (targets >= 0).sum(1)
         if len(count) != len(state.here):
             raise ValueError("Expected one target sequence per departure")
@@ -119,23 +166,25 @@ class RoutePolicy(nn.Module):
         supervision = torch.stack((legitimate, hidden), 1)
         owners = torch.arange(len(count), device=count.device).repeat_interleave(2)
         scores = self.navigation(state, tokens.flatten(0, 1), count[owners], owners, draws=2)
-        labels = targets[:, None].expand_as(tokens).masked_fill(~supervision, -1)
-        ce = F.cross_entropy(scores.transpose(1, 2), labels.flatten(0, 1),
-                             ignore_index=-1, reduction="none").reshape_as(tokens)
-        losses = ce.sum(2) / supervision.sum(2).clamp_min(1)
+        exact, spatial, goal = plan_losses(scores, targets, choices, supervision)
+        losses = .5 * (exact + spatial)
         blank, masked = losses.mean(0).unbind()
         total = lengths + (blank + masked) * .5
         with torch.no_grad():
             guess = scores[::2].argmax(-1)
             stats = torch.stack((total.detach(), lengths.detach(), blank.detach(), masked.detach(),
                                  (logits.argmax(1) == count).sum(), (guess == targets).sum(),
-                                 count.sum(), hidden.sum()))
+                                 count.sum(), hidden.sum(), exact.mean(), spatial.mean(), goal.mean()))
             evidence = {}
             if audit:
                 if not torch.equal(tokens[:, 0], torch.full_like(targets, -1)) or not torch.equal(
                         (tokens[:, 1] < 0) & legitimate, hidden):
                     raise ValueError("Invalid corruption mask")
+                if not torch.equal(((choices == targets[..., None]) & (choices >= 0)).any(-1), legitimate):
+                    raise ValueError("Reference label missing from waypoint set")
                 evidence = dict(masked_tokens=noisy.tolist(), clean=targets.tolist(), here=state.here.tolist(),
+                                eligible=[[list(filter(lambda x: x >= 0, group)) for group in groups]
+                                          for groups in choices.tolist()],
                                 length_prediction=logits.argmax(1).tolist(), blank_guess=guess.tolist())
         return total, stats, evidence
 
@@ -156,7 +205,8 @@ class RoutePolicy(nn.Module):
         size = int(count.max())
         slots = torch.arange(size, device=count.device)
         tokens = count.new_full((len(owners), size), -1)
-        reach = connected(state.index, count.device)
+        reach, nearby = decision_geometry(state.index, count.device, self.radius)
+        row = torch.arange(len(count), device=count.device)
         keys = self.navigation.key(state.nodes[owners])
         # Each iteration sees all slots in both directions. Commit only the
         # most confident remaining position, which need not be the first.
@@ -168,6 +218,9 @@ class RoutePolicy(nn.Module):
             prob, proposal = scores.masked_fill(~possible[..., None], 0.).softmax(-1).max(-1)
             top = prob.masked_fill(~(pending & possible), -1.).argmax(1)
             update = (slots == top[:, None]) & pending & possible
+            # Keep the original order of unmasking. Only the final slot
+            # represents where to stop. Other slots model exact turns.
+            proposal[row, count-1] = destination_choice(scores[row, count-1], nearby)
             tokens = torch.where(update, proposal, tokens)
         for i, k, row in zip(owners.tolist(), count.tolist(), tokens.tolist(), strict=True):
             if min(row[:k]) < 0:

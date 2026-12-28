@@ -16,11 +16,39 @@ from rxr_scratch_batches import TEXT_WEIGHT, text_alignment
 from train_c8_joint import record
 
 METRICS = ("sequence", "length", "blank", "denoise", "length_hits", "blank_hits",
-           "points", "masked_points", "text", "loss", "policy_norm", "map_norm")
+           "points", "masked_points", "exact", "spatial", "goal", "text", "loss",
+           "policy_norm", "map_norm")
 
 
-def departures(demos, base, check):
-    starts, labels = [], []
+def waypoint_sets(demo, boundaries, index, stops, budget):
+    """Swap ONE internal boundary at a time, leaving both adjacent legs exact.
+
+    The final point has a different role. Any verified stop reachable after
+    the demonstrated prefix within the physical move budget is acceptable.
+    """
+    route = demo.route
+    sets = []
+    for left, chosen, right in zip(boundaries, boundaries[1:], boundaries[2:]):
+        # end[t] is the last prefix reproduced exactly from route[t].
+        options = [index.column[route[j]]
+                   for j in range(left+1, min(demo.end[left]+1, right))
+                   if demo.end[j] >= right]
+        if index.column[route[chosen]] not in options or len(set(options)) != len(options):
+            raise ValueError("Incorrect intermediate waypoint alternatives")
+        sets.append(options)
+    last = boundaries[-2]
+    prev = route[last]
+    distance = index.tree(prev)[0]
+    valid = [index.column[u] for u in sorted(stops)
+             if u != prev and math.isfinite(distance[index.column[u]])
+             and len(index.path(prev, u)) <= budget - last]
+    if index.column[route[-1]] not in valid:
+        raise ValueError("Reference endpoint missing from feasible training goals")
+    return [*sets, valid]
+
+
+def departures(demos, base, check, stops, budget):
+    starts, labels, groups = [], [], []
     for demo in demos:
         if demo.scene != base.scene:
             raise ValueError("Batch crosses scenes")
@@ -41,20 +69,28 @@ def departures(demos, base, check):
         if tuple(physical) != demo.route[1:]:
             raise ValueError("Decoded labels would bypass a required arrival")
         labels.append(torch.tensor([base.index.column[p] for p in points], dtype=torch.long))
-    return starts, pad_sequence(labels, batch_first=True, padding_value=-1).to(base.xyz.device)
+        boundaries = [s["t"] for s in seg.samples]
+        groups.append(waypoint_sets(demo, boundaries, base.index, stops[demo.eid], budget))
+    targets = pad_sequence(labels, batch_first=True, padding_value=-1)
+    width = max(len(cols) for row in groups for cols in row)
+    padded = [[cols + [-1] * (width-len(cols)) for cols in row]
+              + [[-1] * width] * (targets.size(1)-len(row)) for row in groups]
+    choices = torch.tensor(padded, dtype=torch.long)
+    return (starts, targets.to(base.xyz.device, non_blocking=True),
+            choices.to(base.xyz.device, non_blocking=True))
 
 
-def update(net, maps, pool, batch, opt, check):
+def update(net, maps, pool, batch, opt, check, *, stops):
     ids, groups = batch
     demos = [pool.demos[i] for i in ids]
     base = maps.memories[demos[0].scene]
     if base.scene not in maps.allowed:
         raise ValueError("Invalid training building")
-    starts, targets = departures(demos, base, check)
+    starts, targets, choices = departures(demos, base, check, stops, net.budget)
     opt.zero_grad(set_to_none=True)
     with torch.autocast("cuda", dtype=torch.bfloat16):
         state = net(net.encode(maps(base)), starts)
-        loss, metrics, evidence = net.objective(state, targets, audit=check)
+        loss, metrics, evidence = net.objective(state, targets, choices, audit=check)
     text = (text_alignment(net, pool, groups, base.xyz.device)
             if groups else loss.new_zeros(()))
     total = loss + TEXT_WEIGHT * text
@@ -90,7 +126,7 @@ def update(net, maps, pool, batch, opt, check):
     return stats, evidence
 
 
-def train(out, net, maps, pools, plan, opt, lr, tag):
+def train(out, net, maps, pools, plan, opt, lr, tag, *, stops):
     net.train()
     maps.train()
     seen = {s: set() for s in pools}
@@ -113,7 +149,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag):
                 raise ValueError("Repeated training example")
             roster.update(entries)
         started = time.perf_counter()
-        stats, audit = update(net, maps, pools[src], batch, opt, step in checks)
+        stats, audit = update(net, maps, pools[src], batch, opt, step in checks, stops=stops)
         duration = time.perf_counter() - started
         stats.update(demos=len(ids), steps=1, seconds=duration)
         sums.update(stats)
@@ -127,6 +163,7 @@ def train(out, net, maps, pools, plan, opt, lr, tag):
             print("fit", tag, step, "/", len(plan), "routes", sums["demos"],
                   "keypoints", int(sums["points"]), "loss", round(sums["loss"]/step, 4),
                   "blank", round(sums["blank"]/step, 4), "denoise", round(sums["denoise"]/step, 4),
+                  "goal", round(sums["goal"]/step, 4),
                   "count_top1", round(sums["length_hits"]/sums["demos"], 4),
                   "blank_top1", round(sums["blank_hits"]/sums["points"], 4),
                   "peak_GiB", round(torch.cuda.max_memory_allocated()/2**30, 2),
@@ -136,7 +173,8 @@ def train(out, net, maps, pools, plan, opt, lr, tag):
             raise ValueError("Incomplete epoch for " + src)
 
     def summary(data):
-        means = {k: data[k]/data["steps"] for k in ("loss", "sequence", "length", "blank", "denoise", "text")}
+        means = {k: data[k]/data["steps"] for k in
+                 ("loss", "sequence", "length", "blank", "denoise", "exact", "spatial", "goal", "text")}
         return dict(data, **means, count_top1=data["length_hits"]/data["demos"],
                     blank_top1=data["blank_hits"]/data["points"])
     return dict(summary(sums), by_source={s: summary(v) for s, v in totals.items()},
