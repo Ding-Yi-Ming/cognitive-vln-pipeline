@@ -304,6 +304,10 @@ def train(out, net, maps, pools, plan, opt, lr, tag, *, stops=None, feedback_sou
 @torch.inference_mode()
 def probes(c, net, maps, pools, dest, reuse_paths=(), wait=None, *, roster=None):
     """Training fit only. Use the same closed-loop action rule and Habitat scoring."""
+    if c.get("policy", {}).get("actions") == "execute_departure_plan":
+        from keypoint_plan import run_plan as rollout
+    else:
+        rollout = navigate
     pools = list(pools)
     expected = {
         (scene, start.eid): start
@@ -349,7 +353,7 @@ def probes(c, net, maps, pools, dest, reuse_paths=(), wait=None, *, roster=None)
                 memory = net.encode(maps(maps.memories[scene]))
                 for offset in range(0, len(starts), 32):
                     part = starts[offset : offset + 32]
-                    runs = navigate(net, memory, graph, part, 117, wait=wait)
+                    runs = rollout(net, memory, graph, part, 117, wait=wait)
                     for start, r in zip(part, runs, strict=True):
                         if (
                             start.eid != r["episode"]
@@ -457,7 +461,7 @@ def selection_row(dest, tag, phase, r2r):
 def training_status(rows, phase):
     """Keep one global validation ranking, but advance supervision before stopping."""
     state = phase_status(rows, phase)
-    if phase != "joint":
+    if phase != "joint" or (rows and rows[0].get("training", {}).get("exposure", {}).get("stage") == "departure"):
         return state
     current = JOINT_STAGES[0]
     consecutive = 0

@@ -159,6 +159,16 @@ def plan_statistics(traces):
         with gzip.open(trace, "rt") as stream:
             for run in map(json.loads, stream):
                 totals["episodes"] += 1
+                if "departure_plan" in run:
+                    from keypoint_plan_audit import verify_plan
+                    verify_plan(run)
+                    points = [u for u, _ in groupby(run["departure_plan"])]
+                    totals.update(
+                        generations=1, moves=sum(d["decision"] == "GO_TO" for d in run["decisions"]),
+                        forecasts=len(run["departure_plan"]), keypoints=len(points),
+                        points=run["decisions"][0]["first_points_scored"], multi=int(len(points) > 1),
+                    )
+                    continue
                 cursor = 0
                 for d in run["decisions"]:
                     if d["edge_index"] != cursor or d["node"] != run["nodes"][cursor]:
@@ -183,10 +193,11 @@ def plan_statistics(traces):
                     )
                 if cursor != max(0, len(run["nodes"]) - 1):
                     raise ValueError("Unaccounted movement")
-    n = max(1, totals["moves"])
+    n = max(1, totals["generations"] or totals["moves"])
     return {
         "episodes": totals["episodes"],
         "moves": totals["moves"],
+        "departure_plans": totals["generations"],
         "average_points": totals["points"] / n,
         "multi_keypoint_rate": totals["multi"] / n,
         "average_horizon": totals["keypoints"] / n,

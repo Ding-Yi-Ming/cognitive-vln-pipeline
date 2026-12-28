@@ -483,3 +483,77 @@ def test_proposal_rounds_deduplicate_paths_and_never_substitute_stop(case, monke
     assert move.routes[0].arrivals == (1, 3, 4)
     blocked, _ = head.propose(replace(state, remaining=torch.zeros(2).long()), 4, 2)
     assert not blocked.stop and blocked.routes == ()
+
+
+def make_plan_model():
+    from keypoint_plan import RoutePolicy
+    return RoutePolicy(dict(
+        model=dict(hidden_dim=32, attention_heads=4, dropout=0., interaction_rounds=2,
+                   text_dim=768, language_ffn_dim=64), policy=dict(edge_budget=117)))
+
+
+def test_plan_trains_from_empty_and_random_masks_with_only_departure_input(case):
+    from cognitive_vln.map_policy.rollout import Start
+    _, maps, m = case
+    model = make_plan_model()
+    start = Start("a", 0, [0., 0., 0., 1.], torch.randn(5, 768))
+    state = model(model.encode(maps(m)), [start])
+    assert state.here.item() == 0 and state.depth[0, 4].item() == 3
+    assert state.nodes.size(1) == len(m.rows)
+    loss, metrics, audit = model.objective(state, torch.tensor([[2, 3, 4]]), audit=True)
+    assert metrics[6].item() == 3 and 1 <= metrics[7].item() <= 3
+    assert -1 in audit["masked_tokens"][0]
+    torch.testing.assert_close(metrics[0], metrics[1] + (metrics[2]+metrics[3])*.5)
+    loss.backward()
+    for layer in (maps.model.text, model.reader.language, model.navigation.count,
+                  model.navigation.key, model.navigation.query, model.navigation.mix):
+        assert any(p.grad is not None and p.grad.norm() > 0 for p in layer.parameters())
+
+
+def test_single_departure_executes_all_legs_before_stop(case, monkeypatch):
+    from cognitive_vln.map_policy.rollout import Start
+    from keypoint_plan import run_plan
+    from keypoint_plan_audit import verify_plan
+    _, maps, m = case
+    net = make_plan_model().eval()
+    g = m.index.graph
+    g.ids = m.ids
+    events = []
+    net.register_forward_hook(lambda *args: events.append("read"))
+    starts = [Start(str(i), u, [0., 0., 0., 1.], torch.randn(5,768))
+              for i, u in enumerate([0, None, 1])]
+    def plan(context):
+        assert context.here.tolist() == [0, 1]
+        events.append("plan")
+        return [(2, 3, 4), ()]
+    monkeypatch.setattr(net, "plan", plan)
+    drive, missing, stop = run_plan(net, net.encode(maps(m)), g, starts, 117)
+    assert events == ["read", "plan"]
+    assert drive["departure_plan"] == [m.ids[2], m.ids[3], m.ids[4]]
+    assert drive["nodes"] == [m.ids[i] for i in [0,1,2,1,3,4]]
+    assert drive["status"] == "STOP" and len(drive["decisions"]) == 4
+    assert missing["status"] == "NO_ATTACHMENT"
+    assert stop["nodes"] == [m.ids[1]] and stop["status"] == "STOP"
+    drive["decisions"][1]["selected"] = m.ids[4]
+    with pytest.raises(ValueError, match="deviated"):
+        verify_plan(drive)
+
+
+def test_one_route_denoising_freezes_confident_slots_and_never_resamples(case, monkeypatch):
+    from cognitive_vln.map_policy.rollout import Start
+    _, maps, m = case
+    net = make_plan_model().eval()
+    start = Start("a", 0, [0., 0., 0., 1.], torch.randn(5, 768))
+    state = net(net.encode(maps(m)), [start])
+    monkeypatch.setattr(net, "count_logits", lambda ctx: torch.tensor([[0., 0., 0., 1.]]))
+    calls = []
+    def scores(state, tokens, lengths, owner, **kwargs):
+        calls.append(tokens.tolist()[0])
+        assert len(owner) == 1
+        logits = torch.zeros((1,3,6))
+        logits[0,0,2], logits[0,1,3], logits[0,2,4] = 3., 6., 12.
+        return logits
+    monkeypatch.setattr(net.navigation, "forward", scores)
+    monkeypatch.setattr(torch, "multinomial", lambda *a, **kw: pytest.fail("unexpected extra sample"))
+    assert net.plan(state) == [(2, 3, 4)]
+    assert calls == [[-1,-1,-1], [-1,-1,4], [-1,3,4]]

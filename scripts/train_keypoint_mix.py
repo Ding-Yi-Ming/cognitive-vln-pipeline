@@ -18,7 +18,8 @@ from keypoint_long_routes import distant_variants
 from keypoint_mixed_data import (
     ExpandedMaps, LONG_SOURCES, SCALE_BATCH, epoch_pools, expansion, load_long_routes, make_plan,
 )
-from keypoint_policy import KeypointPolicy
+from keypoint_plan import PlanEvaluation, RoutePolicy
+from keypoint_plan_train import train as fit_plans
 
 RATES = dict(navigation_lr=1e-4, front_lr=1e-4, map_lr=6e-5)
 FEEDBACK_ROLLOUTS = 4
@@ -66,35 +67,18 @@ def setup(out, folder, max_epochs, *, long_routes=None):
     if max_epochs is not None and max_epochs < 1:
         raise ValueError("Epoch budget must be positive")
     settings = dict(
-        experiment="flat_joint_route_goal", sources=SOURCES, seed=k.SEED, max_epochs=max_epochs,
-        decay_epochs=DECAY_EPOCHS, stages=list(k.JOINT_STAGES),
+        experiment="one_departure_diffusion", sources=SOURCES, seed=k.SEED, max_epochs=max_epochs,
+        decay_epochs=DECAY_EPOCHS, stages=["departure"],
         training_references=k.file_info(k.rxr_fit_pool.REFERENCES),
         **k.R2R_STOPPING, batch=k.BATCH, precision="bf16",
-        initialization="random policy and flat graph",
+        initialization="random diffusion, reader and flat graph",
         freeze_text_backbone=True, learning_rates=RATES,
         scale_batch=SCALE_BATCH, data=str(folder),
-        budget="all English originals + 1/4 of alternative wordings + 1/8 per ScaleVLN building",
-        replanning="extra first arrival only on paired near failure and far success",
-        history_pairs="exact start pose or verified shared edge with original initial rotations",
-        initial_goal_share=0.5, compare_routes=True,
-        initial_goal_loss="equal likelihood and best valid vs highest scoring invalid point",
-        goal_pairs="disjoint stop sets at identical pose or same original xyz across headings",
-        shared_forks="disjoint goals or distinct paths to one goal after a common arrival",
-        dagger=dict(sources=["r2r", "rxr"], rotation=keypoint_dagger.ROTATION,
-                    weight=keypoint_dagger.RECOVERY_WEIGHT, policy="greedy deployment",
-                    samples_per_failure=keypoint_dagger.SAMPLES,
-                    stop="failed history", movement="verified suffix or graph recovery",
-                    refresh="replace the selected shard including recovered successes"),
+        budget="all verified English demos + rotated rewrites and expansion per building",
         selection="R2R val_unseen success, SPL, nDTW", train_probe_samples=1024,
-        evaluation=dict(each_epoch=["r2r_val_unseen"],
+        evaluation=dict(each_epoch=["r2r_val_unseen"], plans_per_start=1, replanning=False,
                         best_only=["val_seen", "rxr_en", "train_probes", "paired_wording"]),
-        feedback=dict(sources=["r2r", "rxr"], interval=k.FEEDBACK_INTERVAL,
-                      trial_interval=k.TRIAL_INTERVAL, rollouts=FEEDBACK_ROLLOUTS,
-                      reward="train STOP success", baseline="mean of the other attempts on the same instruction",
-                      outcome_weight=k.OUTCOME_WEIGHT, recovery_weight=k.RECOVERY_WEIGHT),
-        weights=dict(goal=k.GOAL_WEIGHT, joint_pair=k.PAIR_WEIGHT,
-                     progress=k.PROGRESS_WEIGHT, branch=k.BRANCH_WEIGHT, paraphrase=k.TEXT_WEIGHT,
-                     matched=k.ALIGN_WEIGHT, paired_histories=k.ALIGN_WEIGHT, fork=k.FORK_WEIGHT),
+        weights=dict(length=1., all_masked=.5, random_masked=.5, paraphrase=k.TEXT_WEIGHT),
     )
     if long_routes is not None:
         settings["long_routes"] = dict(
@@ -103,6 +87,12 @@ def setup(out, folder, max_epochs, *, long_routes=None):
             exposure="all verified supplements plus a second rotation of distant English rewrites",
         )
     c = k.configure(out, settings)
+    c.update(name="flat-graph-single-departure-diffusion", history=dict(type="start_only"),
+             labels=dict(route="complete_executable_segmentation", stop="after_final_point"),
+             candidates=dict(mode="reachable_geometry", normalization="per_masked_slot", allow_revisit=True))
+    c["policy"].update(actions="execute_departure_plan", decoder="masked_node_diffusion",
+                       draws=1, decode="highest_confidence_slot", replan=False)
+    write(out / "data/config.json", c)
     write(out / "english-original.json", info)
     k.seed_all(k.SEED)
     core = k.load_training(k.FOLDER, info, c)
@@ -111,10 +101,10 @@ def setup(out, folder, max_epochs, *, long_routes=None):
     stops = {i: s for name, pool in core.items() for i, s in k.success_sets(labels[name], pool).items()}
     info = k.training_probes(info, read(k.rxr_fit_pool.POOL / "roster.json"), core, 1024)
     write(out / "english.json", info)
-    net = KeypointPolicy(c).cuda()
+    net = RoutePolicy(c).cuda()
     maps = ExpandedMaps(c, info, "cuda")
-    ev = k.Evaluation(c, "cuda", memories=maps.memories)
-    seen_ev = k.Evaluation(c, "cuda", split="val_seen", memories=maps.memories)
+    ev = PlanEvaluation(c, "cuda", memories=maps.memories)
+    seen_ev = PlanEvaluation(c, "cuda", split="val_seen", memories=maps.memories)
     if set(ev.roster.scenes) != maps.unseen or not set(seen_ev.roster.scenes) <= maps.allowed:
         raise ValueError("Validation split mismatch")
     meta = read(folder / "data/words/metadata.json")
@@ -150,8 +140,9 @@ def final_evaluation(out, c, net, maps, ev, seen_ev, core, held, rows, *, finish
     write(dest / "checkpoint.json", dict(tag=tag, selection="R2R val_unseen"))
     with k.stage(out, "replay-best"):
         replay = ev.run(net, maps, epoch, dest / "r2r")
+        outcomes = getattr(ev, "outcomes", k.outcomes)
         if (k.validation_rank(replay) != k.validation_rank(best["r2r"])
-                or k.outcomes(dest / "r2r") != k.outcomes(out / tag / "r2r")):
+                or outcomes(dest / "r2r") != outcomes(out / tag / "r2r")):
             raise ValueError("Best full replay changed")
     extra = k.evaluate_auxiliary(out, c, net, maps, seen_ev, ev, core, dest, "best", epoch)
     with k.stage(out, "wording-best"):
@@ -160,7 +151,7 @@ def final_evaluation(out, c, net, maps, ev, seen_ev, core, held, rows, *, finish
     for key, candidate in (("best_r2r", best), ("final", rows[-1])):
         (out / (key + ".pt")).symlink_to(Path(candidate["tag"]) / "weights.pt")
     write(out / "best.json", full)
-    status = k.training_status(rows, "joint") if not finish else None
+    status = k.phase_status(rows, "joint") if not finish else None
     write(out / "summary.json", dict(best_r2r=full, final=rows[-1], replay_verified=True,
           stop_reason="requested_boundary" if finish else "plateau" if status["stop"] else "epoch_budget",
           scale_rotation_complete=len(rows) >= 8,
@@ -230,7 +221,6 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None):
             manifests, folder, max_epochs, long_routes=long_routes)
         extra, focus = supplement(manifests, long_routes, core, variants, maps, stops)
         rates = c["training"]["learning_rates"]
-        feedback = c["training"]["feedback"]
         rows, opt = [], None
         if manifests != out:
             rows, opt, lr = keypoint_epoch.resume_epoch(out, manifests, net, maps, rates, DECAY_EPOCHS)
@@ -240,7 +230,7 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None):
     with k.stage(out, "joint"):
         while not finish and (max_epochs is None or len(rows) < max_epochs):
             epoch = len(rows) + 1
-            status = k.training_status(rows, "joint")
+            status = k.phase_status(rows, "joint")
             if status["stop"]:
                 print("Stopping joint training after full R2R validation", status, flush=True)
                 break
@@ -249,7 +239,7 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None):
                 keypoint_epoch.apply_if_ready(out, rows[-1]["tag"], net, maps, opt)
             tag = f"joint-{epoch:02d}"
             dest = out / tag
-            print("Starting", tag, status["next_stage"], status, flush=True)
+            print("Starting", tag, "one plan from departure", status, flush=True)
             with k.stage(out, "fit-" + tag):
                 dest.mkdir()
                 pools = epoch_pools(core, variants, tasks, epoch, focus=focus, long_routes=extra)
@@ -267,16 +257,13 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None):
                         s: sum("rewrite/" + i in pools[s].demos for i in focus & p.demos.keys())
                         for s, p in core.items()
                     }
-                active = prepare_supervision(status["next_stage"], feedback, exposure, out, dest, rows,
-                                             epoch, net, maps, core, pools, stops)
+                exposure["stage"] = "departure"
                 print("epoch budget", tag, exposure, flush=True)
                 write(dest / "exposure.json", exposure)
                 write(dest / "schedule.json", [(s, ids) for s, (ids, _) in plan])
-                stats = k.train(out, net, maps, pools, plan, opt, lr, tag, stops=stops,
-                                feedback_sources=active)
-                if stats["demos"] != exposure["total"] or not math.isfinite(stats["action"]):
-                    raise ValueError("Invalid epoch updates")
-                check_supervision(exposure, stats)
+                stats = fit_plans(out, net, maps, pools, plan, opt, lr, tag)
+                if stats["demos"] != exposure["total"] or not math.isfinite(stats["loss"]):
+                    raise ValueError("Invalid departure updates")
                 stats["exposure"] = exposure
                 opt.zero_grad(set_to_none=True)
                 save(dest / "weights.pt", dict(tag=tag, policy=net.state_dict(), map=maps.state_dict()))

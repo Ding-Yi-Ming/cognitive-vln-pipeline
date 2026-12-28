@@ -123,15 +123,19 @@ def measure(dest, cfg):
                     or r["status"] not in ("NO_ATTACHMENT", "STOP", "MOVE_LIMIT")
                 ):
                     raise ValueError("Invalid RxR trajectory")
-                for d in r["decisions"]:
-                    v = [d["stop_logit"], *d["move_logits"]]
-                    i = v.index(max(v))
-                    action = ("GO_TO", d["candidates"][i - 1]) if i else ("STOP", None)
-                    if len(v) != len(d["candidates"]) + 1 or action != (
-                        d["decision"],
-                        d["selected"],
-                    ):
-                        raise ValueError("Execution differs from action scores")
+                if cfg.get("policy", {}).get("actions") == "execute_departure_plan":
+                    from keypoint_plan_audit import verify_plan
+                    verify_plan(r)
+                else:
+                    for d in r["decisions"]:
+                        v = [d["stop_logit"], *d["move_logits"]]
+                        i = v.index(max(v))
+                        action = ("GO_TO", d["candidates"][i - 1]) if i else ("STOP", None)
+                        if len(v) != len(d["candidates"]) + 1 or action != (
+                            d["decision"],
+                            d["selected"],
+                        ):
+                            raise ValueError("Execution differs from action scores")
                 m = score(surface, e, r, cfg["navigation"]["success_m"])
                 if (
                     m["success"]

@@ -54,13 +54,13 @@ phase=r2r
 detail="该进程为 R2R 对照，允许直接并行扩量。"
 if [[ -e expanded.path ]]; then
   phase=joint
-  detail="混合训练每轮只评完整 R2R 未见楼。训练结束选出同一最佳权重，再统一检查同楼新路线、英语 RxR、训练抽样和 512 对改写。"
+  detail="单轨迹扩散模型从起点一次生成完整路线，走完即停，途中不重选。混合训练每轮只评完整 R2R 未见楼。训练结束选出同一最佳权重，再统一检查同楼新路线、英语 RxR、训练抽样和 512 对改写。"
 fi
 exec "$HOME/.local/share/research-tools/codex_wake_on_result.py" \
   --thread "$(cat codex-thread.txt)" --directory "$PWD" --progress-interval 3600 \
   --stage "runner.exit:$(cat trainer.pid)" --stage preflight.exit --stage "$phase.exit" \
   --stage verify.exit \
-  --description "全图自主关键点导航。${detail}先读 reports/navigation/研究问题与证据.md 的当前问答和 runs/v3_research/PLAN.md 顶部。决策前复查旧结论、影响范围和修改价值。有新证据就更新结论及复查条件。每轮检查训练速度和提速空间。训练慢时分阶段定位瓶颈，立即修改代码加速，用相同批次实测并复核导航效果，跟进整轮耗时。运行中检查进度和真实轨迹，有依据就修改和测试，兼容更新通过 scripts/keypoint_epoch.py 在下轮生效，无需等整个实验结束。故障先修复。完整结束后并行核验回放、训练抽样、近远试走、同楼新路线、未见楼、长途与逐例得失，持续自主推进。保留原评分、导航方式及每小时与终态回执，不打包。" >>wake.log 2>&1
+  --description "全图自主关键点导航。${detail}先读 reports/navigation/研究问题与证据.md 的当前问答和 runs/v3_research/PLAN.md 顶部。决策前复查旧结论、影响范围和修改价值。有新证据就更新结论及复查条件。每轮检查训练速度和提速空间。训练慢时分阶段定位瓶颈，立即修改代码加速，用相同批次实测并复核导航效果，跟进整轮耗时。运行中检查进度和真实轨迹，有依据就修改和测试，兼容更新通过 scripts/keypoint_epoch.py 在下轮生效，无需等整个实验结束。故障先修复。完整结束后并行核验回放、训练抽样、原计划与执行轨迹、同楼新路线、未见楼、长途与逐例得失，持续自主推进。保留原评分、导航方式及每小时与终态回执，不打包。" >>wake.log 2>&1
 WAKE
   printf -v command '%q ' bash "$out/code/train_k4.sh" --worker "$root" "$out" "$@"
   pid=$(tmux new-window -dP -F '#{pane_pid}' -t "$session" -c "$root" -n "$tag-fit" "exec $command")

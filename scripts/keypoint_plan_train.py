@@ -1,0 +1,144 @@
+"""Departure-only supervision for a complete executable keypoint itinerary."""
+
+import math
+import random
+import time
+from collections import Counter
+
+import torch
+from torch.nn.utils.rnn import pad_sequence
+
+from cognitive_vln.map_policy.rollout import Start
+from keypoint_supervision import training_decisions
+from keypoint_wait import exit_if_paused
+from rxr_fit_pool import SEED
+from rxr_scratch_batches import TEXT_WEIGHT, text_alignment
+from train_c8_joint import record
+
+METRICS = ("sequence", "length", "blank", "denoise", "length_hits", "blank_hits",
+           "points", "masked_points", "text", "loss", "policy_norm", "map_norm")
+
+
+def departures(demos, base, check):
+    starts, labels = [], []
+    for demo in demos:
+        if demo.scene != base.scene:
+            raise ValueError("Batch crosses scenes")
+        seg = training_decisions(demo, base.index.graph if check else None)
+        first = seg.samples[0]
+        if (first["t"] != 0 or first["start"] != first["node"]
+                or first["node"] != demo.route[0] or seg.samples[-1]["t"] != len(demo.route)-1):
+            raise ValueError("Not a complete departure-to-end demonstration")
+        starts.append(Start(demo.eid, first["start"], first["initial_rotation"], demo.words))
+        points = [s["node"] for s in seg.samples[1:]]
+        if len(points) != demo.cost[0] or not points or points[-1] != demo.route[-1]:
+            raise ValueError("Missing or extra waypoint in the physical itinerary")
+        physical = []
+        prev = first["node"]
+        for point in points:
+            physical.extend(base.index.path(prev, point))
+            prev = point
+        if tuple(physical) != demo.route[1:]:
+            raise ValueError("Decoded labels would bypass a required arrival")
+        labels.append(torch.tensor([base.index.column[p] for p in points], dtype=torch.long))
+    return starts, pad_sequence(labels, batch_first=True, padding_value=-1).to(base.xyz.device)
+
+
+def update(net, maps, pool, batch, opt, check):
+    ids, groups = batch
+    demos = [pool.demos[i] for i in ids]
+    base = maps.memories[demos[0].scene]
+    if base.scene not in maps.allowed:
+        raise ValueError("Invalid training building")
+    starts, targets = departures(demos, base, check)
+    opt.zero_grad(set_to_none=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        state = net(net.encode(maps(base)), starts)
+        loss, metrics, evidence = net.objective(state, targets, audit=check)
+    text = (text_alignment(net, pool, groups, base.xyz.device)
+            if groups else loss.new_zeros(()))
+    total = loss + TEXT_WEIGHT * text
+    total.backward()
+    norms = [torch.nn.utils.clip_grad_norm_(m.parameters(), 1., error_if_nonfinite=True)
+             for m in (net, maps)]
+    values = torch.cat((metrics, torch.stack([text.detach(), total.detach(), *norms]))).tolist()
+    if not all(map(math.isfinite, values)):
+        raise ValueError("Non-finite diffusion batch")
+    stats = dict(zip(METRICS, values, strict=True))
+    if check:
+        if evidence["here"] != [base.index.column[x.node] for x in starts]:
+            raise ValueError("Start row differs from demonstrated departure")
+        evidence.update(ids=ids, scene=base.scene, trajectories=[d.route for d in demos],
+                        paraphrases=groups)
+        # Check the pointer and length classifier independently on real data.
+        audit = {**net.groups(), **maps.audit_groups(), "count": (net.navigation.count,),
+                 "keys": (net.navigation.key,), "query": (net.navigation.query,)}
+        before = {}
+        for name, components in audit.items():
+            params = [p for layer in components for p in layer.parameters() if p.grad is not None]
+            if not params or not torch.stack([p.grad.abs().amax() for p in params]).max() > 0:
+                raise ValueError("No gradient in " + name)
+            before[name] = [(p, p.detach().clone()) for p in params]
+    opt.step()
+    if check:
+        evidence["changes"] = {}
+        for name, pairs in before.items():
+            change = max(float((p.detach()-old).abs().amax()) for p, old in pairs)
+            if not 0 < change < math.inf:
+                raise ValueError("No finite update to " + name)
+            evidence["changes"][name] = change
+    return stats, evidence
+
+
+def train(out, net, maps, pools, plan, opt, lr, tag):
+    net.train()
+    maps.train()
+    seen = {s: set() for s in pools}
+    words = {s: set() for s in pools}
+    totals = {s: Counter() for s in pools}
+    checks = set()
+    for name in pools:
+        indices = [i for i, (src, _) in enumerate(plan, 1) if src == name]
+        checks.update((indices[0], indices[len(indices)//2], indices[-1],
+                       random.Random(f"{SEED}/{tag}/{name}/diffusion").choice(indices)))
+    tic = time.perf_counter()
+    torch.cuda.reset_peak_memory_stats()
+    sums = Counter()
+    for step, (src, batch) in enumerate(plan, 1):
+        exit_if_paused(out)
+        ids, groups = batch
+        texts = [i for group in groups for i in group] if groups else ids
+        for roster, entries in ((seen[src], ids), (words[src], texts)):
+            if len(set(entries)) != len(entries) or roster.intersection(entries):
+                raise ValueError("Repeated training example")
+            roster.update(entries)
+        started = time.perf_counter()
+        stats, audit = update(net, maps, pools[src], batch, opt, step in checks)
+        duration = time.perf_counter() - started
+        stats.update(demos=len(ids), steps=1, seconds=duration)
+        sums.update(stats)
+        totals[src].update(stats)
+        row = dict(tag=tag, source=src, step=step, lr=lr.get_last_lr(), **stats)
+        record(out, "batches.jsonl", row)
+        if step in checks:
+            record(out, "audits.jsonl", dict(**row, **audit))
+        lr.step()
+        if step in (1, 5, len(plan)) or step % 50 == 0:
+            print("fit", tag, step, "/", len(plan), "routes", sums["demos"],
+                  "keypoints", int(sums["points"]), "loss", round(sums["loss"]/step, 4),
+                  "blank", round(sums["blank"]/step, 4), "denoise", round(sums["denoise"]/step, 4),
+                  "count_top1", round(sums["length_hits"]/sums["demos"], 4),
+                  "blank_top1", round(sums["blank_hits"]/sums["points"], 4),
+                  "peak_GiB", round(torch.cuda.max_memory_allocated()/2**30, 2),
+                  "seconds", round(time.perf_counter()-tic, 1), flush=True)
+    for src, pool in pools.items():
+        if seen[src] != pool.demos.keys() or words[src] != pool.texts.keys():
+            raise ValueError("Incomplete epoch for " + src)
+
+    def summary(data):
+        means = {k: data[k]/data["steps"] for k in ("loss", "sequence", "length", "blank", "denoise", "text")}
+        return dict(data, **means, count_top1=data["length_hits"]/data["demos"],
+                    blank_top1=data["blank_hits"]/data["points"])
+    return dict(summary(sums), by_source={s: summary(v) for s, v in totals.items()},
+                elapsed=time.perf_counter()-tic, checks=len(checks),
+                peak_gib=torch.cuda.max_memory_allocated()/2**30)
