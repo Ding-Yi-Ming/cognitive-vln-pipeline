@@ -463,7 +463,13 @@ def training_status(rows, phase):
     consecutive = 0
     for row in rows:
         exposure = row.get("training", {}).get("exposure", {})
-        stage = exposure.get("stage", JOINT_STAGES[0])
+        stage = exposure.get("stage")
+        # Earlier fixed-schedule epochs keep their results in the global ranking.
+        # Only epochs actually run under this schedule count toward its stage window.
+        if stage is None:
+            if consecutive:
+                raise ValueError("Missing supervision stage after staged training started")
+            continue
         if stage != current:
             if JOINT_STAGES.index(stage) != JOINT_STAGES.index(current) + 1:
                 raise ValueError("Unexpected training stage transition")

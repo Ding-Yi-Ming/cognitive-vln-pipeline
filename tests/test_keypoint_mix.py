@@ -157,6 +157,25 @@ def unseen_rollout(success):
                 counts={"success": success}, spl=0.4, ndtw=0.5)
 
 
+def test_fixed_schedule_feedback_does_not_replay_or_count_as_demonstration():
+    import train_k4 as k
+
+    rows = [dict(phase="joint", tag=f"joint-{i:02d}", r2r=unseen_rollout(n),
+                 training={"exposure": {}})
+            for i, n in enumerate([454, 674, 764, 814], 1)]
+    rows[-1]["training"]["exposure"].update(dagger={"states": 38134}, rollouts_per_instruction=4)
+    for i in range(5, 8):
+        status = k.training_status(rows, "joint")
+        assert status["epochs"] + 1 == i and status["best"] == "joint-04"
+        assert status["stage_epochs"] == i - 5 and status["next_stage"] == "demonstration"
+        rows.append(dict(phase="joint", tag=f"joint-{i:02d}", r2r=unseen_rollout(812),
+                         training={"exposure": {"stage": status["next_stage"]}}))
+    assert k.training_status(rows, "joint")["next_stage"] == "recovery"
+    del rows[-1]["training"]["exposure"]["stage"]
+    with pytest.raises(ValueError, match="Missing supervision stage"):
+        k.training_status(rows, "joint")
+
+
 def test_joint_plateaus_advance_training_without_resetting_selection():
     import train_k4 as k
 

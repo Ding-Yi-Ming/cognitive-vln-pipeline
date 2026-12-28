@@ -1,4 +1,4 @@
-"""Continue the identical mixed training schedule at a validated epoch boundary."""
+"""Resume mixed training after a completed, validated epoch."""
 
 import json
 import random
@@ -13,13 +13,13 @@ from keypoint_supervision import training_decisions
 from keypoint_wait import exit_if_paused, wait
 
 
-def check_inputs(source, out, *, demonstration_boundary=False):
-    """At a verified imitation boundary only the future stage schedule may also change."""
+def check_inputs(source, out, *, at_boundary=False):
+    """Allow future supervision to change at a saved post-validation boundary."""
     def contract(root):
         config = read(root / "data/config.json")
         config.pop("run")
         config["training"].pop("evaluation", None)
-        if demonstration_boundary:
+        if at_boundary:
             training = config["training"]
             limit = training.pop("max_epochs")
             training["decay_epochs"] = training.get("decay_epochs", limit)
@@ -30,7 +30,7 @@ def check_inputs(source, out, *, demonstration_boundary=False):
     if contract(source) != contract(out):
         raise ValueError("Training configuration changed during continuation")
     files = ["english.json", "paired/english.json", "initialization.json"]
-    if demonstration_boundary:
+    if at_boundary:
         files.extend(["english-original.json", "anchor-routes.json"])
         if (source / "distant-rewrites.json").exists():
             files.append("distant-rewrites.json")
@@ -83,7 +83,11 @@ def resume(out, previous, net, maps, core, variants, tasks, rates, decay_epochs)
     source, tag = previous.parent, previous.name
     saved = previous / "optimizer.pt"
     pinned = saved.is_file()
-    check_inputs(source, out, demonstration_boundary=pinned)
+    boundary_path = source / "epoch-updates" / tag / "boundary.pt"
+    at_boundary = boundary_path.is_file()
+    if pinned and not at_boundary:
+        raise ValueError("Pinned optimizer requires its post-validation boundary")
+    check_inputs(source, out, at_boundary=at_boundary)
     count = int(tag.removeprefix("joint-"))
     if count < 1 or tag != f"joint-{count:02d}":
         raise ValueError("Invalid continuation epoch")
@@ -96,6 +100,10 @@ def resume(out, previous, net, maps, core, variants, tasks, rates, decay_epochs)
     if checkpoint["tag"] != tag:
         raise ValueError("Require the epoch matching the saved optimizer")
     history = []
+    revisions = {}
+    if at_boundary:
+        with (source / "epochs.jsonl").open() as stream:
+            revisions = {r["tag"]: r.get("revision") for r in map(json.loads, stream)}
     for i in range(1, count + 1):
         name = f"joint-{i:02d}"
         dest = source / name
@@ -103,19 +111,17 @@ def resume(out, previous, net, maps, core, variants, tasks, rates, decay_epochs)
                 or any(read(source / f"{part}-{name}.exit") != 0 for part in ("fit", "r2r"))):
             raise ValueError(f"Missing completed training and validation for {name}")
         row = k.selection_row(dest, name, "joint", read(dest / "r2r/rollout.json"))
-        if row["training"]["steps"] != read(dest / "exposure.json")["steps"]:
-            raise ValueError("Inconsistent epoch step counts")
+        exposure = read(dest / "exposure.json")
+        if row["training"]["steps"] != exposure["steps"] or row["training"]["exposure"] != exposure:
+            raise ValueError("Inconsistent completed training exposure")
+        if revisions.get(name):
+            row["revision"] = revisions[name]
         history.append(row)
     nsteps = sum(row["training"]["steps"] for row in history)
     checked = 0
-    if pinned:
+    if at_boundary:
         from keypoint_epoch import restore_boundary
-        for row in history:
-            stats = row["training"]
-            if ("dagger" in stats["exposure"] or stats["feedback"].get("attempts")
-                    or stats.get("paired_starts") or stats["exposure"].get("stage", "demonstration") != "demonstration"):
-                raise ValueError("Expected a demonstration-only training history")
-        boundary = load(source / "epoch-updates" / tag / "boundary.pt")
+        boundary = load(boundary_path)
         opt, lr, nsteps = restore_boundary(source, tag, history, net, maps, rates, decay_epochs,
                                           checkpoint, boundary)
     else:
@@ -135,7 +141,8 @@ def resume(out, previous, net, maps, core, variants, tasks, rates, decay_epochs)
             (out / marker).symlink_to(source / marker)
         k.record_epoch(out, rows, row)
     receipt = dict(source=str(source), through=tag, steps=nsteps, lr=lr.get_last_lr(), pinned=pinned,
-                   segmentation_audits=checked, prior_revision=(source / "revision.txt").read_text().strip())
+                   post_validation=at_boundary, segmentation_audits=checked,
+                   prior_revision=revisions.get(tag) or (source / "revision.txt").read_text().strip())
     write(out / "continuation.json", receipt)
     print("Resumed full training state", receipt, flush=True)
     return rows, opt, lr
