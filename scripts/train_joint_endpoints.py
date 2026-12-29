@@ -1,6 +1,7 @@
 """Train an online diffusion policy and an endpoint comparator on matched English tasks."""
 
 import argparse
+import json
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -183,8 +184,18 @@ def common_candidates(groups, augmented, spans, turn):
         for i in span:
             shared[i] = selected
     width = max(1, max(map(len, shared)))
-    return [row + [ranking.Proposal((), (g[0].route[0],), False)] * (width-len(row))
-            for row, g in zip(shared, groups, strict=True)]
+    for span in spans:
+        row = shared[span[0]]
+        start = groups[span[0]][0].route[0]
+        row.extend([ranking.Proposal((), (start,), False)] * (width-len(row)))
+    return shared
+
+
+def executed_outcome(q, stops):
+    """Use the directed walk already executed by expand, including its edge cap."""
+    if not q.complete:
+        return False, "MOVE_LIMIT" if q.points else "INCOMPLETE"
+    return q.route[-1] in stops, "STOP"
 
 
 def online(net, state, starts, stops, seed, audit):
@@ -195,13 +206,14 @@ def online(net, state, starts, stops, seed, audit):
     own = [[ranking.expand(state.index, s.node, seq, net.budget)
             for seq in (anchors[i], *plans[i*pg.DRAWS:(i+1)*pg.DRAWS])]
            for i, s in enumerate(starts)]
-    results = [pg.score(state.index, starts[i//pg.DRAWS], plan, net.budget,
-                        stops[starts[i//pg.DRAWS].eid]) for i, plan in enumerate(plans)]
+    results = [executed_outcome(q, stops[s.eid])
+               for s, g in zip(starts, own, strict=True) for q in g[1:]]
     hits = [h for h, _ in results]
-    if any(q.complete != (status == "STOP") or hit != (q.complete and q.route[-1] in stops[s.eid])
-           for (hit, status), (s, q) in zip(results, ((s, q) for s, g in zip(starts, own)
-                                                      for q in g[1:]), strict=True)):
-        raise ValueError("GRPO reward disagrees with shortest-path execution")
+    if audit:
+        replay = [pg.score(state.index, starts[i//pg.DRAWS], plan, net.budget,
+                           stops[starts[i//pg.DRAWS].eid]) for i, plan in enumerate(plans)]
+        if results != replay:
+            raise ValueError("GRPO reward disagrees with shortest-path execution")
     rewards = logp.new_tensor(hits, dtype=torch.bool).view(len(starts), pg.DRAWS)
     loss, advantage = pg.success_loss(logp, active, rewards, credit=terminal)
     mixed = sum(0 < sum(hits[n:n+pg.DRAWS]) < pg.DRAWS for n in range(0, len(hits), pg.DRAWS))
@@ -239,8 +251,8 @@ def score_loss(critic, examples, detach):
     return torch.stack(losses).mean()
 
 
-def supervision(net, encoded, b, audit):
-    state = net(encoded, b.starts)
+def supervision(net, encoded, b, audit, frozen):
+    state = net(encoded, b.starts, frozen=frozen)
     if b.labels is None:
         # These additional human instructions have no verified action sequence.
         sites = pad_sequence([torch.tensor([state.index.column[u] for u in r["stops"]])
@@ -266,7 +278,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats):
     net.eval()
     reinforcement, trace = None, {}
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        state = net(encoded, b.starts)
+        frozen = net.frozen_inputs(encoded, b.starts)
+        state = net(encoded, b.starts, frozen=frozen)
         state.geometry = geom
         if use_rl:
             groups, reinforcement, counts, trace = online(net, state, b.starts, stops, seed, audit)
@@ -304,7 +317,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats):
     finally:
         net.critic.requires_grad_(True)
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        supervised, evidence = supervision(net.train(), encoded, b, audit)
+        supervised, evidence = supervision(net.train(), encoded, b, audit, frozen)
     supervised.backward()
     for k in ("policy", "language"):
         norms[k] = clip(arm.parts[k], 1., error_if_nonfinite=True)
@@ -357,6 +370,7 @@ def train_epoch(ctx, arm, epoch):
         before = time.perf_counter()
         src, n = b.source, len(b.starts)
         audit = not seen[src] or step % 250 == 0 or step == len(ctx.data)
+        audit |= use_rl and stats[src]["online"]["batches"] % 40 == 0
         seed = t.k.SEED + epoch * len(ctx.data) + step
         values, checks = update(ctx, arm, b, seed, use_rl, deploy, audit, stats[src])
         total += values
@@ -390,6 +404,103 @@ def train_epoch(ctx, arm, epoch):
                 loss=avg[0], critic=avg[1], feedback=avg[2], proposals=stats)
 
 
+def restore_joint(ctx, arm, through):
+    """Resume after the last *validated* update, including the three AdamW groups."""
+    folder = arm.folder
+    rows = [json.loads(line) for line in (folder/"epochs.jsonl").read_text().splitlines()]
+    selection = t.read(folder/"selection.json")
+    best = t.read(folder/"best.json")
+    last = torch.load(folder/"latest.pt", map_location="cpu", mmap=True, weights_only=True)
+    status = t.k.phase_status(rows, "joint")
+    if (not 0 < through < ctx.end_epoch or len(rows) != through or selection["epochs"] != through
+            or selection["end_epoch"] != ctx.end_epoch or status["best"] != best["tag"]
+            or best not in rows or selection["stop"] or last["tag"] != rows[-1]["tag"]
+            or any(r["training"]["batches"] != len(ctx.data)
+                   or r["training"]["examples"] != ctx.expected
+                   or r["training"]["points"] != ctx.points for r in rows)):
+        raise ValueError("Missing joint epoch or changed training data")
+    opt = last["optimizer"]
+    if opt["param_groups"] != arm.opt.state_dict()["param_groups"]:
+        raise ValueError("Changed joint optimizer")
+    # Endpoint-only batches have no length or intermediate point labels, so
+    # their optimizer steps can differ across tensors. Keep every original step.
+    steps = {}
+    for group in opt["param_groups"]:
+        name = group["name"]
+        counts = Counter()
+        for idx, p in zip(group["params"], arm.parts[name], strict=True):
+            state = opt["state"][idx]
+            n = int(state["step"])
+            if (not 0 < n <= through*len(ctx.data) or state["exp_avg"].shape != p.shape
+                    or state["exp_avg_sq"].shape != p.shape):
+                raise ValueError("Incomplete joint AdamW moments")
+            counts[n] += 1
+        steps[name] = dict(counts)
+    arm.module.load_state_dict(last["weights"], strict=True)
+    arm.opt.load_state_dict(opt)
+    arm.rows.extend(rows)
+    ctx.control = selection["control"]
+    # schedule() has its own per-epoch RNG. update() reseeds CUDA for each
+    # minibatch and passes an independent seeded generator to every sampler.
+    return dict(through=last["tag"], steps=steps, best=best["tag"],
+                next_seed=t.k.SEED+(through+1)*len(ctx.data)+1)
+
+
+def resume(base, snapshot, prepared, out, through):
+    """Warm the immutable inputs in parallel, then wait for the old writer lock."""
+    import fcntl
+
+    root = out/"epoch-updates"/f"joint-{through:02d}"
+    if not (root/"revision.txt").is_file() or (root/"resumed.json").exists():
+        raise ValueError("Expected a fresh committed update directory")
+    t.exit_if_paused(out)
+    with t.k.stage(root, "preflight"):
+        ctx = t.setup(base, snapshot, prepared, root, "joint")
+        ctx.end_epoch = t.ADAPTATION_EPOCHS
+        novel = prepare(ctx, prepared)
+        if t.read(root/"config.json") != t.read(out/"config.json"):
+            raise ValueError("Changed joint training settings")
+    with t.k.stage(root, "features"):
+        arm = initialize(ctx, novel)
+        t.check_frozen(ctx)
+        for name in ("trainable.json", "text-checks.json"):
+            if t.read(out/name) != t.read(root/name):
+                raise ValueError("Changed language inputs or trainable parameters")
+        print("Prepared joint update, waiting for completed epoch", through, flush=True)
+    # The worker launcher and this lock use the same runs directory.
+    with (out.parent/"route-adaptation.lock").open("a") as slot:
+        fcntl.flock(slot, fcntl.LOCK_EX)
+        t.exit_if_paused(out)
+        ctx.out, arm.folder = out, out/"joint"
+        info = restore_joint(ctx, arm, through)
+        info.update(revision=(root/"revision.txt").read_text().strip())
+        t.write(root/"resumed.json", info)
+        print("Resumed joint", info, flush=True)
+        fit(ctx, arm, root)
+
+
+def initialize(ctx, novel):
+    def text_sets():
+        yield from t.raw_inputs(ctx.c, ctx.info, ctx.inputs, ctx.wording)
+        yield "endpoint", novel
+
+    arm = make_arm(ctx, text_sets())
+    ctx.ev.decision = ctx.seen.decision = "rank_diffusion_routes_at_departure_then_follow_one_to_stop"
+    return arm
+
+
+def fit(ctx, arm, folder):
+    evaluation = t.evaluation_context(ctx, arm)
+    with t.k.stage(folder, "fit"):
+        for epoch in range(len(arm.rows)+1, ctx.end_epoch+1):
+            stats = train_epoch(ctx, arm, epoch)
+            t.exit_if_paused(ctx.out)
+            t.validate(evaluation, arm, epoch, stats)
+    with t.k.stage(folder, "verify"):
+        t.exit_if_paused(ctx.out)
+        t.finish(evaluation, arm)
+
+
 def run(base, snapshot, prepared, out):
     with t.k.stage(out, "preflight"):
         ctx = t.setup(base, snapshot, prepared, out, "joint")
@@ -399,32 +510,25 @@ def run(base, snapshot, prepared, out):
     with t.k.stage(out, "features"):
         started = time.perf_counter()
 
-        def text_sets():
-            yield from t.raw_inputs(ctx.c, ctx.info, ctx.inputs, ctx.wording)
-            yield "endpoint", novel
-
-        arm = make_arm(ctx, text_sets())
+        arm = initialize(ctx, novel)
         t.check_frozen(ctx)
-        ctx.ev.decision = ctx.seen.decision = "rank_diffusion_routes_at_departure_then_follow_one_to_stop"
         initial = ctx.ev.run(arm.module, ctx.maps, 0, out/"untrained")
         changes = t.compare(out/"baseline", out/"untrained")
         ctx.control = max(ctx.control, initial["counts"]["success"])
         t.write(out/"untrained.json", dict(r2r=initial, changes=changes))
         print("Zero-update five plans", initial["counts"], changes, "feature seconds",
               round(time.perf_counter()-started, 2), flush=True)
-    evaluation = t.evaluation_context(ctx, arm)
-    with t.k.stage(out, "fit"):
-        for epoch in range(1, ctx.end_epoch+1):
-            stats = train_epoch(ctx, arm, epoch)
-            t.exit_if_paused(out)
-            t.validate(evaluation, arm, epoch, stats)
-    with t.k.stage(out, "verify"):
-        t.exit_if_paused(out)
-        t.finish(evaluation, arm)
+    fit(ctx, arm, out)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for name in ("base", "snapshot", "prepared", "out"):
         parser.add_argument(name, type=Path)
-    run(**vars(parser.parse_args()))
+    parser.add_argument("--through", type=int)
+    args = vars(parser.parse_args())
+    through = args.pop("through")
+    if through is None:
+        run(**args)
+    else:
+        resume(**args, through=through)

@@ -65,3 +65,50 @@ def test_schedule_preserves_data_and_samples_each_source_separately():
     assert Counter(b.source for b, rl, _ in order if rl) == {"r2r": 3, "rxr_endpoint": 1}
     assert sum(deploy for b, _, deploy in order if b.labels is None) == 1
     assert not any(rl and deploy for _, rl, deploy in order)
+
+
+def test_reuse_walk_for_online_rewards_including_budget_boundary():
+    index = N(path=lambda src, dst: list(range(src+1, dst+1)))
+    for plan, expected in ((None, (False, "INCOMPLETE")), ((), (False, "STOP")),
+                           ((1, 1, 2), (True, "STOP")), ((3,), (False, "MOVE_LIMIT"))):
+        q = joint.ranking.expand(index, 0, plan, 2)
+        assert joint.executed_outcome(q, {2}) == expected
+
+
+def test_restore_joint_preserves_each_groups_adam_steps_and_epoch(tmp_path, monkeypatch):
+    import json
+
+    def new_arm():
+        module = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 1))
+        parts = dict(policy=list(module[0].parameters()), language=[module[1].weight],
+                     critic=[module[1].bias])
+        opt = torch.optim.AdamW([dict(params=p, name=k, lr=joint.RATES[k]) for k, p in parts.items()])
+        return N(folder=tmp_path, module=module, parts=parts, opt=opt, rows=[])
+
+    original, current = new_arm(), new_arm()
+    for i in range(2):
+        original.opt.zero_grad(set_to_none=True)
+        original.module(torch.ones(1, 2)).sum().backward()
+        if i == 1:
+            original.module[0].bias.grad = None
+        original.opt.step()
+    tag = "joint-01"
+    row = dict(tag=tag, phase="joint", training=dict(batches=2, examples={"r2r": 5}, points=9))
+    ctx = N(data=[1, 2], expected=Counter(r2r=5), end_epoch=6, points=9)
+    monkeypatch.setattr(joint.t.k, "phase_status", lambda rows, phase: {"best": tag})
+    for name, obj in (("epochs.jsonl", row), ("best.json", row), ("selection.json",
+                      dict(epochs=1, end_epoch=6, stop=False, control=1170))):
+        (tmp_path/name).write_text(json.dumps(obj))
+    torch.save(dict(tag=tag, weights=original.module.state_dict(), optimizer=original.opt.state_dict()),
+               tmp_path/"latest.pt")
+    restored = joint.restore_joint(ctx, current, 1)
+    assert restored["steps"]["policy"] == {1: 1, 2: 1}
+    assert current.rows == [row] and ctx.control == 1170
+    for a in (original, current):
+        a.opt.zero_grad(set_to_none=True)
+        a.module(torch.ones(1, 2)).sum().backward()
+        a.opt.step()
+    for p, q in zip(original.module.parameters(), current.module.parameters(), strict=True):
+        torch.testing.assert_close(p, q, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="Missing joint epoch"):
+        joint.restore_joint(ctx, new_arm(), 2)

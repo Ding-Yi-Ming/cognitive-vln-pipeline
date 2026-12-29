@@ -6,7 +6,6 @@ available to the scorer. The graph is directed.
 """
 
 from dataclasses import dataclass
-from itertools import combinations
 
 import numpy as np
 import torch
@@ -92,51 +91,84 @@ def contrasting_stops(index, sites, anchor):
 
 
 def forks(index, groups, starts):
-    """Describe every pair in the frame of its last shared node.
+    """Compute all ordered comparisons at the last common physical node.
 
-    Canonicalize repeated endpoints independently of proposal order. The same
-    physical end receives the same evidence, even if multiple plans reach it.
+    Repeated stops use their lexicographically first route. Repeated wordings
+    with the same proposal list and pose share only the geometry, never scores.
     """
-    n, k = len(groups), len(groups[0])
-    split = np.zeros((n, k, k), dtype=np.int64)
-    motion = np.zeros((n, k, k, 8), dtype=np.float32)
+    k = len(groups[0])
+    seen, rows, order = {}, [], []
+    for group, start in zip(groups, starts, strict=True):
+        key = id(group), start.node, tuple(start.rotation)
+        if key not in seen:
+            seen[key] = len(rows)
+            rows.append((group, start))
+        order.append(seen[key])
+    n = len(rows)
+    width = max(len(q.route) for g, _ in rows for q in g)
+    paths = np.full((n, k, width), -1, dtype=np.int64)
+    ends = np.full((n, k), -1, dtype=np.int64)
     unique = np.zeros((n, k), dtype=bool)
-    xyz = index.graph.xyz
-    turns = Rotation.from_quat([s.rotation for s in starts]).as_matrix()
-    for i, (group, start) in enumerate(zip(groups, starts, strict=True)):
-        locations, routes = {}, {}
+    for i, (group, start) in enumerate(rows):
+        routes = {}
         for j, q in enumerate(group):
             if q.route[0] != start.node:
                 raise ValueError("Candidate belongs to another departure")
             if q.complete:
                 end = q.route[-1]
-                locations.setdefault(end, []).append(j)
+                ends[i, j] = end
+                unique[i, j] = end not in routes
                 routes[end] = min(routes.get(end, q.route), q.route)
-        for cols in locations.values():
-            unique[i, cols[0]] = True
-        for u, v in combinations(locations, 2):
-            a, b = routes[u], routes[v]
-            t = next((j for j, (y, z) in enumerate(zip(a, b)) if y != z), min(len(a), len(b)))
-            joint = a[t-1]
-            heading = xyz[joint] - xyz[a[t-2]] if t >= 2 else -turns[i, :, 2]
-            dx, dz = heading[0], heading[2]
-            length = max((dx*dx + dz*dz)**.5, 1.e-6)
-            dx, dz = dx / length, dz / length
+        for j, end in enumerate(ends[i]):
+            if end >= 0:
+                path = routes[end]
+                paths[i, j, :len(path)] = path
+    split = np.zeros((n, k, k), dtype=np.int64)
+    motion = np.zeros((n, k, k, 8), dtype=np.float32)
+    a, b = ends[:, :, None], ends[:, None, :]
+    i, j, l = np.nonzero((a >= 0) & (b >= 0) & (a != b))
+    if len(i):
+        # -1 padding makes a stop at a fork differ from continuing through it.
+        # Distinct ends guarantee at least one difference after the common start.
+        t = (paths[i, j] != paths[i, l]).argmax(1)
+        joint = paths[i, j, t-1]
+        xyz = np.asarray(index.graph.xyz)
+        origin = xyz[joint]
+        turns = Rotation.from_quat([s.rotation for _, s in rows]).as_matrix()
+        heading = origin - xyz[paths[i, j, np.maximum(t-2, 0)]]
+        dx, dz = heading[:, 0], heading[:, 2]
+        def roots(squared):
+            # Match NumPy scalar power used by the recorded fork features.
+            # Vector sqrt can differ by one float32 ULP before BF16 projection.
+            return np.fromiter((v**.5 for v in squared), squared.dtype, len(squared))
 
-            def direction(node):
-                x, y, z = xyz[node] - xyz[joint]
-                # A zero outgoing direction represents stopping at the fork.
-                scale = (x*x + z*z + y*y)**.5
-                denom = max(scale, 1.e-6)
-                return ((dx*x+dz*z)/denom, (dx*z-dz*x)/denom, y/denom, float(scale == 0.))
+        length = np.maximum(roots(dx*dx + dz*dz), 1.e-6)
+        dx, dz = dx / length, dz / length
+        start = t == 1
+        initial = -turns[i[start], :, 2]
+        x0, z0 = initial[:, 0], initial[:, 2]
+        d0 = np.maximum(roots(x0*x0 + z0*z0), 1.e-6)
+        x0, z0 = x0/d0, z0/d0
 
-            for x, y, path in ((u, v, a), (v, u, b)):
-                values = direction(path[min(t, len(path)-1)]) + direction(path[-1])
-                for j in locations[x]:
-                    for l in locations[y]:
-                        split[i, j, l] = index.column[joint]
-                        motion[i, j, l] = values
-    return split, motion, unique
+        def direction(nodes):
+            x, y, z = (xyz[nodes] - origin).T
+            scale = roots(x*x + z*z + y*y)
+            denom = np.maximum(scale, 1.e-6)
+            front = (dx*x+dz*z)/denom
+            side = (dx*z-dz*x)/denom
+            # Initial headings come from float64 quaternions. Other headings
+            # retain the precision of the original coordinates.
+            front[start] = (x0*x[start]+z0*z[start])/denom[start]
+            side[start] = (x0*z[start]-z0*x[start])/denom[start]
+            return front, side, y/denom, scale == 0.
+
+        nxt = paths[i, j, t]
+        values = direction(np.where(nxt < 0, joint, nxt)) + direction(ends[i, j])
+        split[i, j, l] = np.fromiter(map(index.column.__getitem__, joint), np.int64, len(i))
+        motion[i, j, l] = np.stack(values, axis=-1)
+    if len(order) == n:
+        return split, motion, unique
+    return split[order], motion[order], unique[order]
 
 
 class EndpointCritic(nn.Module):

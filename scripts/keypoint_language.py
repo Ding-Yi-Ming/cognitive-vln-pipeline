@@ -101,13 +101,20 @@ class InstructionBank:
 
 
 class LanguagePolicy(RoutePolicy):
-    def forward(self, encoded, starts):
-        if not hasattr(self, "tail"):
-            return super().forward(encoded, starts)
+    def frozen_inputs(self, encoded, starts):
+        """Only the pose and the frozen language prefix are valid across both passes."""
         m = encoded.memory
         here, distance, depth, _, mask, rotation = departure(
-            m.index, starts, m.xyz.device, self.budget)
+            m.index, starts, m.xyz.device, self.budget, include_words=False)
         prefix = [self.bank.lookup(m.scene, e) for e in starts]
         hidden = pad_sequence(prefix, batch_first=True).to(m.xyz.device, non_blocking=True)
+        return here, distance, depth, hidden, mask, rotation
+
+    def forward(self, encoded, starts, *, frozen=None):
+        if not hasattr(self, "tail"):
+            return super().forward(encoded, starts)
+        if frozen is None:
+            frozen = self.frozen_inputs(encoded, starts)
+        here, distance, depth, hidden, mask, rotation = frozen
         words = self.tail(hidden, mask.sum(1)+2)
-        return self.read_departure(m, (here, distance, depth, words, mask, rotation))
+        return self.read_departure(encoded.memory, (here, distance, depth, words, mask, rotation))

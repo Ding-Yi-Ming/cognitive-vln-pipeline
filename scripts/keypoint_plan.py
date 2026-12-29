@@ -21,7 +21,7 @@ from keypoint_plan_audit import plan_outcomes, verify_plan
 from keypoint_rollout import Evaluation, execute
 
 
-def departure(index, starts, device, budget):
+def departure(index, starts, device, budget, *, include_words=True):
     """Build the exact executor depth from each start without generating future histories."""
     current = [e.node for e in starts]
     distance, _, parents = index.routes(current)
@@ -31,10 +31,11 @@ def departure(index, starts, device, budget):
         depth += np.take_along_axis(depth, parents, axis=1)
         parents = np.take_along_axis(parents, parents, axis=1)
     depth[~np.isfinite(distance)] = budget + 1
-    words = pad_sequence([e.words for e in starts], batch_first=True)
-    mask = torch.arange(words.size(1)) < torch.tensor([len(e.words) for e in starts])[:, None]
+    sizes = [len(e.words) for e in starts]
+    words = pad_sequence([e.words for e in starts], batch_first=True) if include_words else None
+    mask = torch.arange(max(sizes)) < torch.tensor(sizes)[:, None]
     rotation = Rotation.from_quat([e.rotation for e in starts]).as_matrix().astype(np.float32)
-    return tuple(torch.as_tensor(x).to(device, non_blocking=True)
+    return tuple(None if x is None else torch.as_tensor(x).to(device, non_blocking=True)
                  for x in (here, distance, depth, words, mask, rotation))
 
 
