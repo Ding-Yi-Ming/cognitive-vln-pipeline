@@ -13,6 +13,7 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 import keypoint_grpo as pg
+import keypoint_plan_recovery as recovery
 import keypoint_ranking as ranking
 import train_route_adaptation as t
 from keypoint_plan import destination_loss
@@ -149,6 +150,8 @@ def make_arm(ctx, text_sets):
     net.eval()
     checks = {label: net.bank.fill(ctx.out, rows, tok, lower, net.tail) for label, rows in text_sets}
     t.write(ctx.out/"text-checks.json", checks)
+    if getattr(ctx, "expansion", None) is not None:
+        ctx.expansion.encoder = tok, lower
     del lower
     net.critic = ranking.EndpointCritic(ctx.c["model"], t.WIDTHS["endpoint"]).cuda()
     parts.update(language=list(net.tail.parameters()), critic=list(net.critic.parameters()))
@@ -198,10 +201,12 @@ def executed_outcome(q, stops):
     return q.route[-1] in stops, "STOP"
 
 
-def online(net, state, starts, stops, seed, audit):
+def online(net, state, starts, stops, seed, audit, *, recover=None):
     """The four rollouts here always belong to their own instruction."""
     generator = torch.Generator(device=state.here.device).manual_seed(seed)
-    plans, logp, active, terminal = pg.sample(net, state, state.geometry, generator, branch_endpoints=True)
+    reveals = [] if recover is not None else None
+    plans, logp, active, terminal = pg.sample(net, state, state.geometry, generator,
+                                            branch_endpoints=True, reveals=reveals)
     anchors = net.plan(state)
     own = [[ranking.expand(state.index, s.node, seq, net.budget)
             for seq in (anchors[i], *plans[i*pg.DRAWS:(i+1)*pg.DRAWS])]
@@ -216,8 +221,11 @@ def online(net, state, starts, stops, seed, audit):
             raise ValueError("GRPO reward disagrees with shortest-path execution")
     rewards = logp.new_tensor(hits, dtype=torch.bool).view(len(starts), pg.DRAWS)
     loss, advantage = pg.success_loss(logp, active, rewards, credit=terminal)
-    mixed = sum(0 < sum(hits[n:n+pg.DRAWS]) < pg.DRAWS for n in range(0, len(hits), pg.DRAWS))
+    totals = [sum(hits[n:n+pg.DRAWS]) for n in range(0, len(hits), pg.DRAWS)]
+    failed = [i for i, n in enumerate(totals) if not n]
+    mixed = sum(0 < n < pg.DRAWS for n in totals)
     stats = Counter(batches=1, groups=len(starts), mixed=mixed, updates=int(bool(mixed)),
+                    all_wrong=len(failed), all_right=totals.count(pg.DRAWS),
                     rollouts=len(plans), successes=sum(hits),
                     limited=sum(status == "MOVE_LIMIT" for _, status in results))
     evidence = {}
@@ -230,7 +238,18 @@ def online(net, state, starts, stops, seed, audit):
             raise ValueError("Invalid terminal credit in online samples")
         evidence = dict(advantages=advantage.tolist(), outcomes=results, terminal=terminal.tolist(),
                         credit_norm=float(grad.norm()))
-    return own, loss if mixed else None, stats, evidence
+    objective = loss if mixed else None
+    if recover is not None and failed:
+        correction, counts, examples = recovery.correct(
+            state, recover, own, failed, stops, net.budget, reveals, audit)
+        stats.update(counts)
+        # Keep the normalized on-policy term intact. The corrective
+        # likelihood is separately weighted, including in a zero-mixed batch.
+        objective = loss + (recovery.WEIGHT / pg.WEIGHT) * correction
+        if audit:
+            evidence.update(correction=float(correction.detach()), examples=examples,
+                            corrected=counts)
+    return own, objective, stats, evidence
 
 
 def critic_examples(state, starts, groups, stops, counts):
@@ -268,7 +287,7 @@ def supervision(net, encoded, b, audit, frozen):
     return loss, evidence
 
 
-def update(ctx, arm, b, seed, use_rl, deploy, audit, stats):
+def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, average=None):
     net, opt = arm.module, arm.opt
     encoded = ctx.encoded[b.scene]
     geom = t.policy_pair.geometry(ctx, encoded.memory)
@@ -282,7 +301,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats):
         state = net(encoded, b.starts, frozen=frozen)
         state.geometry = geom
         if use_rl:
-            groups, reinforcement, counts, trace = online(net, state, b.starts, stops, seed, audit)
+            groups, reinforcement, counts, trace = online(
+                net, state, b.starts, stops, seed, audit, recover=b if getattr(arm, "recover", False) else None)
             stats["online"].update(counts)
         else:
             groups = ranking.propose(net, state, b.starts, geom, None if deploy else seed)
@@ -319,6 +339,9 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats):
     with torch.autocast("cuda", dtype=torch.bfloat16):
         supervised, evidence = supervision(net.train(), encoded, b, audit, frozen)
     supervised.backward()
+    auxiliary = None
+    if extra is not None:
+        auxiliary = ctx.expansion.backward(ctx, net, extra, average, audit)
     for k in ("policy", "language"):
         norms[k] = clip(arm.parts[k], 1., error_if_nonfinite=True)
     if audit and any(p.grad is not None for p in arm.parts["critic"]):
@@ -333,6 +356,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats):
             if not (labels[ix] == labels[ix[0]]).all() or not (mask[ix] == mask[ix[0]]).all():
                 raise ValueError("Mismatched shared endpoints")
         checks = dict(norms={k: float(v) for k, v in norms.items()}, feedback_norms=link, seed=seed,
+                      auxiliary=auxiliary,
                       grpo=trace, natural=examples[0][1].tolist(), shared=labels.tolist(),
                       keep=mask.tolist(), spans=[list(span) for span in b.spans],
                       clean=evidence.get("clean"), loss=values.tolist())
@@ -358,8 +382,14 @@ def schedule(data, epoch):
         yield batch, use_rl, deploy
 
 
-def train_epoch(ctx, arm, epoch):
+def train_epoch(ctx, arm, epoch, *, added=None):
     seen, points, batch_counts = Counter(), 0, Counter()
+    added_counts, added_points = Counter(), 0
+    average = None
+    if added is not None:
+        if len(added) != len(ctx.data):
+            raise ValueError("Different number of updates")
+        average = sum(len(rows) for _, _, rows in added) / len(added)
     stats = {src: {key: Counter() for key in ("own", "shared", "online")} for src in ctx.expected}
     total = torch.zeros(3, device="cuda")
     seconds = Counter()
@@ -372,21 +402,29 @@ def train_epoch(ctx, arm, epoch):
         audit = not seen[src] or step % 250 == 0 or step == len(ctx.data)
         audit |= use_rl and stats[src]["online"]["batches"] % 40 == 0
         seed = t.k.SEED + epoch * len(ctx.data) + step
-        values, checks = update(ctx, arm, b, seed, use_rl, deploy, audit, stats[src])
+        extra = added[step-1] if added is not None else None
+        if extra is not None:
+            source, _, rows = extra
+            audit |= not added_counts[source]
+            added_counts[source] += len(rows)
+            added_points += sum(len(r["labels"]) for r in rows)
+        values, checks = update(ctx, arm, b, seed, use_rl, deploy, audit, stats[src],
+                                extra=extra, average=average)
         total += values
         seen[src] += n
         points += int((b.labels >= 0).sum()) if b.labels is not None else 0
         batch_counts[src] += 1
         seconds["with_grpo" if use_rl else "without_grpo"] += time.perf_counter()-before
         if audit:
-            t.k.record(ctx.out, "audits.jsonl", dict(epoch=epoch, step=step, scene=b.scene,
+            t.k.record(ctx.out, "audits.jsonl", dict(arm=arm.name, epoch=epoch, step=step, scene=b.scene,
                        source=src, ids=[s.eid for s in b.starts], **checks))
         if step in (1, 10, len(ctx.data)) or step % 100 == 0:
             avg = (total/step).tolist()
             elapsed = time.perf_counter()-started
-            print("fit", epoch, step, "/", len(ctx.data), "examples", seen.total(), "keypoints", points,
+            print("fit", arm.name, epoch, step, "/", len(ctx.data), "examples", seen.total(),
+                  "added", added_counts.total(), "keypoints", points+added_points,
                   "supervised/critic/feedback", [round(x, 5) for x in avg], "s", round(elapsed, 2),
-                  "ms/batch", round(1000*elapsed/step, 2), "keypoints/s", round(points/elapsed, 1),
+                  "ms/batch", round(1000*elapsed/step, 2), "keypoints/s", round((points+added_points)/elapsed, 1),
                   "GRPO mixed", sum(s["online"]["mixed"] for s in stats.values()),
                   "peak GiB", round(torch.cuda.max_memory_allocated()/2**30, 2), flush=True)
     if seen != ctx.expected or points != ctx.points or not torch.isfinite(total).all():
@@ -396,11 +434,15 @@ def train_epoch(ctx, arm, epoch):
         interval = t.policy_pair.INTERVAL
         if (online_counts["batches"] != (count+interval-1)//interval
                 or online_counts["rollouts"] != online_counts["groups"]*pg.DRAWS
+                or online_counts["all_wrong"] + online_counts["mixed"] + online_counts["all_right"] != online_counts["groups"]
+                or (getattr(arm, "recover", False) and online_counts["all_wrong"] !=
+                    sum(online_counts[k] for k in ("terminal", "turn", "destination_only")))
                 or stats[src]["own"]["groups"] != seen[src] or stats[src]["shared"]["groups"] != seen[src]):
             raise ValueError("Incomplete joint updates")
     t.check_frozen(ctx)
     print("Online policy rollouts", epoch, {src: s["online"] for src, s in stats.items()}, flush=True)
     return dict(batches=len(ctx.data), examples=seen, points=points, seconds=elapsed, times=seconds,
+                added=added_counts, added_points=added_points,
                 loss=avg[0], critic=avg[1], feedback=avg[2], proposals=stats)
 
 

@@ -31,8 +31,10 @@ def success_loss(logp, active, hits, *, credit=None):
         credit = active
     if credit.shape != active.shape or credit.dtype != torch.bool:
         raise ValueError("Expected a credit mask for every reveal")
-    y = hits.float()
-    advantage = (y - y.mean(1, keepdim=True)) / (y.std(1, keepdim=True) + 1.e-4)
+    # Signed rewards. Doubling epsilon as well keeps the standardized
+    # advantages identical to the previous binary convention.
+    y = 2 * hits.float() - 1
+    advantage = (y - y.mean(1, keepdim=True)) / (y.std(1, keepdim=True) + 2.e-4)
     ratio = (logp - logp.detach()).exp()
     loss = -(ratio * advantage.flatten()[:, None]).masked_fill(~(active & credit), 0).sum()
     return loss / active.sum().clamp_min(1), advantage
@@ -47,7 +49,8 @@ def point_logits(scores, terminal, nearby, temperature=MASS_TEMP):
         return torch.where(terminal[:, None], covered, scores.float())
 
 
-def sample(net, state, geometry, generator, *, shared_noise=False, branch_endpoints=False):
+def sample(net, state, geometry, generator, *, shared_noise=False, branch_endpoints=False,
+           reveals=None):
     """Sample in confidence order. In RL share all draws until the stop slot.
 
     The stop can be revealed before intermediate turns. After branching, finish
@@ -56,6 +59,8 @@ def sample(net, state, geometry, generator, *, shared_noise=False, branch_endpoi
     """
     if branch_endpoints and shared_noise:
         raise ValueError("Deployment stratification cannot be used for RL")
+    if reveals is not None and (not branch_endpoints or reveals):
+        raise ValueError("Corrections require fresh online draws")
     if net.training:
         raise ValueError("Sampling requires dropout off")
     logits = net.count_logits(state).float()
@@ -124,6 +129,9 @@ def sample(net, state, geometry, generator, *, shared_noise=False, branch_endpoi
                     reveal, tokens, use_reentrant=False, preserve_rng_state=False)
             stop = active & (top == count-1)
             terminal.append(stop)
+            if reveals is not None:
+                # Choose draw zero before observing any of the outcomes.
+                reveals.append((top[::DRAWS], predicted[::DRAWS]))
             node = draw(predicted, stop=stop)
             chosen = predicted.log_softmax(1).gather(1, node).flatten()
             logps.append(chosen.masked_fill(~active, 0.))
