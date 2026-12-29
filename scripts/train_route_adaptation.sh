@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Run the controlled language or scorer adaptation in its own recoverable window.
+# Run an adaptation or a frozen candidate sweep in its own recoverable window.
 set -euo pipefail
 umask 077
 
 if [[ ${1:-} != --worker ]]; then
-  [[ $# == 5 ]] || { echo "Usage: $0 parent snapshot prepared output language|ranking|control|policy" >&2; exit 1; }
+  [[ $# == 5 || ( $# == 6 && ${5:-} == sweep ) ]] || {
+    echo "Usage: $0 parent snapshot prepared output {language|ranking|control|policy|sweep ranking_dir}" >&2
+    exit 1
+  }
   root=$(cd "$(dirname "$0")/.." && pwd -P)
   cd "$root"
   base=$(realpath -e "$1")
@@ -12,7 +15,15 @@ if [[ ${1:-} != --worker ]]; then
   prepared=$(realpath -e "$3")
   out=$(realpath -m "$4")
   mode=$5
-  [[ $mode == language || $mode == ranking || $mode == control || $mode == policy ]]
+  extra=()
+  if [[ $mode == sweep ]]; then
+    rank=$(realpath -e "${6:?missing ranking directory}")
+    test "$(cat "$rank/verify.exit")" = 0
+    test -s "$rank/large/best.pt"
+    extra+=("$rank")
+  else
+    [[ $mode == language || $mode == ranking || $mode == control || $mode == policy ]]
+  fi
   test -s "$snapshot/best.json"
   test "$(cat "$prepared/runner.exit")" = 0
   test -d "$(cat "$prepared/cache.path")"
@@ -42,16 +53,20 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
 printf '%s\n' "$$" >wake.pid
-stages=()
-if [[ $(cat mode.txt) != control ]]; then
-  stages=(--stage features.exit --stage fit.exit)
+stages=(--stage preflight.exit)
+message="导航继承权重对照 $(cat mode.txt)。先看 reports/navigation/研究问题与证据.md 及 runs/v3_research/PLAN.md 顶部。不要恢复第 25 组。优先修复故障，核查速度、梯度、冻结参数与真实执行。对照第 26 组第 11 轮，按实验类型查语言零更新、大小评分器对同一份候选的得失，或纯监督与成功奖励 GRPO 同轮配对及训练更新前的梯度方向。完整核对未见楼、同楼新路线、英语 RxR、长途与同路新表述。低收益及时停，后续从已验证的最佳权重初始化并继承已验证的改进，保持原评价标准和每小时、终态回执。持续自主推进，不打包。"
+if [[ $(cat mode.txt) == sweep ]]; then
+  stages=(--stage generate.exit)
+  message="导航同权重多候选评测。先看 reports/navigation/研究问题与证据.md 及 runs/v3_research/PLAN.md 顶部。先处理可恢复的异常。核对第 26 组第 11 轮单路线和第 27 组大评分器的五候选实测复现，比较 1、5、10、20、50 条的实际成功、候选覆盖、逐例得失、重复、长途、同楼与未见楼和计时。核对英语 RxR、同路新说法和训练抽样。根据结果提出并直接开展下一项训练，不恢复第 25 组，不打包，保留小时及终态回执。"
+elif [[ $(cat mode.txt) != control ]]; then
+  stages+=(--stage features.exit --stage fit.exit)
 fi
 exec "$HOME/.local/share/research-tools/codex_wake_on_result.py" \
   --thread "$(cat codex-thread.txt)" --directory "$PWD" --progress-interval 3600 \
-  --stage "runner.exit:$(cat trainer.pid)" --stage preflight.exit "${stages[@]}" --stage verify.exit \
-  --description "导航继承权重对照 $(cat mode.txt)。先看 reports/navigation/研究问题与证据.md 及 runs/v3_research/PLAN.md 顶部。不要恢复第 25 组。优先修复故障，核查速度、梯度、冻结参数与真实执行。对照第 26 组第 11 轮，按实验类型查语言零更新、大小评分器对同一份候选的得失，或纯监督与成功奖励 GRPO 同轮配对及训练更新前的梯度方向。完整核对未见楼、同楼新路线、英语 RxR、长途与同路新表述。低收益及时停，后续从已验证的最佳权重初始化并继承已验证的改进，保持原评价标准和每小时、终态回执。持续自主推进，不打包。" >>wake.log 2>&1
+  --stage "runner.exit:$(cat trainer.pid)" "${stages[@]}" --stage verify.exit \
+  --description "$message" >>wake.log 2>&1
 WAKE
-  printf -v command '%q ' bash "$out/code/train_route_adaptation.sh" --worker "$root" "$out" "$base" "$snapshot" "$prepared" "$mode"
+  printf -v command '%q ' bash "$out/code/train_route_adaptation.sh" --worker "$root" "$out" "$base" "$snapshot" "$prepared" "$mode" "${extra[@]}"
   pid=$(tmux new-window -dP -F '#{pane_pid}' -t "$session" -c "$root" -n "$tag-fit" "exec $command")
   printf '%s\n' "$pid" >"$out/trainer.pid"
   printf -v command '%q ' bash "$out/wake.sh"
@@ -79,5 +94,16 @@ export PYTHONUNBUFFERED=1 MAGNUM_LOG=quiet HABITAT_SIM_LOG=quiet HF_HUB_OFFLINE=
 export PYTHONPATH="$nav:$out/code:$root/artifacts/static-map-20261218/deps:$src"
 cd "$src"
 date -u
-"$root/.model/bin/python" "$out/code/train_route_adaptation.py" "$4" "$5" "$6" "$out" "$7"
+if [[ $7 == sweep ]]; then
+  args=("$out/code/keypoint_candidate_sweep.py" "$4" "$5" "$6" "$8" "$out")
+  phase=generate
+  trap 'rc=$?; printf "%s\n" "$rc" >"$out/$phase.exit"; exit "$rc"' ERR
+  "$root/.model/bin/python" "${args[@]}"
+  printf '0\n' >"$out/generate.exit"
+  phase=verify
+  PYTHONPATH="$src" "$root/.sim/bin/python" "${args[@]}" --score
+  printf '0\n' >"$out/verify.exit"
+else
+  "$root/.model/bin/python" "$out/code/train_route_adaptation.py" "$4" "$5" "$6" "$out" "$7"
+fi
 date -u
