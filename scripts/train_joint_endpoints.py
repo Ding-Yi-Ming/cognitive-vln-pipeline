@@ -16,6 +16,7 @@ from torch.nn.utils.rnn import pad_sequence
 import keypoint_grpo as pg
 import keypoint_plan_recovery as recovery
 import keypoint_ranking as ranking
+import keypoint_replan as replan
 import train_route_adaptation as t
 from keypoint_plan import destination_loss
 
@@ -34,6 +35,8 @@ class JointPolicy(t.LanguagePolicy):
         return state
 
     def select(self, state, starts):
+        if hasattr(self.critic, "review") and not getattr(self, "verify_parent", False):
+            return replan.choose(self, state, starts)
         return ranking.choose(self, state, starts, record_coverage=self.record_coverage)
 
 
@@ -159,7 +162,33 @@ def check_reader(net, reference):
         raise RuntimeError("Fixed reader differs from the original reader")
 
 
-def make_arm(ctx, text_sets, *, fixed_reader=False, full=False):
+def inherit_full(ctx, net, source):
+    """Start a new optimizer only after a verified full-encoder parent."""
+    if any(t.read(source/f"{stage}.exit") != 0 for stage in ("runner","fit","verify")):
+        raise ValueError("Full-encoder training did not complete")
+    parent = t.read(source/"config.json")
+    cfg = t.read(ctx.out/"config.json")
+    keys = ("source", "tag", "snapshot", "training", "scheduled", "action_targets", "batches", "seed")
+    if (parent["mode"] != "full" or parent["frozen_map"] or not hasattr(net, "map_encoder")
+            or any(cfg[k] != parent[k] for k in keys)):
+        raise ValueError("Incompatible full training reference")
+    info = t.read(source/"joint/summary.json")
+    checkpoint = torch.load(source/"joint/best.pt", mmap=True, weights_only=True, map_location="cpu")
+    if checkpoint["tag"] != info["tag"]:
+        raise ValueError("Unexpected parent checkpoint")
+    net.load_state_dict(checkpoint["weights"], strict=True)
+    net.critic.review = replan.Review(ctx.c["model"]["hidden_dim"]).cuda()
+    ctx.full_reference = source
+    ctx.competitors = replan.rivals(ctx.data)
+    cfg.update(mode="replan", initialized_from=str(source), initialized_tag=info["tag"],
+               max_retries=1, per_pass=replan.WIDTH, auxiliary_weight=replan.AUX_WEIGHT,
+               reject_label="no complete proposal stops in the accepted set",
+               contrasted_commands=sum(bool(r) for r in ctx.competitors.values()))
+    t.write(ctx.out/"config.json", cfg)
+    print("Verified parent", source, info["tag"], "rival commands", cfg["contrasted_commands"], flush=True)
+
+
+def make_arm(ctx, text_sets, *, fixed_reader=False, full=False, parent=None):
     if full and (fixed_reader or getattr(ctx, "expansion", None) is not None):
         raise ValueError("Full training uses the joint schedule with all modules active")
     net = JointPolicy(ctx.c).cuda()
@@ -194,6 +223,8 @@ def make_arm(ctx, text_sets, *, fixed_reader=False, full=False):
         ctx.expansion.encoder = tok, lower
     del lower
     net.critic = ranking.EndpointCritic(ctx.c["model"], t.WIDTHS["endpoint"]).cuda()
+    if parent is not None:
+        inherit_full(ctx, net, parent)
     parts.update(language=list(net.tail.parameters()), critic=list(net.critic.parameters()))
     trained = [p for group in parts.values() for p in group]
     if (len(set(trained)) != len(trained) or set(net.parameters()) != set(trained) | locked
@@ -333,6 +364,11 @@ def supervision(net, encoded, b, audit, frozen):
         if evidence["here"] != [state.index.column[s.node] for s in b.starts]:
             raise ValueError("Changed departure")
         torch.testing.assert_close(loss.detach(), stats[1] + (stats[2]+stats[3]+stats[11])/3)
+    if hasattr(net.critic, "review"):
+        conditional = replan.conditioned_loss(net, state, y, opts)
+        loss = loss + replan.AUX_WEIGHT * conditional
+        if audit:
+            evidence["conditioned"] = float(conditional.detach())
     return loss, evidence
 
 
@@ -358,6 +394,8 @@ def sample_weights(net):
 
 def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, average=None):
     net, opt = arm.module, arm.opt
+    retrain = hasattr(net.critic, "review")
+    review_audit, task_audit = [], None
     before = sample_weights(net) if audit and hasattr(net, "map_encoder") else None
     stops = {r["eid"]: set(r["stops"]) for r in b.rows}
     torch.cuda.manual_seed(seed)
@@ -381,10 +419,20 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
         examples = [critic_examples(state, b.starts, groups, stops, stats["own"]),
                     critic_examples(state, b.starts, shared, stops, stats["shared"])]
         # Detached activations allow an optimizer step exclusively on the critic.
-        critic = score_loss(net.critic.train(), examples, True)
+        if retrain:
+            items = replan.train_review(net, state, b, groups, examples, stops, geom, deploy, audit)
+            reviewed, review_audit = replan.review_loss(net.critic.train(), items, audit)
+            critic = .5 * (reviewed + score_loss(net.critic, examples[1:], True))
+        else:
+            critic = score_loss(net.critic.train(), examples, True)
     critic.backward()
     clip = torch.nn.utils.clip_grad_norm_
     norms = {"critic": clip(arm.parts["critic"], 1., error_if_nonfinite=True)}
+    if retrain and audit:
+        grad = net.critic.review.read[-1].weight.grad
+        if grad is None or not torch.isfinite(grad).all():
+            raise RuntimeError("Missing rejection gradient")
+        norms["review_after_clip"] = grad.norm()
     groups_to_update = [k for k in arm.parts if k != "critic"]
     if audit and any(p.grad is not None for k in groups_to_update for p in arm.parts[k]):
         raise ValueError("Critic update reached the sampling policy")
@@ -400,6 +448,9 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             loss = JOINT_WEIGHT * feedback
             if reinforcement is not None:
                 loss = loss + pg.WEIGHT * reinforcement
+            if retrain:
+                contrast, task_audit = replan.task_loss(state, b, groups, ctx.competitors, audit)
+                loss = loss + replan.AUX_WEIGHT * contrast
         if audit:
             gradients = torch.autograd.grad(feedback, (state.destination, state.joint_words),
                                             retain_graph=True)
@@ -434,6 +485,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             if not (labels[ix] == labels[ix[0]]).all() or not (mask[ix] == mask[ix[0]]).all():
                 raise ValueError("Mismatched shared endpoints")
         checks = dict(norms={k: float(v) for k, v in norms.items()}, feedback_norms=link, seed=seed,
+                      review=review_audit, task_pairs=task_audit, conditioned=evidence.get("conditioned"),
                       auxiliary=auxiliary, sampled_max_change=changes,
                       grpo=trace, natural=examples[0][1].tolist(), shared=labels.tolist(),
                       keep=mask.tolist(), spans=[list(span) for span in b.spans],
@@ -566,7 +618,7 @@ def restore_joint(ctx, arm, through):
                 next_seed=t.k.SEED+(through+1)*len(ctx.data)+1)
 
 
-def resume(base, snapshot, prepared, out, through, *, fixed_reader=False, full=False):
+def resume(base, snapshot, prepared, out, through, *, fixed_reader=False, full=False, parent=None):
     """Warm the immutable inputs in parallel, then wait for the old writer lock."""
     import fcntl
 
@@ -581,7 +633,7 @@ def resume(base, snapshot, prepared, out, through, *, fixed_reader=False, full=F
         if bool(t.read(out/"config.json").get("fixed_reader")) != fixed_reader:
             raise ValueError("Changed reader freezing on resume")
     with t.k.stage(root, "features"):
-        arm = initialize(ctx, novel, fixed_reader=fixed_reader, full=full)
+        arm = initialize(ctx, novel, fixed_reader=fixed_reader, full=full, parent=parent)
         if t.read(root/"config.json") != t.read(out/"config.json"):
             raise ValueError("Changed joint training settings")
         t.check_frozen(ctx)
@@ -603,12 +655,12 @@ def resume(base, snapshot, prepared, out, through, *, fixed_reader=False, full=F
         fit(ctx, arm, root)
 
 
-def initialize(ctx, novel, *, fixed_reader=False, full=False):
+def initialize(ctx, novel, *, fixed_reader=False, full=False, parent=None):
     def text_sets():
         yield from t.raw_inputs(ctx.c, ctx.info, ctx.inputs, ctx.wording)
         yield "endpoint", novel
 
-    arm = make_arm(ctx, text_sets(), fixed_reader=fixed_reader, full=full)
+    arm = make_arm(ctx, text_sets(), fixed_reader=fixed_reader, full=full, parent=parent)
     ctx.ev.decision = ctx.seen.decision = "rank_diffusion_routes_at_departure_then_follow_one_to_stop"
     return arm
 
@@ -629,7 +681,7 @@ def fit(ctx, arm, folder):
             check_reader(arm.module, ctx.net)
 
 
-def run(base, snapshot, prepared, out, *, fixed_reader=False, full=False):
+def run(base, snapshot, prepared, out, *, fixed_reader=False, full=False, parent=None):
     with t.k.stage(out, "preflight"):
         ctx = t.setup(base, snapshot, prepared, out, "joint")
         ctx.end_epoch = t.ADAPTATION_EPOCHS
@@ -638,9 +690,19 @@ def run(base, snapshot, prepared, out, *, fixed_reader=False, full=False):
     with t.k.stage(out, "features"):
         started = time.perf_counter()
 
-        arm = initialize(ctx, novel, fixed_reader=fixed_reader, full=full)
+        arm = initialize(ctx, novel, fixed_reader=fixed_reader, full=full, parent=parent)
         t.check_frozen(ctx)
-        initial = ctx.ev.run(arm.module, ctx.maps, 0, out/"untrained")
+        # Replay the parent with its own inference rule, even for an initial
+        # group with no feasible route. All subsequent decisions enable review.
+        arm.module.verify_parent = parent is not None
+        try:
+            initial = ctx.ev.run(arm.module, ctx.maps, 0, out/"untrained")
+        finally:
+            arm.module.verify_parent = False
+        if parent is not None:
+            previous = parent/"joint/best-eval/r2r"
+            if t.plan_outcomes(previous) != t.plan_outcomes(out/"untrained"):
+                raise ValueError("Departure plans differ from the verified parent before updates")
         changes = t.compare(out/"baseline", out/"untrained")
         ctx.control = max(ctx.control, initial["counts"]["success"])
         t.write(out/"untrained.json", dict(r2r=initial, changes=changes))
@@ -654,10 +716,13 @@ if __name__ == "__main__":
     for name in ("base", "snapshot", "prepared", "out"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--through", type=int)
+    parser.add_argument("--parent", type=Path)
     training = parser.add_mutually_exclusive_group()
     training.add_argument("--fixed-reader", action="store_true")
     training.add_argument("--full", action="store_true")
     args = vars(parser.parse_args())
+    if args["parent"] is not None and not args["full"]:
+        parser.error("Replanning requires full encoder training")
     through = args.pop("through")
     if through is None:
         run(**args)

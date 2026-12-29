@@ -223,6 +223,31 @@ def read_results(split, eps):
                     history[k + "@1"] = history[k]
                 else:
                     add(k + "@1", root / "joint-01/r2r")
+    for k, name in (("35", "35_full"), ("36", "36_replan")):
+        folder = run(name)
+        if not (folder / "verify.exit").is_file() or read(folder / "verify.exit") != 0:
+            continue
+        root = folder / "joint"
+        selected[k] = read(root / "summary.json")["tag"]
+        add(k, root / "best-eval" / ("r2r" if split == "R" else "rxr-en"))
+        if (
+            k == "36"
+            and (folder / "review.exit").is_file()
+            and read(folder / "review.exit") == 0
+        ):
+            key = selected[k] if split == "R" else "rxr-en"
+            outcomes = unique(
+                rows(folder / f"review-{key}.jsonl.gz"), lambda v: v["episode"]
+            )
+            put(
+                "36-first",
+                {
+                    i: (r["scene"], r.get("first_success", 0))
+                    for i, r in outcomes.items()
+                },
+            )
+            if any(r.get("success", 0) != history[k][i] for i, r in outcomes.items()):
+                raise ValueError("Mismatch with replayed replanning decisions")
     if len({tuple(history[k][i] for i in eps) for k in PRIMARY}) != len(PRIMARY):
         raise ValueError("Duplicate outcome vectors, check for a repeated evaluation")
     return history, raw, lens, selected
@@ -417,6 +442,12 @@ def controls(split, h):
                 ("32 同五条加学习评分", "late_cov", "32"),
             ]
         )
+    if "35" in h:
+        pairs.append(("32 到 35 全量解冻，各取最佳", "32", "35"))
+    if "35" in h and "36" in h:
+        pairs.append(("35 到 36 联合改动，继承最佳权重", "35", "36"))
+    if "36-first" in h:
+        pairs.append(("36 相同权重允许拒绝并重生成", "36-first", "36"))
     return pairs
 
 

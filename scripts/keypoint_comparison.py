@@ -211,7 +211,7 @@ class EndpointCritic(nn.Module):
         """Original score before the learned pairwise vote."""
         return torch.logit(.01 + .98 * mass)
 
-    def forward(self, ids, words, visible, sites, split, motion, unique, mass, *, natural=None):
+    def forward(self, ids, words, visible, sites, split, motion, unique, mass, *, natural=None, grounded=False):
         task = self.words(words.float())
         # Shared map projection. Endpoints and branch nodes read the original
         # instruction independently of the generator's joint hidden state.
@@ -233,4 +233,8 @@ class EndpointCritic(nn.Module):
             return base[:, :k] + vote
 
         full = scores(ids.size(1))
+        if grounded:
+            if natural is not None:
+                raise ValueError("Review one unaugmented set at a time")
+            return full, ends
         return full if natural is None else (full, scores(natural))

@@ -560,7 +560,10 @@ def validate(ctx, arm, epoch, training):
         raise ValueError("Validation changes disagree with success count")
     row = dict(tag=tag, phase="joint", training=training, r2r=result, changes=changes,
                validation_seconds=time.perf_counter()-t0)
-    if ctx.mode in ("ranking", "joint"):
+    if hasattr(ctx, "full_reference"):
+        row["vs_parent"] = compare(ctx.out/"untrained", dest/"r2r")
+        print("Replanning vs full parent", tag, row["vs_parent"], flush=True)
+    elif ctx.mode in ("ranking", "joint"):
         row["vs_coverage"] = compare(ctx.out/"untrained", dest/"r2r")
         print("Learned vs coverage", tag, row["vs_coverage"], flush=True)
     arm.rows.append(row)
@@ -604,6 +607,10 @@ def finish(ctx, arm):
     check_frozen(ctx)
     summary = dict(**best, **extra, wording=read(dest/"paired.json"), baseline=ctx.tag,
                    improved=k.validation_rank(replay)>k.validation_rank(ctx.ref["r2r"]))
+    if hasattr(ctx, "full_reference"):
+        parent = read(ctx.full_reference / "joint/summary.json")
+        summary.update(baseline=str(ctx.full_reference / "joint" / parent["tag"]),
+                       improved=k.validation_rank(replay)>k.validation_rank(parent["r2r"]))
     write(arm.folder/"summary.json", summary)
     print("Verified", arm.name, tag, replay["success"], extra["rxr"]["sr"], flush=True)
 

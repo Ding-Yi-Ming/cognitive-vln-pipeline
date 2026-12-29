@@ -4,8 +4,8 @@ set -euo pipefail
 umask 077
 
 if [[ ${1:-} != --worker ]]; then
-  [[ $# == 5 || ( $# == 6 && ( ${5:-} == sweep || ${5:-} == ranking || ${5:-} == transfer ) ) || ( $# == 7 && ${5:-} == policy ) ]] || {
-    echo "Usage: $0 parent snapshot prepared output {full|joint|fixed-reader|transfer catalog|language|ranking [endpoint_policy]|control|policy [previous extra_epochs]|sweep ranking_dir}" >&2
+  [[ $# == 5 || ( $# == 6 && ( ${5:-} == sweep || ${5:-} == ranking || ${5:-} == transfer || ${5:-} == replan ) ) || ( $# == 7 && ${5:-} == policy ) ]] || {
+    echo "Usage: $0 parent snapshot prepared output {replan full_run|full|joint|fixed-reader|transfer catalog|language|ranking [endpoint_policy]|control|policy [previous extra_epochs]|sweep ranking_dir}" >&2
     exit 1
   }
   root=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -21,6 +21,13 @@ if [[ ${1:-} != --worker ]]; then
     test "$(cat "$rank/verify.exit")" = 0
     test -s "$rank/endpoint/best.pt"
     extra+=("$rank")
+  elif [[ $mode == replan ]]; then
+    parent=$(realpath -e "${6:?missing full run}")
+    test "$(cat "$parent/mode.txt")" = full
+    test ! -e "$parent/user-paused.json"
+    test -s "$parent/runner.pid"
+    test -s "$prepared/../endpoint-only/verified.json"
+    extra+=("$parent")
   elif [[ $mode == transfer ]]; then
     catalog=$(realpath -e "${6:?missing training catalog}")
     test -s "$prepared/../endpoint-only/verified.json"
@@ -69,6 +76,9 @@ if [[ ${1:-} != --worker ]]; then
   git diff HEAD -- scripts >"$out/source.patch"
   printf '%s\n' "$CODEX_THREAD_ID" >"$out/codex-thread.txt"
   printf '%s\n' "$mode" >"$out/mode.txt"
+  if [[ $mode == replan ]]; then
+    printf '%s\n' "$parent" >"$out/parent.path"
+  fi
   if [[ $mode == transfer && ${TRANSFER_CONCURRENT:-0} == 1 ]]; then
     touch "$out/parallel-requested"
   fi
@@ -93,6 +103,9 @@ elif [[ $(cat mode.txt) != control ]]; then
   elif [[ $(cat mode.txt) == fixed-reader ]]; then
     stages+=(--stage coverage.exit)
     message="导航第 34 组固定读图交互对照。查研究问题与证据和 PLAN.md 顶部。核对第 32 组同初始化、同批次与更新数，检查冻结读图权重、语言和评分器梯度、六轮速度与完整验证、最佳回放、同路多说法、长途及英语 RxR。coverage.json 仅为相同候选的评分对照。继续自主推进，保留小时和终态回执，不恢复用户已停止的旧组，不打包。"
+  elif [[ $(cat mode.txt) == replan ]]; then
+    stages+=(--stage review.exit)
+    message="导航第 36 组。等待第 35 组全量训练及独立复核成功，再继承最佳权重全量训练。核查整组全错监督、同起点多指令、候选覆盖、拒绝准确率与召回、替换带来的新增和丢失、长途及英语 RxR。检查训练速度、梯度和评测复现。读取研究问题与证据和 PLAN.md。保留每小时和终态回执，勿恢复已删的第 33、34 组，不打包。"
   elif [[ $(cat mode.txt) == full ]]; then
     message="导航第 35 组全量解冻。先看研究问题与证据及 PLAN.md。核实地图、指令端 NeoBERT 词嵌入、28 层及归一化、读图、扩散、评分的梯度及参数实变。相同初始权重和每轮 30,047 条次，对比第 32 组，按方案而非按轮次统计同题新增和丢失。分别分析候选覆盖和选路，核查长途、换说法及英语 RxR。失败从已验证状态修复，保留小时和终态回执，不打包。"
   elif [[ $(cat mode.txt) == joint ]]; then
@@ -126,6 +139,13 @@ cd "$root"
 # The transfer study writes a separate run and reads the same immutable
 # demonstration cache. Allow a second slot only on an explicit capacity check.
 slot=route-adaptation
+if [[ $7 == replan ]]; then
+  test "$(cat "$out/parent.path")" = "$8"
+  "$root/.model/bin/python" -u "$out/code/keypoint_wait.py" "$8" --markers runner.exit --pids "$(cat "$8/runner.pid")"
+  test "$(cat "$8/verify.exit")" = 0
+  test -s "$8/joint/summary.json"
+  test -s "$8/joint/best.pt"
+fi
 if [[ $7 == transfer && -f $out/parallel-requested ]]; then
   free_gpu=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i 0)
   limit=$(cat /sys/fs/cgroup/memory.max)
@@ -158,6 +178,11 @@ if [[ $7 == sweep ]]; then
   printf '0\n' >"$out/verify.exit"
 elif [[ $7 == transfer ]]; then
   "$root/.model/bin/python" "$out/code/train_route_transfer.py" "$4" "$5" "$6" "$out" "$8"
+elif [[ $7 == replan ]]; then
+  "$root/.model/bin/python" "$out/code/train_joint_endpoints.py" "$4" "$5" "$6" "$out" --full --parent "$8"
+  trap 'rc=$?; printf "%s\n" "$rc" >"$out/review.exit"; exit "$rc"' ERR
+  PYTHONPATH="$src" "$root/.sim/bin/python" "$out/code/keypoint_replan_audit.py" "$out" "$4/data/config.json"
+  printf '0\n' >"$out/review.exit"
 elif [[ $7 == full ]]; then
   "$root/.model/bin/python" "$out/code/train_joint_endpoints.py" "$4" "$5" "$6" "$out" --full
 elif [[ $7 == joint ]]; then

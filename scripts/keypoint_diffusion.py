@@ -132,16 +132,17 @@ class NodeDiffusion(nn.Module):
         slots = torch.arange(counts.size(1), device=counts.device)
         return counts.masked_fill(slots[None] >= state.remaining[:, None], -torch.inf)
 
-    def forward(self, state, tokens, lengths, owner, *, keys=None, draws=1):
+    def forward(self, state, tokens, lengths, owner, *, keys=None, draws=1, conditioned_task=None):
         """Each row is one noisy route. Several routes may share one map read."""
         slots = torch.arange(tokens.size(1), device=tokens.device)
         left = lengths[:, None] - 1 - slots
         known = state.nodes[owner[:, None], tokens.clamp_min(0)]
         x = torch.where((tokens >= 0)[..., None], known, self.mask)
         x = x + self.position(slots) + self.to_end(left.clamp_min(0))
+        task = state.task[owner] if conditioned_task is None else conditioned_task
         for attend, ground in self.mix:
             x = attend(x, visible=(left >= 0)[:, None])
-            x = ground(x, state.task[owner], state.valid[owner, None])
+            x = ground(x, task, state.valid[owner, None])
         # Keep map keys shared across proposals and denoising steps.
         if keys is None:
             keys = self.key(state.nodes[owner[::draws]])
