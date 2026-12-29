@@ -1,6 +1,6 @@
 # Cognitive-VLN
 
-[静态地图与导航历史实验报告](reports/navigation/README.md)汇总历次训练的成功率、静态评测和错误分析。
+[扩散导航实验](reports/navigation/README.md)记录从第 20 组开始的训练、候选回放与逐题分析。
 
 当前仓库只有一套建图与导航实现，按功能组织：`cognitive_vln/mapping/` 负责传感器采集、几何建图和环境探索，`cognitive_vln/semantic/` 负责语义地图审核、地标检索与闭环导航，`cognitive_vln/pipeline/` 保存共享算法。统一入口为 `python -m cognitive_vln.cli`（或 `cognitive-vln`）。任务整合建图采用新的采集与冻结协议；旧采集和地图必须在对应 Git 历史版本下使用。
 
@@ -34,11 +34,9 @@ scripts/setup_env.sh sam31
 scripts/download_models.sh
 ```
 
-### 静态地图编码器
+### 静态地图与扩散导航
 
-[StaticMap-512 V3](docs/static_map.md) 是 [R6](reports/navigation/r6/) 使用的区域地图编码器。U3、A1 和 B1 实验均冻结其第 22 轮权重，每个区域提供一条内容记录和一条拓扑记录，各为 512 维。
-
-[精简导航策略](docs/map_point_policy.md) 结合指令、位姿和历史，用原有三轮注意力直接读取整栋楼的物理节点、区域内容和区域拓扑。A1 利用每个几何中心的直接区域归属，将区域证据加到三个途经点与终点的预测上。B1 对出发时的指令和目的地增加双向匹配监督。所有候选共享查询结果，独立判断 STOP。无区域对照见 [U2](reports/navigation/flat/对照说明.md)。
+[静态地图编码器](docs/static_map.md)向导航策略提供地图特征。[扩散策略](scripts/keypoint_plan.py)在通行图上生成关键点，执行器按有向最短路逐段行走。[候选评分](scripts/keypoint_ranking.py)负责从一组可执行的路线中选择终点。训练和验证对照见[研究问题与证据](reports/navigation/研究问题与证据.md)。
 
 ### 官方训练地图转换（独立离线数据准备）
 

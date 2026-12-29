@@ -1,4 +1,4 @@
-"""Compare one representative per policy and report separate matched interventions.
+"""Compare one representative per diffusion policy and report separate matched interventions.
 
 Run from the repository root using Python 3.10+.
 Read evaluation records only. Never write validation examples to training inputs.
@@ -16,7 +16,6 @@ from pathlib import Path
 
 RUNS = Path("runs")
 RESEARCH = RUNS / "v3_research"
-ARCHIVE = Path("reports/navigation")
 SIZES = {"R": 1839, "X": 3669}
 
 
@@ -44,11 +43,6 @@ def raw_episodes(split):
     return index
 
 
-def csv_rows(path):
-    with path.open(encoding="utf-8-sig") as stream:
-        return list(csv.DictReader(stream))
-
-
 def unique(rows, key):
     out = {}
     for row in rows:
@@ -59,28 +53,10 @@ def unique(rows, key):
     return out
 
 
-def older():
-    a = csv_rows(ARCHIVE / "baselines/LargeGRU-episodes-comparison.csv")
-    b = csv_rows(ARCHIVE / "diagnostics/pretraining/预训练轨迹逐条对照.csv")
-    c = csv_rows(ARCHIVE / "diagnostics/historical/07-1839条指令及结果.csv")
-    history = {
-        key: {r["指令编号"]: (r["建筑"], int(r[col + " 成功"])) for r in a}
-        for key, col in (("256.E9", "256维第9轮"), ("512.E2", "512维第2轮"))
-    }
-    for label in ("R5", "R6"):
-        history[label] = {
-            r["指令ID"]: (r["建筑"], int(r[label + "结果"] == "success")) for r in b
-        }
-    if history["512.E2"] != {r["指令编号"]: (r["建筑"], int(r["导航成功"])) for r in c}:
-        raise ValueError("Disagreement in archived 512 E2 results")
-    return history
-
-
-# One result per distinct route policy, never a vote per epoch. The two
-# branches of group 23 diverged after the common supervised initialization.
+# Only distinct completed training arms. Group 23 retained I09 even after
+# its two GRPO updates. Counting its follow-up probe would overweight that run.
 PRIMARY = (
     "23.I09",
-    "23.G11",
     "26.11",
     "27-language",
     "27-small",
@@ -89,10 +65,8 @@ PRIMARY = (
     "28-success_grpo",
     "32",
 )
-PREVIOUS = ("256.E9", "512.E2", "R5", "R6")
 NAMES = {
     "23.I09": "23 示范监督",
-    "23.G11": "23 全路线 GRPO",
     "26.11": "26 扩数据单路线",
     "27-language": "27 微调语言末两层",
     "27-small": "27 小评分器",
@@ -100,26 +74,160 @@ NAMES = {
     "28-supervised": "28 继续监督",
     "28-success_grpo": "28 成功奖励 GRPO",
     "32": "32 联合训练",
-    "256.E9": "旧 256 维",
-    "512.E2": "旧 512 维",
-    "R5": "旧 R5",
-    "R6": "旧 R6",
+    "35": "35 全量训练",
+    "36": "36 整组判断与重生成",
 }
 ARMS = {
     "27-language": ("27_lang", "language"),
-    "27-large": ("27_rank", "large"),
     "27-small": ("27_rank", "small"),
+    "27-large": ("27_rank", "large"),
     "28-supervised": ("28_policy", "supervised"),
     "28-success_grpo": ("28_policy", "success_grpo"),
     "32": ("32_joint", "joint"),
+    "35": ("35_full", "joint"),
+    "36": ("36_replan", "joint"),
 }
-PILOTS = {
-    "33-expanded": ("33_transfer", "expanded"),
-    "33-recovery": ("33_transfer", "recovery"),
-    "33-combined": ("33_transfer", "combined"),
-    "34-reader": ("34_reader", "joint"),
-    "35-full": ("35_full", "joint"),
-}
+
+
+def observed(folder, split):
+    scores = read(folder / "metrics.json") if split == "X" else None
+    files = (
+        sorted(folder.glob("*.jsonl.gz"))
+        if split == "X"
+        else [folder / "trajectories.jsonl.gz"]
+    )
+    for path in files:
+        for r in rows(path):
+            i = str(r["episode"])
+            m = r["metrics"] if scores is None else scores[i]
+            if bool(m["success"]) != (
+                r["status"] == "STOP" and m["ne"] is not None and m["ne"] < 3
+            ):
+                raise ValueError("Stopped outcome differs from original log")
+            yield (
+                i,
+                r["scene"],
+                {
+                    **m,
+                    "nodes": r["nodes"],
+                    "plan": r.get("departure_plan"),
+                    "ranking": r.get("ranking"),
+                },
+            )
+
+
+def selected_runs():
+    """Choose the runs once for both splits, even if a new run finishes during analysis."""
+    if read(run("26_volume") / "best.json")["tag"] != "joint-11":
+        raise ValueError("Group 26 initialization changed")
+    selected = {"23.I09": "I09"}
+    folders = {"26.11": run("26_control")}
+    for key, (name, arm) in ARMS.items():
+        parent = run(name)
+        if key in ("35", "36"):
+            markers = ["runner.exit", "verify.exit"] + (
+                ["review.exit"] if key == "36" else []
+            )
+            if not all(
+                (parent / m).is_file() and read(parent / m) == 0 for m in markers
+            ):
+                continue
+        folders[key] = parent / arm
+    for key, root in folders.items():
+        tag = read(root / "best.json")["tag"]
+        if key == "32" and tag != "joint-01":
+            raise ValueError("Rebuild the group 32 candidate replay for the new winner")
+        checkpoint = read(root / "best-eval/checkpoint.json")
+        if checkpoint["tag"] != tag or checkpoint["selection"] != "R2R val_unseen":
+            raise ValueError(
+                f"{key} was not replayed from the selected validation checkpoint"
+            )
+        if key == "26.11" and tag != "joint-11":
+            raise ValueError("Wrong group 26 replay")
+        if key != "26.11" and tag != read(root / "summary.json")["tag"]:
+            raise ValueError(f"{key} did not finish the selected replay")
+        selected[key] = tag
+    if tuple(selected)[: len(PRIMARY)] != PRIMARY:
+        raise ValueError("Incomplete training arm selection")
+    return selected, folders
+
+
+def read_results(split, eps, selected, folders):
+    lens = read(RESEARCH / "coverage24" / f"traces-{split}.json")["I09"]
+    scenes = {i: Path(v["scene_id"]).stem for i, v in eps.items()}
+    if lens.keys() != eps.keys() or any(
+        v["scene"] != scenes[i] for i, v in lens.items()
+    ):
+        raise ValueError("Inconsistent group 23 roster")
+    raw = {
+        "23.I09": {
+            i: {
+                "success": r["hit"],
+                "ne": r["ne"],
+                "entered": r["entry"],
+                "unattached": r["noattach"],
+            }
+            for i, r in lens.items()
+        }
+    }
+    for name, root in folders.items():
+        path = root / "best-eval" / ("r2r" if split == "R" else "rxr-en")
+        data = {}
+        for i, scene, metrics in observed(path, split):
+            if i in data or scenes[i] != scene:
+                raise ValueError(f"Repeated or mismatched episode in {name}")
+            data[i] = metrics
+        result = read(path / ("rollout.json" if split == "R" else "result.json"))
+        expected = (result if split == "R" else result["all"])["counts"]["success"]
+        if (
+            data.keys() != eps.keys()
+            or sum(row["success"] for row in data.values()) != expected
+        ):
+            raise ValueError("Incomplete or inconsistent validation result " + name)
+        raw[name] = data
+    history = {
+        name: {i: int(r["success"]) for i, r in raw[name].items()} for name in selected
+    }
+    if sum(history["23.I09"].values()) != {"R": 1105, "X": 1694}[split]:
+        raise ValueError("Incorrect group 23 best trace")
+    return history, raw, lens
+
+
+def score_controls(split, eps, h, raw):
+    suffix = "r2r" if split == "R" else "rxr-en"
+    opts = unique(
+        rows(RESEARCH / "adapt27" / f"score-ground-{suffix}.jsonl.gz"),
+        lambda v: v["eid"],
+    )
+    if set(opts) != {i for i in eps if not raw["26.11"][i]["unattached"]}:
+        raise ValueError("Missing candidate outcomes")
+    counts = {}
+    for i, record in opts.items():
+        options = record["options"]
+        if (
+            record["text"] != eps[i]["instruction"]["instruction_text"]
+            or record["scene"] != Path(eps[i]["scene_id"]).stem
+            or len(options) != 5
+        ):
+            raise ValueError("Wrong candidates or instruction")
+        hits = [int(x["hit"] and x["complete"]) for x in options]
+        for name in ("26.11", "27-small", "27-large"):
+            result = raw[name][i]
+            index = 0
+            if name != "26.11":
+                group = result["ranking"]
+                if group["options"] != [x["points"] for x in options] or group[
+                    "complete"
+                ] != [x["complete"] for x in options]:
+                    raise ValueError("The two critics did not see the same routes")
+                index = group["chosen"]
+            if hits[index] != h[name][i] or options[index]["nodes"] != result["nodes"]:
+                raise ValueError("Mismatched executed plan " + name)
+        counts[i] = {
+            "candidate_hits": sum(hits),
+            "candidate_passed": any(x["entered"] for x in options),
+        }
+    return counts
 
 
 def classify(bits):
@@ -133,209 +241,6 @@ def classify(bits):
 def rows(path):
     with gzip.open(path, "rt") as f:
         yield from map(json.loads, f)
-
-
-def observed(folder, split):
-    # Use the reproduced best evaluation only once even if the training directory
-    # contains its original per-epoch trajectories too.
-    if split == "R":
-        for r in rows(folder / "trajectories.jsonl.gz"):
-            m = r["metrics"]
-            if bool(m["success"]) != (r["status"] == "STOP" and m["ne"] < 3):
-                raise ValueError("Stopped outcome differs from original log")
-            yield str(r["episode"]), r["scene"], m
-    else:
-        metrics = read(folder / "metrics.json")
-        for f in sorted(folder.glob("*.jsonl.gz")):
-            for r in rows(f):
-                i = str(r["episode"])
-                yield i, r["scene"], metrics[i]
-
-
-def read_results(split, eps):
-    ref = read(RESEARCH / "coverage24" / f"traces-{split}.json")
-    lens = ref["I09"]
-    history, raw, selected = {}, {}, {}
-    scenes = {i: Path(v["scene_id"]).stem for i, v in eps.items()}
-
-    def put(label, pairs):
-        if (
-            label in history
-            or pairs.keys() != eps.keys()
-            or any(
-                scene != scenes[i] or ok not in (0, 1)
-                for i, (scene, ok) in pairs.items()
-            )
-        ):
-            raise ValueError("Incomplete or mismatched outcomes " + label)
-        history[label] = {i: int(ok) for i, (_, ok) in pairs.items()}
-
-    def add(label, path):
-        data = {}
-        attr = {}
-        for i, scene, m in observed(path, split):
-            if i in data:
-                raise ValueError("Repeated validation episode")
-            data[i] = (scene, m["success"])
-            attr[i] = m
-        put(label, data)
-        if label in PRIMARY:
-            raw[label] = attr
-        evals = read(path / ("rollout.json" if split == "R" else "result.json"))
-        if (
-            sum(history[label].values())
-            != (evals if split == "R" else evals["all"])["counts"]["success"]
-        ):
-            raise ValueError("Mismatch with saved count " + label)
-
-    if split == "R":
-        for label, table in older().items():
-            if label in PREVIOUS:
-                put(label, table)
-    for label, table in ref.items():
-        put("23." + label, {i: (r["scene"], r["hit"]) for i, r in table.items()})
-        if "23." + label in PRIMARY:
-            raw["23." + label] = {
-                i: {"ne": r["ne"], "entered": r["entry"], "unattached": r["noattach"]}
-                for i, r in table.items()
-            }
-    add(
-        "26.11",
-        run("26_volume") / "joint-11/r2r"
-        if split == "R"
-        else run("26_control") / "best-eval/rxr-en",
-    )
-    for k, (name, arm) in ARMS.items():
-        root = run(name) / arm
-        selected[k] = read(root / "summary.json")["tag"]
-        add(k, root / "best-eval" / ("r2r" if split == "R" else "rxr-en"))
-    if split == "R":
-        add("27-base", run("27_lang") / "untrained")
-        add("32-base", run("32_joint") / "untrained")
-        for k, (name, arm) in {**ARMS, **PILOTS}.items():
-            if k == "27-language":
-                continue
-            root = run(name) / arm
-            if (root / "epochs.jsonl").is_file() and (
-                root / "joint-01/r2r/rollout.json"
-            ).is_file():
-                if selected.get(k) == "joint-01":
-                    history[k + "@1"] = history[k]
-                else:
-                    add(k + "@1", root / "joint-01/r2r")
-    for k, name in (("35", "35_full"), ("36", "36_replan")):
-        folder = run(name)
-        if not (folder / "verify.exit").is_file() or read(folder / "verify.exit") != 0:
-            continue
-        root = folder / "joint"
-        selected[k] = read(root / "summary.json")["tag"]
-        add(k, root / "best-eval" / ("r2r" if split == "R" else "rxr-en"))
-        if (
-            k == "36"
-            and (folder / "review.exit").is_file()
-            and read(folder / "review.exit") == 0
-        ):
-            key = selected[k] if split == "R" else "rxr-en"
-            outcomes = unique(
-                rows(folder / f"review-{key}.jsonl.gz"), lambda v: v["episode"]
-            )
-            put(
-                "36-first",
-                {
-                    i: (r["scene"], r.get("first_success", 0))
-                    for i, r in outcomes.items()
-                },
-            )
-            if any(r.get("success", 0) != history[k][i] for i, r in outcomes.items()):
-                raise ValueError("Mismatch with replayed replanning decisions")
-    if len({tuple(history[k][i] for i in eps) for k in PRIMARY}) != len(PRIMARY):
-        raise ValueError("Duplicate outcome vectors, check for a repeated evaluation")
-    return history, raw, lens, selected
-
-
-def score_controls(split, eps, h, raw):
-    # Outcomes recomputed using the exact five original options from group 27.
-    suffix = "r2r" if split == "R" else "rxr-en"
-    root = RESEARCH / "adapt27"
-    opts = unique(rows(root / f"score-ground-{suffix}.jsonl.gz"), lambda v: v["eid"])
-    extra = unique(rows(root / f"score-parts-{suffix}.jsonl.gz"), lambda v: v["eid"])
-    if opts.keys() != extra.keys() or set(opts) != {
-        i for i in eps if not raw["26.11"][i]["unattached"]
-    }:
-        raise ValueError("Missing candidate outcomes")
-    for name in ("27-coverage", "27-success", "27-any"):
-        h[name] = dict.fromkeys(eps, 0)
-    counts = {}
-    for i, r in opts.items():
-        if (
-            r["text"] != eps[i]["instruction"]["instruction_text"]
-            or r["scene"] != extra[i]["scene"]
-            or r["scene"] != Path(eps[i]["scene_id"]).stem
-        ):
-            raise ValueError("Wrong candidate to instruction pairing")
-        g = r["options"]
-        ok = [int(x["hit"] and x["complete"]) for x in g]
-        if (
-            len(ok) != 5
-            or ok[0] != h["26.11"][i]
-            or any(
-                ok[extra[i][k]["chosen"]] != h["27-" + k][i] for k in ("small", "large")
-            )
-        ):
-            raise ValueError("Mismatched five-route set")
-        selected = {}
-        for lab, s in [
-            ("27-coverage", extra[i]["cov"]),
-            ("27-success", extra[i]["large"]["hit"]),
-        ]:
-            index = max(range(5), key=lambda j: s[j] if g[j]["complete"] else -math.inf)
-            h[lab][i] = ok[index]
-            selected[lab] = index
-        h["27-any"][i] = int(any(ok))
-        a, b = selected["27-coverage"], extra[i]["large"]["chosen"]
-        counts[i] = {
-            "candidate_hits": sum(ok),
-            "coverage_pick": a + 1,
-            "learned_pick": b + 1,
-            "coverage_ne": g[a]["ne"],
-            "learned_ne": g[b]["ne"],
-            "delta_m": g[b]["meters"] - g[a]["meters"],
-        }
-    return counts
-
-
-def swap_controls(eps, h, raw, source, split):
-    # The RxR replay saved the selected checkpoint as "first". A single
-    # replay chose a different plan, but no options or binary labels changed.
-    prefix, tag = ("", "1") if split == "R" else ("ordered_rxr_", "6")
-    mismatch = read(source / f"{prefix}metrics{tag}.json")["mismatch"]
-    if mismatch and not (split == "X" and mismatch == {"first_chosen": 1}):
-        raise ValueError("Failed to reproduce the candidate sets or success bits")
-    records = unique(rows(source / f"{prefix}percase{tag}.jsonl.gz"), lambda x: x["id"])
-    if records.keys() != {i for i in eps if not raw["32"][i]["unattached"]}:
-        raise ValueError("Incomplete swap cohort")
-    table = {}
-    for i, r in records.items():
-        if r["scene"] != Path(eps[i]["scene_id"]).stem:
-            raise ValueError("Wrong replay scene")
-        labels = r["labels"]
-        table[i] = (
-            labels
-            if split == "R"
-            else {"start": labels["start"], "late": labels["first"]}
-        )
-    for i, e in table.items():
-        if (
-            h["32"][i] != e["late"]["hit"]
-            or (split == "R" and h["32-base"][i] != e["start"]["hit"])
-            or any(v["hit"] > v["avail"] for v in e.values())
-        ):
-            raise ValueError("Wrong joint evaluation reference")
-    for k in next(iter(table.values())):
-        for field in ("hit", "cov", "anchor", "avail"):
-            h[k + "_" + field] = {
-                i: table[i][k][field] if i in table else 0 for i in eps
-            }
 
 
 def grouping(eps):
@@ -370,102 +275,26 @@ def grouping(eps):
 
 def controls(split, h):
     pairs = [
-        ("23 等步数加入全路线 GRPO", "23.I10", "23.G10"),
         ("23 到 26 整体方案", "23.I09", "26.11"),
-        ("26 单路线改为五条按目标概率选", "26.11", "27-coverage"),
-        ("27 覆盖分改为小评分器", "27-coverage", "27-small"),
-        ("27 覆盖分改为大评分器", "27-coverage", "27-large"),
-        ("27 评分器加大，各取最佳", "27-small", "27-large"),
-        ("27 大评分器去掉路线贴合分", "27-large", "27-success"),
+        ("26 到 27 微调语言末两层", "26.11", "27-language"),
+        ("26 单路线到 27 小评分器", "26.11", "27-small"),
+        ("26 单路线到 27 大评分器", "26.11", "27-large"),
+        ("27 相同五条路线，小评分器到大评分器", "27-small", "27-large"),
         ("26 到 28 继续监督", "26.11", "28-supervised"),
-        ("28 加入成功奖励 GRPO，各取最佳", "28-supervised", "28-success_grpo"),
+        ("28 继续监督到成功奖励 GRPO", "28-supervised", "28-success_grpo"),
         ("26 到 32 整体方案", "26.11", "32"),
+        ("27 大评分器到 32 联合训练", "27-large", "32"),
     ]
-    if split == "R":
-        pairs.extend(
-            [
-                ("旧 256 到 512 整体方案", "256.E9", "512.E2"),
-                ("旧 R5 到 R6 整体方案", "R5", "R6"),
-                ("27 同输入只微调语言末两层", "27-base", "27-language"),
-                ("27 等步数加大评分器", "27-small@1", "27-large@1"),
-                ("28 等步数加入成功奖励 GRPO", "28-supervised@1", "28-success_grpo@1"),
-                ("32 联合训练前后", "32-base", "32"),
-            ]
-        )
-        for key, title in (
-            ("33-expanded", "33 扩数据"),
-            ("33-recovery", "33 全错纠正"),
-            ("33-combined", "33 两项一起"),
-            ("34-reader", "34 固定读图交互"),
-            ("35-full", "35 地图和指令全量解冻"),
-        ):
-            if key + "@1" in h:
-                pairs.append((title + "，同首轮", "32@1", key + "@1"))
-        if "33-combined@1" in h:
-            pairs.extend(
-                [
-                    (
-                        "33 已扩数据再加全错纠正，同首轮",
-                        "33-expanded@1",
-                        "33-combined@1",
-                    ),
-                    ("33 已全错纠正再扩数据，同首轮", "33-recovery@1", "33-combined@1"),
-                ]
-            )
-        if "late_hit" in h:
-            pairs.extend(
-                [
-                    ("32 主路线改为五条按目标概率选", "late_anchor", "late_cov"),
-                    ("32 同五条加学习评分", "late_cov", "late_hit"),
-                ]
-            )
-            for lab, desc in (
-                ("reader", "整个读图交互"),
-                ("read_only", "指令读取地图"),
-                ("ground_only", "指令更新节点"),
-                ("space_only", "空间姿态和归一化"),
-                ("tail", "语言末两层与归一化"),
-                ("lang_adapter", "语言投影"),
-                ("goal", "目标与路线共享投影"),
-                ("count", "点数和空计划"),
-                ("decode", "扩散去噪"),
-            ):
-                pairs.append(("32 换回" + desc, "late_hit", "restore_" + lab + "_hit"))
-            pairs.append(
-                ("32 换回读图并移除相对评分", "late_hit", "restore_reader_cov")
-            )
-    elif "late_hit" in h:
-        pairs.extend(
-            [
-                ("32 联合训练前后，初始值为回放", "start_hit", "32"),
-                ("32 主路线改为五条按目标概率选", "late_anchor", "late_cov"),
-                ("32 同五条加学习评分", "late_cov", "32"),
-            ]
-        )
     if "35" in h:
-        pairs.append(("32 到 35 全量解冻，各取最佳", "32", "35"))
-    if "35" in h and "36" in h:
-        pairs.append(("35 到 36 联合改动，继承最佳权重", "35", "36"))
-    if "36-first" in h:
-        pairs.append(("36 相同权重允许拒绝并重生成", "36-first", "36"))
+        pairs.append(("32 到 35 全量训练", "32", "35"))
+    if "36" in h and "35" in h:
+        pairs.append(("35 到 36 整组判断与重生成", "35", "36"))
     return pairs
 
 
-def candidate_shift(old, new, available_before, available_after):
-    if (old and not available_before) or (new and not available_after):
-        raise ValueError("Success without a candidate")
-    if old == new:
-        return "成败不变"
-    if not available_before:
-        return "救回 · 新增可成功候选"
-    if not available_after:
-        return "丢失 · 变为五条全错"
-    return ("救回" if new else "丢失") + " · 前后均有可成功候选"
-
-
 def row_stats(i, e, history, raw, lens, group, counts, split):
-    get = lambda names: [history[k][i] for k in names]
-    bits = get(PRIMARY)
+    keys = list(history)
+    bits = [history[k][i] for k in keys]
     any_hit = sum(bits)
     siblings = group[i]
     text = e["instruction"]["instruction_text"]
@@ -476,10 +305,10 @@ def row_stats(i, e, history, raw, lens, group, counts, split):
     words = re.findall(r"[a-z]+(?:['-][a-z]+)*", text, re.IGNORECASE)
     dists = [
         raw[k][i]["ne"]
-        for k in PRIMARY
+        for k in keys
         if raw[k][i]["ne"] is not None and math.isfinite(raw[k][i]["ne"])
     ]
-    attach = {bool(raw[k][i]["unattached"]) for k in PRIMARY}
+    attach = {bool(raw[k][i]["unattached"]) for k in keys}
     if len(attach) != 1:
         raise ValueError("Attachment status changed")
     row = {
@@ -491,7 +320,7 @@ def row_stats(i, e, history, raw, lens, group, counts, split):
         "hits": any_hit,
         "pattern": "".join(map(str, bits)),
         "attached": int(not next(iter(attach))),
-        "length": round(lens[i]["gt"], 4),
+        "length": lens[i]["gt"],
         "words": len(words),
         "stairs": match(
             "stairs?|staircases?|stairways?|steps?|upstairs|downstairs|flights?|stairwells?"
@@ -503,39 +332,17 @@ def row_stats(i, e, history, raw, lens, group, counts, split):
         ),
         "siblings": " ".join(sorted((v for v in siblings if v != i), key=int)),
         "same_task_max": max(
-            [sum(history[k][j] for k in PRIMARY) for j in siblings if j != i] or [-1]
+            [sum(history[k][j] for k in keys) for j in siblings if j != i] or [-1]
         ),
-        "entered": sum(int(raw[k][i]["entered"]) for k in PRIMARY),
-        **counts.get(
-            i,
-            dict.fromkeys(
-                [
-                    "candidate_hits",
-                    "coverage_pick",
-                    "learned_pick",
-                    "coverage_ne",
-                    "learned_ne",
-                    "delta_m",
-                ]
-            ),
-        ),
+        "entered": sum(int(raw[k][i]["entered"]) for k in keys),
+        **counts.get(i, {"candidate_hits": None, "candidate_passed": None}),
         "near": sum(d < 4 and d >= 3 for d in dists),
         "best_ne": min(dists) if dists else None,
         "worst_ne": max(dists) if dists else None,
-        "core": classify(get(PRIMARY[2:])),
-        "all_status": classify(get((PREVIOUS if split == "R" else ()) + PRIMARY)),
-        "only_success": PRIMARY[bits.index(1)] if any_hit == 1 else "",
-        "only_failure": PRIMARY[bits.index(0)] if any_hit == len(PRIMARY) - 1 else "",
+        "core": classify(bits[1:]),
+        "only_success": keys[bits.index(1)] if any_hit == 1 else "",
+        "only_failure": keys[bits.index(0)] if any_hit == len(keys) - 1 else "",
     }
-    if "late_avail" in history:
-        row["joint_any"] = history["late_avail"][i]
-        row["initial_any"] = history["start_avail"][i]
-        row["shift"] = candidate_shift(
-            history["start_hit"][i],
-            history["late_hit"][i],
-            row["initial_any"],
-            row["joint_any"],
-        )
     return row
 
 
@@ -562,7 +369,7 @@ def aggregate(table, history, split, pairs):
             "near4": lambda r: r["near"] > 0,
             "never_entered": lambda r: r["entered"] == 0,
             "sibling_once": lambda r: r["same_task_max"] >= 1,
-            "sibling_all": lambda r: r["same_task_max"] == len(PRIMARY),
+            "sibling_all": lambda r: r["same_task_max"] == len(history),
             "no_successful_choices": lambda r: r["candidate_hits"] == 0,
             "all_five": lambda r: r["candidate_hits"] == 5,
             "span6": lambda r: (
@@ -570,7 +377,7 @@ def aggregate(table, history, split, pairs):
             ),
             "all_within4": lambda r: r["worst_ne"] is not None and r["worst_ne"] < 4,
         }
-        if "late_avail" in history:
+        if "joint_any" in active[0]:
             tests.update(
                 no_joint_choice=lambda r: not r["joint_any"],
                 no_choice_either=lambda r: (
@@ -587,7 +394,7 @@ def aggregate(table, history, split, pairs):
         "paired": [],
         "histogram": dict(sorted(Counter(r["hits"] for r in table.values()).items())),
     }
-    for field in ("status", "core", "all_status"):
+    for field in ("status", "core"):
         out["classes"][field] = {
             val: sumup([i for i, r in table.items() if r[field] == val])
             for val in ("全部失败", "有成有败", "全部成功")
@@ -645,25 +452,117 @@ def spreadsheet(v):
     return v
 
 
-def export(folder, split, eps, h, raw, lens, selected, counts):
+def turnover_reason(row, votes):
+    if not row["attached"]:
+        return "起点未接入"
+    if row["status"] == "全部成功":
+        return "所有方案均成功"
+    if row["status"] == "全部失败":
+        if row["candidate_hits"] or row["joint_any"]:
+            return "五候选里有正确终点却未选中"
+        if row["entered"]:
+            return "执行曾进入目标范围但未停对"
+        if row["candidate_passed"] or row["joint_entered"]:
+            return "仅未选路线经过目标"
+        return "所有已回放路线都没进入目标范围"
+    if row["core"] == "全部成功":
+        return "只有23组失败"
+    if row["core"] == "全部失败":
+        return "只有23组成功"
+    anchor = votes["26.11"]
+    selection = any(votes[key] != anchor for key in ("27-small", "27-large"))
+    generation = any(
+        votes[key] != anchor
+        for key in ("27-language", "28-supervised", "28-success_grpo")
+    )
+    if selection and generation:
+        return "选路与单路线训练均翻转"
+    if selection:
+        return "选路翻转，单路线训练一致"
+    if generation:
+        return "单路线训练翻转，选路一致"
+    return "仅联合训练侧出现翻转"
+
+
+def trajectory_change(first, second):
+    """Compare actual directed walks. A shared prefix is stricter than passing near a goal."""
+    a, b = first["nodes"], second["nodes"]
+    if not a or not b or a[0] != b[0] or first["success"] == second["success"]:
+        raise ValueError("Expected opposite outcomes at the same start")
+    won, lost = (a, b) if first["success"] else (b, a)
+    if won == lost:
+        return "相同路径终止状态改变"
+    if won == lost[: len(won)]:
+        return "失败路线走过成功停点后继续"
+    if lost == won[: len(lost)]:
+        return "失败路线沿相同路径提前结束"
+    if a[1] != b[1]:
+        return "第一条边就不同"
+    return "先同路再分岔"
+
+
+def summarize_replays(table, history, folder, split):
+    """Only use the verified group 32 winner, without borrowing any training epoch."""
+    data = unique(rows(folder / f"32-{split}.jsonl.gz"), lambda r: r["id"])
+    if data.keys() != table.keys():
+        raise ValueError("Incomplete diffusion replay roster")
+    for i, item in data.items():
+        r = table[i]
+        options = item["options"]
+        if item["scene"] != r["scene"] or len(options) != (5 if r["attached"] else 0):
+            raise ValueError("Inconsistent replay roster")
+        if r["attached"] and options[item["chosen"]]["success"] != history["32"][i]:
+            raise ValueError("Replay disagrees with winner")
+        r["joint_any"] = int(any(o["success"] for o in options))
+        r["joint_entered"] = int(any(o["entered"] for o in options))
+        r["evidence"] = turnover_reason(r, {k: h[i] for k, h in history.items()})
+    return dict(Counter(r["evidence"] for r in table.values()))
+
+
+def compare_walks(raw, pairs):
+    for rec in pairs:
+        first, second = rec["before"], rec["after"]
+        if "23.I09" in (first, second):
+            # Group 23 has per-instruction metrics but no ordered node traces.
+            continue
+        changes = {}
+        for eid in rec["won_ids"] + rec["lost_ids"]:
+            changes[eid] = trajectory_change(raw[first][eid], raw[second][eid])
+        rec["walks"] = dict(Counter(changes.values()))
+        rec["walks_by_id"] = changes
+        rec["failed_after_entry"] = sum(
+            (raw[first][i] if i in rec["won_ids"] else raw[second][i])["entered"]
+            for i in changes
+        )
+        rec["failed_within_four"] = sum(
+            3 <= m["ne"] < 4
+            for i in changes
+            for m in (raw[first][i], raw[second][i])
+            if not m["success"] and m["ne"] is not None
+        )
+
+
+def export(folder, split, eps, h, raw, lens, selected, counts, replays):
     groups = grouping(eps)
     table = {
         i: row_stats(i, eps[i], h, raw, lens, groups, counts, split)
         for i in sorted(eps, key=int)
     }
+    evidence = summarize_replays(table, h, replays, split)
     pairs = controls(split, h)
     summary = aggregate(table, h, split, pairs)
     summary["selected"] = selected
+    summary["evidence"] = evidence
+    compare_walks(raw, summary["paired"])
     names = {
         "id": "指令ID",
         "scene": "建筑",
         "route": "路线ID",
-        "status": "九方案表现",
+        "status": "各组最佳权重表现",
         "hits": "成功方案数",
         "text": "原始英文指令",
-        "pattern": "九方案成败顺序",
-        "core": "26及后续七方案",
-        "all_status": "含早期四版" if split == "R" else "全方案",
+        "pattern": "各组最佳成败顺序",
+        "core": "26及其后续方案",
         "attached": "起点已接入",
         "length": "参考长度米",
         "words": "英文词数",
@@ -678,24 +577,14 @@ def export(folder, split, eps, h, raw, lens, selected, counts):
         "best_ne": "最小终点误差米",
         "worst_ne": "最大终点误差米",
         "candidate_hits": "27同五条中成功条数",
-        "coverage_pick": "27覆盖分选第几条",
-        "learned_pick": "27大评分器选第几条",
-        "coverage_ne": "27覆盖分终点误差米",
-        "learned_ne": "27大评分器终点误差米",
-        "delta_m": "27改用大评分器后路程变化米",
+        "candidate_passed": "27任一候选曾进入",
+        "joint_any": "32任一候选能成功",
+        "joint_entered": "32任一候选曾进入",
+        "evidence": "跨方案变化或失败位置",
         "only_success": "唯一成功方案",
         "only_failure": "唯一失败方案",
     }
-    if "late_avail" in h:
-        names.update(
-            initial_any="32训练前五条中有成功候选",
-            joint_any="32五条中有成功候选",
-            shift="32联合训练变化",
-        )
-        summary["candidate_shift"] = dict(
-            Counter(r["shift"] for r in table.values() if r["attached"])
-        )
-    keys = list(PRIMARY) + (list(PREVIOUS) if split == "R" else [])
+    keys = list(h)
     tag = "R2R" if split == "R" else "RxR-en"
     with (folder / (tag + "-cases.csv")).open(
         "w", encoding="utf-8-sig", newline=""
@@ -758,10 +647,11 @@ def export(folder, split, eps, h, raw, lens, selected, counts):
             round(raw[k][i]["ne"], 2)
             if raw[k][i]["ne"] is not None and math.isfinite(raw[k][i]["ne"])
             else None
-            for k in PRIMARY
+            for k in keys
         ]
     return {
-        "keys": [NAMES[k] for k in PRIMARY],
+        "keys": [NAMES[k] for k in keys],
+        "tags": list(selected.values()),
         "cases": list(table.values()),
         "pairs": summary["paired"],
     }
@@ -770,23 +660,26 @@ def export(folder, split, eps, h, raw, lens, selected, counts):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out", type=Path)
-    ap.add_argument("--swaps", type=Path)
+    ap.add_argument("--replays", type=Path, default=RESEARCH / "case35/diffusion")
     args = ap.parse_args()
     args.out.mkdir(exist_ok=True, parents=True)
     view = {}
+    selected, folders = selected_runs()
     for s in "RX":
         eps = raw_episodes(s)
-        h, raw, lens, selected = read_results(s, eps)
+        h, raw, lens = read_results(s, eps, selected, folders)
         counts = score_controls(s, eps, h, raw)
-        if args.swaps:
-            swap_controls(eps, h, raw, args.swaps, s)
-        view[s] = export(args.out, s, eps, h, raw, lens, selected, counts)
+        view[s] = export(args.out, s, eps, h, raw, lens, selected, counts, args.replays)
+    write_view(args.out, view)
+
+
+def write_view(folder, view):
     payload = json.dumps(
         view, ensure_ascii=False, separators=(",", ":"), allow_nan=False
     )
-    (args.out / "display.json").write_text(payload)
+    (folder / "display.json").write_text(payload)
     template = Path(__file__).with_suffix(".html").read_text()
-    (args.out / "versions.html").write_text(
+    (folder / "versions.html").write_text(
         template.replace("__DATA__", payload.replace("<", r"\u003c"))
     )
 

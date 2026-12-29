@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>导航改版 · 逐题对照</title>
+<title>扩散导航 · 各组最佳权重逐题对照</title>
 <style>
 :root{font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft Yahei",sans-serif;color:#17314a;background:#f4f7f8}
 *{box-sizing:border-box}body{max-width:1420px;margin:0 auto;padding:2rem 3vw}
@@ -25,7 +25,7 @@ td.info{font-size:1rem;color:#142b44;padding:.85rem}td.info small{margin-top:.4r
 #pager{justify-content:space-between}summary{color:#185874}#direction{font-weight:600}
 @media(max-width:700px){body{padding:1rem 2vw}section{padding:.8rem}td:first-child{position:sticky;left:0;background:#fff}th:first-child{left:0;z-index:2}#query{width:100%}}
 </style>
-<header><h1>导航改版 · 逐题对照</h1><div class="row">
+<header><h1>扩散导航 · 各组最佳权重逐题对照</h1><div class="row">
 <button id="r">R2R</button><button id="x">英语 RxR</button></div></header>
 <p id="caption"></p>
 <div class="row" id="totals"></div>
@@ -38,17 +38,20 @@ td.info{font-size:1rem;color:#142b44;padding:.85rem}td.info small{margin-top:.4r
 <div class="row">
 <input id="query" placeholder="指令编号、建筑、英文关键词" aria-label="搜索">
 <select id="length" aria-label="路线长度"><option value="">所有长度</option><option value="1">参考路线 ≥ 12 米</option><option value="0">参考路线 &lt; 12 米</option></select>
+<select id="failure" aria-label="跨方案变化或失败位置"></select>
 <select id="reason" aria-label="题目特征">
 <option value="">所有题目特征</option><option value="locked">第 27、32 组均无成功候选</option>
-<option value="other">同路另一说法九版全对</option><option value="allmiss">同路三种说法九版全错</option>
-<option value="loss">第 32 组丢失且变成五条全错</option>
-<option value="available">第 32 组丢失但仍有正确候选</option>
-<option value="never">九版都没进入目标范围</option><option value="start">起点未接入</option>
+<option value="other">本句全错，同路另一说法全对</option>
+<option value="allmiss">同路三种说法全部失败且起点接入</option>
+<option value="rival">落在同起点其他目标</option>
+<option value="edge">对照组第一条边就不同</option><option value="fork">对照组先同路再分岔</option>
+<option value="prefix">对照组只沿同一路径多走或少走</option>
+<option value="never">各版执行都没进入目标范围</option><option value="start">起点未接入</option>
 </select><button id="clear">清空筛选</button></div>
 <details><summary>统计口径和阅读方法</summary>
-<p>九种方案各用一个代表结果。第 23 组分示范监督和全路线 GRPO 两支。第 26 组为扩量单路线。第 27 组分别微调语言末两层、训练小评分器和大评分器。第 28 组分继续监督和成功奖励 GRPO。第 32 组联合训练。英语 RxR 使用 R2R 选出的同一套权重。主表不合并旧版地图的结果，也不重复计入中间轮次。多组共享第 26 组初始权重。</p>
-<p>第一列为原始指令编号。九列从左到右显示正式成败及终点测地误差，单位为米。误差经四舍五入，成功要求有效 STOP 且原始距离严格小于 3 米。缺少有限距离显示为 —。未接入题目按正式标准计入失败。使用上方筛选按钮，可查看一直错误、结果改变及始终正确的题目。</p>
-<p>改动对照独立于九列。救回表示从失败到成功，丢失表示从成功到失败。改版同时改了多项时只能看组合效果。覆盖分按模型预测的候选终点附近目标概率排序。第 32 组“换回”仅在推理时恢复相应部分的初始参数，保留其他训练权重。第 33 组起同轮对照为阶段性结果。第 32 组英语 RxR 回放有一条选择序号差异，候选及逐题成败一致。无成功候选指五条里没有任何可执行且满足成功标准的计划。</p>
+<p>每个已完成且保存了完整逐题记录的扩散导航训练方案仅取 R2R 验证选出的最佳权重。英语 RxR 使用相同权重。第 23 组的 GRPO 续训仍选中原第 9 轮，计一次。第 26 组起多个方案共享初始化，不能把各列当作独立投票。</p>
+<p>每列显示正式成败和终点测地误差，单位为米。成功要求有效 STOP 且误差严格小于 3 米。对照按指令编号匹配。第 23 组仅保留逐题指标，无法复原它的每一步分岔。经过目标的备选路线和诊断用可达停点都不计入成功。</p>
+<p>“选路”对比第 26 组单路线和第 27 组两个评分器。“单路线训练”对比第 26 组、第 27 组语言训练和第 28 组两套训练。两类标签记录哪些对照出现成败变化，不能直接推断单个模块的因果效果。五候选回放仅指第 27、32 组。</p>
 </details>
 <div id="pager" class="row"><b id="count"></b><div class="row"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div></div>
 <div class="grid" id="grid"><table><thead><tr id="columns"></tr></thead><tbody id="rows"></tbody></table></div>
@@ -56,7 +59,7 @@ td.info{font-size:1rem;color:#142b44;padding:.85rem}td.info small{margin-top:.4r
 <script>
 "use strict";
 const by=id=>document.getElementById(id), data=JSON.parse(by("payload").textContent);
-let ds, chosen="", page=1, size=40, filtered=[], change;
+let ds, chosen="", page=1, size=40, filtered=[], change, walk;
 function cell(parent,tag,text,cls=""){
  const n=document.createElement(tag);n.className=cls;n.textContent=text;parent.append(n);return n;
 }
@@ -64,20 +67,24 @@ function load(key){
  ds=data[key];
  by("r").className=key==="R"?"active":"";
  by("x").className=key==="X"?"active":"";
- by("caption").textContent="未见建筑验证集  ·  "+ds.cases.length+" 条英文指令  /  9 种方案  /  "+ds.pairs.length+" 组逐题对照";
+ by("failure").replaceChildren();
+ cell(by("failure"),"option","跨方案变化或失败位置").value="";
+ for(const label of new Set(ds.cases.map(r=>r.evidence)))cell(by("failure"),"option",label).value=label;
+ by("caption").textContent="未见建筑验证集  ·  "+ds.cases.length+" 条英文指令  /  "+ds.keys.length+" 套最佳权重  /  "+ds.pairs.length+" 组对照";
  by("columns").replaceChildren();
- for(const h of ["编号","指令与同路题号","本次改动",...ds.keys])cell(by("columns"),"th",h);
+ for(const h of ["编号","指令与同路题号","本次改动",...ds.keys.map((k,i)=>k+" · "+ds.tags[i])])cell(by("columns"),"th",h);
  by("pair").replaceChildren();
  ds.pairs.forEach((p,i)=>cell(by("pair"),"option",p.title).value=i);
- by("pair").value=String(ds.pairs.findIndex(p=>p.title.startsWith("32 联合")));
+ by("pair").value=String(ds.pairs.findIndex(p=>p.before==="26.11" && p.after==="32"));
  reset();
 }
 function reset(){
- for(const k of ["query","length","direction","reason"])by(k).value="";
+ for(const k of ["query","length","direction","reason","failure"])by(k).value="";
  chosen="";highlight();
 }
 function highlight(){
  const p=ds.pairs[Number(by("pair").value)], won=new Set(p.won_ids), lost=new Set(p.lost_ids);
+ walk=id=>p.walks_by_id?.[id]||"";
  change=id=>won.has(id)?"救回":lost.has(id)?"丢失":"成败不变";
  const s=by("summary");s.replaceChildren();
  cell(s,"span","成功 "+p.before_n+" → "+p.after_n);
@@ -90,16 +97,20 @@ function highlight(){
 }
 function filter(){
  const reason=by("reason").value,direction=by("direction").value,query=by("query").value.trim().toLowerCase(),len=by("length").value;
- const rules={locked:r=>r.attached&&!r.candidate_hits&&!r.joint_any,other:r=>r.same_task_max===9,
- allmiss:r=>r.attached&&!r.hits&&!r.same_task_max,loss:r=>r.shift==="丢失 · 变为五条全错",
- available:r=>r.shift==="丢失 · 前后均有可成功候选",never:r=>r.attached&&r.entered===0,start:r=>!r.attached};
- const texts=ds.cases.filter(r=>(!reason||rules[reason](r))&&(!direction||change(r.id)===direction)
+ const rules={locked:r=>r.attached&&!r.candidate_hits&&!r.joint_any,
+ other:r=>r.attached&&!r.hits&&r.same_task_max===ds.keys.length,
+ allmiss:r=>r.attached&&!r.hits&&!r.same_task_max,
+ rival:r=>Object.values(r.other_goal||{}).some(v=>v.length),
+ edge:r=>walk(r.id)==="第一条边就不同",fork:r=>walk(r.id)==="先同路再分岔",
+ prefix:r=>walk(r.id).startsWith("失败路线"),never:r=>r.attached&&r.entered===0,start:r=>!r.attached};
+ const matches=r=>!by("failure").value||r.evidence===by("failure").value;
+ const texts=ds.cases.filter(r=>matches(r)&&(!reason||rules[reason](r))&&(!direction||change(r.id)===direction)
  &&(!len||Number(len)===Number(r.length>=12))&&(!query||(/^\d+$/.test(query)?r.id===query:
  (r.scene+" "+r.text).toLowerCase().includes(query))));
  by("totals").replaceChildren();
  for(const status of ["","全部失败","有成有败","全部成功"]){
   const n=status?texts.filter(x=>x.status===status).length:texts.length;
-  cell(by("totals"),"button",(status||"九方案全部题目")+"  "+n,status===chosen?"active":"").onclick=()=>{chosen=status;filter()};
+  cell(by("totals"),"button",(status||"全部题目")+"  "+n,status===chosen?"active":"").onclick=()=>{chosen=status;filter()};
  }
  filtered=texts.filter(r=>!chosen||r.status===chosen);
  filtered.sort((a,b)=>(change(a.id)==="成败不变")-(change(b.id)==="成败不变")||a.id-b.id);
@@ -111,11 +122,16 @@ function render(){
  by("page").textContent=page+" / "+pages;by("count").textContent="匹配 "+filtered.length+" 条";
  const body=by("rows");body.replaceChildren();by("grid").scrollTop=0;
  for(const r of filtered.slice((page-1)*size,page*size)){
-  const row=cell(body,"tr","");const left=cell(row,"td",r.id);cell(left,"small",r.hits+" / 9");
+  const row=cell(body,"tr","");const left=cell(row,"td",r.id);cell(left,"small",r.hits+" / "+ds.keys.length);
   const main=cell(row,"td",r.text,"info");
   cell(main,"small",r.scene+"  ·  "+r.length.toFixed(1)+" 米  ·  同路 "+r.siblings);
   cell(main,"small",r.attached?"第 27 组候选对 "+r.candidate_hits+"/5  ·  第 32 组"+(r.joint_any?"有":"无")+"正确候选":"起点未接入");
-  const ch=change(r.id);cell(row,"td",ch,ch==="救回"?"good":ch==="丢失"?"bad":"sub");
+  cell(main,"small",r.evidence);
+  if (r.feasible_stops!=null && r.attached)cell(main,"small","图上可直接抵达的合格停点 "+r.feasible_stops);
+  const competing=Object.values(r.other_goal||{}).filter(v=>v.length);
+  if(competing.length)cell(main,"small",competing.length+" 套权重落到同起点的其他目标 · 路线 "+[...new Set(competing.flat())].join(", "),"bad");
+  const ch=change(r.id), effect=cell(row,"td",ch,ch==="救回"?"good":ch==="丢失"?"bad":"sub");
+  if(walk(r.id))cell(effect,"small",walk(r.id));
   [...r.pattern].forEach((v,i)=>{
    const item=cell(row,"td",v==="1"?"对":"错",v==="1"?"good":"bad");
    cell(item,"small",r.ne[i]==null?"—":r.ne[i].toFixed(2)+" m");
@@ -124,7 +140,7 @@ function render(){
 }
 by("r").onclick=()=>load("R");by("x").onclick=()=>load("X");
 by("pair").onchange=highlight;by("clear").onclick=reset;
-for(const name of ["direction","reason","length"])by(name).onchange=filter;
+for(const name of ["direction","reason","length","failure"])by(name).onchange=filter;
 by("query").oninput=filter;
 by("prev").onclick=()=>{page--;render()};by("next").onclick=()=>{page++;render()};
 load("R");
