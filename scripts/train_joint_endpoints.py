@@ -590,6 +590,9 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             if (not torch.equal(labels, examples[0][1][donor])
                     or not torch.equal(mask, examples[0][2][donor])):
                 raise ValueError("Peer proposal supervision disagrees with its own outcomes")
+        anchors = [group[0] for group in groups]
+        if matched and any(not p.complete or len(p.points) > 1 for p in anchors):
+            raise ValueError("The global alternative must reach its stop directly")
         for span in b.spans:
             ix = list(span)
             if not (labels[ix] == labels[ix[0]]).all() or not (mask[ix] == mask[ix[0]]).all():
@@ -599,6 +602,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                       auxiliary=auxiliary, sampled_max_change=changes, norm_step=norm_proof,
                       grpo=trace, natural=examples[0][1].tolist(), shared=labels.tolist(),
                       keep=mask.tolist(), spans=[list(span) for span in b.spans], donors=sources,
+                      anchors=[p.route[-1] for p in anchors],
                       clean=evidence.get("clean"), experience=evidence.get("experience"), loss=values.tolist())
     else:
         checks = None

@@ -1,4 +1,4 @@
-"""Matched full-data route and experience denoising, warm-started from a verified parent."""
+"""Full-data route and experience denoising from a verified parent policy."""
 
 import argparse
 import copy
@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import torch
 import train_joint_endpoints as j
 import train_route_adaptation as t
+from keypoint_direct import direct_plan, prepare_direct
 from keypoint_layers import FlatGraph
 from keypoint_world import AUX_WEIGHT, AlongRoute
 
@@ -24,7 +25,16 @@ RATES = {
 MODES = ("A", "B")
 
 
-def parent_policy(ctx, parent, extra):
+class DeparturePolicy(j.JointPolicy):
+    """Offer the global prediction alongside the four stochastic routes."""
+
+    def plan(self, state):
+        if getattr(self, "verify_parent", False):
+            return super().plan(state)
+        return direct_plan(state, self.radius)
+
+
+def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
     if any(t.read(parent / f"{name}.exit") for name in ("runner", "fit", "verify")):
         raise ValueError("Expected a completed full-network run")
     old = t.read(parent / "config.json")
@@ -56,7 +66,7 @@ def parent_policy(ctx, parent, extra):
         raise ValueError("Parent is not the selected checkpoint")
     # Use the historical feature extractor only to authenticate tokenization.
     # The bank stores integer IDs, never hidden states from the older checkpoint.
-    net = j.JointPolicy(ctx.c).cuda()
+    net = policy(ctx.c).cuda()
     tok, net.lower, net.tail = t.split_encoder(Path(ctx.c["data"]["text_root"]))
     net.lower.requires_grad_(True)
     net.bank = t.InstructionBank()
@@ -171,7 +181,7 @@ def make_arm(shared, net, mode, *, previous=None):
         inherited = inherit_experience(refine, source["weights"])
         cfg = t.read(shared.out / "config.json")
         cfg.update(
-            mode="five-route-transfer",
+            mode="direct-and-diffusion",
             arm=mode,
             experience=t.file_info(checkpoint),
             inherited_experience_tensors=inherited,
@@ -179,7 +189,7 @@ def make_arm(shared, net, mode, *, previous=None):
             experience_tag=source["tag"],
             extra_train_peaks=0,
             contrasts=[],
-            train_candidates="own five + intact five from the same task",
+            train_candidates="direct global choice and four diffusions, own and same task",
             scoring="endpoint calibration and negative log probability of any valid success",
         )
         t.write(shared.out / "config.json", cfg)
@@ -256,8 +266,41 @@ def audit(root, ctx, folder, dest, reference=None, split="r2r"):
     return t.read(dest)["counts"]["all"]
 
 
+def prepare_departures(root, ctx, arm):
+    """Measure the change in proposals before learning from shortened routes."""
+    ctx.ev.decision = ctx.seen.decision = "rank_global_stop_and_four_diffusion_routes"
+    arm.module.verify_parent = False
+    # Coverage is retained as a per-candidate diagnostic, never the selected score.
+    arm.module.record_coverage = True
+    with t.k.stage(ctx.out, "departure"):
+        folder = ctx.out / "departure"
+        result = ctx.ev.run(arm.module, ctx.maps, 0, folder / "r2r")
+        report = audit(
+            root, ctx, folder, folder / "analysis.json", ctx.out.parent / "control.json"
+        )
+        if report["success"] != result["counts"]["success"]:
+            raise ValueError("Unverified direct proposal control")
+        t.write(folder / "summary.json", result)
+        print("Direct proposal before training", report, flush=True)
+    with t.k.stage(ctx.out, "labels"):
+        original = ctx.points
+        changes = prepare_direct(ctx, t.k.rxr_fit_pool.jobs, t.write, t.exit_if_paused)
+        for path in (ctx.out.parent / "config.json", ctx.out / "config.json"):
+            cfg = t.read(path)
+            cfg.update(
+                original_action_targets=original,
+                action_targets=ctx.points,
+                direct_targets=changes,
+                departure_success=report["success"],
+                decision=ctx.ev.decision,
+            )
+            t.write(path, cfg)
+        print("Verified route labels", changes, "points", ctx.points, flush=True)
+
+
 def start(ctx, parent, novel, root, previous=None):
-    first = parent_policy(ctx, parent, novel)
+    policy = DeparturePolicy if previous is not None else j.JointPolicy
+    first = parent_policy(ctx, parent, novel, policy)
     if previous is None:
         second = copy.deepcopy(
             first, {id(first.bank): first.bank, id(first.lower): first.lower}
@@ -283,6 +326,8 @@ def start(ctx, parent, novel, root, previous=None):
         bind(current, arm)
         t.exit_if_paused(current.out)
         with t.k.stage(current.out, "initial"):
+            if previous is not None:
+                arm.module.verify_parent = True
             initial = current.ev.run(
                 arm.module, current.maps, 0, current.out / "untrained"
             )
@@ -296,6 +341,8 @@ def start(ctx, parent, novel, root, previous=None):
             print(
                 "Verified zero-update replay", arm.name, initial["counts"], flush=True
             )
+        if previous is not None:
+            prepare_departures(root, current, arm)
         t.check_frozen(current)
     return arms
 
