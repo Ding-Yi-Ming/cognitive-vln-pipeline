@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import torch
 
 import train_k4 as k
+import keypoint_policy_pair as policy_pair
 import keypoint_ranking as ranking
 from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.map_policy.rollout import Start
@@ -27,6 +28,7 @@ from train_keypoint_mix import wording_probe
 
 WIDTHS = {"small": 512, "large": 8192}
 RATES = {"language": 2e-6, "small": 1e-4, "large": 1e-4}
+RATES.update(dict.fromkeys(policy_pair.NAMES, policy_pair.LEARNING_RATE))
 WINDOW = 2
 MIN_GAIN = 4
 
@@ -187,6 +189,9 @@ def setup(base, snapshot, prepared, out, mode):
                frozen=sum(p.numel() for p, _ in frozen), batches=len(data),
                training=EXPECTED, seed=k.SEED, validation="R2R val_unseen",
                patience=WINDOW, min_gain=MIN_GAIN, rates=RATES, widths=WIDTHS)
+    if mode == "policy":
+        cfg["comparison"] = policy_pair.describe()
+        cfg["frozen_map"] = sum(p.numel() for p in maps.parameters())
     write(out/"config.json", cfg)
     print("Transfer", cfg, flush=True)
     return SimpleNamespace(base=base, out=out, tag=tag, c=c, ref=ref, info=info, net=net, maps=maps,
@@ -224,6 +229,9 @@ def baseline(ctx):
 def make_features(ctx):
     # The same encoded training map is valid throughout both experiments.
     encoded = {sc: ctx.net.encode(ctx.maps(ctx.maps.memories[sc])) for sc in sorted(ctx.maps.allowed)}
+    if ctx.mode == "policy":
+        ctx.geometry = {}
+        return policy_pair.duplicate(ctx.net), encoded
     if ctx.mode == "language":
         tok, lower, tail = split_encoder(Path(ctx.c["data"]["text_root"]))
         bank = InstructionBank()
@@ -296,10 +304,12 @@ def check_labels(labels, n):
         raise ValueError("Invalid labels for five generated candidates")
 
 
-def update(loss, module, optimizer, audit):
+def update(loss, module, optimizer, audit, feedback=None):
     params = list(module.parameters())
     optimizer.zero_grad(set_to_none=True)
     loss.backward()
+    if feedback is not None:
+        feedback()
     norm = torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
     if not torch.isfinite(loss) or not norm > 0:
         raise ValueError("Invalid transfer update")
@@ -320,35 +330,63 @@ def train_one(ctx, arms, features, epoch):
     random.Random(k.SEED+epoch).shuffle(order)
     totals = {s.name: torch.zeros((), device="cuda") for s in arms}
     seen = Counter()
+    batches = Counter()
+    feedback_stats = defaultdict(Counter)
+    policy = ctx.mode == "policy"
     points = 0
     started = time.perf_counter()
     for step, j in enumerate(order, 1):
         exit_if_paused(ctx.out)
         sc, src, starts, rows, labels, choices, sites = ctx.data[j]
         audit = not seen[src] or step % 250 == 0 or step == len(order)
+        sample = policy and batches[src] % policy_pair.INTERVAL == 0
+        audit |= sample and batches[src] % (policy_pair.INTERVAL * 40) == 0
+        batches[src] += 1
+        seed = k.SEED + epoch * len(order) + step
+        shared_mask, shared_loss = None, None
         seen[src] += len(starts)
         points += int((labels >= 0).sum())
         if ctx.mode == "ranking":
             data, truth = features[j]
         for arm in arms:
             arm.module.train()
+            if policy:
+                # Match dropout and denoising masks, independently of arm order.
+                torch.cuda.manual_seed(seed)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                if ctx.mode == "language":
-                    state = ctx.net(features[sc], starts)
+                if ctx.mode == "language" or policy:
+                    net = arm.module if policy else ctx.net
+                    state = net(features[sc], starts)
                     y, opts, goals = [x.cuda(non_blocking=True) for x in (labels, choices, sites)]
-                    loss, stats, evidence = ctx.net.objective(state, y, opts, goals, audit=audit)
+                    loss, stats, evidence = net.objective(state, y, opts, goals, audit=audit)
                     if audit:
                         if evidence["here"] != [state.index.column[s.node] for s in starts]:
                             raise ValueError("Start pose mismatch")
                         expected = stats[1] + (stats[2]+stats[3]+stats[11])/3
                         torch.testing.assert_close(loss.detach(), expected)
-                        evidence = dict(clean=evidence["clean"], here=evidence["here"])
+                        if policy:
+                            mask = evidence["masked_tokens"]
+                            if shared_mask is not None and mask != shared_mask:
+                                raise ValueError("Different denoising masks in paired update")
+                            if epoch == 1 and step == 1 and shared_loss is not None:
+                                torch.testing.assert_close(loss.detach(), shared_loss, atol=0., rtol=0.)
+                            shared_mask, shared_loss = mask, loss.detach()
+                        evidence = dict(clean=evidence["clean"], here=evidence["here"], seed=seed if policy else None)
                 else:
                     logits = arm.module(ctx.net.navigation.mix, *data)
                     loss = ranking.ranking_loss(logits, truth)
                     if audit:
                         evidence = dict(labels=truth.tolist(), winner=ranking.utility(logits).argmax(1).tolist())
-            change = update(loss, arm.module, arm.opt, audit)
+            def add_feedback():
+                before = time.perf_counter()
+                trial = policy_pair.feedback(ctx, arm.module, features[sc], starts, rows,
+                                             seed, audit, feedback_stats[src])
+                feedback_stats[src]["seconds"] += time.perf_counter()-before
+                if audit:
+                    evidence["grpo"] = trial
+
+            feedback = sample and arm.name == "success_grpo"
+            change = update(loss, arm.module, arm.opt, audit, add_feedback if feedback else None)
             totals[arm.name] += loss.detach()
             if audit:
                 check_frozen(ctx)
@@ -365,9 +403,24 @@ def train_one(ctx, arms, features, epoch):
                   flush=True)
     if seen != EXPECTED:
         raise ValueError("Expected all human English demonstrations")
+    if "success_grpo" in totals:
+        for src, n in batches.items():
+            s = feedback_stats[src]
+            if (s["batches"] != math.ceil(n/policy_pair.INTERVAL)
+                    or s["groups"] * ranking.DRAWS != s["rollouts"] or not s["policy_steps"]):
+                raise ValueError("Missing policy feedback")
+        print("Online policy rollouts", epoch, dict(feedback_stats), flush=True)
     check_frozen(ctx)
     return {name: dict(loss=float(value)/len(order), steps=len(order), sources=dict(seen), points=points,
+                       feedback=dict(feedback_stats) if name=="success_grpo" else {},
                        seconds=time.perf_counter()-started) for name, value in totals.items()}
+
+
+def evaluation_context(ctx, arm):
+    if ctx.mode != "policy":
+        return ctx
+    # Preserve the locked parent and the same map cache between epochs.
+    return SimpleNamespace(**{**vars(ctx), "net": arm.module})
 
 
 def activate(ctx, arm):
@@ -505,11 +558,11 @@ def run(base, snapshot, prepared, out, mode):
             stats = train_one(ctx, active, features, epoch)
             for arm in active:
                 exit_if_paused(out)
-                validate(ctx, arm, epoch, stats[arm.name])
+                validate(evaluation_context(ctx, arm), arm, epoch, stats[arm.name])
     with k.stage(out, "verify"):
         for arm in arms:
             exit_if_paused(out)
-            finish(ctx, arm)
+            finish(evaluation_context(ctx, arm), arm)
 
 
 if __name__ == "__main__":
@@ -518,5 +571,5 @@ if __name__ == "__main__":
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("prepared", type=Path)
     parser.add_argument("out", type=Path)
-    parser.add_argument("mode", choices=["language", "ranking", "control"])
+    parser.add_argument("mode", choices=["language", "ranking", "control", "policy"])
     run(**vars(parser.parse_args()))

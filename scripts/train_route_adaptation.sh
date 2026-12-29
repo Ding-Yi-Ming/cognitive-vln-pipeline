@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if [[ ${1:-} != --worker ]]; then
-  [[ $# == 5 ]] || { echo "Usage: $0 parent snapshot prepared output language|ranking|control" >&2; exit 1; }
+  [[ $# == 5 ]] || { echo "Usage: $0 parent snapshot prepared output language|ranking|control|policy" >&2; exit 1; }
   root=$(cd "$(dirname "$0")/.." && pwd -P)
   cd "$root"
   base=$(realpath -e "$1")
@@ -12,7 +12,7 @@ if [[ ${1:-} != --worker ]]; then
   prepared=$(realpath -e "$3")
   out=$(realpath -m "$4")
   mode=$5
-  [[ $mode == language || $mode == ranking || $mode == control ]]
+  [[ $mode == language || $mode == ranking || $mode == control || $mode == policy ]]
   test -s "$snapshot/best.json"
   test "$(cat "$prepared/runner.exit")" = 0
   test -d "$(cat "$prepared/cache.path")"
@@ -49,7 +49,7 @@ fi
 exec "$HOME/.local/share/research-tools/codex_wake_on_result.py" \
   --thread "$(cat codex-thread.txt)" --directory "$PWD" --progress-interval 3600 \
   --stage "runner.exit:$(cat trainer.pid)" --stage preflight.exit "${stages[@]}" --stage verify.exit \
-  --description "导航继承权重对照 $(cat mode.txt)。先看 reports/navigation/研究问题与证据.md 及 runs/v3_research/PLAN.md 顶部。不要恢复第 25 组。优先修复故障，核查速度、梯度、冻结参数与真实执行。对照第 26 组第 11 轮，分别查语言零更新、大小评分器对同一份候选的得失和强化学习有效信号。完整核对未见楼、同楼新路线、英语 RxR、长途与同路新表述。低收益及时停，后续从已验证的最佳权重初始化并继承已验证的改进，保持原评价标准和每小时、终态回执。持续自主推进，不打包。" >>wake.log 2>&1
+  --description "导航继承权重对照 $(cat mode.txt)。先看 reports/navigation/研究问题与证据.md 及 runs/v3_research/PLAN.md 顶部。不要恢复第 25 组。优先修复故障，核查速度、梯度、冻结参数与真实执行。对照第 26 组第 11 轮，按实验类型查语言零更新、大小评分器对同一份候选的得失，或纯监督与成功奖励 GRPO 同轮配对及训练更新前的梯度方向。完整核对未见楼、同楼新路线、英语 RxR、长途与同路新表述。低收益及时停，后续从已验证的最佳权重初始化并继承已验证的改进，保持原评价标准和每小时、终态回执。持续自主推进，不打包。" >>wake.log 2>&1
 WAKE
   printf -v command '%q ' bash "$out/code/train_route_adaptation.sh" --worker "$root" "$out" "$base" "$snapshot" "$prepared" "$mode"
   pid=$(tmux new-window -dP -F '#{pane_pid}' -t "$session" -c "$root" -n "$tag-fit" "exec $command")
