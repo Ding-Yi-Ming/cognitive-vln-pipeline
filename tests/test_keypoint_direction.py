@@ -1,0 +1,139 @@
+from collections import Counter, defaultdict
+from types import SimpleNamespace as N
+
+import numpy as np
+import pytest
+import torch
+from keypoint_direction_cases import probes, right
+from keypoint_direction_language import cloze, expressions, pool
+from keypoint_direction_real import contrast_keys, swap_word
+from keypoint_direction_score import check_view, summary
+from keypoint_plan import departure
+from scipy.spatial.transform import Rotation
+
+
+@pytest.mark.parametrize("angle", [0, 35, 90, 180, 270])
+def test_pose_and_world_axes_match_real_departure_transform(angle):
+    # Habitat local right = +x, forward = -z. Use the production departure() transform.
+    rot = Rotation.from_euler("y", angle, degrees=True)
+    world = rot.apply(
+        [[0.0, 0.0, 4.0], [0.0, 0.0, 0.0], [-4.0, 0.0, 0.0], [4.0, 0.0, 0.0]]
+    )
+    f = rot.apply([0.0, 0.0, -1.0])[[0, 2]]
+    site = {"start": 0, "pivot": 1, "left": 2, "right": 3, "forward": f.tolist()}
+    assert np.allclose(right(f), world[3, [0, 2]] / 4.0)
+
+    def routes(starts):
+        x = np.zeros((len(starts), 1))
+        return x, None, x.astype(int)
+
+    for wording in (False, True):
+        saves = defaultdict(list)
+        for k, j, b, u, q, text, v, m in probes(site, wording):
+            check_view(site, k, q, b, v, world)
+            row = N(node=u, words=torch.ones(1, 2), rotation=q)
+            idx = N(routes=routes, column={u: 0}, rows=[u])
+            matrix = departure(idx, [row], "cpu", 117)[-1][0].numpy()
+            target = v if m is None else m
+            rel = (world[target] - world[u]) @ matrix
+            if k in ("after_walk", "after_steps"):
+                assert np.allclose(rel, [0.0, 0.0, -4.0], atol=1e-5)
+            elif k in ("from_left", "from_right"):
+                assert np.allclose(
+                    rel, [(-4 if k == "from_left" else 4), 0.0, 0.0], atol=1e-5
+                )
+            elif k.startswith("direct_fb"):
+                assert np.allclose(rel, [0.0, 0.0, (-4 if not b else 4)], atol=1e-5)
+            else:
+                assert np.allclose(rel, [(-4 if not b else 4), 0.0, 0.0], atol=1e-5)
+            saves[k, j].append((u, tuple(q), v, text))
+        assert len(saves) == (9 if wording else 7)
+        for a, b in saves.values():
+            assert a[:2] == b[:2] and a[2] != b[2] and a[3] != b[3]
+
+
+def test_reverse_relation_and_composition_are_balanced():
+    counts = defaultdict(Counter)
+    for name, txt, options, answer in cloze():
+        counts[name][answer] += 1
+        assert txt.count("[MASK]") == 1
+        if name == "inverse" and "chair is to the left of the desk" in txt:
+            assert options[answer] == "right"
+        if txt.startswith("I am facing north. I turn right by 90 degrees. I turn left"):
+            assert options[answer] == "north"
+    assert all(len(set(c.values())) == 1 for c in counts.values())
+    train = {s for _, s, _ in expressions("fit")}
+    assert not train.intersection(s for _, s, _ in expressions("eval"))
+    x = torch.eye(4)
+    assert torch.equal(pool(x, False), pool(x.flip(0), False))
+    assert not torch.equal(pool(x, True), pool(x.flip(0), True))
+
+
+def test_pair_shift_can_be_positive_without_flipping_choice():
+    template = {
+        "kind": "direct_lr",
+        "primary": False,
+        "preferred": False,
+        "positive": False,
+        "side": False,
+        "available": False,
+        "hit": False,
+        "opposite_hit": False,
+        "via": True,
+        "via_hit": False,
+        "meters": 5.0,
+        "end": 8,
+        "more_side": False,
+    }
+    a = dict(
+        template,
+        id="site:0",
+        arm=0,
+        mass=0.8,
+        opposite=0.2,
+        support=0.7,
+        against=0.2,
+        preferred=True,
+    )
+    b = dict(
+        template, id="site:1", arm=1, mass=0.4, opposite=0.6, support=0.4, against=0.5
+    )
+    result = summary([a, b])["direct_lr"]
+    assert (
+        result["targets_toward"] == 1
+        and result["both_preferred"] == 0
+        and result["same_end"] == 1
+    )
+    with pytest.raises(ValueError, match="Incomplete pair"):
+        summary([a])
+
+
+def test_contrast_keys_retain_other_words_and_identify_opposite_quaternion_signs():
+    def keys(text, w):
+        return list(
+            contrast_keys(
+                {"text": text, "start": [0, 0, 0], "rotation": [0.0, 0.0, 0.0, w]}
+            )
+        )
+
+    a = keys("Turn left! Now go RIGHT.", 1)
+    b = keys("turn right, now go right", -1)
+    assert len(a) == len(b) == 2
+    assert a[0][:2] == b[0][:2] and a[0][2] != b[0][2]
+    assert a[1][1] != b[1][1]
+
+
+def test_only_one_explicit_turn_changes_and_other_landmarks_are_preserved():
+    assert swap_word("Turn left. Pass the bed.") == "Turn right. Pass the bed."
+    assert swap_word("Take a sharp right.") == "Take a sharp left."
+    assert (
+        swap_word("Turn to the left after the desk.")
+        == "Turn to the right after the desk."
+    )
+    for x in (
+        "Turn left, then right.",
+        "I see a right angle.",
+        "Stay on your left.",
+        "Turn right away.",
+    ):
+        assert swap_word(x) is None
