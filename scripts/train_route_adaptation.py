@@ -148,7 +148,7 @@ def raw_inputs(c, info, originals, wording):
     for split, folder, scenes, count in (
         ("val_unseen", Path(c["run"]), info["unseen"], 1839),
         ("val_seen", Path(c["run"]), info["train"], 778),
-        (k.c8_rxr_validation.SPLIT, k.c8_rxr_validation.POOL, info["unseen"], 3669),
+        (k.c8_rxr_validation.SPLIT, k.c8_rxr_validation.input_pool(c), info["unseen"], 3669),
     ):
         rows = []
         for scene in scenes:

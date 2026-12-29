@@ -92,6 +92,9 @@ umask 077
 cd "$(dirname "$0")"
 printf '%s\n' "$$" >wake.pid
 stages=(--stage preflight.exit)
+case "$(cat mode.txt)" in
+  full|replan) stages+=(--stage surface.exit) ;;
+esac
 message="导航继承权重对照 $(cat mode.txt)。先看 reports/navigation/研究问题与证据.md 及 runs/v3_research/PLAN.md 顶部。不恢复第 25、28、29 组。优先修复故障，核查速度、梯度、冻结参数与真实执行。对照第 26 组第 11 轮，按实验类型查语言零更新、纯终点评分器与未更新覆盖分的逐例得失，或历史纯监督与仅终点动作 GRPO 对照、有效奖励和训练更新前的梯度方向。完整核对未见楼、同楼新路线、英语 RxR、长途与同路新表述。评分器和策略各跑完六轮，后续从已验证的最佳权重初始化并继承已验证的改进，保持原评价标准和每小时、终态回执。持续自主推进，不打包。"
 if [[ $(cat mode.txt) == sweep ]]; then
   stages=(--stage generate.exit)
@@ -194,5 +197,14 @@ elif [[ $7 == fixed-reader ]]; then
   printf '0\n' >"$out/coverage.exit"
 else
   "$root/.model/bin/python" "$out/code/train_route_adaptation.py" "$4" "$5" "$6" "$out" "$7" "${@:8}"
+fi
+if [[ $7 == full || $7 == replan ]]; then
+  # Keep the matched training control immutable. Replay the very same
+  # selected weights on the complete geometry after releasing the trainer.
+  trap 'rc=$?; printf "%s\n" "$rc" >"$out/surface.exit"; exit "$rc"' ERR
+  test ! -e "$out/user-paused.json"
+  "$root/.model/bin/python" "$out/code/keypoint_surface_evaluation.py" \
+    "$root/runs/v3_research/diffusion-complete" "$4" "$out/joint/best.pt" "$out/complete-map"
+  printf '0\n' >"$out/surface.exit"
 fi
 date -u

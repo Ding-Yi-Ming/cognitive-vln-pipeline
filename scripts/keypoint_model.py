@@ -80,9 +80,22 @@ class GraphInputs(MemoryAdapter):
         self.map_text = c["data"]["map_text"]
         path = Path(c["data"]["memory_root"]) / (scene + ".pt")
         data = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
-        expected = {"scene": scene, **static_source(c)}
-        if (any(data["metadata"].get(k) != v for k, v in expected.items())
-                or data["records"]["source"]["scene"] != scene):
+        origin = data["records"]["source"]
+        if "surface_protocol" in c["data"]:
+            # Complete maps are indexed directly from the official export,
+            # without any embeddings or metadata from a static checkpoint.
+            root = path.parent.parent
+            record = read(root / "graphs.json")["maps"][scene]
+            audited = read(root / "surface-audit.json")[record["split"]]["scenes"][scene]
+            stat = Path(record["path"]).stat()
+            if (record["protocol"] != c["data"]["surface_protocol"]
+                    or record["bytes"] != stat.st_size or record["mtime_ns"] != stat.st_mtime_ns
+                    or origin["scene"] != scene or any(record[k] != v for k, v in origin.items())
+                    or audited["nodes"] != record["nodes"] or audited["islands"] != record["islands"]
+                    or audited["directed_edges"] != record["edges"]):
+                raise ValueError(f"Unverified surface input for {scene}")
+        elif (any(data["metadata"].get(k) != v for k, v in static_source(c).items())
+                or data["metadata"]["scene"] != scene or origin["scene"] != scene):
             raise ValueError(f"Stale graph directory in {scene}")
         self.d = {k: data[k] for k in (
             "node_ids", "node_kind", "coordinates", "coordinate_valid", "records",

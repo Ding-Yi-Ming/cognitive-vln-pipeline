@@ -53,3 +53,48 @@ PYTHONPATH="$root/scripts:$root:$src" "$root/.sim/bin/python" scripts/keypoint_b
 ```
 
 打开 `result/versions.html` 可离线查看。表格、逐题核对结果与分组统计在同一目录。训练和正式评价不读取这些诊断标签。
+
+## 怎样复核训练后期退步的位置
+
+第 35 组第 1、4 轮是同一次训练内的诊断。两套权重均已保存到服务器 `runs/v3_research/case35/swap`，不把它们当作两个独立实验加入上表。固定旧图、同一批次和同一随机种子，双向交换一块参数。每套候选用两套评分器分别选择，模拟器独立重放全部有向路径。R2R 未见楼的两套原模型逐题核对原始五条路线、实际节点及成败。P 和 W 固定起点、朝向、路线、目标和批次，仅替换少数动作短语。逐题文件只列已接入的任务，汇总分母保留全部未接入任务。两套方向的差值不可相加。
+
+在仓库根目录的独立 tmux 窗口运行下列命令。仅重做统计时，保留变量定义和最后一条命令即可。
+
+```bash
+set -eu
+source runs/v3_research/abc-08/env.sh
+out="$root/runs/v3_research/case35/swap"
+base="$root/runs/map_point_policy_joint_iteration_26_volume"
+joint="$root/runs/map_point_policy_joint_iteration_35_full"
+export XFORMERS_IGNORE_FLASH_VERSION_CHECK=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+cd "$src"
+"$root/.model/bin/python" -P "$root/scripts/keypoint_module_swap.py" "$base" \
+  "$root/runs/v3_research/adapt27/preflight" "$out" --epochs 1 4 --splits RSTYXPW
+PYTHONPATH="$src:$root/scripts" "$root/.sim/bin/python" "$root/scripts/keypoint_swap_score.py" \
+  "$base" "$joint" "$out" --epochs 1 4 --splits RSTYXPW
+python3 "$root/scripts/keypoint_swap_tables.py" "$out" --epochs 1 4
+```
+
+## 怎样复核完整地图起点
+
+完整地图位于 `artifacts/mp3d_complete`，导航输入位于 `runs/v3_research/diffusion-complete`。不向旧图的路线索引填入新图节点编号。先用完整地图生成节点、边、区域、物体和文本索引，逐楼验证表面路径，再按原始位姿接入。独立回放读同一已选权重，使用原成功条件和 117 边预算。完整地图结果单列在 `complete-map`，不回填历史选模表。
+
+```bash
+set -eu
+source runs/v3_research/abc-08/env.sh
+folder="$root/runs/v3_research/diffusion-complete"
+base="$root/runs/map_point_policy_joint_iteration_26_volume"
+joint="$root/runs/map_point_policy_joint_iteration_35_full"
+maps="$root/artifacts/mp3d_complete"
+(
+  export PYTHONPATH="$root:$root/scripts:$root/artifacts/static-map-20261218/deps"
+  .model/bin/python scripts/keypoint_complete_inputs.py graphs "$maps" "$folder"
+  .model/bin/python scripts/keypoint_complete_inputs.py text "$base" "$folder"
+  .sim/bin/python scripts/audit_exported_surfaces.py "$maps" "$root/data/scene_datasets" \
+    "$folder/surface-audit.json" --workers 2 --radius 3.0
+  .sim/bin/python scripts/keypoint_attach_starts.py "$folder" "$base"
+)
+cd "$src"
+"$root/.model/bin/python" -P "$root/scripts/keypoint_surface_evaluation.py" \
+  "$folder" "$base" "$joint/joint/best.pt" "$folder/replay-35"
+```

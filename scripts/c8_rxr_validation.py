@@ -18,14 +18,21 @@ RAW = Path(
 )
 
 
+def input_pool(c):
+    if "surface_protocol" in c["data"]:
+        return Path(c["data"]["rxr_inputs"])
+    return POOL
+
+
 def validate(c, net, maps, evaluator, epoch, dest):
     import torch
 
     from cognitive_vln.map_policy.rollout import Start
     from cognitive_vln.static_map.common import load
 
-    rows = read(POOL / "inputs.json")
-    meta = read(POOL / "data/words/metadata.json")
+    pool = input_pool(c)
+    rows = read(pool / "inputs.json")
+    meta = read(pool / "data/words/metadata.json")
     if (
         set(rows) != maps.unseen
         or set(rows) & maps.allowed
@@ -40,7 +47,7 @@ def validate(c, net, maps, evaluator, epoch, dest):
     net.eval()
     with torch.no_grad():
         for scene, episodes in sorted(rows.items()):
-            words = load(POOL / "data/words" / f"{SPLIT}-{scene}.pt")
+            words = load(pool / "data/words" / f"{SPLIT}-{scene}.pt")
             starts = []
             for row in episodes:
                 text, x = words[row["id"]]
@@ -105,7 +112,7 @@ def measure(dest, cfg):
             return json.load(f)
 
     groups = group_episodes(raw("en")["episodes"], raw("gt"), SPLIT)
-    info = read(POOL / "audit.json")["entries"]
+    info = read(input_pool(cfg) / "audit.json")["entries"]
     rows = {}
     statuses = Counter()
     for scene, eps in sorted(groups.items()):
