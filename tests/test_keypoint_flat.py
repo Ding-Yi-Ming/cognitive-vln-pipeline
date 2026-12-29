@@ -657,6 +657,37 @@ def test_destination_is_computed_before_count_and_receives_both_downstream_gradi
         assert (net.count_logits(again)[:, 1] > count[:, 1]).all()
 
 
+def test_supervised_count_updates_heads_without_rewriting_goal_or_online_gradients(case):
+    from cognitive_vln.map_policy.rollout import Start
+    from train_route_world import DeparturePolicy
+    _, maps, m = case
+    net = DeparturePolicy(dict(
+        model=dict(hidden_dim=32, attention_heads=4, dropout=0., interaction_rounds=2,
+                   text_dim=768, language_ffn_dim=64), policy=dict(edge_budget=117),
+        navigation=dict(success_m=3.)))
+    starts = [Start(str(i), i, [0., 0., 0., 1.], torch.randn(5+i, 768)) for i in (0, 1)]
+    state = net(net.encode(maps(m)), starts)
+    task = state.task
+    stop = state.stop
+    online = net.count_logits(state)
+    imitation = net.supervised_count_logits(state)
+    assert torch.equal(online, imitation)
+    assert state.task is task and state.stop is stop
+    heads = [net.empty.weight, net.navigation.count.weight]
+    def derivatives(x):
+        ce = torch.nn.functional.cross_entropy(x, torch.tensor([1, 3]))
+        return torch.autograd.grad(ce, [*heads, state.task, state.destination],
+                                   retain_graph=True, allow_unused=True)
+    direct, local = derivatives(online), derivatives(imitation)
+    for a, b in zip(direct[:2], local[:2], strict=True):
+        assert b.norm() > 0 and torch.equal(a, b)
+    assert all(g.norm() > 0 for g in direct[2:])
+    assert local[2:] == (None, None)
+    tokens = torch.full((2, 2), -1)
+    scores = net.navigation(state, tokens, torch.tensor([2, 1]), torch.arange(2), keys=state.keys)
+    assert torch.autograd.grad(scores[:, 0, 3].sum(), state.destination)[0].norm() > 0
+
+
 def test_plan_trains_from_empty_and_random_masks_with_only_departure_input(case):
     from cognitive_vln.map_policy.rollout import Start
     _, maps, m = case

@@ -97,6 +97,7 @@ def test_warm_start_training_and_inference(mode):
     generator = NodeDiffusion(config)
     net = SimpleNamespace(navigation=generator)
     net.count_logits = lambda state: RoutePolicy.count_logits(net, state)
+    net.supervised_count_logits = net.count_logits
     state = SimpleNamespace(
         index=m.index,
         map_memory=m,

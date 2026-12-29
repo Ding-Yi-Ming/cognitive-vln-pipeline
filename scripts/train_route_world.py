@@ -30,6 +30,17 @@ class DeparturePolicy(j.JointPolicy):
 
     stop_comparison = staticmethod(stop_comparison)
 
+    def supervised_count_logits(self, state):
+        """Keep the demonstrated segmentation local to the two length heads.
+
+        The route and destination objectives still update the original map read.
+        Executed samples (including policy gradients) use count_logits directly.
+        """
+        view = copy.copy(state)
+        view.task = state.task.detach()
+        view.stop = self.empty(view.task[:, 0]).flatten().float()
+        return self.count_logits(view)
+
     def plan(self, state):
         if getattr(self, "verify_parent", False):
             return super().plan(state)
@@ -186,6 +197,7 @@ def make_arm(shared, net, mode, *, previous=None):
             mode="direct-and-diffusion",
             destination_objective="strongest executable hit vs miss, exclusive coverage",
             destination_fallback="original stop-set likelihood for inseparable pairs",
+            supervised_count="empty and positive length heads only, unchanged online policy",
             arm=mode,
             experience=t.file_info(checkpoint),
             inherited_experience_tensors=inherited,

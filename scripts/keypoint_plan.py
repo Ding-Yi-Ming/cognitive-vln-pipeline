@@ -182,7 +182,7 @@ class RoutePolicy(nn.Module):
         # direct leg. Check its edge budget at the movement, not at this read.
         scores = scores.masked_fill(~reachable, -torch.inf)
         expected = torch.bmm(scores.softmax(1)[:, None], nodes)
-        # The count and trajectory losses can both correct this soft map read.
+        # This common map read conditions both route length and denoising.
         task = torch.cat((intent + self.condition(expected), task[:, 1:]), 1)
         return PlanContext(m.index, task, valid, nodes, here, depth, reachable,
                            remaining, self.empty(task[:, 0]).flatten().float(), keys, scores)
@@ -191,11 +191,14 @@ class RoutePolicy(nn.Module):
         # Zero = an empty plan. Positive lengths include the final destination.
         return torch.cat((state.stop[:, None], self.navigation.lengths(state)), 1)
 
+    def supervised_count_logits(self, state):
+        return self.count_logits(state)
+
     def objective(self, state, targets, choices, sites, *, audit=False, destination=None):
         count = (targets >= 0).sum(1)
         if len(count) != len(state.here):
             raise ValueError("Expected one target sequence per departure")
-        logits = self.count_logits(state)
+        logits = self.supervised_count_logits(state)
         lengths = F.cross_entropy(logits, count)
         if destination is None:
             destination = destination_loss(state.destination, sites).mean()

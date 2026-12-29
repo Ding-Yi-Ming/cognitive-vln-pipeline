@@ -400,6 +400,18 @@ def supervision(net, encoded, b, audit, frozen, *, words=None, geometry=None):
         if evidence["here"] != [state.index.column[s.node] for s in b.starts]:
             raise ValueError("Changed departure")
         torch.testing.assert_close(loss.detach(), stats[1] + (stats[2]+stats[3]+stats[11])/3)
+        if proof:
+            with torch.no_grad():
+                online = net.count_logits(state)
+                supervised = net.supervised_count_logits(state)
+                if not torch.equal(online, supervised):
+                    raise ValueError("Supervised and deployed count logits differ")
+                evidence["count"] = {
+                    "loss": float(stats[1]),
+                    "correct": int(stats[4]),
+                    "target": (y >= 0).sum(1).tolist(),
+                    "predicted": evidence["length_prediction"],
+                }
     if hasattr(net.navigation, "refine"):
         extra, evidence["experience"] = net.navigation.refine.supervision(
             net.navigation, state, y, opts, audit)
@@ -428,6 +440,9 @@ def audit_modules(net):
     if hasattr(net.navigation, "refine"):
         modules["refine"] = net.navigation.refine
         modules["generator"] = net.navigation.mix
+        if hasattr(net, "stop_comparison"):
+            modules["length"] = net.navigation.count
+            modules["empty"] = net.empty
     return modules
 
 
@@ -562,6 +577,12 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     with torch.autocast("cuda", dtype=torch.bfloat16):
         supervised, evidence = supervision(net, encoded, b, audit, frozen, words=words, geometry=geom)
     supervised.backward()
+    if audit and evidence.get("count"):
+        for name, head in (("length", net.navigation.count), ("empty", net.empty)):
+            grad = head.weight.grad
+            if grad is None or not torch.isfinite(grad).all():
+                raise ValueError(f"Missing or nonfinite {name} gradient")
+            evidence["count"][name + "_norm"] = float(grad.norm())
     auxiliary = None
     if extra is not None:
         auxiliary = ctx.expansion.backward(ctx, net, extra, average, audit)
@@ -586,12 +607,15 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                 if (any(p.requires_grad or p.grad is not None for p in net.lower.parameters())
                         or any(changes[k] != 0 for k in exempt)):
                     raise RuntimeError("Frozen NeoBERT prefix changed")
+                # Complete routes supervise both heads. The empty-plan
+                # probability can become too small to move a sampled weight.
+                exempt.add("empty")
                 norm_proof = verify_norm_step(opt, net.tail.norm.weight, previous_step, changes["norm"])
                 if norm_proof["rounded"]:
                     exempt.add("norm")
                 if b.labels is None:
                     # Endpoint-only supervision may have no mixed policy group.
-                    exempt.update(("refine", "generator"))
+                    exempt.update(("refine", "generator", "length"))
             if not all(changes[k] > 0 for k in changes.keys() - exempt):
                 raise RuntimeError(f"Missing update in full training: {changes}")
         labels, mask = examples[1][1:]
@@ -614,7 +638,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                       keep=mask.tolist(), spans=[list(span) for span in b.spans], donors=sources,
                       anchors=[p.route[-1] for p in anchors],
                       clean=evidence.get("clean"), experience=evidence.get("experience"),
-                      decision=evidence.get("decision"), loss=values.tolist())
+                      decision=evidence.get("decision"), count=evidence.get("count"), loss=values.tolist())
     else:
         checks = None
     return values, checks
