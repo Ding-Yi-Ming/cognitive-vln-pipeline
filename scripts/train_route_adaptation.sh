@@ -5,7 +5,7 @@ umask 077
 
 if [[ ${1:-} != --worker ]]; then
   [[ $# == 5 || ( $# == 6 && ( ${5:-} == sweep || ${5:-} == ranking || ${5:-} == transfer ) ) || ( $# == 7 && ${5:-} == policy ) ]] || {
-    echo "Usage: $0 parent snapshot prepared output {joint|fixed-reader|transfer catalog|language|ranking [endpoint_policy]|control|policy [previous extra_epochs]|sweep ranking_dir}" >&2
+    echo "Usage: $0 parent snapshot prepared output {full|joint|fixed-reader|transfer catalog|language|ranking [endpoint_policy]|control|policy [previous extra_epochs]|sweep ranking_dir}" >&2
     exit 1
   }
   root=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -27,7 +27,7 @@ if [[ ${1:-} != --worker ]]; then
     test -s "$catalog/pool/verified.json"
     test -s "$catalog/joined/verified.json"
     extra+=("$catalog")
-  elif [[ $mode == ranking || $mode == joint || $mode == fixed-reader ]]; then
+  elif [[ $mode == ranking || $mode == joint || $mode == fixed-reader || $mode == full ]]; then
     test -s "$prepared/../endpoint-only/verified.json"
     if [[ $# == 6 ]]; then
       policy=$(realpath -e "$6")
@@ -93,6 +93,8 @@ elif [[ $(cat mode.txt) != control ]]; then
   elif [[ $(cat mode.txt) == fixed-reader ]]; then
     stages+=(--stage coverage.exit)
     message="导航第 34 组固定读图交互对照。查研究问题与证据和 PLAN.md 顶部。核对第 32 组同初始化、同批次与更新数，检查冻结读图权重、语言和评分器梯度、六轮速度与完整验证、最佳回放、同路多说法、长途及英语 RxR。coverage.json 仅为相同候选的评分对照。继续自主推进，保留小时和终态回执，不恢复用户已停止的旧组，不打包。"
+  elif [[ $(cat mode.txt) == full ]]; then
+    message="导航第 35 组全量解冻。先看研究问题与证据及 PLAN.md。核实地图、指令端 NeoBERT 词嵌入、28 层及归一化、读图、扩散、评分的梯度及参数实变。相同初始权重和每轮 30,047 条次，对比第 32 组，按方案而非按轮次统计同题新增和丢失。分别分析候选覆盖和选路，核查长途、换说法及英语 RxR。失败从已验证状态修复，保留小时和终态回执，不打包。"
   elif [[ $(cat mode.txt) == joint ]]; then
     message="导航第 32 组联合训练。先读研究问题与证据和 PLAN.md 顶部。第 25、28、29、30、31 组不再启动。先处理异常，核对每轮的速度、同路分组、在线真实终点奖励、评分器与生成器交替更新、语言末两层梯度和冻结状态。完整验证六轮及最佳权重复现，对照第 26 组第 11 轮、未训练五候选、同路多说法、长短途和英语 RxR 泛化。保留每小时及终态回执，继续自主推进，不打包。"
   elif [[ $(cat mode.txt) == ranking ]]; then
@@ -156,6 +158,8 @@ if [[ $7 == sweep ]]; then
   printf '0\n' >"$out/verify.exit"
 elif [[ $7 == transfer ]]; then
   "$root/.model/bin/python" "$out/code/train_route_transfer.py" "$4" "$5" "$6" "$out" "$8"
+elif [[ $7 == full ]]; then
+  "$root/.model/bin/python" "$out/code/train_joint_endpoints.py" "$4" "$5" "$6" "$out" --full
 elif [[ $7 == joint ]]; then
   "$root/.model/bin/python" "$out/code/train_joint_endpoints.py" "$4" "$5" "$6" "$out"
 elif [[ $7 == fixed-reader ]]; then

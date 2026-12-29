@@ -1,10 +1,11 @@
-"""Fine-tune the original top two NeoBERT blocks on navigation, instruction side only."""
+"""Encode verified navigation instructions with a fixed or trainable NeoBERT prefix."""
 
 from collections import defaultdict
 
 import torch
 from torch import nn
 from torch.nn.utils.rnn import pad_sequence
+from torch.utils.checkpoint import checkpoint
 
 from keypoint_plan import RoutePolicy, departure
 from keypoint_wait import exit_if_paused
@@ -51,7 +52,7 @@ class InstructionTop(nn.Module):
 
 
 class InstructionBank:
-    """Store frozen layer 26 activations, never the output of a trainable layer."""
+    """Cache token IDs when training the prefix, otherwise cache its frozen output."""
 
     def __init__(self):
         self.rows = defaultdict(list)
@@ -66,6 +67,10 @@ class InstructionBank:
 
     @torch.no_grad()
     def fill(self, out, rows, tokenizer, lower, top):
+        states = {p.requires_grad for p in lower.parameters()}
+        if len(states) != 1:
+            raise ValueError("Ambiguous NeoBERT prefix training state")
+        tokens_only = states.pop()
         rows = sorted(rows, key=lambda r: len(r[3]))
         worst = 0.
         for offset in range(0, len(rows), 64):
@@ -91,18 +96,39 @@ class InstructionBank:
             worst = max(worst, float(diff.max()))
             # Keep the prefix on its original device. Keeping another copy of
             # all token states in host RAM can exhaust the worker's cgroup.
-            hidden = x.detach()
+            hidden = inputs.input_ids.to(x.device) if tokens_only else x.detach()
             for i, (scene, eid, _, original) in enumerate(batch):
                 self.rows[scene, eid].append((original, hidden[i, :int(lengths[i])].clone()))
             if offset % 3200 == 0:
-                print("NeoBERT frozen inputs", offset+len(batch), "/", len(rows), worst,
+                print("NeoBERT", "tokens" if tokens_only else "frozen prefix", offset+len(batch), "/", len(rows), worst,
                       "device GiB", round(torch.cuda.memory_allocated()/2**30, 2), flush=True)
         return dict(inputs=len(rows), max_relative_error=worst)
 
 
+def instruction_prefix(lower, ids, lengths):
+    """Run all prefix layers, bounding backward memory for long RxR instructions."""
+    attention = torch.arange(ids.size(1), device=ids.device) < lengths[:, None]
+    if not torch.is_grad_enabled() or ids.numel() <= 1024:
+        return lower(input_ids=ids, attention_mask=attention.long()).last_hidden_state
+    # Same single sequence mask and rotary input as InstructionTop. No layer
+    # activations are shared with a later pass or optimizer step.
+    freq = lower.freqs_cis[:ids.size(1)].unsqueeze(0)
+    hidden = lower.encoder(ids)
+    blocks = lower.transformer_encoder
+
+    def segment(x, start):
+        for i in range(start, min(start+4, len(blocks))):
+            x, _ = blocks[i](x, attention[:, None, None, :], freq, False)
+        return x
+
+    for start in range(0, len(blocks), 4):
+        hidden = checkpoint(segment, hidden, start, use_reentrant=False)
+    return hidden
+
+
 class LanguagePolicy(RoutePolicy):
     def frozen_inputs(self, encoded, starts):
-        """Only the pose and the frozen language prefix are valid across both passes."""
+        """Only immutable inputs are shared between the two backward passes."""
         m = encoded.memory
         here, distance, depth, _, mask, rotation = departure(
             m.index, starts, m.xyz.device, self.budget, include_words=False)
@@ -116,5 +142,11 @@ class LanguagePolicy(RoutePolicy):
         if frozen is None:
             frozen = self.frozen_inputs(encoded, starts)
         here, distance, depth, hidden, mask, rotation = frozen
-        words = self.tail(hidden, mask.sum(1)+2)
+        lengths = mask.sum(1)+2
+        if hasattr(self, "lower"):
+            if hidden.ndim != 2 or hidden.dtype != torch.long:
+                raise ValueError("Full NeoBERT training requires token IDs, not cached embeddings")
+            with torch.autocast(hidden.device.type, enabled=False):
+                hidden = instruction_prefix(self.lower, hidden, lengths)
+        words = self.tail(hidden, lengths)
         return self.read_departure(encoded.memory, (here, distance, depth, words, mask, rotation))

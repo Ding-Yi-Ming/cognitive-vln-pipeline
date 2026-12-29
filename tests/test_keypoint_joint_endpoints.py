@@ -8,6 +8,54 @@ import train_joint_endpoints as joint
 from keypoint_ranking import Proposal, targets
 
 
+def test_trainable_map_rebuilds_even_on_the_same_scene():
+    class Maps(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Linear(2, 1)
+            self.memories = {"s": torch.ones(1, 2)}
+
+        def forward(self, memory):
+            return self.model(memory)
+
+    ctx = N(maps=Maps(), encoded=None)
+    net = N(map_encoder=ctx.maps.model, encode=lambda x: x)
+    first = joint.training_map(ctx, net, "s")
+    first.sum().backward()
+    with torch.no_grad():
+        net.map_encoder.bias.add_(1)
+    second = joint.training_map(ctx, net, "s")
+    second.sum().backward()
+    torch.testing.assert_close(first + 1, second)
+    assert net.map_encoder.bias.grad.item() == 2
+    ctx.encoded = {"s": first.detach()}
+    with pytest.raises(RuntimeError, match="stale"):
+        joint.training_map(ctx, net, "s")
+
+
+def test_long_instruction_recomputation_matches_every_layer_gradient():
+    from keypoint_language import instruction_prefix
+
+    class Block(torch.nn.Linear):
+        def forward(self, x, attention, freqs, return_attention):
+            assert not return_attention
+            return x + super().forward(x) * attention[:, 0, 0, :, None], None
+
+    lower = torch.nn.Module()
+    lower.encoder = torch.nn.Embedding(11, 4)
+    lower.freqs_cis = torch.zeros(600)
+    lower.transformer_encoder = torch.nn.ModuleList([Block(4, 4) for _ in range(10)])
+    ids, lengths = torch.randint(0, 11, (2, 520)), torch.tensor([520, 206])
+    x = lower.encoder(ids)
+    mask = torch.arange(ids.size(1)) < lengths[:, None]
+    for block in lower.transformer_encoder:
+        x, _ = block(x, mask[:, None, None, :], None, False)
+    y = instruction_prefix(lower, ids, lengths)
+    torch.testing.assert_close(x, y)
+    params = list(lower.parameters())
+    torch.testing.assert_close(torch.autograd.grad(x.mean(), params), torch.autograd.grad(y.mean(), params))
+
+
 def test_reader_control_keeps_language_projection_trainable_and_detects_drift():
     import copy
     from keypoint_policy import FullReader

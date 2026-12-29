@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>导航改版 · 逐题对照</title>
+<style>
+:root{font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft Yahei",sans-serif;color:#17314a;background:#f4f7f8}
+*{box-sizing:border-box}body{max-width:1420px;margin:0 auto;padding:2rem 3vw}
+header,.row{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap}
+header{justify-content:space-between}h1{font-size:1.65rem;margin:0}p{margin:.45rem 0 1rem}
+small,.sub{font-size:.87rem;color:#526478}b,strong{font-weight:650}
+input,select,button{background:white;border:1px solid #cfdae3;color:inherit;font:inherit;border-radius:7px;padding:.46rem .78rem;max-width:100%}
+input{width:260px}button,select,summary{cursor:pointer}
+button:hover,button.active{border-color:#185874;color:#fff;background:#185874}button:disabled{opacity:.45}
+section,details{border-radius:10px;border:1px solid #dbe3e8;background:white;padding:1rem;margin:1rem 0}
+#summary{display:flex;flex-wrap:wrap;gap:1rem;margin:.5rem 0;font-variant-numeric:tabular-nums}
+#summary strong{font-size:1.19rem}#pair{flex:1;min-width:240px}
+.good{color:#00634d}.bad{color:#9b3b22}.grid{overflow:auto;max-height:68vh;margin:1rem 0;background:white;border:1px solid #dbe3e8;border-radius:10px}
+table{border-collapse:separate;border-spacing:0;width:100%;font-variant-numeric:tabular-nums}
+td,th{padding:.7rem .45rem;min-width:61px;text-align:center;border-bottom:1px solid #e3e9ef;font-size:.9rem}
+th{position:sticky;top:0;background:#edf3f6;font-weight:600;z-index:1}th:nth-child(2),td:nth-child(2){min-width:280px;text-align:left}
+td:nth-child(3){min-width:84px}td small{display:block;color:inherit}tr:hover td{outline:1px solid #d0dfe8}
+td.good{background:#e6f6f1}td.bad{background:#fdf0ea}
+td.info{font-size:1rem;color:#142b44;padding:.85rem}td.info small{margin-top:.4rem;color:#516b7c}
+#pager{justify-content:space-between}summary{color:#185874}#direction{font-weight:600}
+@media(max-width:700px){body{padding:1rem 2vw}section{padding:.8rem}td:first-child{position:sticky;left:0;background:#fff}th:first-child{left:0;z-index:2}#query{width:100%}}
+</style>
+<header><h1>导航改版 · 逐题对照</h1><div class="row">
+<button id="r">R2R</button><button id="x">英语 RxR</button></div></header>
+<p id="caption"></p>
+<div class="row" id="totals"></div>
+<section>
+<div class="row"><label for="pair">改动对照</label><select id="pair"></select>
+<select id="direction" aria-label="成败变化">
+<option value="">全部变化类型</option><option>救回</option><option>丢失</option><option>成败不变</option></select></div>
+<div id="summary"></div><div id="hint" class="sub"></div>
+</section>
+<div class="row">
+<input id="query" placeholder="指令编号、建筑、英文关键词" aria-label="搜索">
+<select id="length" aria-label="路线长度"><option value="">所有长度</option><option value="1">参考路线 ≥ 12 米</option><option value="0">参考路线 &lt; 12 米</option></select>
+<select id="reason" aria-label="题目特征">
+<option value="">所有题目特征</option><option value="locked">第 27、32 组均无成功候选</option>
+<option value="other">同路另一说法九版全对</option><option value="allmiss">同路三种说法九版全错</option>
+<option value="loss">第 32 组丢失且变成五条全错</option>
+<option value="available">第 32 组丢失但仍有正确候选</option>
+<option value="never">九版都没进入目标范围</option><option value="start">起点未接入</option>
+</select><button id="clear">清空筛选</button></div>
+<details><summary>统计口径和阅读方法</summary>
+<p>九种方案各用一个代表结果。第 23 组分示范监督和全路线 GRPO 两支。第 26 组为扩量单路线。第 27 组分别微调语言末两层、训练小评分器和大评分器。第 28 组分继续监督和成功奖励 GRPO。第 32 组联合训练。英语 RxR 使用 R2R 选出的同一套权重。主表不合并旧版地图的结果，也不重复计入中间轮次。多组共享第 26 组初始权重。</p>
+<p>第一列为原始指令编号。九列从左到右显示正式成败及终点测地误差，单位为米。误差经四舍五入，成功要求有效 STOP 且原始距离严格小于 3 米。缺少有限距离显示为 —。未接入题目按正式标准计入失败。使用上方筛选按钮，可查看一直错误、结果改变及始终正确的题目。</p>
+<p>改动对照独立于九列。救回表示从失败到成功，丢失表示从成功到失败。改版同时改了多项时只能看组合效果。覆盖分按模型预测的候选终点附近目标概率排序。第 32 组“换回”仅在推理时恢复相应部分的初始参数，保留其他训练权重。第 33 组起同轮对照为阶段性结果。第 32 组英语 RxR 回放有一条选择序号差异，候选及逐题成败一致。无成功候选指五条里没有任何可执行且满足成功标准的计划。</p>
+</details>
+<div id="pager" class="row"><b id="count"></b><div class="row"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div></div>
+<div class="grid" id="grid"><table><thead><tr id="columns"></tr></thead><tbody id="rows"></tbody></table></div>
+<script type="application/json" id="payload">__DATA__</script>
+<script>
+"use strict";
+const by=id=>document.getElementById(id), data=JSON.parse(by("payload").textContent);
+let ds, chosen="", page=1, size=40, filtered=[], change;
+function cell(parent,tag,text,cls=""){
+ const n=document.createElement(tag);n.className=cls;n.textContent=text;parent.append(n);return n;
+}
+function load(key){
+ ds=data[key];
+ by("r").className=key==="R"?"active":"";
+ by("x").className=key==="X"?"active":"";
+ by("caption").textContent="未见建筑验证集  ·  "+ds.cases.length+" 条英文指令  /  9 种方案  /  "+ds.pairs.length+" 组逐题对照";
+ by("columns").replaceChildren();
+ for(const h of ["编号","指令与同路题号","本次改动",...ds.keys])cell(by("columns"),"th",h);
+ by("pair").replaceChildren();
+ ds.pairs.forEach((p,i)=>cell(by("pair"),"option",p.title).value=i);
+ by("pair").value=String(ds.pairs.findIndex(p=>p.title.startsWith("32 联合")));
+ reset();
+}
+function reset(){
+ for(const k of ["query","length","direction","reason"])by(k).value="";
+ chosen="";highlight();
+}
+function highlight(){
+ const p=ds.pairs[Number(by("pair").value)], won=new Set(p.won_ids), lost=new Set(p.lost_ids);
+ change=id=>won.has(id)?"救回":lost.has(id)?"丢失":"成败不变";
+ const s=by("summary");s.replaceChildren();
+ cell(s,"span","成功 "+p.before_n+" → "+p.after_n);
+ cell(s,"strong","救回 "+p.won,"good");
+ cell(s,"strong","丢失 "+p.lost,"bad");
+ cell(s,"strong","净增 "+(p.net>0?"+":"")+p.net+"（"+(p.net*100/ds.cases.length).toFixed(2)+" 个百分点）");
+ cell(s,"span","长途救回 "+p.long_won+"，丢失 "+p.long_lost);
+ by("hint").textContent="以上为该集全量结果。筛选只改变下方列表。选中对照后，变化的题目排在前面。";
+ filter();
+}
+function filter(){
+ const reason=by("reason").value,direction=by("direction").value,query=by("query").value.trim().toLowerCase(),len=by("length").value;
+ const rules={locked:r=>r.attached&&!r.candidate_hits&&!r.joint_any,other:r=>r.same_task_max===9,
+ allmiss:r=>r.attached&&!r.hits&&!r.same_task_max,loss:r=>r.shift==="丢失 · 变为五条全错",
+ available:r=>r.shift==="丢失 · 前后均有可成功候选",never:r=>r.attached&&r.entered===0,start:r=>!r.attached};
+ const texts=ds.cases.filter(r=>(!reason||rules[reason](r))&&(!direction||change(r.id)===direction)
+ &&(!len||Number(len)===Number(r.length>=12))&&(!query||(/^\d+$/.test(query)?r.id===query:
+ (r.scene+" "+r.text).toLowerCase().includes(query))));
+ by("totals").replaceChildren();
+ for(const status of ["","全部失败","有成有败","全部成功"]){
+  const n=status?texts.filter(x=>x.status===status).length:texts.length;
+  cell(by("totals"),"button",(status||"九方案全部题目")+"  "+n,status===chosen?"active":"").onclick=()=>{chosen=status;filter()};
+ }
+ filtered=texts.filter(r=>!chosen||r.status===chosen);
+ filtered.sort((a,b)=>(change(a.id)==="成败不变")-(change(b.id)==="成败不变")||a.id-b.id);
+ page=1;render();
+}
+function render(){
+ const pages=Math.max(1,Math.ceil(filtered.length/size));
+ by("prev").disabled=page===1;by("next").disabled=page===pages;
+ by("page").textContent=page+" / "+pages;by("count").textContent="匹配 "+filtered.length+" 条";
+ const body=by("rows");body.replaceChildren();by("grid").scrollTop=0;
+ for(const r of filtered.slice((page-1)*size,page*size)){
+  const row=cell(body,"tr","");const left=cell(row,"td",r.id);cell(left,"small",r.hits+" / 9");
+  const main=cell(row,"td",r.text,"info");
+  cell(main,"small",r.scene+"  ·  "+r.length.toFixed(1)+" 米  ·  同路 "+r.siblings);
+  cell(main,"small",r.attached?"第 27 组候选对 "+r.candidate_hits+"/5  ·  第 32 组"+(r.joint_any?"有":"无")+"正确候选":"起点未接入");
+  const ch=change(r.id);cell(row,"td",ch,ch==="救回"?"good":ch==="丢失"?"bad":"sub");
+  [...r.pattern].forEach((v,i)=>{
+   const item=cell(row,"td",v==="1"?"对":"错",v==="1"?"good":"bad");
+   cell(item,"small",r.ne[i]==null?"—":r.ne[i].toFixed(2)+" m");
+  });
+ }
+}
+by("r").onclick=()=>load("R");by("x").onclick=()=>load("X");
+by("pair").onchange=highlight;by("clear").onclick=reset;
+for(const name of ["direction","reason","length"])by(name).onchange=filter;
+by("query").oninput=filter;
+by("prev").onclick=()=>{page--;render()};by("next").onclick=()=>{page++;render()};
+load("R");
+</script>
+</html>
