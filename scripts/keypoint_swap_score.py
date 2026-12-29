@@ -113,8 +113,8 @@ def labels(row, episode, index, surface, reference):
     res = {}
     for label, x in row["variants"].items():
         plans = x["plans"]
-        if len(plans) != 5:
-            raise ValueError("Expected five plans")
+        if len(plans) != 5 or len(x["choices"]) not in (2, 3):
+            raise ValueError("Expected five plans, one or two critics and coverage")
         hits = [run(tuple(p), f, u) for p, f, u in plans]
         side = int(label.split("_")[0] == "late")
         selected = x["choices"][side]
@@ -139,7 +139,7 @@ def labels(row, episode, index, surface, reference):
                 "available": max(t[0] for t in hits),
                 "anchor": hits[0][0],
                 "votes": sum(t[0] for t in hits),
-                "mass": hits[x["choices"][2]][0],
+                "mass": hits[x["choices"][-1]][0],
                 "goal": int(distance(x["goal"]) < 3),
                 "unique": len({u for p, f, u in plans if f}),
                 "length": len(plans[idx][0]),

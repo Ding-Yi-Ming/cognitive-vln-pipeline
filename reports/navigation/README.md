@@ -26,6 +26,45 @@
 | 有成有败 | 691 | 1,405 |
 | 全部失败 | 383 | 1,182 |
 
+## 官方示范、地图和常错题复查
+
+2026 年 12 月 29 日，固定第 35 组第 1 轮。逐题回放原始五条方案，核对起点、候选、完成状态、评分器选择、所走节点和成功标记。R2R 的 12 条、英语 RxR 的 102 条未接入也计入正式分母。以下使用同楼固定置换种子 173，仅测推理时的依赖。区域文本含房间类别、标签和代表物品，打乱独立物体文本时仍可读到区域内的物品摘要。
+
+| 输入变化 | R2R 成功 | 比原始输入救回 / 丢失 | 英语 RxR 成功 | 比原始输入救回 / 丢失 |
+|---|---:|---:|---:|---:|
+| 原图 | 1,181 | 0 / 0 | 1,911 | 0 / 0 |
+| 同楼打乱独立物体文本 | 1,160 | 50 / 71 | 1,887 | 134 / 158 |
+| 同楼打乱区域文本 | 726 | 165 / 620 | 976 | 290 / 1,225 |
+| 仅增加 3,893 个带位置的物体描述 | 1,172 | 34 / 43 | 1,896 | 74 / 89 |
+| 打乱新增物体的描述 | 1,168 | 33 / 46 | 1,895 | 73 / 89 |
+
+最后两行的新增物体只参与全图注意力，未补区域归属、接近边或可选动作。比较它们只能检验原权重直接利用额外位置和描述的效果。未重训，不能据此评价带关系的完整新版图。原图在 11 栋未见楼共 1,194 个独立物体、397 个区域、0 个显式门口节点，完整图分别为 5,087、495、49。没有门口节点仍可能有可走通道。
+
+[示范与原始标注](../../scripts/keypoint_scene_audit.py)先核对两套索引和物体实例，再查每对相邻示范位姿是否连通及每个采样位置 0.85 米内是否有图点。名称核对只用目标三米欧氏距离内的原始物体中心和整词或简单复数匹配，无法判断指代、可见性或同义词。[单楼网格复核](../../scripts/keypoint_mesh_check.py)只在内存重建，运行前后核对原网格文件一致。[五种输入](../../scripts/keypoint_scene_probe.py)只写预测。[回放评分](../../scripts/keypoint_scene_score.py)另读目标，用原有有向路径、117 边预算与 Habitat 距离校验。房间统计合并同一官方房间的不同高度层，只纳入所有合格点以及八套落点都带房间号的题。
+
+复查使用下面已有的环境和逐题历史。服务器保留 `runs/v3_research/case35/scene-check` 下的 `native35`、`fixed-map35`、`verdict35`、`oLBMNvg9in8-steps.json` 与场景抽查。重新生成时用新的输出目录，避免覆盖已验收数据。
+
+```bash
+set -eu
+source runs/v3_research/abc-08/env.sh
+base="$root/runs/map_point_policy_joint_iteration_26_volume"
+new="$root/runs/v3_research/diffusion-complete"
+model="$root/runs/map_point_policy_joint_iteration_35_full"
+cases="$root/runs/v3_research/case35"
+out=$(mktemp -d "$cases/scene-check/replicate.XXXXXX")
+export PYTHONPATH="$root/scripts:$root:$src"
+cd "$root"
+.model/bin/python scripts/keypoint_scene_audit.py extract "$base" "$new" "$out"
+.sim/bin/python scripts/keypoint_scene_audit.py audit "$base" "$new" "$out"
+.sim/bin/python scripts/keypoint_mesh_check.py "$base" oLBMNvg9in8 "$out/mesh.json"
+(
+  cd "$src"
+  export PYTHONPATH="$nav:$root/scripts:$root/artifacts/static-map-20261218/deps:$src"
+  "$root/.model/bin/python" -P "$root/scripts/keypoint_scene_probe.py" "$base" "$new" "$model/joint/best.pt" "$out"
+)
+.sim/bin/python scripts/keypoint_scene_score.py "$base" "$model" "$out" "$out" "$cases/repeated" "$out"
+```
+
 ## 复查方法
 
 [逐题对照](../../scripts/keypoint_case_history.py)按场景和指令编号核对日志、所选权重和成功数，检查第 27 组两套评分器看到的五个候选以及实际选中的路径。第 23 组只有逐题指标，分岔位置使用第 26 组以后的完整节点序列。执行路径一条严格包含另一条的完整前缀才算同路多走或少走。
