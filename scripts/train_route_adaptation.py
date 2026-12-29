@@ -228,7 +228,7 @@ def setup(base, snapshot, prepared, out, mode):
                frozen=sum(p.numel() for p, _ in frozen), batches=len(data),
                training=EXPECTED, seed=k.SEED, validation="R2R val_unseen",
                patience=WINDOW, min_gain=MIN_GAIN, rates=RATES, widths=WIDTHS)
-    if mode in ("policy", "ranking"):
+    if mode in ("policy", "ranking", "joint"):
         cfg.update(patience=None, planned_epochs=ADAPTATION_EPOCHS)
     expected = dict(EXPECTED)
     deployment_draws = range(0)
@@ -474,7 +474,7 @@ def train_one(ctx, arms, features, epoch):
 
 
 def evaluation_context(ctx, arm):
-    if ctx.mode != "policy":
+    if ctx.mode not in ("policy", "joint"):
         return ctx
     # Preserve the locked parent and the same map cache between epochs.
     return SimpleNamespace(**{**vars(ctx), "net": arm.module})
@@ -560,7 +560,7 @@ def validate(ctx, arm, epoch, training):
         raise ValueError("Validation changes disagree with success count")
     row = dict(tag=tag, phase="joint", training=training, r2r=result, changes=changes,
                validation_seconds=time.perf_counter()-t0)
-    if ctx.mode == "ranking":
+    if ctx.mode in ("ranking", "joint"):
         row["vs_coverage"] = compare(ctx.out/"untrained", dest/"r2r")
         print("Learned vs coverage", tag, row["vs_coverage"], flush=True)
     arm.rows.append(row)

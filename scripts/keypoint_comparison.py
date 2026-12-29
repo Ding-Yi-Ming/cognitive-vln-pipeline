@@ -1,6 +1,6 @@
 """Compare candidate stops at the first physical fork on their proposed walks.
 
-The independent evidence comes from unadapted instruction tokens and raw map
+The independent evidence comes from language encoder tokens and raw map
 descriptions. No teacher route, goal, path alignment, route length or label is
 available to the scorer. The graph is directed.
 """
@@ -163,7 +163,9 @@ class EndpointCritic(nn.Module):
         sites = site_table(state.map_memory, nearby)
         split, motion, unique = forks(state.index, groups, starts)
         to_device = lambda a: torch.as_tensor(a).to(ids.device, non_blocking=True)
-        words = pad_sequence([s.words for s in starts], batch_first=True).to(ids.device, non_blocking=True)
+        words = getattr(state, "joint_words", None)
+        if words is None:
+            words = pad_sequence([s.words for s in starts], batch_first=True).to(ids.device, non_blocking=True)
         sizes = to_device([len(s.words) for s in starts])
         visible = torch.arange(words.size(1), device=ids.device)[None] < sizes[:, None]
         mass = (state.destination.float().softmax(-1)[:, None] * nearby[ids]).sum(-1)

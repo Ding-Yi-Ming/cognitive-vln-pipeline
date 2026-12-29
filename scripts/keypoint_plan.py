@@ -253,7 +253,9 @@ class RoutePolicy(nn.Module):
         size = int(count.max())
         slots = torch.arange(size, device=count.device)
         tokens = count.new_full((len(owners), size), -1)
-        reach, nearby = decision_geometry(state.index, count.device, self.radius)
+        geometry = getattr(state, "geometry", None)
+        reach, nearby = (decision_geometry(state.index, count.device, self.radius)
+                         if geometry is None else geometry)
         row = torch.arange(len(count), device=count.device)
         keys = state.keys[owners]
         # Each iteration sees all slots in both directions. Commit only the

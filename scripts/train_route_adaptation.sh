@@ -5,7 +5,7 @@ umask 077
 
 if [[ ${1:-} != --worker ]]; then
   [[ $# == 5 || ( $# == 6 && ( ${5:-} == sweep || ${5:-} == ranking ) ) || ( $# == 7 && ${5:-} == policy ) ]] || {
-    echo "Usage: $0 parent snapshot prepared output {language|ranking [endpoint_policy]|control|policy [previous extra_epochs]|sweep ranking_dir}" >&2
+    echo "Usage: $0 parent snapshot prepared output {joint|language|ranking [endpoint_policy]|control|policy [previous extra_epochs]|sweep ranking_dir}" >&2
     exit 1
   }
   root=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -21,7 +21,7 @@ if [[ ${1:-} != --worker ]]; then
     test "$(cat "$rank/verify.exit")" = 0
     test -s "$rank/endpoint/best.pt"
     extra+=("$rank")
-  elif [[ $mode == ranking ]]; then
+  elif [[ $mode == ranking || $mode == joint ]]; then
     test -s "$prepared/../endpoint-only/verified.json"
     if [[ $# == 6 ]]; then
       policy=$(realpath -e "$6")
@@ -79,7 +79,9 @@ if [[ $(cat mode.txt) == sweep ]]; then
   message="导航同权重多候选评测。先看 reports/navigation/研究问题与证据.md 及 runs/v3_research/PLAN.md 顶部。先处理可恢复的异常。核对第 26 组第 11 轮单路线和纯终点评分器的五候选实测复现，比较 1、5、10、20、50 条的实际成功、候选覆盖、逐例得失、重复、长途、同楼与未见楼和计时。核对英语 RxR、同路新说法和训练抽样。根据结果提出并直接开展下一项训练，不恢复第 25 组，不打包，保留小时及终态回执。"
 elif [[ $(cat mode.txt) != control ]]; then
   stages+=(--stage features.exit --stage fit.exit)
-  if [[ $(cat mode.txt) == ranking ]]; then
+  if [[ $(cat mode.txt) == joint ]]; then
+    message="导航第 32 组联合训练。先读研究问题与证据和 PLAN.md 顶部。第 25、28、29、30、31 组不再启动。先处理异常，核对每轮的速度、同路分组、在线真实终点奖励、评分器与生成器交替更新、语言末两层梯度和冻结状态。完整验证六轮及最佳权重复现，对照第 26 组第 11 轮、未训练五候选、同路多说法、长短途和英语 RxR 泛化。保留每小时及终态回执，继续自主推进，不打包。"
+  elif [[ $(cat mode.txt) == ranking ]]; then
     message="导航对照候选终点。先读研究问题与证据及 PLAN.md 顶部，核验独立读图、实际分岔、同一终点去重、提前停/走过头/邻室标签，以及 660 条新增英语训练指令的候选。比较第 26 组、覆盖分、第 30 组和本次评分器；如配置 joint-evaluation.json，同时核验与 GRPO 最佳权重联合的逐例得失。不要恢复第 25、28、29 组，不打包。每小时和终态检查训练速度、全量验证和泛化。"
   elif [[ -s extra-epochs.txt ]]; then
     message="导航终点 GRPO 续训。先读研究问题与证据、PLAN.md 顶部。第 25、29 组已停，不启动、不恢复、不发回执。用户要求继续训练，按 resume.json 核对追加的 $(cat extra-epochs.txt) 轮，避免中途早停。失败先修复，从已有权重及优化器接续。核验逐轮训练速度、奖励梯度、实际执行和完整验证，比较第 26 组第 11 轮及第 28 组前两轮，报告各自最佳、最后一轮与泛化表现，若仍有上升趋势继续判断续训。保留小时和终态回执，不打包。"
@@ -127,6 +129,8 @@ if [[ $7 == sweep ]]; then
   phase=verify
   PYTHONPATH="$src" "$root/.sim/bin/python" "${args[@]}" --score
   printf '0\n' >"$out/verify.exit"
+elif [[ $7 == joint ]]; then
+  "$root/.model/bin/python" "$out/code/train_joint_endpoints.py" "$4" "$5" "$6" "$out"
 else
   "$root/.model/bin/python" "$out/code/train_route_adaptation.py" "$4" "$5" "$6" "$out" "$7" "${@:8}"
 fi
