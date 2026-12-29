@@ -1,12 +1,67 @@
+import json
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 import keypoint_ranking as ranking
+import train_route_adaptation as adapt
 from keypoint_language import InstructionBank, InstructionTop
 from keypoint_layers import Block
 from train_route_adaptation import check_labels, low_return, reward_audit, update, verify_parent
+
+
+def test_continue_pair_keeps_best_and_adamw_and_runs_all_extra_epochs(tmp_path, monkeypatch):
+    old, new = tmp_path/"old", tmp_path/"new"
+    for folder in (old, new):
+        folder.mkdir()
+        (folder/"config.json").write_text('{"mode":"policy"}')
+    for stage in ("runner", "fit", "verify"):
+        (old/f"{stage}.exit").write_text("0")
+
+    def metrics(n):
+        return dict(split="val_unseen", episodes=1839, counts={"success": n},
+                    success=n/1839, spl=.5, ndtw=.6)
+
+    arms = []
+    for name in adapt.policy_pair.NAMES:
+        src, dst = old/name, new/name
+        src.mkdir()
+        dst.mkdir()
+        model = torch.nn.Linear(1, 1)
+        opt = torch.optim.AdamW(model.parameters())
+        for epoch in (1, 2):
+            opt.zero_grad()
+            model(torch.ones(1, 1)).sum().backward()
+            opt.step()
+            tag = f"joint-{epoch:02d}"
+            (src/tag).mkdir()
+            row = dict(tag=tag, phase="joint", training={"steps": 1}, r2r=metrics(1100-epoch))
+            with (src/"epochs.jsonl").open("a") as f:
+                print(json.dumps(row), file=f)
+            if epoch == 1:
+                (src/"best.json").write_text(json.dumps(row))
+                torch.save(dict(tag=tag, weights=model.state_dict()), src/"best.pt")
+        torch.save(dict(tag=tag, weights=model.state_dict(), optimizer=opt.state_dict()), src/"latest.pt")
+        other = torch.nn.Linear(1, 1)
+        arms.append(SimpleNamespace(name=name, module=other, folder=dst, rows=[],
+                                    opt=torch.optim.AdamW(other.parameters())))
+    ctx = SimpleNamespace(mode="policy", out=new, data=[None], control=1167,
+                          ref={"r2r": metrics(1167)}, maps=None,
+                          ev=SimpleNamespace(run=lambda *args: metrics(1000)))
+    assert adapt.resume_pair(ctx, arms, old, 4) == 2
+    monkeypatch.setattr(adapt, "activate", lambda *_: None)
+    monkeypatch.setattr(adapt, "compare", lambda *_: dict(won=0, lost=167))
+    for arm in arms:
+        latest = torch.load(old/arm.name/"latest.pt", weights_only=True)
+        torch.testing.assert_close(arm.module.state_dict(), latest["weights"])
+        torch.testing.assert_close(arm.opt.state_dict(), latest["optimizer"])
+        ctx.net = arm.module
+        for epoch in range(3, 7):
+            adapt.validate(ctx, arm, epoch, {"steps": 1})
+            assert arm.stop == (epoch == 6)
+        assert adapt.read(arm.folder/"best.json")["tag"] == "joint-01"
+        assert len((arm.folder/"epochs.jsonl").read_text().splitlines()) == 6
 
 
 def test_two_full_validations_compare_with_inherited_and_later_best():

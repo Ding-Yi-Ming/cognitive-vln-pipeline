@@ -4,8 +4,8 @@ set -euo pipefail
 umask 077
 
 if [[ ${1:-} != --worker ]]; then
-  [[ $# == 5 || ( $# == 6 && ${5:-} == sweep ) ]] || {
-    echo "Usage: $0 parent snapshot prepared output {language|ranking|control|policy|sweep ranking_dir}" >&2
+  [[ $# == 5 || ( $# == 6 && ${5:-} == sweep ) || ( $# == 7 && ${5:-} == policy ) ]] || {
+    echo "Usage: $0 parent snapshot prepared output {language|ranking|control|policy [previous extra_epochs]|sweep ranking_dir}" >&2
     exit 1
   }
   root=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -21,6 +21,16 @@ if [[ ${1:-} != --worker ]]; then
     test "$(cat "$rank/verify.exit")" = 0
     test -s "$rank/large/best.pt"
     extra+=("$rank")
+  elif [[ $mode == policy && $# == 7 ]]; then
+    previous=$(realpath -e "$6")
+    [[ $7 =~ ^[1-9][0-9]*$ ]]
+    test "$(cat "$previous/mode.txt")" = policy
+    test "$(cat "$previous/runner.exit")" = 0
+    test ! -e "$previous/user-paused.json"
+    for arm in supervised success_grpo; do
+      test -s "$previous/$arm/latest.pt"
+    done
+    extra+=(--resume "$previous" --extra-epochs "$7")
   else
     [[ $mode == language || $mode == ranking || $mode == control || $mode == policy ]]
   fi
@@ -47,6 +57,9 @@ if [[ ${1:-} != --worker ]]; then
   git diff HEAD -- scripts >"$out/source.patch"
   printf '%s\n' "$CODEX_THREAD_ID" >"$out/codex-thread.txt"
   printf '%s\n' "$mode" >"$out/mode.txt"
+  if [[ $mode == policy && $# == 7 ]]; then
+    printf '%s\n' "$7" >"$out/extra-epochs.txt"
+  fi
   cat >"$out/wake.sh" <<'WAKE'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -60,6 +73,9 @@ if [[ $(cat mode.txt) == sweep ]]; then
   message="导航同权重多候选评测。先看 reports/navigation/研究问题与证据.md 及 runs/v3_research/PLAN.md 顶部。先处理可恢复的异常。核对第 26 组第 11 轮单路线和第 27 组大评分器的五候选实测复现，比较 1、5、10、20、50 条的实际成功、候选覆盖、逐例得失、重复、长途、同楼与未见楼和计时。核对英语 RxR、同路新说法和训练抽样。根据结果提出并直接开展下一项训练，不恢复第 25 组，不打包，保留小时及终态回执。"
 elif [[ $(cat mode.txt) != control ]]; then
   stages+=(--stage features.exit --stage fit.exit)
+  if [[ -s extra-epochs.txt ]]; then
+    message="导航第 28 组纯监督与 GRPO 双组续训。先读研究问题与证据、PLAN.md 顶部。第 25、29 组已停，不启动、不恢复、不发回执。用户要求两组都继续，按 resume.json 核对追加的 $(cat extra-epochs.txt) 轮，避免中途早停。失败先修复，两组均从已有权重及优化器接续。核验逐轮训练速度、奖励梯度、实际执行和完整验证，比较第 26 组第 11 轮及第 28 组前两轮，报告各自最佳、最后一轮与泛化表现，若仍有上升趋势继续判断续训。保留小时和终态回执，不打包。"
+  fi
 fi
 exec "$HOME/.local/share/research-tools/codex_wake_on_result.py" \
   --thread "$(cat codex-thread.txt)" --directory "$PWD" --progress-interval 3600 \
@@ -104,6 +120,6 @@ if [[ $7 == sweep ]]; then
   PYTHONPATH="$src" "$root/.sim/bin/python" "${args[@]}" --score
   printf '0\n' >"$out/verify.exit"
 else
-  "$root/.model/bin/python" "$out/code/train_route_adaptation.py" "$4" "$5" "$6" "$out" "$7"
+  "$root/.model/bin/python" "$out/code/train_route_adaptation.py" "$4" "$5" "$6" "$out" "$7" "${@:8}"
 fi
 date -u

@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import random
+import shutil
 import time
 from types import SimpleNamespace
 
@@ -437,6 +438,59 @@ def save_atomic(path, state):
     tmp.replace(path)
 
 
+def restore_arm(arm, source, batches):
+    """Continue the last update, keeping the possibly earlier best for final replay."""
+    src = source / arm.name
+    rows = [json.loads(line) for line in (src/"epochs.jsonl").read_text().splitlines()]
+    status = k.phase_status(rows, "joint")
+    best = read(src/"best.json")
+    last = torch.load(src/"latest.pt", weights_only=True, map_location="cpu", mmap=True)
+    if (not rows or status["epochs"] != len(rows) or last["tag"] != rows[-1]["tag"]
+            or status["best"] != best["tag"] or best not in rows
+            or any(row["training"]["steps"] != batches for row in rows)):
+        raise ValueError("Incomplete policy history or inconsistent checkpoint")
+    steps = batches * len(rows)
+    opt = last["optimizer"]
+    params = list(arm.module.parameters())
+    if (opt["param_groups"] != arm.opt.state_dict()["param_groups"]
+            or len(opt["state"]) != len(params)):
+        raise ValueError("Different optimizer settings or incomplete AdamW state")
+    for i, param in enumerate(params):
+        state = opt["state"][i]
+        if (state["step"].item() != steps or state["exp_avg"].shape != param.shape
+                or state["exp_avg_sq"].shape != param.shape):
+            raise ValueError("AdamW steps or moments disagree with the completed epochs")
+    arm.module.load_state_dict(last["weights"], strict=True)
+    arm.opt.load_state_dict(opt)
+    arm.rows.extend(rows)
+    # This run remains self-contained. A new best replaces the link atomically.
+    (arm.folder/"best.pt").hardlink_to(src/"best.pt")
+    write(arm.folder/"best.json", best)
+    shutil.copyfile(src/"epochs.jsonl", arm.folder/"epochs.jsonl")
+    for row in rows:
+        shutil.copytree(src/row["tag"], arm.folder/row["tag"])
+    print("Resumed", arm.name, last["tag"], "AdamW steps", steps,
+          "tensors", len(params), "best", best["tag"], flush=True)
+    return len(rows)
+
+
+def resume_pair(ctx, arms, source, extra_epochs):
+    if (ctx.mode != "policy" or extra_epochs < 1 or (source/"user-paused.json").exists()
+            or {arm.name for arm in arms} != set(policy_pair.NAMES)
+            or read(source/"config.json") != read(ctx.out/"config.json")
+            or any(read(source/f"{s}.exit") != 0 for s in ("runner", "fit", "verify"))):
+        raise ValueError("Expected the verified pair with unchanged model and training settings")
+    epochs = {restore_arm(arm, source, len(ctx.data)) for arm in arms}
+    if len(epochs) != 1:
+        raise ValueError("Both policies must start at the same completed epoch")
+    epoch = epochs.pop()
+    # The shuffle, denoising/dropout and online draws all use absolute epoch/step seeds.
+    ctx.end_epoch = epoch + extra_epochs
+    write(ctx.out/"resume.json", dict(source=str(source), completed=epoch, end=ctx.end_epoch,
+                                      optimizer_steps=epoch*len(ctx.data), added=extra_epochs))
+    return epoch
+
+
 def validate(ctx, arm, epoch, training):
     activate(ctx, arm)
     tag = f"joint-{epoch:02d}"
@@ -455,6 +509,9 @@ def validate(ctx, arm, epoch, training):
     successes = [r["r2r"]["counts"]["success"] for r in arm.rows]
     state.update(stop=low_return(ctx.control, successes), control=ctx.control,
                  patience=WINDOW, min_gain=MIN_GAIN)
+    if ctx.end_epoch is not None:
+        state.update(stop=epoch >= ctx.end_epoch, end_epoch=ctx.end_epoch,
+                     low_return=state["stop"], patience=None)
     arm.stop = state["stop"]
     if state["best"] == tag:
         save_atomic(arm.folder/"best.pt", dict(tag=tag, weights=arm.module.state_dict()))
@@ -519,9 +576,13 @@ def verify_parent(ctx):
     print("Verified control", ctx.tag, best["r2r"]["counts"], extra["rxr"]["sr"], flush=True)
 
 
-def run(base, snapshot, prepared, out, mode):
+def run(base, snapshot, prepared, out, mode, resume=None, extra_epochs=None):
     with k.stage(out, "preflight"):
+        if ((resume is None) != (extra_epochs is None)
+                or resume is not None and (mode != "policy" or extra_epochs < 1)):
+            raise ValueError("Policy continuation requires both a source and positive epoch count")
         ctx = setup(base, snapshot, prepared, out, mode)
+        ctx.end_epoch = None
         baseline(ctx)
     if mode == "control":
         with k.stage(out, "verify"):
@@ -542,6 +603,7 @@ def run(base, snapshot, prepared, out, mode):
                                         rows=[], stop=False))
             print("Trainable", name, sum(p.numel() for p in module.parameters()),
                   "lr", RATES[name], flush=True)
+        epoch = 0 if resume is None else resume_pair(ctx, arms, resume, extra_epochs)
         if mode == "language":
             # Isolate precision changes from fine-tuning when reconstructing
             # embeddings with the same official layers and a new padding order.
@@ -552,7 +614,6 @@ def run(base, snapshot, prepared, out, mode):
             print("Zero-update language control", initial["counts"], control, flush=True)
         print("Prepared features in seconds", round(time.perf_counter()-start, 2), flush=True)
     with k.stage(out, "fit"):
-        epoch = 0
         while active := [a for a in arms if not a.stop]:
             epoch += 1
             stats = train_one(ctx, active, features, epoch)
@@ -572,4 +633,6 @@ if __name__ == "__main__":
     parser.add_argument("prepared", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("mode", choices=["language", "ranking", "control", "policy"])
+    parser.add_argument("--resume", type=Path)
+    parser.add_argument("--extra-epochs", type=int)
     run(**vars(parser.parse_args()))
