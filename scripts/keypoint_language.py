@@ -110,8 +110,7 @@ def instruction_prefix(lower, ids, lengths):
     attention = torch.arange(ids.size(1), device=ids.device) < lengths[:, None]
     if not torch.is_grad_enabled() or ids.numel() <= 1024:
         return lower(input_ids=ids, attention_mask=attention.long()).last_hidden_state
-    # Same single sequence mask and rotary input as InstructionTop. No layer
-    # activations are shared with a later pass or optimizer step.
+    # Same single sequence mask and rotary input as InstructionTop.
     freq = lower.freqs_cis[:ids.size(1)].unsqueeze(0)
     hidden = lower.encoder(ids)
     blocks = lower.transformer_encoder
@@ -121,14 +120,19 @@ def instruction_prefix(lower, ids, lengths):
             x, _ = blocks[i](x, attention[:, None, None, :], freq, False)
         return x
 
+    # Keep medium sequences on the 80 GiB training card. Recompute only the
+    # longest batches, for which saving all activations is still expensive.
     for start in range(0, len(blocks), 4):
-        hidden = checkpoint(segment, hidden, start, use_reentrant=False)
+        if ids.numel() <= 4096:
+            hidden = segment(hidden, start)
+        else:
+            hidden = checkpoint(segment, hidden, start, use_reentrant=False)
     return hidden
 
 
 class LanguagePolicy(RoutePolicy):
     def frozen_inputs(self, encoded, starts):
-        """Only immutable inputs are shared between the two backward passes."""
+        """Construct the immutable inputs for this batch."""
         m = encoded.memory
         here, distance, depth, _, mask, rotation = departure(
             m.index, starts, m.xyz.device, self.budget, include_words=False)
@@ -136,17 +140,22 @@ class LanguagePolicy(RoutePolicy):
         hidden = pad_sequence(prefix, batch_first=True).to(m.xyz.device, non_blocking=True)
         return here, distance, depth, hidden, mask, rotation
 
-    def forward(self, encoded, starts, *, frozen=None):
-        if not hasattr(self, "tail"):
-            return super().forward(encoded, starts)
-        if frozen is None:
-            frozen = self.frozen_inputs(encoded, starts)
-        here, distance, depth, hidden, mask, rotation = frozen
+    def instruction_words(self, frozen):
+        _, _, _, hidden, mask, _ = frozen
         lengths = mask.sum(1)+2
         if hasattr(self, "lower"):
             if hidden.ndim != 2 or hidden.dtype != torch.long:
                 raise ValueError("Full NeoBERT training requires token IDs, not cached embeddings")
             with torch.autocast(hidden.device.type, enabled=False):
                 hidden = instruction_prefix(self.lower, hidden, lengths)
-        words = self.tail(hidden, lengths)
+        return self.tail(hidden, lengths)
+
+    def forward(self, encoded, starts, *, frozen=None, words=None):
+        if not hasattr(self, "tail"):
+            return super().forward(encoded, starts)
+        if frozen is None:
+            frozen = self.frozen_inputs(encoded, starts)
+        here, distance, depth, _, mask, rotation = frozen
+        if words is None:
+            words = self.instruction_words(frozen)
         return self.read_departure(encoded.memory, (here, distance, depth, words, mask, rotation))

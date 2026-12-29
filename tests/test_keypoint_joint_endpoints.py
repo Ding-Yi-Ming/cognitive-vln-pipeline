@@ -33,7 +33,8 @@ def test_trainable_map_rebuilds_even_on_the_same_scene():
         joint.training_map(ctx, net, "s")
 
 
-def test_long_instruction_recomputation_matches_every_layer_gradient():
+@pytest.mark.parametrize("width", (520, 2050))
+def test_long_instruction_recomputation_matches_every_layer_gradient(width):
     from keypoint_language import instruction_prefix
 
     class Block(torch.nn.Linear):
@@ -43,9 +44,9 @@ def test_long_instruction_recomputation_matches_every_layer_gradient():
 
     lower = torch.nn.Module()
     lower.encoder = torch.nn.Embedding(11, 4)
-    lower.freqs_cis = torch.zeros(600)
+    lower.freqs_cis = torch.zeros(width)
     lower.transformer_encoder = torch.nn.ModuleList([Block(4, 4) for _ in range(10)])
-    ids, lengths = torch.randint(0, 11, (2, 520)), torch.tensor([520, 206])
+    ids, lengths = torch.randint(0, 11, (2, width)), torch.tensor([width, 206])
     x = lower.encoder(ids)
     mask = torch.arange(ids.size(1)) < lengths[:, None]
     for block in lower.transformer_encoder:
@@ -54,6 +55,22 @@ def test_long_instruction_recomputation_matches_every_layer_gradient():
     torch.testing.assert_close(x, y)
     params = list(lower.parameters())
     torch.testing.assert_close(torch.autograd.grad(x.mean(), params), torch.autograd.grad(y.mean(), params))
+
+
+def test_shared_instruction_preserves_separate_bf16_gradients():
+    import copy
+
+    original = torch.nn.Linear(4, 3)
+    shared = copy.deepcopy(original)
+    x = torch.arange(8.).reshape(2, 4)
+    original(x).bfloat16().float().sum().backward()
+    (original(x).bfloat16().float() / 1024).sum().backward()
+    words = shared(x).bfloat16()
+    proxy = words.detach().requires_grad_(True)
+    joint.backward_online(proxy.float().sum(), words, proxy)
+    (words.float() / 1024).sum().backward()
+    for first, second in zip(original.parameters(), shared.parameters()):
+        torch.testing.assert_close(first.grad, second.grad, rtol=0, atol=0)
 
 
 def test_reader_control_keeps_language_projection_trainable_and_detects_drift():

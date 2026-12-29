@@ -350,8 +350,8 @@ def score_loss(critic, examples, detach):
     return torch.stack(losses).mean()
 
 
-def supervision(net, encoded, b, audit, frozen):
-    state = net(encoded, b.starts, frozen=frozen)
+def supervision(net, encoded, b, audit, frozen, *, words=None):
+    state = net(encoded, b.starts, frozen=frozen, words=words)
     if b.labels is None:
         # These additional human instructions have no verified action sequence.
         sites = pad_sequence([torch.tensor([state.index.column[u] for u in r["stops"]])
@@ -392,6 +392,15 @@ def sample_weights(net):
             for k, module in audit_modules(net).items()}
 
 
+def backward_online(loss, words, proxy):
+    """Free the rollout graph while keeping the text graph for supervision."""
+    loss.backward()
+    if words is not None:
+        if proxy.grad is None:
+            raise RuntimeError("Missing gradient from the online instruction")
+        words.backward(proxy.grad, retain_graph=True)
+
+
 def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, average=None):
     net, opt = arm.module, arm.opt
     retrain = hasattr(net.critic, "review")
@@ -406,7 +415,13 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     reinforcement, trace = None, {}
     with torch.autocast("cuda", dtype=torch.bfloat16):
         frozen = net.frozen_inputs(encoded, b.starts)
-        state = net(encoded, b.starts, frozen=frozen)
+        # This NeoBERT encoder has zero attention dropout and no train-mode
+        # state. The critic-only step never updates it. Use one text forward
+        # for this batch, but keep both backward passes in their original
+        # order so the two gradients are not summed in BF16 at the boundary.
+        words = net.instruction_words(frozen) if hasattr(net, "lower") else None
+        proxy = words.detach().requires_grad_(True) if words is not None else None
+        state = net(encoded, b.starts, frozen=frozen, words=proxy)
         state.geometry = geom
         if use_rl:
             groups, reinforcement, counts, trace = online(
@@ -455,13 +470,13 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             gradients = torch.autograd.grad(feedback, (state.destination, state.joint_words),
                                             retain_graph=True)
             link = [float(g.float().norm()) for g in gradients]
-        loss.backward()
+        backward_online(loss, words, proxy)
     finally:
         net.critic.requires_grad_(True)
     net.train()
     encoded = training_map(ctx, net, b.scene)
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        supervised, evidence = supervision(net, encoded, b, audit, frozen)
+        supervised, evidence = supervision(net, encoded, b, audit, frozen, words=words)
     supervised.backward()
     auxiliary = None
     if extra is not None:
