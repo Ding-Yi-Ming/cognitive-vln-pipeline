@@ -19,6 +19,7 @@ import keypoint_ranking as ranking
 import keypoint_replan as replan
 import train_route_adaptation as t
 from keypoint_plan import destination_loss
+from keypoint_yaw import check_view, pose_view
 
 RATES = {"policy": 5e-6, "language": 5e-7, "critic": t.RATES["endpoint"]}
 JOINT_WEIGHT = .2
@@ -425,11 +426,14 @@ def supervision(net, encoded, b, audit, frozen, *, words=None, geometry=None):
     return loss, evidence
 
 
-def training_map(ctx, net, scene):
+def training_map(ctx, net, scene, *, turns=0):
     if hasattr(net, "map_encoder"):
         if ctx.encoded is not None or net.map_encoder is not ctx.maps.model:
             raise RuntimeError("Trainable map encoder cannot use a stale map or another model")
-        return net.encode(ctx.maps(ctx.maps.memories[scene]))
+        base = ctx.maps.memories[scene]
+        return net.encode(ctx.maps(base, turns=turns) if turns else ctx.maps(base))
+    if turns:
+        raise ValueError("A coordinate change requires a fresh map encoding")
     return ctx.encoded[scene]
 
 
@@ -493,7 +497,7 @@ def backward_online(loss, words, proxy):
         words.backward(proxy.grad, retain_graph=True)
 
 
-def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, average=None):
+def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, average=None, turns=0):
     net, opt = arm.module, arm.opt
     retrain = hasattr(net.critic, "review")
     matched = getattr(arm, "matched_five", False)
@@ -504,11 +508,18 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     torch.cuda.manual_seed(seed)
     opt.zero_grad(set_to_none=True)
     net.eval()
-    encoded = training_map(ctx, net, b.scene)
+    encoded = training_map(ctx, net, b.scene, turns=turns)
     geom = t.policy_pair.geometry(ctx, encoded.memory)
     reinforcement, trace = None, {}
     with torch.autocast("cuda", dtype=torch.bfloat16):
         frozen = net.frozen_inputs(encoded, b.starts)
+        # Only the neural representation changes basis. Fork geometry uses
+        # original starts together with the original physical executor graph.
+        rotation = frozen[-1]
+        frozen = (*frozen[:-1], pose_view(rotation, turns))
+        if audit and getattr(arm, "turn_maps", False):
+            online_view = check_view(ctx.maps.memories[b.scene], encoded.memory, frozen[0],
+                                     rotation, frozen[-1], turns)
         # This NeoBERT encoder has zero attention dropout and no train-mode
         # state. The critic-only step never updates it. Use one text forward
         # for this batch, but keep both backward passes in their original
@@ -573,7 +584,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     net.train()
     if hasattr(net.navigation, "refine"):
         net.lower.eval()
-    encoded = training_map(ctx, net, b.scene)
+    encoded = training_map(ctx, net, b.scene, turns=turns)
     with torch.autocast("cuda", dtype=torch.bfloat16):
         supervised, evidence = supervision(net, encoded, b, audit, frozen, words=words, geometry=geom)
     supervised.backward()
@@ -639,6 +650,12 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                       anchors=[p.route[-1] for p in anchors],
                       clean=evidence.get("clean"), experience=evidence.get("experience"),
                       decision=evidence.get("decision"), count=evidence.get("count"), loss=values.tolist())
+        if getattr(arm, "turn_maps", False):
+            teacher_view = check_view(ctx.maps.memories[b.scene], encoded.memory, frozen[0],
+                                      rotation, frozen[-1], turns)
+            if teacher_view != online_view:
+                raise ValueError("Online and supervised map frames disagree")
+            checks["map_view"] = teacher_view
     else:
         checks = None
     return values, checks
@@ -674,6 +691,7 @@ def train_steps(ctx, arm, epoch, *, added=None):
                   if hasattr(arm.module.navigation, "refine") else None)
     seen, points, batch_counts = Counter(), 0, Counter()
     added_counts, added_points = Counter(), 0
+    view_counts = Counter()
     average = None
     if added is not None:
         if len(added) != len(ctx.data):
@@ -699,8 +717,11 @@ def train_steps(ctx, arm, epoch, *, added=None):
             audit |= not added_counts[source]
             added_counts[source] += len(rows)
             added_points += sum(len(r["labels"]) for r in rows)
+        # Independent of batch ordering, policy sampling and dropout streams.
+        turns = random.Random(seed).randrange(4) if getattr(arm, "turn_maps", False) else 0
+        view_counts[turns] += 1
         values, checks = update(ctx, arm, b, seed, use_rl, deploy, audit, stats[src],
-                                extra=extra, average=average)
+                                extra=extra, average=average, turns=turns)
         total += values
         seen[src] += n
         points += int((b.labels >= 0).sum()) if b.labels is not None else 0
@@ -736,6 +757,7 @@ def train_steps(ctx, arm, epoch, *, added=None):
     t.check_frozen(ctx)
     print("Online policy rollouts", epoch, {src: s["online"] for src, s in stats.items()}, flush=True)
     yield dict(batches=len(ctx.data), examples=seen, points=points, seconds=elapsed, times=seconds,
+                batches_by_quarter_turn=view_counts,
                 added=added_counts, added_points=added_points,
                 loss=avg[0], critic=avg[1], feedback=avg[2], proposals=stats)
 

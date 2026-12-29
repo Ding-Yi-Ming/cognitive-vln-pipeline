@@ -4,6 +4,7 @@ import argparse
 import copy
 import os
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
@@ -11,9 +12,10 @@ from types import SimpleNamespace
 import torch
 import train_joint_endpoints as j
 import train_route_adaptation as t
-from keypoint_direct import direct_plan, prepare_direct, stop_comparison
+from keypoint_direct import direct_plan, direct_sites, prepare_direct, stop_comparison
 from keypoint_layers import FlatGraph
 from keypoint_world import AUX_WEIGHT, AlongRoute
+from keypoint_yaw import average_stops, map_view, pose_view
 
 RATES = {
     "policy": 2.0e-6,
@@ -29,6 +31,35 @@ class DeparturePolicy(j.JointPolicy):
     """Offer the global prediction alongside the four stochastic routes."""
 
     stop_comparison = staticmethod(stop_comparison)
+    average_frames = False
+
+    def forward(self, encoded, starts, *, frozen=None, words=None):
+        # GRPO and supervision use one sampled coordinate system per update.
+        # Never change the original policy when replaying the parent checkpoint.
+        if (not self.average_frames or getattr(self, "verify_parent", False)
+                or self.training or torch.is_grad_enabled()):
+            return super().forward(encoded, starts, frozen=frozen, words=words)
+        if frozen is None:
+            frozen = self.frozen_inputs(encoded, starts)
+        state = super().forward(encoded, starts, frozen=frozen, words=words)
+        # This cache belongs to this evaluation's encoded building. It cannot
+        # survive the next map encoding, optimizer step or checkpoint reload.
+        if not hasattr(encoded, "orientations"):
+            views = []
+            for k in (1, 2, 3):
+                view = map_view(encoded.memory, k)
+                native, local = self.map_encoder(view)
+                views.append(replace(view, native=native, local=local))
+            encoded.orientations = views
+        logits = [state.destination]
+        here, distance, depth, _, mask, rotation = frozen
+        for k, view in enumerate(encoded.orientations, 1):
+            inputs = (here, distance, depth, state.joint_words, mask, pose_view(rotation, k))
+            logits.append(self.read_departure(view, inputs).destination)
+        # Keep the four original diffusion draws and their full route contexts.
+        # Only the direct proposal and the critic's stop prior use this mixture.
+        state.destination = average_stops(logits, direct_sites(state))
+        return state
 
     def supervised_count_logits(self, state):
         """Keep the demonstrated segmentation local to the two length heads.
@@ -192,9 +223,15 @@ def make_arm(shared, net, mode, *, previous=None):
         if source["tag"] != t.read(previous / mode / "joint/summary.json")["tag"]:
             raise ValueError("Wrong experience snapshot")
         inherited = inherit_experience(refine, source["weights"])
+        net.average_frames = True
         cfg = t.read(shared.out / "config.json")
         cfg.update(
-            mode="direct-and-diffusion",
+            mode="rotated-direct-and-diffusion",
+            map_frames={
+                "training": "one uniform quarter turn per batch, map and body together",
+                "execution": "mean of four legal stop distributions, fixed diffusion frame",
+                "quarter_turns": [0, 1, 2, 3],
+            },
             destination_objective="strongest executable hit vs miss, exclusive coverage",
             destination_fallback="original stop-set likelihood for inseparable pairs",
             supervised_count="empty and positive length heads only, unchanged online policy",
@@ -252,6 +289,7 @@ def make_arm(shared, net, mode, *, previous=None):
         opt=opt,
         parts=groups,
         matched_five=previous is not None,
+        turn_maps=previous is not None,
         folder=folder,
         rows=[],
         stop=False,
@@ -284,7 +322,7 @@ def audit(root, ctx, folder, dest, reference=None, split="r2r"):
 
 def prepare_departures(root, ctx, arm):
     """Measure the change in proposals before learning from shortened routes."""
-    ctx.ev.decision = ctx.seen.decision = "rank_global_stop_and_four_diffusion_routes"
+    ctx.ev.decision = ctx.seen.decision = "rank_four_frame_stop_and_four_diffusion_routes"
     arm.module.verify_parent = False
     # Coverage is retained as a per-candidate diagnostic, never the selected score.
     arm.module.record_coverage = True
@@ -297,6 +335,7 @@ def prepare_departures(root, ctx, arm):
         if report["success"] != result["counts"]["success"]:
             raise ValueError("Unverified direct proposal control")
         t.write(folder / "summary.json", result)
+        ctx.control = max(ctx.control, report["success"])
         print("Direct proposal before training", report, flush=True)
     with t.k.stage(ctx.out, "labels"):
         original = ctx.points
@@ -308,6 +347,7 @@ def prepare_departures(root, ctx, arm):
                 action_targets=ctx.points,
                 direct_targets=changes,
                 departure_success=report["success"],
+                early_stop_control=ctx.control,
                 decision=ctx.ev.decision,
             )
             t.write(path, cfg)
@@ -451,6 +491,17 @@ def select(out, arms):
         "criterion": "R2R val_unseen success, SPL, nDTW",
         "beats_parent": scores[winner] > t.k.validation_rank(arms[0][0].ref["r2r"]),
     }
+    departure = out / winner / "departure/summary.json"
+    if departure.exists():
+        unchanged = t.k.validation_rank(t.read(departure))
+        improved = scores[winner] > unchanged
+        record.update(
+            zero_update_rank=unchanged,
+            beats_zero_update=improved,
+            preferred_checkpoint=str(
+                weights if improved else arms[0][0].full_reference / "joint/best.pt"
+            ),
+        )
     t.write(out / "winner.json", record)
     print("Selected", record, flush=True)
 

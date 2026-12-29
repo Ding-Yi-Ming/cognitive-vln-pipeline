@@ -7,6 +7,7 @@ import torch
 from c8_actions import C8, NAV2
 from keypoint_paths import PointIndex
 from keypoint_policy import KeypointPolicy
+from keypoint_yaw import map_view
 
 from cognitive_vln.map_policy.config import read, static_source, write
 from cognitive_vln.map_policy.geometry_graph import GeometryGraph
@@ -174,12 +175,13 @@ class KeypointMaps(torch.nn.Module):
         if self.allowed & (self.unseen | set(split["test"])):
             raise ValueError("Invalid training buildings")
 
-    def forward(self, base):
+    def forward(self, base, *, turns=0):
         if base is not self.memories[base.scene] or (
             base.scene not in self.allowed and
             (self.training or torch.is_grad_enabled() or base.scene not in self.unseen)
         ):
             raise ValueError("Unverified or training-time validation building")
+        base = map_view(base, turns)
         with torch.autocast(self.device.type, enabled=self.device.type == "cuda", dtype=torch.bfloat16):
             native, local = self.model(base)
         return replace(base, native=native, local=local)

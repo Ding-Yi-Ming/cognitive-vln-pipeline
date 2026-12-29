@@ -57,6 +57,99 @@ def case():
     return net,maps,m
 
 
+def test_world_rotation_preserves_robot_and_landmark_frames(case):
+    from keypoint_world import trace
+    from keypoint_yaw import check_view, map_view, pose_view
+
+    _, maps, m = case
+    m.link_features[:, :3] = m.xyz[m.links[1]] - m.xyz[m.links[0]]
+    before = m.link_features.clone()
+    xyz = m.xyz.clone()
+    here = torch.tensor([0, 1])
+    rotation = torch.linalg.qr(torch.randn(2, 3, 3)).Q
+    draft = torch.tensor([[1, 2], [3, 4]])
+    active = torch.ones_like(draft, dtype=torch.bool)
+    reference = trace(m, here, rotation, draft, active)
+    for k in range(4):
+        view = maps(m, turns=k)
+        pose = pose_view(rotation, k)
+        assert check_view(m, view, here, rotation, pose, k)["turns"] == k
+        facts = trace(view, here, pose, draft, active)
+        for key in ("motion", "landmarks", "offsets", "seen"):
+            torch.testing.assert_close(getattr(facts, key), getattr(reference, key))
+        assert view.index is m.index and view.links is m.links
+        assert view.descriptions is m.descriptions
+        view.local[:, 0].sum().backward()
+        assert maps.model.geometry.weight.grad.abs().sum() > 0
+        maps.zero_grad(set_to_none=True)
+    assert torch.equal(m.xyz, xyz) and torch.equal(m.link_features, before)
+    with pytest.raises(ValueError, match="Inconsistent"):
+        check_view(m, map_view(m, 2), here, rotation, rotation, 2)
+    with pytest.raises(ValueError, match="Unverified"):
+        maps(map_view(m, 1), turns=1)
+
+
+def test_stop_average_preserves_legal_mask_and_mixes_probabilities():
+    from keypoint_yaw import average_stops
+
+    legal = torch.tensor([[True, False, True, False]])
+    z = torch.tensor([[3., 900., -2., -torch.inf]])
+    q = torch.tensor([[-9., 200., 0., -torch.inf]])
+    votes = [z, q, z, z]
+    result = average_stops(votes, legal)
+    assert torch.equal(result.isfinite(), legal)
+    expected = (3 * z[legal].softmax(0) + q[legal].softmax(0)) / 4
+    torch.testing.assert_close(result.softmax(-1)[legal], expected)
+    torch.testing.assert_close(average_stops(votes[::-1], legal), result)
+    with pytest.raises(ValueError):
+        average_stops(votes[:3], legal)
+
+
+def test_four_view_inference_is_invariant_and_preserves_diffusion_inputs(case):
+    from keypoint_yaw import pose_view
+    from train_route_world import DeparturePolicy
+
+    _, maps, m = case
+    cfg = dict(model=dict(hidden_dim=32, attention_heads=4, dropout=0., text_dim=768,
+                          language_ffn_dim=64, interaction_rounds=2),
+               policy=dict(edge_budget=117), navigation=dict(success_m=3.))
+    net = DeparturePolicy(cfg)
+    net.map_encoder = maps.model
+    net.tail = torch.nn.Identity()
+    net.average_frames = True
+    net.eval()
+    words = torch.randn(2, 4, 768)
+    here = torch.tensor([0, 1])
+    rotation = torch.eye(3).repeat(2, 1, 1)
+    distance = torch.tensor([[0., 1., 2., 2., 3., torch.inf], [1., 0., 1., 1., 2., torch.inf]])
+    frozen = (here, distance, distance.long(), None, torch.ones(2, 4).bool())
+    def read(enc, k):
+        return net(enc, [], frozen=(*frozen, pose_view(rotation, k)), words=words)
+    with torch.inference_mode():
+        enc = net.encode(maps(m))
+        net.verify_parent = True
+        base = read(enc, 0)
+        assert not hasattr(enc, "orientations")
+        net.verify_parent = False
+        first = read(enc, 0)
+        cached = enc.orientations
+        assert len(cached) == 3
+        read(enc, 0)
+        assert enc.orientations is cached
+        assert not torch.equal(base.destination, first.destination)
+        for key in ("keys", "task", "stop", "rotation"):
+            assert torch.equal(getattr(first, key), getattr(base, key))
+        for k in (1, 2, 3):
+            rotated = read(net.encode(maps(m, turns=k)), k)
+            torch.testing.assert_close(first.destination, rotated.destination)
+    # Online training runs in eval mode with gradients. It uses only one view.
+    fresh = net.encode(maps(m, turns=1))
+    state = read(fresh, 1)
+    assert not hasattr(fresh, "orientations")
+    state.destination[:, 0].sum().backward()
+    assert net.map_encoder.geometry.weight.grad.abs().sum() > 0
+
+
 def test_gemini_replay_applies_map_and_policy_gradients_once(monkeypatch):
     import keypoint_plan_train as trainer
 
