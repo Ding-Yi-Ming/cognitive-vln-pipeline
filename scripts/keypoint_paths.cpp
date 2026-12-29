@@ -29,14 +29,24 @@ extern "C" double alignment(Column n, Column m, const double* costs, double* row
 // metric distances and minimum edge counts for the static policy features.
 extern "C" int routes(Column n, Column begin, Column end, const Column* offsets,
                       const Column* edges, const double* lengths, float* meters,
-                      Column* first, Column* parent, uint8_t* hops) noexcept {
+                      Column* first, Column* parent, uint8_t* hops, int16_t* events) noexcept {
     try {
         std::vector<double> distance(n);
         std::vector<Column> bfs(n);
+        std::vector<Column> prev, exit, depth;
+        if (events) {
+            if (n > 32767) return -1;
+            prev.resize(n);
+            exit.resize(n);
+            depth.resize(n);
+            parent = prev.data();
+            first = exit.data();
+        }
         std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> heap;
         for (Column root = begin; root < end; ++root) {
             std::fill(distance.begin(), distance.end(), std::numeric_limits<double>::infinity());
             distance[root] = 0;
+            if (events) depth[root] = 0;
             if (parent) {
                 std::fill_n(parent, n, root);
                 std::fill_n(first, n, root);
@@ -55,6 +65,7 @@ extern "C" int routes(Column n, Column begin, Column end, const Column* offsets,
                         if (parent) {
                             parent[v] = u;
                             first[v] = u == root ? v : first[u];
+                            if (events) depth[v] = depth[u] + 1;
                         }
                         heap.emplace(proposed, v);
                     }
@@ -62,6 +73,23 @@ extern "C" int routes(Column n, Column begin, Column end, const Column* offsets,
             }
             std::copy(distance.begin(), distance.end(), meters);
             meters += n;
+            if (events) {
+                // Follow the executor's *same* metric tree, including tie breaks.
+                // Store only facts of the fixed graph, never trainable activations.
+                for (Column target = 0; target < n; ++target) {
+                    if (distance[target] == std::numeric_limits<double>::infinity()) {
+                        std::fill_n(events, 4, -1);
+                    } else {
+                        Column mid = target;
+                        for (Column i = 0; i < depth[target] / 2; ++i) mid = parent[mid];
+                        events[0] = first[target];
+                        events[1] = parent[mid];
+                        events[2] = mid;
+                        events[3] = parent[target];
+                    }
+                    events += 4;
+                }
+            }
             if (!hops) continue;
             // A shortest metric route need not use the fewest edges. Keep the
             // original saturation at 255 for unreachable or very distant pairs.

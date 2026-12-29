@@ -147,7 +147,9 @@ class LanguagePolicy(RoutePolicy):
             if hidden.ndim != 2 or hidden.dtype != torch.long:
                 raise ValueError("Full NeoBERT training requires token IDs, not cached embeddings")
             with torch.autocast(hidden.device.type, enabled=False):
-                hidden = instruction_prefix(self.lower, hidden, lengths)
+                with torch.set_grad_enabled(torch.is_grad_enabled() and any(
+                        p.requires_grad for p in self.lower.parameters())):
+                    hidden = instruction_prefix(self.lower, hidden, lengths)
         return self.tail(hidden, lengths)
 
     def forward(self, encoded, starts, *, frozen=None, words=None):

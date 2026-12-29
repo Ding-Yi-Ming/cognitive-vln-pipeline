@@ -32,6 +32,7 @@ class JointPolicy(t.LanguagePolicy):
         state = super().read_departure(memory, inputs)
         state.map_memory = memory
         state.joint_words = inputs[3]
+        state.rotation = inputs[5]
         return state
 
     def select(self, state, starts):
@@ -364,6 +365,11 @@ def supervision(net, encoded, b, audit, frozen, *, words=None):
         if evidence["here"] != [state.index.column[s.node] for s in b.starts]:
             raise ValueError("Changed departure")
         torch.testing.assert_close(loss.detach(), stats[1] + (stats[2]+stats[3]+stats[11])/3)
+    if hasattr(net.navigation, "refine"):
+        extra, evidence["experience"] = net.navigation.refine.supervision(
+            net.navigation, state, y, opts, audit)
+        if extra is not None:
+            loss = loss + extra
     if hasattr(net.critic, "review"):
         conditional = replan.conditioned_loss(net, state, y, opts)
         loss = loss + replan.AUX_WEIGHT * conditional
@@ -381,9 +387,13 @@ def training_map(ctx, net, scene):
 
 
 def audit_modules(net):
-    return {"map": net.map_encoder, "embedding": net.lower.encoder,
+    modules = {"map": net.map_encoder, "embedding": net.lower.encoder,
             "prefix": net.lower.transformer_encoder, "tail": net.tail.blocks, "norm": net.tail.norm,
             "reader": net.reader, "generator": net.navigation, "critic": net.critic}
+    if hasattr(net.navigation, "refine"):
+        modules["refine"] = net.navigation.refine
+        modules["generator"] = net.navigation.mix
+    return modules
 
 
 def sample_weights(net):
@@ -474,6 +484,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     finally:
         net.critic.requires_grad_(True)
     net.train()
+    if hasattr(net.navigation, "refine"):
+        net.lower.eval()
     encoded = training_map(ctx, net, b.scene)
     with torch.autocast("cuda", dtype=torch.bfloat16):
         supervised, evidence = supervision(net, encoded, b, audit, frozen, words=words)
@@ -492,7 +504,16 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
         changes = None
         if before is not None:
             changes = {k: float((v-before[k]).abs().max()) for k, v in sample_weights(net).items()}
-            if not all(value > 0 for value in changes.values()):
+            exempt = set()
+            if hasattr(net.navigation, "refine"):
+                exempt.update(("embedding", "prefix"))
+                if (any(p.requires_grad or p.grad is not None for p in net.lower.parameters())
+                        or any(changes[k] != 0 for k in exempt)):
+                    raise RuntimeError("Frozen NeoBERT prefix changed")
+                if b.labels is None:
+                    # Endpoint-only supervision may have no mixed policy group.
+                    exempt.update(("refine", "generator"))
+            if not all(changes[k] > 0 for k in changes.keys() - exempt):
                 raise RuntimeError(f"Missing update in full training: {changes}")
         labels, mask = examples[1][1:]
         for span in b.spans:
@@ -504,7 +525,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                       auxiliary=auxiliary, sampled_max_change=changes,
                       grpo=trace, natural=examples[0][1].tolist(), shared=labels.tolist(),
                       keep=mask.tolist(), spans=[list(span) for span in b.spans],
-                      clean=evidence.get("clean"), loss=values.tolist())
+                      clean=evidence.get("clean"), experience=evidence.get("experience"), loss=values.tolist())
     else:
         checks = None
     return values, checks
@@ -528,6 +549,14 @@ def schedule(data, epoch):
 
 
 def train_epoch(ctx, arm, epoch, *, added=None):
+    for result in train_steps(ctx, arm, epoch, added=added):
+        if result is not None:
+            return result
+    raise RuntimeError("Missing epoch measurements")
+
+
+def train_steps(ctx, arm, epoch, *, added=None):
+    """Yield at optimizer boundaries so matched arms can share immutable inputs."""
     seen, points, batch_counts = Counter(), 0, Counter()
     added_counts, added_points = Counter(), 0
     average = None
@@ -545,6 +574,8 @@ def train_epoch(ctx, arm, epoch, *, added=None):
         before = time.perf_counter()
         src, n = b.source, len(b.starts)
         audit = not seen[src] or step % 250 == 0 or step == len(ctx.data)
+        if hasattr(arm.module.navigation, "refine"):
+            audit |= (step + epoch * 173) % 409 == 0
         audit |= use_rl and stats[src]["online"]["batches"] % 40 == 0
         seed = t.k.SEED + epoch * len(ctx.data) + step
         extra = added[step-1] if added is not None else None
@@ -572,6 +603,7 @@ def train_epoch(ctx, arm, epoch, *, added=None):
                   "ms/batch", round(1000*elapsed/step, 2), "keypoints/s", round((points+added_points)/elapsed, 1),
                   "GRPO mixed", sum(s["online"]["mixed"] for s in stats.values()),
                   "peak GiB", round(torch.cuda.max_memory_allocated()/2**30, 2), flush=True)
+        yield None
     if seen != ctx.expected or points != ctx.points or not torch.isfinite(total).all():
         raise ValueError("Missing supervision or nonfinite objective")
     for src, count in batch_counts.items():
@@ -586,7 +618,7 @@ def train_epoch(ctx, arm, epoch, *, added=None):
             raise ValueError("Incomplete joint updates")
     t.check_frozen(ctx)
     print("Online policy rollouts", epoch, {src: s["online"] for src, s in stats.items()}, flush=True)
-    return dict(batches=len(ctx.data), examples=seen, points=points, seconds=elapsed, times=seconds,
+    yield dict(batches=len(ctx.data), examples=seen, points=points, seconds=elapsed, times=seconds,
                 added=added_counts, added_points=added_points,
                 loss=avg[0], critic=avg[1], feedback=avg[2], proposals=stats)
 
@@ -599,8 +631,9 @@ def restore_joint(ctx, arm, through):
     best = t.read(folder/"best.json")
     last = torch.load(folder/"latest.pt", map_location="cpu", mmap=True, weights_only=True)
     status = t.k.phase_status(rows, "joint")
-    if (not 0 < through < ctx.end_epoch or len(rows) != through or selection["epochs"] != through
-            or selection["end_epoch"] != ctx.end_epoch or status["best"] != best["tag"]
+    if (through <= 0 or (ctx.end_epoch is not None and through >= ctx.end_epoch)
+            or len(rows) != through or selection["epochs"] != through
+            or selection.get("end_epoch") != ctx.end_epoch or status["best"] != best["tag"]
             or best not in rows or selection["stop"] or last["tag"] != rows[-1]["tag"]
             or any(r["training"]["batches"] != len(ctx.data)
                    or r["training"]["examples"] != ctx.expected

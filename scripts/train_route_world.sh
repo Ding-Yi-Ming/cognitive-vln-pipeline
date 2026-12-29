@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# One matched worker, separate checks for epoch boundaries and terminal results.
+set -euo pipefail
+umask 077
+session=navigation-research
+wake="$HOME/.local/share/research-tools/codex_wake_on_result.py"
+msg="第 37 组 A/B 从第 35 组 joint-01 严格继承。先读 reports/navigation/研究问题与证据.md 与 runs/v3_research/PLAN.md 顶部。每轮分析完整 R2R 的逐题得失、五候选覆盖与错选、长路线、方位与物体、训练实样和速度，区分地图证据、生成与评分。按实证提出可证伪假设再改进。只冻结继承的 NeoBERT 词嵌入和前 26 层。以正式 R2R 成功数、SPL、nDTW 择优，核对最佳回放、英语 RxR 和同楼泛化。主动修复失败，按用户指示从胜者继续迭代，保持小时与终态回执，不恢复旧组，不打包。"
+case "$1" in
+  --feedback)
+    cd "$2"
+    echo "$$" > wake.pid
+    exec "$wake" --thread "$(cat ../codex-thread.txt)" --directory "$PWD" \
+      --stage analysis.exit --progress-interval 0 --description "本轮评测完成，主任务仍有独立回执。$msg" >>wake.log 2>&1 ;;
+  --watch)
+    cd "$2"
+    echo "$$" > wake.pid
+    exec "$wake" --thread "$(cat codex-thread.txt)" --directory "$PWD" \
+      --stage "runner.exit:$(cat runner.pid)" --stage preflight.exit --stage features.exit \
+      --stage fit.exit --stage verify.exit --stage select.exit --progress-interval 3600 \
+      --description "$msg" >>wake.log 2>&1 ;;
+  --run)
+    root=$2
+    out=$3
+    parent=$4
+    exec >>"$out/train.log" 2>&1
+    trap 'rc=$?; printf "%s\n" "$rc" >"$out/runner.exit"; exit "$rc"' EXIT
+    echo "$$" >"$out/runner.pid"
+    cd "$root"
+    exec 9>"$root/runs/route-adaptation.lock"
+    flock -x 9
+    test ! -e "$out/user-paused.json"
+    src=$(cat runs/map_point_policy_joint_c8/source.path)
+    nav=$(cat runs/static_map_spatial_c9/source.path)
+    export PYTHONPATH="$nav:$out/code:$root/artifacts/static-map-20261218/deps:$src"
+    export CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+    export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True XFORMERS_IGNORE_FLASH_VERSION_CHECK=1
+    export PYTHONUNBUFFERED=1 MAGNUM_LOG=quiet HABITAT_SIM_LOG=quiet HF_HUB_OFFLINE=1
+    export TOKENIZERS_PARALLELISM=false MKL_THREADING_LAYER=SEQUENTIAL
+    cd "$src"
+    date -u
+    "$root/.model/bin/python" "$out/code/train_route_world.py" "$root" "$parent" "$out" &
+    echo "$!" >"$out/trainer.pid"
+    wait "$!"
+    date -u ;;
+  *)
+    test "$#" = 2
+    root=$(cd "$(dirname "$0")/.." && pwd -P)
+    parent=$(realpath -e "$1")
+    out=$(realpath -m "$2")
+    test -f "$parent/joint/best.pt"
+    test "$(cat "$parent/verify.exit")" = 0
+    test ! -e "$parent/user-paused.json"
+    cd "$root"
+    "$wake" --thread "$CODEX_THREAD_ID" --probe
+    tmux has-session -t "=$session" 2>/dev/null || tmux new-session -d -s "$session" -n work -c "$root"
+    if tmux list-windows -t "$session" -F '#W' | grep -Eq '^world-(fit|watch)$'; then
+      echo "A paired worker or watch already exists" >&2
+      exit 1
+    fi
+    mkdir "$out"
+    mkdir "$out/code"
+    cp scripts/*.py scripts/keypoint_paths.cpp scripts/train_route_world.sh "$out/code/"
+    git rev-parse HEAD >"$out/revision.txt"
+    git diff HEAD -- scripts >"$out/source.patch"
+    printf '%s\n' "$CODEX_THREAD_ID" >"$out/codex-thread.txt"
+    tmux new-window -d -t "$session" -n world-fit -c "$root" bash "$out/code/train_route_world.sh" --run "$root" "$out" "$parent"
+    for i in {1..100}; do
+      if [[ -s $out/runner.pid ]]; then break; fi
+      sleep .1
+    done
+    test -s "$out/runner.pid"
+    tmux new-window -d -t "$session" -n world-watch -c "$root" bash "$out/code/train_route_world.sh" --watch "$out"
+    echo "Started $out in tmux $session. Attach with tmux attach -t $session" ;;
+esac

@@ -132,7 +132,8 @@ class NodeDiffusion(nn.Module):
         slots = torch.arange(counts.size(1), device=counts.device)
         return counts.masked_fill(slots[None] >= state.remaining[:, None], -torch.inf)
 
-    def forward(self, state, tokens, lengths, owner, *, keys=None, draws=1, conditioned_task=None):
+    def forward(self, state, tokens, lengths, owner, *, keys=None, draws=1, conditioned_task=None,
+                teaching=None):
         """Each row is one noisy route. Several routes may share one map read."""
         slots = torch.arange(tokens.size(1), device=tokens.device)
         left = lengths[:, None] - 1 - slots
@@ -155,6 +156,8 @@ class NodeDiffusion(nn.Module):
         depth = state.depth[owner]
         too_far = depth + lengths[:, None] - 1 > state.remaining[owner, None]
         scores[:, 0].masked_fill_((depth == 0) | too_far, -torch.inf)
+        if hasattr(self, "refine"):
+            scores = self.refine(state, x, scores, tokens, left >= 0, owner, keys, draws, task, teaching)
         return scores
 
     def loss(self, state, targets, stop_mask):

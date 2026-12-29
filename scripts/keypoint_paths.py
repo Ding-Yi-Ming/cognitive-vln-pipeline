@@ -105,7 +105,7 @@ def _routes():
         run = kernel.routes
     columns = np.ctypeslib.ndpointer(np.int64, ndim=1, flags="C_CONTIGUOUS")
     costs = np.ctypeslib.ndpointer(np.float64, ndim=1, flags="C_CONTIGUOUS")
-    run.argtypes = [ctypes.c_int64] * 3 + [columns, columns, costs] + [ctypes.c_void_p] * 4
+    run.argtypes = [ctypes.c_int64] * 3 + [columns, columns, costs] + [ctypes.c_void_p] * 5
     run.restype = ctypes.c_int
     run.alignment = kernel.alignment
     run.alignment.argtypes = [ctypes.c_int64, ctypes.c_int64, costs, costs]
@@ -158,26 +158,28 @@ class PointIndex:
             departure = np.empty(n, np.int64)
             predecessor = np.empty(n, np.int64)
             if _routes()(n, start, start+1, *csr, distance.ctypes.data, departure.ctypes.data,
-                         predecessor.ctypes.data, None):
+                         predecessor.ctypes.data, None, None):
                 raise MemoryError("Could not build a route tree")
             return distance, departure, predecessor
 
         self.tree = tree
 
-    def distances(self):
+    def distances(self, *, events=False):
         """Compute both all-pairs tables once per map, in disjoint blocks of rows."""
         from concurrent.futures import ThreadPoolExecutor
         import numpy as np
 
         n = len(self.rows)
         meters = np.empty((n, n), np.float32)
-        hops = np.empty((n, n), np.uint8)
+        hops = None if events else np.empty((n, n), np.uint8)
+        paths = np.empty((n, n, 4), np.int16) if events else None
         run = _routes()
         block = max(512, (n + 3) // 4)
 
         def fill(start):
             if run(n, start, min(n, start + block), *self._csr, meters[start].ctypes.data,
-                   None, None, hops[start].ctypes.data):
+                   None, None, None if events else hops[start].ctypes.data,
+                   paths[start].ctypes.data if events else None):
                 raise MemoryError("Could not build navigation distances")
 
         if n <= block:
@@ -185,7 +187,7 @@ class PointIndex:
         else:
             with ThreadPoolExecutor(max_workers=4) as workers:
                 list(workers.map(fill, range(0, n, block)))
-        return meters, hops
+        return meters, paths if events else hops
 
     def path(self, source, target):
         """Follow the same predecessors used to score points at this pose."""
