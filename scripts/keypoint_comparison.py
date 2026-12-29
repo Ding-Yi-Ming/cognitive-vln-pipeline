@@ -28,7 +28,9 @@ def site_table(memory, nearby):
     index = memory.index
     if hasattr(index, "_endpoint_sites"):
         return index._endpoint_sites
-    with torch.autocast(nearby.device.type, enabled=False):
+    # These immutable features may first be built during an inference probe
+    # and later become inputs of the trainable site projection.
+    with torch.inference_mode(False), torch.no_grad(), torch.autocast(nearby.device.type, enabled=False):
         text = memory.descriptions.float()
         membership = memory.members[memory.rows].float()
         room = membership @ text[memory.regions] / membership.sum(1, True).clamp_min(1)
@@ -204,6 +206,11 @@ class EndpointCritic(nn.Module):
         return (ids, words, visible, sites.descriptions, to_device(split),
                 to_device(motion), to_device(unique), mass)
 
+    @staticmethod
+    def coverage_logits(mass):
+        """Original score before the learned pairwise vote."""
+        return torch.logit(.01 + .98 * mass)
+
     def forward(self, ids, words, visible, sites, split, motion, unique, mass, *, natural=None):
         task = self.words(words.float())
         # Shared map projection. Endpoints and branch nodes read the original
@@ -218,7 +225,7 @@ class EndpointCritic(nn.Module):
         different = ids[:, :, None] != ids[:, None, :]
         valid = unique[:, None, :] & different
         # Only a relative preference can change the untrained coverage order.
-        base = torch.logit(.01 + .98 * mass)
+        base = self.coverage_logits(mass)
 
         def scores(k):
             keep = valid[:, :k, :k]

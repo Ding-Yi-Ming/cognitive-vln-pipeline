@@ -24,6 +24,8 @@ GROUP_COUNTS = {"r2r": 3389, "rxr": 5746, "r2r_endpoint": 38, "rxr_endpoint": 18
 
 
 class JointPolicy(t.LanguagePolicy):
+    record_coverage = False
+
     def read_departure(self, memory, inputs):
         state = super().read_departure(memory, inputs)
         state.map_memory = memory
@@ -31,7 +33,7 @@ class JointPolicy(t.LanguagePolicy):
         return state
 
     def select(self, state, starts):
-        return ranking.choose(self, state, starts)
+        return ranking.choose(self, state, starts, record_coverage=self.record_coverage)
 
 
 @dataclass
@@ -141,10 +143,31 @@ def prepare(ctx, prepared):
     return novel
 
 
-def make_arm(ctx, text_sets):
+def reader_parameters(net):
+    """The block tested in the paired inference swaps. Language projection stays live."""
+    return {k: p for k, p in net.reader.named_parameters()
+            if k.startswith(("rounds.", "pose.", "spatial.", "norm."))}
+
+
+def check_reader(net, reference):
+    expected = reader_parameters(reference)
+    actual = reader_parameters(net)
+    if (not actual or actual.keys() != expected.keys() or
+            any(p.requires_grad or p.grad is not None or not torch.equal(p, expected[k])
+                for k, p in actual.items())):
+        raise RuntimeError("Fixed reader differs from the original reader")
+
+
+def make_arm(ctx, text_sets, *, fixed_reader=False):
     net = JointPolicy(ctx.c).cuda()
     net.load_state_dict(ctx.net.state_dict(), strict=True)
-    parts = {"policy": list(net.parameters())}
+    locked = set(reader_parameters(net).values()) if fixed_reader else set()
+    if fixed_reader:
+        for p in locked:
+            p.requires_grad_(False)
+        check_reader(net, ctx.net)
+        net.record_coverage = True
+    parts = {"policy": [p for p in net.parameters() if p not in locked]}
     tok, lower, net.tail = t.split_encoder(Path(ctx.c["data"]["text_root"]))
     net.bank = t.InstructionBank()
     net.eval()
@@ -155,14 +178,22 @@ def make_arm(ctx, text_sets):
     del lower
     net.critic = ranking.EndpointCritic(ctx.c["model"], t.WIDTHS["endpoint"]).cuda()
     parts.update(language=list(net.tail.parameters()), critic=list(net.critic.parameters()))
-    if (len(set(net.parameters())) != sum(map(len, parts.values()))
-            or not all(p.requires_grad for p in net.parameters())):
+    trained = [p for group in parts.values() for p in group]
+    if (len(set(trained)) != len(trained) or set(net.parameters()) != set(trained) | locked
+            or not all(p.requires_grad for p in trained)):
         raise ValueError("Incomplete parameter groups")
     opt = torch.optim.AdamW([dict(params=p, name=name, lr=RATES[name]) for name, p in parts.items()],
                             weight_decay=.01, fused=True)
     sizes = {k: sum(p.numel() for p in v) for k, v in parts.items()}
     print("Trainable", sizes, "rates", RATES, flush=True)
     t.write(ctx.out/"trainable.json", sizes)
+    if fixed_reader:
+        cfg = t.read(ctx.out/"config.json")
+        cfg.update(fixed_reader=sum(p.numel() for p in locked),
+                   fixed_reader_names=list(reader_parameters(net)),
+                   selection="learned endpoint score", diagnostic="same candidates without learned vote")
+        t.write(ctx.out/"config.json", cfg)
+        print("Fixed reader", cfg["fixed_reader"], "parameters", flush=True)
     ctx.geometry = {}
     with torch.no_grad():
         ctx.encoded = {sc: net.encode(ctx.maps(ctx.maps.memories[sc])) for sc in sorted(ctx.maps.allowed)}
@@ -488,7 +519,7 @@ def restore_joint(ctx, arm, through):
                 next_seed=t.k.SEED+(through+1)*len(ctx.data)+1)
 
 
-def resume(base, snapshot, prepared, out, through):
+def resume(base, snapshot, prepared, out, through, *, fixed_reader=False):
     """Warm the immutable inputs in parallel, then wait for the old writer lock."""
     import fcntl
 
@@ -500,10 +531,12 @@ def resume(base, snapshot, prepared, out, through):
         ctx = t.setup(base, snapshot, prepared, root, "joint")
         ctx.end_epoch = t.ADAPTATION_EPOCHS
         novel = prepare(ctx, prepared)
+        if bool(t.read(out/"config.json").get("fixed_reader")) != fixed_reader:
+            raise ValueError("Changed reader freezing on resume")
+    with t.k.stage(root, "features"):
+        arm = initialize(ctx, novel, fixed_reader=fixed_reader)
         if t.read(root/"config.json") != t.read(out/"config.json"):
             raise ValueError("Changed joint training settings")
-    with t.k.stage(root, "features"):
-        arm = initialize(ctx, novel)
         t.check_frozen(ctx)
         for name in ("trainable.json", "text-checks.json"):
             if t.read(out/name) != t.read(root/name):
@@ -515,18 +548,20 @@ def resume(base, snapshot, prepared, out, through):
         t.exit_if_paused(out)
         ctx.out, arm.folder = out, out/"joint"
         info = restore_joint(ctx, arm, through)
+        if fixed_reader:
+            check_reader(arm.module, ctx.net)
         info.update(revision=(root/"revision.txt").read_text().strip())
         t.write(root/"resumed.json", info)
         print("Resumed joint", info, flush=True)
         fit(ctx, arm, root)
 
 
-def initialize(ctx, novel):
+def initialize(ctx, novel, *, fixed_reader=False):
     def text_sets():
         yield from t.raw_inputs(ctx.c, ctx.info, ctx.inputs, ctx.wording)
         yield "endpoint", novel
 
-    arm = make_arm(ctx, text_sets())
+    arm = make_arm(ctx, text_sets(), fixed_reader=fixed_reader)
     ctx.ev.decision = ctx.seen.decision = "rank_diffusion_routes_at_departure_then_follow_one_to_stop"
     return arm
 
@@ -537,13 +572,17 @@ def fit(ctx, arm, folder):
         for epoch in range(len(arm.rows)+1, ctx.end_epoch+1):
             stats = train_epoch(ctx, arm, epoch)
             t.exit_if_paused(ctx.out)
+            if arm.module.record_coverage:
+                check_reader(arm.module, ctx.net)
             t.validate(evaluation, arm, epoch, stats)
     with t.k.stage(folder, "verify"):
         t.exit_if_paused(ctx.out)
         t.finish(evaluation, arm)
+        if arm.module.record_coverage:
+            check_reader(arm.module, ctx.net)
 
 
-def run(base, snapshot, prepared, out):
+def run(base, snapshot, prepared, out, *, fixed_reader=False):
     with t.k.stage(out, "preflight"):
         ctx = t.setup(base, snapshot, prepared, out, "joint")
         ctx.end_epoch = t.ADAPTATION_EPOCHS
@@ -552,7 +591,7 @@ def run(base, snapshot, prepared, out):
     with t.k.stage(out, "features"):
         started = time.perf_counter()
 
-        arm = initialize(ctx, novel)
+        arm = initialize(ctx, novel, fixed_reader=fixed_reader)
         t.check_frozen(ctx)
         initial = ctx.ev.run(arm.module, ctx.maps, 0, out/"untrained")
         changes = t.compare(out/"baseline", out/"untrained")
@@ -568,6 +607,7 @@ if __name__ == "__main__":
     for name in ("base", "snapshot", "prepared", "out"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--through", type=int)
+    parser.add_argument("--fixed-reader", action="store_true")
     args = vars(parser.parse_args())
     through = args.pop("through")
     if through is None:

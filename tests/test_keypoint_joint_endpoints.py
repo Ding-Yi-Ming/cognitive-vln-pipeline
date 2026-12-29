@@ -8,6 +8,71 @@ import train_joint_endpoints as joint
 from keypoint_ranking import Proposal, targets
 
 
+def test_reader_control_keeps_language_projection_trainable_and_detects_drift():
+    import copy
+    from keypoint_policy import FullReader
+
+    config = dict(hidden_dim=32, attention_heads=4, dropout=0., interaction_rounds=2,
+                  text_dim=768, language_ffn_dim=64)
+    original = N(reader=FullReader(config).requires_grad_(False))
+    net = copy.deepcopy(original)
+    net.reader.requires_grad_(True)
+    fixed = joint.reader_parameters(net)
+    for p in fixed.values():
+        p.requires_grad_(False)
+    assert set(p for p in net.reader.parameters() if p.requires_grad) == set(net.reader.language.parameters())
+    joint.check_reader(net, original)
+    with torch.no_grad():
+        net.reader.norm.weight.add_(1.)
+    with pytest.raises(RuntimeError, match="Fixed reader"):
+        joint.check_reader(net, original)
+
+
+def test_inference_first_geometry_and_site_cache_can_backpropagate():
+    import numpy as np
+    from keypoint_plan import decision_geometry
+    from keypoint_comparison import site_table
+
+    class Index:
+        def distances(self):
+            return np.array([[0., 3.], [1., 0.]]), None
+
+    ix = Index()
+    m = N(index=ix, rows=torch.tensor([0, 1]), regions=torch.tensor([2]),
+          descriptions=torch.ones(3, 4), members=torch.ones(3, 1),
+          links=torch.empty((2, 0), dtype=torch.long), link_features=torch.empty((0, 1)),
+          passages=torch.empty((2, 0), dtype=torch.long))
+    with torch.inference_mode():
+        _, cached = decision_geometry(ix, "cpu", 3.)
+        table = site_table(m, cached)
+    _, nearby = decision_geometry(ix, "cpu", 3.)
+    sites = site_table(m, nearby)
+    assert cached is nearby and sites is table
+    assert not nearby.is_inference() and not sites.descriptions.is_inference()
+    x = torch.ones(1, 2, requires_grad=True)
+    y = torch.ones(8, 1, dtype=torch.bfloat16, requires_grad=True)
+    ((x @ nearby.T).sum() + (sites.descriptions @ y).sum()).backward()
+    assert x.grad.abs().sum() > 0 and y.grad.abs().sum() > 0
+
+
+def test_same_five_routes_coverage_excludes_incomplete_and_exact_radius(monkeypatch):
+    import keypoint_reader_coverage as diagnostic
+
+    def replay(index, start, points, complete):
+        return dict(nodes=[start] + points, status="STOP" if complete else "MOVE_LIMIT")
+
+    monkeypatch.setattr(diagnostic, "replay", replay)
+    ranking = dict(chosen=1, options=[[k] for k in range(1, 6)], complete=[False] + [True]*4,
+                   scores=[.99, .8, .7, .6, .4], coverage_scores=[.95, .6, .8, .8, .2])
+    row = dict(nodes=[0, 2], success=False, status="STOP", ranking=ranking)
+    stats = diagnostic.compare_one(row, None, dict(enumerate(range(6))), {2: 3., 3: 2.9, 4: 3.2, 5: 5.}.get)
+    assert stats["learned_lost"] == stats["coverage"] == stats["available"] == 1
+    assert stats["learned"] == stats["anchor"] == 0
+    ranking["chosen"] = 0
+    with pytest.raises(ValueError, match="winner"):
+        diagnostic.compare_one(row, None, dict(enumerate(range(6))), float)
+
+
 def example(eid, labels, stop=7, rotation=(0, 0, 0, 1)):
     start = N(eid=eid, node=1, rotation=rotation)
     y = torch.tensor(labels)

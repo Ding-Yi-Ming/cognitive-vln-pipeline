@@ -97,16 +97,23 @@ def winners(scores, groups):
 
 
 @torch.no_grad()
-def choose(net, state, starts):
+def choose(net, state, starts, *, record_coverage=False):
     from keypoint_plan import decision_geometry
     geom = decision_geometry(state.index, state.here.device, net.radius)
     groups = propose(net, state, starts, geom, None)
     features = EndpointCritic.inputs(state, groups, geom[1], starts)
     values = net.critic(*features).sigmoid()
     selected = winners(values, groups).tolist()
-    return [(grp[j].points, dict(chosen=j, scores=row, complete=[q.complete for q in grp],
-                                 options=[[state.index.graph.ids[u] for u in q.points] for q in grp]))
-            for grp, j, row in zip(groups, selected, values.tolist(), strict=True)]
+    plans = [(grp[j].points, dict(chosen=j, scores=row, complete=[q.complete for q in grp],
+                                  options=[[state.index.graph.ids[u] for u in q.points] for q in grp]))
+             for grp, j, row in zip(groups, selected, values.tolist(), strict=True)]
+    if record_coverage:
+        # Retain exactly the same five draws, including infeasible ones. Only
+        # the normal learned winner above is executed and used for selection.
+        coverage = EndpointCritic.coverage_logits(features[-1]).sigmoid()
+        for (_, record), scores in zip(plans, coverage.tolist(), strict=True):
+            record["coverage_scores"] = scores
+    return plans
 
 
 def targets(groups, starts, stops):
