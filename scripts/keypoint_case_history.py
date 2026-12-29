@@ -458,11 +458,11 @@ def turnover_reason(row, votes):
     if row["status"] == "全部成功":
         return "所有方案均成功"
     if row["status"] == "全部失败":
-        if row["candidate_hits"] or row["joint_any"]:
+        if row["candidate_hits"] or row["joint_any"] or row.get("full_hits"):
             return "五候选里有正确终点却未选中"
         if row["entered"]:
             return "执行曾进入目标范围但未停对"
-        if row["candidate_passed"] or row["joint_entered"]:
+        if row["candidate_passed"] or row["joint_entered"] or row.get("full_entered"):
             return "仅未选路线经过目标"
         return "所有已回放路线都没进入目标范围"
     if row["core"] == "全部成功":
@@ -502,19 +502,27 @@ def trajectory_change(first, second):
 
 
 def summarize_replays(table, history, folder, split):
-    """Only use the verified group 32 winner, without borrowing any training epoch."""
-    data = unique(rows(folder / f"32-{split}.jsonl.gz"), lambda r: r["id"])
-    if data.keys() != table.keys():
-        raise ValueError("Incomplete diffusion replay roster")
-    for i, item in data.items():
-        r = table[i]
-        options = item["options"]
-        if item["scene"] != r["scene"] or len(options) != (5 if r["attached"] else 0):
-            raise ValueError("Inconsistent replay roster")
-        if r["attached"] and options[item["chosen"]]["success"] != history["32"][i]:
-            raise ValueError("Replay disagrees with winner")
-        r["joint_any"] = int(any(o["success"] for o in options))
-        r["joint_entered"] = int(any(o["entered"] for o in options))
+    """Check the five candidates against each selected single-pass policy."""
+    for key in ("32", "35"):
+        if key not in history:
+            continue
+        data = unique(rows(folder / f"{key}-{split}.jsonl.gz"), lambda r: r["id"])
+        if data.keys() != table.keys():
+            raise ValueError(f"Incomplete diffusion replay roster for {key}")
+        for i, item in data.items():
+            r = table[i]
+            options = item["options"]
+            if item["scene"] != r["scene"] or len(options) != (
+                5 if r["attached"] else 0
+            ):
+                raise ValueError(f"Inconsistent replay roster for {key}/{i}")
+            if r["attached"] and options[item["chosen"]]["success"] != history[key][i]:
+                raise ValueError(f"Replay disagrees with winner for {key}/{i}")
+            prefix = "joint" if key == "32" else "full"
+            r[prefix + "_hits"] = sum(o["success"] for o in options)
+            r[prefix + "_entered"] = int(any(o["entered"] for o in options))
+    for i, r in table.items():
+        r["joint_any"] = int(r["joint_hits"] > 0)
         r["evidence"] = turnover_reason(r, {k: h[i] for k, h in history.items()})
     return dict(Counter(r["evidence"] for r in table.values()))
 
@@ -578,12 +586,14 @@ def export(folder, split, eps, h, raw, lens, selected, counts, replays):
         "worst_ne": "最大终点误差米",
         "candidate_hits": "27同五条中成功条数",
         "candidate_passed": "27任一候选曾进入",
-        "joint_any": "32任一候选能成功",
+        "joint_hits": "32组五条中成功条数",
         "joint_entered": "32任一候选曾进入",
         "evidence": "跨方案变化或失败位置",
         "only_success": "唯一成功方案",
         "only_failure": "唯一失败方案",
     }
+    if "35" in h:
+        names.update(full_hits="35组五条中成功条数", full_entered="35任一候选曾进入")
     keys = list(h)
     tag = "R2R" if split == "R" else "RxR-en"
     with (folder / (tag + "-cases.csv")).open(

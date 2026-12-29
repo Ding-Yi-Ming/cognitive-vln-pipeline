@@ -105,6 +105,39 @@ def test_frozen_generator_and_single_route_flips_are_not_double_counted():
     assert "未选中" in records.turnover_reason(row, votes)
 
 
+def test_full_replay_can_reveal_a_missed_candidate(monkeypatch, tmp_path):
+    table = {
+        "i": {
+            "scene": "s",
+            "attached": 1,
+            "status": "全部失败",
+            "candidate_hits": 0,
+            "candidate_passed": 0,
+            "entered": 0,
+        }
+    }
+    history = {"32": {"i": 0}, "35": {"i": 0}}
+
+    def replay(path):
+        wins = [False, path.name.startswith("35-"), False, False, False]
+        return [
+            {
+                "id": "i",
+                "scene": "s",
+                "chosen": 0,
+                "options": [{"success": w, "entered": w} for w in wins],
+            }
+        ]
+
+    monkeypatch.setattr(records, "rows", replay)
+    records.summarize_replays(table, history, tmp_path, "X")
+    assert table["i"]["joint_hits"] == 0 and table["i"]["full_hits"] == 1
+    assert "未选中" in table["i"]["evidence"]
+    history["35"]["i"] = 1
+    with pytest.raises(ValueError, match="winner for 35"):
+        records.summarize_replays(table, history, tmp_path, "X")
+
+
 def test_rivals_need_the_same_heading_and_disjoint_goal_balls():
     import keypoint_best_diagnosis as diagnostic
 

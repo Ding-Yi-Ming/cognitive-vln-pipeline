@@ -4,7 +4,7 @@
 
 ## 哪些问题会随方案改变
 
-2026 年 12 月 29 日核对了 8 个保留完整逐题结果的最佳权重。每次独立训练只用正式选中的最佳权重，R2R 和英语 RxR 使用相同权重。成功要求有效 STOP 且 Habitat 测地距离严格小于 3 米。两列都是未见楼验证集。R2R 同时用于选模。
+2026 年 12 月 29 日核对了 9 个保留完整逐题结果的最佳权重。每次独立训练只用正式选中的最佳权重，R2R 和英语 RxR 使用相同权重。成功要求有效 STOP 且 Habitat 测地距离严格小于 3 米。两列都是未见楼验证集。R2R 同时用于选模。
 
 | 方案 | 选中轮次 | R2R 成功数 / 1,839 | 英语 RxR 成功数 / 3,669 |
 |---|---:|---:|---:|
@@ -16,14 +16,15 @@
 | 28 继续监督 | 2 | 1,142 | 1,855 |
 | 28 成功奖励 GRPO | 1 | 1,137 | 1,853 |
 | 32 联合训练 | 1 | 1,170 | 1,874 |
+| 35 全量训练 | 1 | 1,181 | 1,911 |
 
-第 23 组强化学习续训仍选中原第 9 轮，只计一次。只有汇总数的组、已清理的记录和未完成的组不参与统计。35、36 组完成正式复核后再加入。多组从第 26 组初始化，结果有相关性。
+第 23 组强化学习续训仍选中原第 9 轮，只计一次。只有汇总数的组、已清理的记录和未完成的组不参与统计。第 36 组完成正式复核后再加入。表内所有方案都用原地图，完整地图的复评单列。多组从第 26 组初始化，结果有相关性。
 
 | 同一指令跨方案结果 | R2R | 英语 RxR |
 |---|---:|---:|
-| 全部成功 | 776 | 1,097 |
-| 有成有败 | 670 | 1,356 |
-| 全部失败 | 393 | 1,216 |
+| 全部成功 | 765 | 1,082 |
+| 有成有败 | 691 | 1,405 |
+| 全部失败 | 383 | 1,182 |
 
 ## 复查方法
 
@@ -31,21 +32,23 @@
 
 [候选回放](../../scripts/keypoint_candidate_errors.py)在原图上展开有向最短路，沿用官方测距和步数限制。[配对诊断](../../scripts/keypoint_best_diagnosis.py)逐题检查可达停点，匹配同起点、朝向、目标与参考路径的三条指令。对照目标的直线间距至少 6 米，以保证两处的成功范围不重叠。使用目标标签的检查均在评测结束后离线运行。
 
-服务器上以仓库根目录为工作目录，在 `navigation-research` 的独立 tmux 窗口运行。已核验的第 32 组回放位于 `runs/v3_research/case35/diffusion`，沿用它时从第二段开始。
+服务器上以仓库根目录为工作目录，在 `navigation-research` 的独立 tmux 窗口运行。已核验的第 32 和 35 组回放位于 `runs/v3_research/case35/diffusion`，沿用它时从第二段开始。
 
 ```bash
 set -eu
 root="$PWD"
 case_dir="$root/runs/v3_research/case35"
 base="$root/runs/map_point_policy_joint_iteration_26_volume"
-joint="$root/runs/map_point_policy_joint_iteration_32_joint"
 src=$(cat runs/map_point_policy_joint_c8/source.path)
 mkdir -p "$case_dir/diffusion"
-for split in r2r rxr-en; do
+for arm in 32_joint 35_full; do
+  joint="$root/runs/map_point_policy_joint_iteration_$arm"
+  for split in r2r rxr-en; do
     tag=R
     if [ "$split" = rxr-en ]; then tag=X; fi
     PYTHONPATH="$root/scripts:$root:$src" "$root/.sim/bin/python" scripts/keypoint_candidate_errors.py \
-        "$base/data/config.json" "$joint/joint/best-eval" "$split" "$case_dir/diffusion/32-$tag.jsonl.gz"
+        "$base/data/config.json" "$joint/joint/best-eval" "$split" "$case_dir/diffusion/${arm%%_*}-$tag.jsonl.gz"
+  done
 done
 
 python3 scripts/keypoint_case_history.py "$case_dir/result"

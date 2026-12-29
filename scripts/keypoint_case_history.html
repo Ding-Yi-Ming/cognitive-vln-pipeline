@@ -40,7 +40,7 @@ td.info{font-size:1rem;color:#142b44;padding:.85rem}td.info small{margin-top:.4r
 <select id="length" aria-label="路线长度"><option value="">所有长度</option><option value="1">参考路线 ≥ 12 米</option><option value="0">参考路线 &lt; 12 米</option></select>
 <select id="failure" aria-label="跨方案变化或失败位置"></select>
 <select id="reason" aria-label="题目特征">
-<option value="">所有题目特征</option><option value="locked">第 27、32 组均无成功候选</option>
+<option value="">所有题目特征</option><option value="locked">已回放的五候选方案均无成功候选</option>
 <option value="other">本句全错，同路另一说法全对</option>
 <option value="allmiss">同路三种说法全部失败且起点接入</option>
 <option value="rival">落在同起点其他目标</option>
@@ -51,7 +51,7 @@ td.info{font-size:1rem;color:#142b44;padding:.85rem}td.info small{margin-top:.4r
 <details><summary>统计口径和阅读方法</summary>
 <p>每个已完成且保存了完整逐题记录的扩散导航训练方案仅取 R2R 验证选出的最佳权重。英语 RxR 使用相同权重。第 23 组的 GRPO 续训仍选中原第 9 轮，计一次。第 26 组起多个方案共享初始化，不能把各列当作独立投票。</p>
 <p>每列显示正式成败和终点测地误差，单位为米。成功要求有效 STOP 且误差严格小于 3 米。对照按指令编号匹配。第 23 组仅保留逐题指标，无法复原它的每一步分岔。经过目标的备选路线和诊断用可达停点都不计入成功。</p>
-<p>“选路”对比第 26 组单路线和第 27 组两个评分器。“单路线训练”对比第 26 组、第 27 组语言训练和第 28 组两套训练。两类标签记录哪些对照出现成败变化，不能直接推断单个模块的因果效果。五候选回放仅指第 27、32 组。</p>
+<p>“选路”对比第 26 组单路线和第 27 组两个评分器。“单路线训练”对比第 26 组、第 27 组语言训练和第 28 组两套训练。两类标签记录哪些对照出现成败变化，不能直接推断单个模块的因果效果。五候选回放涵盖第 27、32 组及已完成复核的第 35 组，使用各组训练时的地图。</p>
 </details>
 <div id="pager" class="row"><b id="count"></b><div class="row"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div></div>
 <div class="grid" id="grid"><table><thead><tr id="columns"></tr></thead><tbody id="rows"></tbody></table></div>
@@ -75,7 +75,7 @@ function load(key){
  for(const h of ["编号","指令与同路题号","本次改动",...ds.keys.map((k,i)=>k+" · "+ds.tags[i])])cell(by("columns"),"th",h);
  by("pair").replaceChildren();
  ds.pairs.forEach((p,i)=>cell(by("pair"),"option",p.title).value=i);
- by("pair").value=String(ds.pairs.findIndex(p=>p.before==="26.11" && p.after==="32"));
+ by("pair").value=String(ds.pairs.length-1);
  reset();
 }
 function reset(){
@@ -97,7 +97,7 @@ function highlight(){
 }
 function filter(){
  const reason=by("reason").value,direction=by("direction").value,query=by("query").value.trim().toLowerCase(),len=by("length").value;
- const rules={locked:r=>r.attached&&!r.candidate_hits&&!r.joint_any,
+ const rules={locked:r=>r.attached&&!r.candidate_hits&&!r.joint_any&&!r.full_hits,
  other:r=>r.attached&&!r.hits&&r.same_task_max===ds.keys.length,
  allmiss:r=>r.attached&&!r.hits&&!r.same_task_max,
  rival:r=>Object.values(r.other_goal||{}).some(v=>v.length),
@@ -125,7 +125,8 @@ function render(){
   const row=cell(body,"tr","");const left=cell(row,"td",r.id);cell(left,"small",r.hits+" / "+ds.keys.length);
   const main=cell(row,"td",r.text,"info");
   cell(main,"small",r.scene+"  ·  "+r.length.toFixed(1)+" 米  ·  同路 "+r.siblings);
-  cell(main,"small",r.attached?"第 27 组候选对 "+r.candidate_hits+"/5  ·  第 32 组"+(r.joint_any?"有":"无")+"正确候选":"起点未接入");
+  const counts=[["27",r.candidate_hits],["32",r.joint_hits],["35",r.full_hits]];
+  cell(main,"small",r.attached?"成功候选  "+counts.filter(([,n])=>n!=null).map(([k,n])=>k+" 组 "+n+"/5").join("  ·  "):"起点未接入");
   cell(main,"small",r.evidence);
   if (r.feasible_stops!=null && r.attached)cell(main,"small","图上可直接抵达的合格停点 "+r.feasible_stops);
   const competing=Object.values(r.other_goal||{}).filter(v=>v.length);
