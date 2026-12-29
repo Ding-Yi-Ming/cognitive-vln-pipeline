@@ -59,24 +59,23 @@ def sweep(net, encoded, starts, times):
     state = net(encoded, starts)
     geo = decision_geometry(state.index, state.here.device, net.radius)
     groups = propose(net, state, starts, geo, None)
-    rows = [dict(options=[], scores=[], complete=[]) for _ in starts]
-    for block in range(math.ceil((max(COUNTS)-1)/DRAWS)):
-        if block:
-            groups = more_routes(net, state, starts, geo, EVAL_SEED+block)
-        inputs = EndpointCritic.inputs(state, groups, geo[1])
+    rows = [dict(options=[], scores={}, chosen={}, complete=[]) for _ in starts]
+    for count in COUNTS:
+        while len(groups[0]) < count:
+            block = (len(groups[0])-1) // DRAWS
+            for g, new in zip(groups, more_routes(net, state, starts, geo, EVAL_SEED+block), strict=True):
+                g.extend(new)
+        # Comparisons are set-dependent. A larger prefix must not change the five-way scores.
+        inputs = EndpointCritic.inputs(state, [g[:count] for g in groups], geo[1], starts)
         scores = net.critic(*inputs).sigmoid().tolist()
-        for row, group, values in zip(rows, groups, scores):
-            take = max(COUNTS) - len(row["scores"])
-            row["scores"].extend(values[:take])
-            for q in group[:take]:
+        for row, group, values in zip(rows, groups, scores, strict=True):
+            for q in group[len(row["options"]):count]:
                 row["options"].append([state.index.graph.ids[u] for u in q.points])
                 row["complete"].append(q.complete)
-        # Generation is in blocks of four. Record actual work, including unused draws.
-        generated = 1 + DRAWS * (block + 1)
-        if any(generated - DRAWS < k <= generated for k in COUNTS):
-            times[generated] += perf_counter() - begin
-    for row in rows:
-        row["chosen"] = {k: choose(row["scores"], row["complete"], k) for k in COUNTS}
+            row["scores"][count] = values
+            row["chosen"][count] = choose(values, row["complete"], count)
+        if count > 1:
+            times[len(groups[0])] += perf_counter() - begin
     return rows
 
 
@@ -240,11 +239,11 @@ def outcomes(row, reference, index, positions, surface, episode):
 
     record = reference["ranking"]
     scores, complete, options = row["scores"], row["complete"], row["options"]
-    if (len(options) != max(COUNTS) or len(scores) != len(options) or
+    if (len(options) != max(COUNTS) or any(len(scores[str(k)]) != k for k in COUNTS) or
             record["options"] != options[:5] or record["complete"] != complete[:5]
             or record["chosen"] != row["chosen"]["5"]):
         raise ValueError(f"Original five or scorer decision changed for {row['episode']}")
-    picks = {k: choose(scores, complete, k) for k in COUNTS}
+    picks = {k: choose(scores[str(k)], complete[:k], k) for k in COUNTS}
     if any(row["chosen"][str(k)] != j for k, j in picks.items()):
         raise ValueError("Selection changed during scoring")
     runs, success, metrics = {}, [], {}

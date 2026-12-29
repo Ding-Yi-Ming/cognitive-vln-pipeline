@@ -29,6 +29,7 @@ from train_keypoint_mix import wording_probe
 
 WIDTHS = {"endpoint": 1024}
 ADAPTATION_EPOCHS = 6
+NOVEL_DRAWS = 4
 RATES = {"language": 2e-6, "endpoint": 3e-5}
 RATES.update(dict.fromkeys(policy_pair.NAMES, policy_pair.LEARNING_RATE))
 WINDOW = 2
@@ -52,6 +53,11 @@ def candidate_audit(hits, keep):
 
 
 class RankedPolicy(RoutePolicy):
+    def forward(self, encoded, starts):
+        state = super().forward(encoded, starts)
+        state.map_memory = encoded.memory
+        return state
+
     def select(self, state, starts):
         if not hasattr(self, "critic"):
             return super().select(state, starts)
@@ -157,6 +163,42 @@ def raw_inputs(c, info, originals, wording):
     yield "wording", wording
 
 
+def extra_endpoints(folder, base, tag, info, inputs):
+    """Four different proposal draws per previously unexposed training instruction."""
+    meta = read(folder/"verified.json")
+    stamp = read(folder/"data/words/metadata.json")
+    parent = read(base/"data/words/metadata.json")
+    if (meta != read(folder/"coverage.json") or meta["tag"] != tag or meta["base"] != str(base)
+            or meta["split"] != "train" or stamp["count"] != meta["count"]
+            or any(stamp[k] != parent[k] for k in ("repo", "revision", "weights"))):
+        raise ValueError("Invalid novel endpoint feature provenance")
+    by_group, seen = defaultdict(list), set()
+    for scene, entries in read(folder/"commands.json").items():
+        if scene not in info["train"] or scene in info["unseen"]:
+            raise ValueError("Unexpected endpoint training building")
+        table = load(folder/"data/words"/f"train-{scene}.pt")
+        for e in entries:
+            i = e["id"]
+            text, words = table.pop(i)
+            if (i in inputs or i in seen or text != e["text"] or not e["stops"]
+                    or e["node"] in e["stops"] or e["source"] not in EXPECTED):
+                raise ValueError("Unverified or duplicate new endpoints")
+            seen.add(i)
+            start = Start(i, e["node"], e["rotation"], words)
+            by_group[scene, e["source"]+"_endpoint"].append((start, dict(eid=i, stops=e["stops"])))
+        if table:
+            raise ValueError("Extra features in endpoint-only roster")
+    if len(seen) != meta["count"]:
+        raise ValueError("Missing endpoint-only instructions")
+    data = []
+    for (scene, source), values in sorted(by_group.items()):
+        values.sort(key=lambda p: (len(p[0].words), p[0].eid))
+        for j in range(0, len(values), 16):
+            starts, rows = zip(*values[j:j+16])
+            data.append((scene, source, list(starts), list(rows), None, None, None))
+    return data, meta
+
+
 def setup(base, snapshot, prepared, out, mode):
     c = read(base/"data/config.json")
     ref = read(snapshot/"best.json")
@@ -188,10 +230,19 @@ def setup(base, snapshot, prepared, out, mode):
                patience=WINDOW, min_gain=MIN_GAIN, rates=RATES, widths=WIDTHS)
     if mode in ("policy", "ranking"):
         cfg.update(patience=None, planned_epochs=ADAPTATION_EPOCHS)
+    expected = dict(EXPECTED)
+    deployment_draws = range(0)
     if mode == "ranking":
+        extra, meta = extra_endpoints(prepared.parent/"endpoint-only", base, tag, info, inputs)
+        for _, src, starts, *_ in extra:
+            expected[src] = expected.get(src, 0) + len(starts)*NOVEL_DRAWS
+        deployment_draws = range(len(data), len(data)+len(extra))
+        data.extend(extra*NOVEL_DRAWS)
+        cfg.update(novel=meta, novel_draws=NOVEL_DRAWS, scheduled=expected,
+                   batches=len(data), contrasts=ranking.CONTRASTS)
         cfg.update(criterion="executed endpoint success", extra_train_peaks=ranking.EXTRA_STOPS,
-                   candidates=ranking.DRAWS+1, features="endpoint, instruction and predicted coverage",
-                   loss="unique feasible BCE plus within-instruction binary ranking")
+                   candidates=ranking.DRAWS+1, features="raw instruction, map landmarks, rooms, fork motion and predicted coverage",
+                   loss="five natural and augmented groups, binary endpoints only")
     if mode == "policy":
         cfg["comparison"] = policy_pair.describe()
         cfg["frozen_map"] = sum(p.numel() for p in maps.parameters())
@@ -199,7 +250,8 @@ def setup(base, snapshot, prepared, out, mode):
     print("Transfer", cfg, flush=True)
     return SimpleNamespace(base=base, out=out, tag=tag, c=c, ref=ref, info=info, net=net, maps=maps,
                            frozen=frozen, ev=ev, seen=seen, data=data, inputs=inputs,
-                           pools=pools, held=held, wording=wording, mode=mode)
+                           pools=pools, held=held, wording=wording, mode=mode, expected=expected,
+                           deployment_draws=deployment_draws)
 
 
 def check_frozen(ctx):
@@ -247,6 +299,7 @@ def make_features(ctx):
         return {"language": tail}, encoded
     examples, counts = [], Counter()
     natural, augmented = defaultdict(Counter), defaultdict(Counter)
+    contrasts = defaultdict(Counter)
     started = time.perf_counter()
     for j, (scene, src, starts, rows, *_) in enumerate(ctx.data):
         exit_if_paused(ctx.out)
@@ -255,27 +308,36 @@ def make_features(ctx):
         with torch.autocast("cuda", dtype=torch.bfloat16):
             state = ctx.net(encoded[scene], starts)
             geom = decision_geometry(state.index, state.here.device, ctx.net.radius)
-            groups = ranking.propose(ctx.net, state, starts, geom, k.SEED+j)
+            # Include the exact deployment sampler on one pass over novel tasks.
+            seed = None if j in ctx.deployment_draws else k.SEED+j
+            groups = ranking.propose(ctx.net, state, starts, geom, seed)
             groups = ranking.alternatives(state, groups, geom[1], ctx.net.budget)
-            features = ranking.EndpointCritic.inputs(state, groups, geom[1])
-        demos = [SimpleNamespace(eid=r["eid"], route=r["route"]) for r in rows]
+            features = ranking.EndpointCritic.inputs(state, groups, geom[1], starts)
         stops = {r["eid"]: set(r["stops"]) for r in rows}
-        labels, keep = ranking.targets(groups, demos, stops)
+        labels, keep = ranking.targets(groups, starts, stops)
         check_labels(labels, keep, len(rows))
         cols = ranking.DRAWS + 1
+        first_batch = not natural[src]
+        for col, name in enumerate(ranking.CONTRASTS, start=cols+ranking.EXTRA_STOPS):
+            contrasts[name].update(distinct=int(keep[:, col].sum()),
+                                   failures=int((keep[:, col] & ~labels[:, col].bool()).sum()),
+                                   anchor_hit_miss=int((keep[:, col] & labels[:, 0].bool()
+                                                       & ~labels[:, col].bool()).sum()))
         natural[src].update(candidate_audit(labels[:, :cols], keep[:, :cols]))
         batch = candidate_audit(labels, keep)
         augmented[src].update(batch)
         counts.update(batch)
         # Frozen inputs are reusable. No labels participate in proposing alternatives.
         examples.append((features, labels.cuda(non_blocking=True), keep.cuda(non_blocking=True)))
-        if j == 0 or j % 97 == 0 or j == len(ctx.data)-1:
+        if first_batch or j % 97 == 0 or j == len(ctx.data)-1:
+            if not torch.equal(features[-2].cpu(), keep):
+                raise ValueError("Endpoint masks disagree with the independent label join")
             # A real execution audit, using no scores or teacher trajectory as input.
             from keypoint_grpo import score
-            for i, (start, group, d) in enumerate(zip(starts, groups, demos, strict=True)):
+            for i, (start, group) in enumerate(zip(starts, groups, strict=True)):
                 for col, candidate in enumerate(group):
                     plan = None if not candidate.complete and not candidate.points else candidate.points
-                    hit, status = score(state.index, start, plan, ctx.net.budget, stops[d.eid])
+                    hit, status = score(state.index, start, plan, ctx.net.budget, stops[start.eid])
                     if bool(labels[i, col]) != hit or candidate.complete != (status == "STOP"):
                         raise ValueError("Endpoint label disagrees with the deployment executor")
             k.record(ctx.out, "candidates.jsonl", dict(batch=j, scene=scene, source=src,
@@ -285,17 +347,18 @@ def make_features(ctx):
             print("Frozen candidates", j+1, "/", len(ctx.data), dict(counts),
                   "device GiB", round(torch.cuda.memory_allocated()/2**30, 2),
                   round(time.perf_counter()-started, 1), flush=True)
-    if not counts["mixed"] or counts["groups"] != sum(EXPECTED.values()):
+    if not counts["mixed"] or counts["groups"] != sum(ctx.expected.values()):
         raise ValueError("No independent ranking signal or incomplete candidate coverage")
     write(ctx.out/"candidate-summary.json", dict(counts))
-    write(ctx.out/"candidate-pools.json", dict(natural=dict(natural), augmented=dict(augmented)))
+    write(ctx.out/"candidate-pools.json", dict(natural=dict(natural), augmented=dict(augmented),
+                                              contrasts=dict(contrasts)))
     print("Endpoint pairs", dict(natural), dict(augmented), flush=True)
     heads = {name: ranking.EndpointCritic(ctx.c["model"], width).cuda() for name, width in WIDTHS.items()}
     return heads, examples
 
 
 def check_labels(labels, keep, n):
-    if (labels.shape != (n, ranking.DRAWS+1+ranking.EXTRA_STOPS)
+    if (labels.shape != (n, ranking.DRAWS+1+ranking.EXTRA_STOPS+len(ranking.CONTRASTS))
             or labels.shape != keep.shape or keep.dtype != torch.bool
             or not ((labels == 0) | (labels == 1)).all() or not keep.any()):
         raise ValueError("Invalid endpoint labels or eligibility")
@@ -341,9 +404,11 @@ def train_one(ctx, arms, features, epoch):
         batches[src] += 1
         seed = k.SEED + epoch * len(order) + step
         seen[src] += len(starts)
-        points += int((labels >= 0).sum())
         if ctx.mode == "ranking":
             data, truth, keep = features[j]
+            points += int(keep.sum())
+        else:
+            points += int((labels >= 0).sum())
         for arm in arms:
             arm.module.train()
             if policy:
@@ -362,8 +427,10 @@ def train_one(ctx, arms, features, epoch):
                         torch.testing.assert_close(loss.detach(), expected)
                         evidence = dict(clean=evidence["clean"], here=evidence["here"], seed=seed if policy else None)
                 else:
-                    logits = arm.module(*data)
-                    loss = ranking.ranking_loss(logits, truth, keep)
+                    n = ranking.DRAWS + 1
+                    logits, ordinary = arm.module(*data, natural=n)
+                    loss = .5 * (ranking.ranking_loss(logits, truth, keep)
+                                 + ranking.ranking_loss(ordinary, truth[:, :n], keep[:, :n]))
                     if audit:
                         evidence = dict(labels=truth.tolist(), keep=keep.tolist(),
                                         winner=logits.masked_fill(~keep, -torch.inf).argmax(1).tolist())
@@ -388,10 +455,10 @@ def train_one(ctx, arms, features, epoch):
             print("fit", epoch, step, "/", len(order), "demos", seen.total(), "targets", points,
                   "loss", {k: round(float(v)/step, 5) for k, v in totals.items()},
                   "s", round(elapsed, 2), "ms/batch", round(1000*elapsed/step, 2),
-                  "keypoints/s", round(points/elapsed, 1),
+                  "stops/s" if ctx.mode == "ranking" else "keypoints/s", round(points/elapsed, 1),
                   "peak GiB", round(torch.cuda.max_memory_allocated()/2**30, 2),
                   flush=True)
-    if seen != EXPECTED:
+    if seen != ctx.expected:
         raise ValueError("Expected all human English demonstrations")
     if "endpoint_grpo" in totals:
         for src, n in batches.items():
@@ -541,6 +608,52 @@ def finish(ctx, arm):
     print("Verified", arm.name, tag, replay["success"], extra["rxr"]["sr"], flush=True)
 
 
+def evaluate_combined(ctx, arm, source):
+    """Lock each independently selected checkpoint before any joint evaluation."""
+    config = read(source/"config.json")
+    policy = source/"endpoint_grpo"
+    if (config["mode"] != "policy" or config["source"] != str(ctx.base) or config["tag"] != ctx.tag
+            or config["comparison"]["map"] != "frozen" or config["comparison"]["neobert"] != "frozen"
+            or config["comparison"]["credit"] != "endpoint reveal only"
+            or (source/"user-paused.json").exists()
+            or any(read(source/(s + ".exit")) != 0 for s in ("runner", "fit", "verify"))):
+        raise ValueError("Expected verified endpoint GRPO from the same parent and map")
+    best = read(policy/"summary.json")
+    checkpoint = torch.load(policy/"best.pt", weights_only=True, map_location="cpu")
+    if (best["tag"] != checkpoint["tag"] or best["baseline"] != ctx.tag
+            or best["tag"] != read(policy/"selection.json")["best"]):
+        raise ValueError("Inconsistent GRPO checkpoint")
+    net = RankedPolicy(ctx.c).cuda()
+    net.load_state_dict(checkpoint["weights"], strict=True)
+    net.requires_grad_(False).eval()
+    dest = ctx.out/"combined"
+    dest.mkdir()
+    epoch = int(best["tag"].split("-")[1])
+    scorer = read(arm.folder/"summary.json")
+    write(dest/"checkpoint.json", dict(policy=str(policy), policy_tag=best["tag"],
+                                       critic=str(arm.folder), critic_tag=scorer["tag"]))
+    ctx.ev.decision = PlanEvaluation.decision
+    single = ctx.ev.run(net, ctx.maps, epoch, dest/"single")
+    if (k.validation_rank(single) != k.validation_rank(best["r2r"])
+            or plan_outcomes(dest/"single") != plan_outcomes(policy/"best-eval/r2r")):
+        raise ValueError("GRPO single-route replay changed")
+    ctx.ev.decision = ctx.seen.decision
+    net.critic = arm.module.eval()
+    r2r = ctx.ev.run(net, ctx.maps, epoch, dest/"r2r")
+    changes = compare(dest/"single", dest/"r2r")
+    if r2r["counts"]["success"] != single["counts"]["success"] + changes["won"] - changes["lost"]:
+        raise ValueError("Combined selector comparison disagrees with execution")
+    extra = k.evaluate_auxiliary(dest, ctx.c, net, ctx.maps, ctx.seen, ctx.ev, ctx.pools,
+                                 dest, "combined", epoch)
+    wording_probe(ctx.base, ctx.c, net, ctx.maps, ctx.held, dest)
+    check_frozen(ctx)
+    write(dest/"summary.json", dict(r2r=r2r, **extra, wording=read(dest/"paired.json"),
+                                    vs_policy=changes, vs_parent=compare(ctx.out/"baseline", dest/"r2r"),
+                                    vs_critic=compare(arm.folder/"best-eval/r2r", dest/"r2r")))
+    print("Verified combined", best["tag"], scorer["tag"], r2r["success"],
+          changes, extra["rxr"]["sr"], flush=True)
+
+
 def verify_parent(ctx):
     """Complete the inherited evaluation without loading the mixed training pool."""
     with (ctx.base/"epochs.jsonl").open() as stream:
@@ -568,12 +681,16 @@ def verify_parent(ctx):
     print("Verified control", ctx.tag, best["r2r"]["counts"], extra["rxr"]["sr"], flush=True)
 
 
-def run(base, snapshot, prepared, out, mode, resume=None, extra_epochs=None):
+def run(base, snapshot, prepared, out, mode, resume=None, extra_epochs=None, with_policy=None):
+    if with_policy is not None and mode != "ranking":
+        raise ValueError("Joint evaluation requires an endpoint critic")
     with k.stage(out, "preflight"):
         if ((resume is None) != (extra_epochs is None)
                 or resume is not None and (mode != "policy" or extra_epochs < 1)):
             raise ValueError("Policy continuation requires both a source and positive epoch count")
         ctx = setup(base, snapshot, prepared, out, mode)
+        if with_policy:
+            write(out/"joint-evaluation.json", dict(policy=str(with_policy), selection="independent"))
         ctx.end_epoch = ADAPTATION_EPOCHS if mode in ("policy", "ranking") else None
         baseline(ctx)
     if mode == "control":
@@ -614,10 +731,14 @@ def run(base, snapshot, prepared, out, mode, resume=None, extra_epochs=None):
             for arm in active:
                 exit_if_paused(out)
                 validate(evaluation_context(ctx, arm), arm, epoch, stats[arm.name])
+    del features
     with k.stage(out, "verify"):
         for arm in arms:
             exit_if_paused(out)
             finish(evaluation_context(ctx, arm), arm)
+        if with_policy:
+            exit_if_paused(out)
+            evaluate_combined(ctx, arms[0], with_policy)
 
 
 if __name__ == "__main__":
@@ -627,6 +748,7 @@ if __name__ == "__main__":
     parser.add_argument("prepared", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("mode", choices=["language", "ranking", "control", "policy"])
+    parser.add_argument("--with-policy", type=Path)
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--extra-epochs", type=int)
     run(**vars(parser.parse_args()))

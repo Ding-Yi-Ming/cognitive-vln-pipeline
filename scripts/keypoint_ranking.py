@@ -4,14 +4,14 @@ from dataclasses import dataclass
 from itertools import groupby
 
 import torch
-from torch import nn
 from torch.nn import functional as F
 
-from keypoint_layers import Block, mlp
+from keypoint_comparison import EndpointCritic, contrasting_stops, site_table
 
 # One deterministic anchor plus four stochastic masked completions.
 DRAWS = 4
 EXTRA_STOPS = 4
+CONTRASTS = ("earlier", "overshoot", "next_room")
 EVAL_SEED = 240923
 
 
@@ -64,6 +64,7 @@ def alternatives(state, groups, nearby, budget):
         col = mass.masked_fill(~eligible, -torch.inf).argmax(1)
         peaks.append(col.masked_fill(~eligible.any(1), -1))
         eligible = eligible & ~nearby[col].bool()
+    sites = site_table(state.map_memory, nearby)
     out = []
     for g, row in zip(groups, torch.stack(peaks, 1).tolist(), strict=True):
         start = g[0].route[0]
@@ -74,6 +75,8 @@ def alternatives(state, groups, nearby, budget):
                 continue
             target = int(state.index.rows[col])
             added.append(expand(state.index, start, () if target == start else (target,), budget))
+        for plan in contrasting_stops(state.index, sites, g[0]):
+            added.append(expand(state.index, start, plan, budget))
         out.append([*g, *added])
     return out
 
@@ -83,35 +86,6 @@ def endpoint_ids(state, groups):
         raise ValueError("Expected equally many proposals for each instruction")
     return torch.tensor([[state.index.column[q.route[-1]] for q in g] for g in groups],
                         device=state.here.device)
-
-
-class EndpointCritic(nn.Module):
-    """Learn a correction to the generator's predicted destination coverage."""
-
-    def __init__(self, model, width):
-        super().__init__()
-        d, p = model["hidden_dim"], model["dropout"]
-        self.read = Block(d, model["attention_heads"], p)
-        self.norm = nn.LayerNorm(d)
-        self.predict = mlp(d + 1, width, 1, p)
-        # The untrained scorer implements the coverage-only control.
-        nn.init.zeros_(self.predict[-1].weight)
-        nn.init.zeros_(self.predict[-1].bias)
-
-    @staticmethod
-    def inputs(state, groups, nearby):
-        ids = endpoint_ids(state, groups)
-        owners = torch.arange(len(groups), device=ids.device)[:, None]
-        # Neither route features, candidate position nor ground-truth stop sets.
-        prob = state.destination.float().softmax(-1)
-        mass = (prob[:, None] * nearby[ids]).sum(-1)
-        return state.nodes[owners, ids], state.task, state.valid, mass
-
-    def forward(self, ends, task, valid, mass):
-        x = self.norm(self.read(ends, task, valid[:, None]))
-        correction = self.predict(torch.cat((x, mass[..., None]), -1)).squeeze(-1).float()
-        # Smooth away exact zero and one without clipping the order of close stops.
-        return torch.logit(.01 + .98 * mass) + correction
 
 
 def winners(scores, groups):
@@ -127,7 +101,7 @@ def choose(net, state, starts):
     from keypoint_plan import decision_geometry
     geom = decision_geometry(state.index, state.here.device, net.radius)
     groups = propose(net, state, starts, geom, None)
-    features = EndpointCritic.inputs(state, groups, geom[1])
+    features = EndpointCritic.inputs(state, groups, geom[1], starts)
     values = net.critic(*features).sigmoid()
     selected = winners(values, groups).tolist()
     return [(grp[j].points, dict(chosen=j, scores=row, complete=[q.complete for q in grp],
@@ -135,11 +109,11 @@ def choose(net, state, starts):
             for grp, j, row in zip(groups, selected, values.tolist(), strict=True)]
 
 
-def targets(groups, demos, stops):
+def targets(groups, starts, stops):
     """One vote per reachable physical stop. Never train against padding or duplicates."""
     labels, keep = [], []
-    for g, d in zip(groups, demos, strict=True):
-        if d.route[-1] not in stops[d.eid] or any(q.route[0] != d.route[0] for q in g):
+    for g, d in zip(groups, starts, strict=True):
+        if not stops[d.eid] or any(q.route[0] != d.node for q in g):
             raise ValueError("Inconsistent training path or terminal set")
         seen = set()
         hits, valid = [], []
