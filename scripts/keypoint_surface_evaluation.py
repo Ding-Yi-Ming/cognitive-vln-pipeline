@@ -40,8 +40,13 @@ def index_starts(graphs, rows):
     return result
 
 
-def evaluate(folder, reference, checkpoint, dest):
+def evaluate(folder, reference, checkpoint, dest, *, connected=False):
     t = joint.t
+    evaluation = t.PlanEvaluation
+    if connected:
+        from keypoint_component import ComponentEvaluation
+
+        evaluation = ComponentEvaluation
     rx = t.k.c8_rxr_validation
     c = t.read(folder / "data/config.json")
     if Path(c["run"]) != folder or not c["data"].get("surface_protocol"):
@@ -77,10 +82,11 @@ def evaluate(folder, reference, checkpoint, dest):
         "tag": tag,
         "review": review,
         "surface_protocol": c["data"]["surface_protocol"],
+        "input_scope": "start_reachable" if connected else "whole_building",
     }
     for split, name in (("val_unseen", "r2r"), ("val_seen", "val_seen")):
         t.exit_if_paused(dest)
-        ev = t.PlanEvaluation(c, "cuda", split=split, memories=maps.memories)
+        ev = evaluation(c, "cuda", split=split, memories=maps.memories)
         ev.decision = "rank_diffusion_routes_at_departure_then_follow_one_to_stop"
         starts = index_starts(
             ev.graphs,
@@ -112,10 +118,14 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     for key in ("folder", "reference", "checkpoint", "dest"):
         p.add_argument(key, type=Path)
+    p.add_argument(
+        "--connected", action="store_true", help="Only encode the start-reachable map"
+    )
     a = p.parse_args()
     evaluate(
         a.folder.resolve(),
         a.reference.resolve(),
         a.checkpoint.resolve(),
         a.dest.resolve(),
+        connected=a.connected,
     )

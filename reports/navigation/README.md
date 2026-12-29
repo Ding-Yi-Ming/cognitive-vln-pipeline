@@ -101,3 +101,14 @@ cd "$src"
 "$root/.model/bin/python" -P "$root/scripts/keypoint_surface_evaluation.py" \
   "$folder" "$base" "$joint/joint/best.pt" "$folder/replay-35"
 ```
+
+## 起点所在连通区域对照
+
+保留上面的完整地图和同一套权重，另开一个输出目录执行下列命令。只读从起点沿有向可通行边能到达的节点，连通楼梯通往的其他楼层一并保留。模型看到子图的几何点及其关联的区域、门、物体与接近点。多连通区域建筑中没有归属依据的上下文不进入子图。路线评测仍使用原地图的节点名称及正式测距。
+
+```bash
+"$root/.model/bin/python" -P "$root/scripts/keypoint_surface_evaluation.py" \
+  "$folder" "$base" "$joint/joint/best.pt" "$folder/replay-35-connected" --connected
+```
+
+服务器上已经核验的两组输出位于 `diffusion-complete/35-01` 和 `diffusion-complete/35-01-connected`。逐条记录的 `scope` 包含完整和实际输入的几何点数及总节点数。这个对照只在评测期间改变输入，训练与选模沿用原有记录。
