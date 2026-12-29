@@ -157,3 +157,41 @@ def test_warm_start_training_and_inference(mode):
             3,
             7,
         )
+
+
+def test_small_norm_step_is_distinct_from_a_frozen_or_dropped_update():
+    from train_joint_endpoints import verify_norm_step
+
+    weight = torch.nn.Parameter(torch.tensor([9.0, 9.5]))
+    opt = torch.optim.AdamW([weight], lr=3e-7, weight_decay=0.01)
+    before = weight.detach().clone()
+    weight.grad = torch.tensor([1.0, -1.0])
+    opt.step()
+    assert torch.equal(before, weight)
+    record = verify_norm_step(opt, weight, 0, 0.0)
+    assert record["rounded"] and 0.30 < record["max_ulp"] < 0.32
+    assert record["max_proposed"] == pytest.approx(3e-7)
+    with pytest.raises(RuntimeError, match="optimizer step"):
+        verify_norm_step(opt, weight, 1, 0.0)
+    weight.requires_grad_(False)
+    with pytest.raises(RuntimeError, match="optimizer step"):
+        verify_norm_step(opt, weight, 0, 0.0)
+    weight.requires_grad_(True)
+    weight.grad = None
+    with pytest.raises(RuntimeError, match="optimizer step"):
+        verify_norm_step(opt, weight, 0, 0.0)
+
+
+def test_large_expected_norm_step_cannot_be_reported_as_roundoff():
+    from train_joint_endpoints import verify_norm_step
+
+    weight = torch.nn.Parameter(torch.tensor([5.0]))
+    opt = torch.optim.AdamW([weight], lr=3e-7, weight_decay=0.01)
+    before = weight.detach().clone()
+    weight.grad = torch.tensor([1.0])
+    opt.step()
+    delta = (weight.detach() - before).abs().max().item()
+    assert delta > 0
+    assert not verify_norm_step(opt, weight, 0, delta)["rounded"]
+    with pytest.raises(RuntimeError, match="Unexplained"):
+        verify_norm_step(opt, weight, 0, 0.0)

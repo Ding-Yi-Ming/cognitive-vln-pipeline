@@ -402,6 +402,38 @@ def sample_weights(net):
             for k, module in audit_modules(net).items()}
 
 
+@torch.no_grad()
+def verify_norm_step(opt, weight, previous_step, change):
+    """Check the actual AdamW step before accepting an unchanged FP32 norm."""
+    group, = (g for g in opt.param_groups if any(p is weight for p in g["params"]))
+    state = opt.state[weight]
+    if (not weight.requires_grad or weight.grad is None or group["lr"] <= 0
+            or "step" not in state or int(state["step"]) != previous_step + 1):
+        raise RuntimeError("Missing NeoBERT norm optimizer step")
+    step = int(state["step"])
+    grad = float(weight.grad.norm())
+    if not 0 < grad < float("inf"):
+        raise RuntimeError("Missing or invalid NeoBERT norm gradient")
+    proof = dict(step=step, grad=grad, rounded=False)
+    if change == 0:
+        # At 3e-7, the decoupled decay multiplier itself rounds to one.
+        # Reconstruct from the *updated* moments, including bias correction.
+        lr = group["lr"]
+        a, b = group["betas"]
+        if (weight.dtype != torch.float32 or group["amsgrad"] or
+                float(torch.tensor(1 - lr * group["weight_decay"], dtype=torch.float32)) != 1.):
+            raise RuntimeError("Unexpected norm optimizer configuration")
+        den = (state["exp_avg_sq"].double() / (1-b**step)).sqrt() + group["eps"]
+        delta = (-lr / (1-a**step)) * state["exp_avg"].double() / den
+        toward = torch.where(delta > 0, torch.inf, -torch.inf).to(weight.dtype)
+        spacing = (torch.nextafter(weight, toward) - weight).abs().double()
+        ratio = float((delta.abs() / spacing).max())
+        if not 0 < ratio <= .50001:
+            raise RuntimeError(f"Unexplained unchanged NeoBERT norm, max step in ULPs: {ratio}")
+        proof.update(rounded=True, max_ulp=ratio, max_proposed=float(delta.abs().max()))
+    return proof
+
+
 def backward_online(loss, words, proxy):
     """Free the rollout graph while keeping the text graph for supervision."""
     loss.backward()
@@ -497,11 +529,15 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
         norms[k] = clip(arm.parts[k], 1., error_if_nonfinite=True)
     if audit and any(p.grad is not None for p in arm.parts["critic"]):
         raise ValueError("Policy update reached the critic")
+    check_norm = audit and hasattr(net.navigation, "refine")
+    if check_norm:
+        previous_step = int(opt.state[net.tail.norm.weight].get("step", 0))
     opt.step()
     values = torch.stack([supervised.detach(), critic.detach(), feedback.detach()])
     if audit:
         t.check_frozen(ctx)
         changes = None
+        norm_proof = None
         if before is not None:
             changes = {k: float((v-before[k]).abs().max()) for k, v in sample_weights(net).items()}
             exempt = set()
@@ -510,6 +546,9 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                 if (any(p.requires_grad or p.grad is not None for p in net.lower.parameters())
                         or any(changes[k] != 0 for k in exempt)):
                     raise RuntimeError("Frozen NeoBERT prefix changed")
+                norm_proof = verify_norm_step(opt, net.tail.norm.weight, previous_step, changes["norm"])
+                if norm_proof["rounded"]:
+                    exempt.add("norm")
                 if b.labels is None:
                     # Endpoint-only supervision may have no mixed policy group.
                     exempt.update(("refine", "generator"))
@@ -522,7 +561,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                 raise ValueError("Mismatched shared endpoints")
         checks = dict(norms={k: float(v) for k, v in norms.items()}, feedback_norms=link, seed=seed,
                       review=review_audit, task_pairs=task_audit, conditioned=evidence.get("conditioned"),
-                      auxiliary=auxiliary, sampled_max_change=changes,
+                      auxiliary=auxiliary, sampled_max_change=changes, norm_step=norm_proof,
                       grpo=trace, natural=examples[0][1].tolist(), shared=labels.tolist(),
                       keep=mask.tolist(), spans=[list(span) for span in b.spans],
                       clean=evidence.get("clean"), experience=evidence.get("experience"), loss=values.tolist())
@@ -557,6 +596,8 @@ def train_epoch(ctx, arm, epoch, *, added=None):
 
 def train_steps(ctx, arm, epoch, *, added=None):
     """Yield at optimizer boundaries so matched arms can share immutable inputs."""
+    start_norm = (arm.module.tail.norm.weight.detach().clone()
+                  if hasattr(arm.module.navigation, "refine") else None)
     seen, points, batch_counts = Counter(), 0, Counter()
     added_counts, added_points = Counter(), 0
     average = None
@@ -606,6 +647,8 @@ def train_steps(ctx, arm, epoch, *, added=None):
         yield None
     if seen != ctx.expected or points != ctx.points or not torch.isfinite(total).all():
         raise ValueError("Missing supervision or nonfinite objective")
+    if start_norm is not None and torch.equal(start_norm, arm.module.tail.norm.weight):
+        raise RuntimeError("NeoBERT final norm unchanged across an entire epoch")
     for src, count in batch_counts.items():
         online_counts = stats[src]["online"]
         interval = t.policy_pair.INTERVAL
