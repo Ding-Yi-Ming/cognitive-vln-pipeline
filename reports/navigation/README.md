@@ -57,6 +57,21 @@ PYTHONPATH="$root/scripts:$root:$src" "$root/.sim/bin/python" scripts/keypoint_b
 
 打开 `result/versions.html` 可离线查看。表格、逐题核对结果与分组统计在同一目录。训练和正式评价不读取这些诊断标签。
 
+## 怎样复核跨方案反复翻转
+
+[逐题分析](../../scripts/keypoint_consistency.py)固定到第 35 组的九套方案，用上表顺序计算翻转次数，另按有 3 到 6 套成功的标准复核。第 23 组没有完整路径，落点间距使用其余八套到达的最终位置，在原始可通行面上测距。用同楼、同出发位置及朝向、同参考线路和目标确定三种说法。不能用四舍五入后的误差重新判定成功。
+
+只读取第 29 组留存的第 26 组生成器采样记录。前五条及其分数、实际选中项与第 27 组大评分器一致。该评分器独立给每条路线打分。固定第一条，把第 6 至 49 条依次每四条与第一条组成一组，用原分数重放 11 次。第 50 条只参与覆盖统计。这个对照不修改训练，不重启旧任务，也不把 50 条中出现正确答案的比例当成导航成功率。
+
+服务器上 `case35/nine` 已有九套记录，`case35/swap` 已有第 35 组的换权重复核。以仓库根目录为工作目录，在 `navigation-research` 的独立 tmux 窗口内执行。结果存放在 `case35/repeated`，每个验证集各有逐题 CSV 和统计 JSON。
+
+```bash
+case_dir=runs/v3_research/case35
+src=$(cat runs/map_point_policy_joint_c8/source.path)
+PYTHONPATH="$PWD/scripts:$PWD:$src" .sim/bin/python scripts/keypoint_consistency.py \
+    "$case_dir" "$case_dir/repeated"
+```
+
 ## 怎样复核训练后期退步的位置
 
 第 35 组第 1、4 轮是同一次训练内的诊断。两套权重均已保存到服务器 `runs/v3_research/case35/swap`，不把它们当作两个独立实验加入上表。固定旧图、同一批次和同一随机种子，双向交换一块参数。每套候选用两套评分器分别选择，模拟器独立重放全部有向路径。R2R 未见楼的两套原模型逐题核对原始五条路线、实际节点及成败。P 和 W 固定起点、朝向、路线、目标和批次，仅替换少数动作短语。逐题文件只列已接入的任务，汇总分母保留全部未接入任务。两套方向的差值不可相加。

@@ -109,6 +109,7 @@ def observed(folder, split):
                 r["scene"],
                 {
                     **m,
+                    "status": r["status"],
                     "nodes": r["nodes"],
                     "plan": r.get("departure_plan"),
                     "ranking": r.get("ranking"),
