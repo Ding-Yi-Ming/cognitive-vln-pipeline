@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 session=navigation-research
 wake="$HOME/.local/share/research-tools/codex_wake_on_result.py"
-msg="第 37 组 A/B 从第 35 组 joint-01 严格继承。先读 reports/navigation/研究问题与证据.md 与 runs/v3_research/PLAN.md 顶部。每轮分析完整 R2R 的逐题得失、五候选覆盖与错选、长路线、方位与物体、训练实样和速度，区分地图证据、生成与评分。按实证提出可证伪假设再改进。只冻结继承的 NeoBERT 词嵌入和前 26 层。以正式 R2R 成功数、SPL、nDTW 择优，核对最佳回放、英语 RxR 和同楼泛化。主动修复失败，按用户指示从胜者继续迭代，保持小时与终态回执，不恢复旧组，不打包。"
+msg="扩散导航对照或择优续训，先查 config.json 和训练目录确认臂、权重及训练目标。先读 reports/navigation/研究问题与证据.md 与 runs/v3_research/PLAN.md 顶部。每轮分析完整 R2R 的逐题得失、五候选覆盖与错选、长路线、方位与物体、训练实样和速度，区分地图证据、生成与评分。按实证提出可证伪假设再改进。只冻结继承的 NeoBERT 词嵌入和前 26 层。以正式 R2R 成功数、SPL、nDTW 择优，核对最佳回放、英语 RxR 和同楼泛化。主动修复失败，按用户指示从胜者继续迭代，保持小时与终态回执，不恢复旧组，不打包。"
 case "$1" in
   --feedback)
     cd "$2"
@@ -38,12 +38,26 @@ case "$1" in
     export TOKENIZERS_PARALLELISM=false MKL_THREADING_LAYER=SEQUENTIAL
     cd "$src"
     date -u
-    "$root/.model/bin/python" "$out/code/train_route_world.py" "$root" "$parent" "$out" &
+    args=()
+    if test -s "$out/previous.path"; then
+      previous=$(cat "$out/previous.path")
+      test "$(cat "$previous/runner.exit")" = 0
+      test ! -e "$previous/user-paused.json"
+      args+=(--previous "$previous")
+    fi
+    "$root/.model/bin/python" "$out/code/train_route_world.py" "$root" "$parent" "$out" "${args[@]}" &
     echo "$!" >"$out/trainer.pid"
     wait "$!"
     date -u ;;
   *)
-    test "$#" = 2
+    [[ $# == 2 || $# == 3 ]]
+    tag=world
+    if [[ $# == 3 ]]; then
+      previous=$(realpath -e "$3")
+      test -s "$previous/runner.pid"
+      test ! -e "$previous/user-paused.json"
+      tag=world-next
+    fi
     root=$(cd "$(dirname "$0")/.." && pwd -P)
     parent=$(realpath -e "$1")
     out=$(realpath -m "$2")
@@ -53,22 +67,25 @@ case "$1" in
     cd "$root"
     "$wake" --thread "$CODEX_THREAD_ID" --probe
     tmux has-session -t "=$session" 2>/dev/null || tmux new-session -d -s "$session" -n work -c "$root"
-    if tmux list-windows -t "$session" -F '#W' | grep -Eq '^world-(fit|watch)$'; then
+    if tmux list-windows -t "$session" -F '#W' | grep -Eq "^${tag}-(fit|watch)$"; then
       echo "A paired worker or watch already exists" >&2
       exit 1
     fi
     mkdir "$out"
     mkdir "$out/code"
+    if [[ $# == 3 ]]; then
+      printf '%s\n' "$previous" > "$out/previous.path"
+    fi
     cp scripts/*.py scripts/keypoint_paths.cpp scripts/train_route_world.sh "$out/code/"
     git rev-parse HEAD >"$out/revision.txt"
     git diff HEAD -- scripts >"$out/source.patch"
     printf '%s\n' "$CODEX_THREAD_ID" >"$out/codex-thread.txt"
-    tmux new-window -d -t "$session" -n world-fit -c "$root" bash "$out/code/train_route_world.sh" --run "$root" "$out" "$parent"
+    tmux new-window -d -t "$session" -n "$tag-fit" -c "$root" bash "$out/code/train_route_world.sh" --run "$root" "$out" "$parent"
     for i in {1..100}; do
       if [[ -s $out/runner.pid ]]; then break; fi
       sleep .1
     done
     test -s "$out/runner.pid"
-    tmux new-window -d -t "$session" -n world-watch -c "$root" bash "$out/code/train_route_world.sh" --watch "$out"
+    tmux new-window -d -t "$session" -n "$tag-watch" -c "$root" bash "$out/code/train_route_world.sh" --watch "$out"
     echo "Started $out in tmux $session. Attach with tmux attach -t $session" ;;
 esac

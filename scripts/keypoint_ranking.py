@@ -135,7 +135,7 @@ def targets(groups, starts, stops):
     return torch.tensor(labels), torch.tensor(keep)
 
 
-def ranking_loss(logits, labels, keep):
+def ranking_loss(logits, labels, keep, *, listwise=False):
     """Calibrate each distinct executable endpoint and rank hits over misses per task."""
     if (labels.shape != logits.shape or labels.ndim != 2 or keep.shape != labels.shape
             or keep.dtype != torch.bool):
@@ -143,8 +143,19 @@ def ranking_loss(logits, labels, keep):
     bce = F.binary_cross_entropy_with_logits(logits, labels, reduction="none")
     present = keep.any(1)
     per_task = (bce * keep).sum(1) / keep.sum(1).clamp_min(1)
+    calibration = per_task.sum() / present.sum().clamp_min(1)
+    if listwise:
+        # A correct stop anywhere in the actual five is sufficient. On homogeneous
+        # sets retain calibration only. Never differentiate logsumexp of all -inf.
+        positive = keep & labels.bool()
+        mixed = positive.any(1) & (keep & ~positive).any(1)
+        def mass(mask):
+            valid = mask | ~mixed[:, None]
+            return logits.float().masked_fill(~valid, -torch.inf).logsumexp(1)
+        selection = (mass(keep) - mass(positive)).masked_fill(~mixed, 0.)
+        return calibration + selection.sum() / mixed.sum().clamp_min(1)
     pairs = (keep & labels.bool())[:, :, None] & (keep & ~labels.bool())[:, None, :]
     penalties = F.softplus(logits[:, None, :] - logits[:, :, None])
     counts = pairs.sum((1, 2))
     ranking = (penalties * pairs).sum((1, 2)) / counts.clamp_min(1)
-    return per_task.sum() / present.sum().clamp_min(1) + ranking.sum() / (counts > 0).sum().clamp_min(1)
+    return calibration + ranking.sum() / (counts > 0).sum().clamp_min(1)

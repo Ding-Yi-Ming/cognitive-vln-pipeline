@@ -275,6 +275,31 @@ def common_candidates(groups, augmented, spans, turn):
     return shared
 
 
+def shared_five(groups, batch, stops, seed):
+    """Reuse an intact proposal set across equivalent training instructions.
+
+    Sample a mixed set when possible. The reward selects the training group
+    only. It never changes an individual candidate, its order or online credit.
+    """
+    shared = [None] * len(groups)
+    sources = []
+    rng = random.Random(seed)
+    for span in batch.spans:
+        mixed = []
+        accepted = stops[batch.starts[span[0]].eid]
+        for i in span:
+            if len(groups[i]) != ranking.DRAWS + 1 or stops[batch.starts[i].eid] != accepted:
+                raise ValueError("Mismatched training tasks or proposal width")
+            outcomes = {q.route[-1] in accepted for q in groups[i] if q.complete}
+            if len(outcomes) == 2:
+                mixed.append(i)
+        source = rng.choice(mixed or span)
+        sources.append(source)
+        for i in span:
+            shared[i] = groups[source]
+    return shared, sources
+
+
 def executed_outcome(q, stops):
     """Use the directed walk already executed by expand, including its edge cap."""
     if not q.complete:
@@ -341,13 +366,13 @@ def critic_examples(state, starts, groups, stops, counts):
     return features, truth.to(device, non_blocking=True), keep.to(device, non_blocking=True)
 
 
-def score_loss(critic, examples, detach):
+def score_loss(critic, examples, detach, *, listwise=False):
     losses = []
     for features, truth, keep in examples:
         if detach:
             features = tuple(x.detach() for x in features)
         logits = critic(*features)
-        losses.append(ranking.ranking_loss(logits, truth, keep))
+        losses.append(ranking.ranking_loss(logits, truth, keep, listwise=listwise))
     return torch.stack(losses).mean()
 
 
@@ -446,6 +471,8 @@ def backward_online(loss, words, proxy):
 def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, average=None):
     net, opt = arm.module, arm.opt
     retrain = hasattr(net.critic, "review")
+    matched = getattr(arm, "matched_five", False)
+    sources = None
     review_audit, task_audit = [], None
     before = sample_weights(net) if audit and hasattr(net, "map_encoder") else None
     stops = {r["eid"]: set(r["stops"]) for r in b.rows}
@@ -471,8 +498,11 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             stats["online"].update(counts)
         else:
             groups = ranking.propose(net, state, b.starts, geom, None if deploy else seed)
-        augmented = ranking.alternatives(state, groups, geom[1], net.budget)
-        shared = common_candidates(groups, augmented, b.spans, seed)
+        if matched:
+            shared, sources = shared_five(groups, b, stops, seed)
+        else:
+            augmented = ranking.alternatives(state, groups, geom[1], net.budget)
+            shared = common_candidates(groups, augmented, b.spans, seed)
         examples = [critic_examples(state, b.starts, groups, stops, stats["own"]),
                     critic_examples(state, b.starts, shared, stops, stats["shared"])]
         # Detached activations allow an optimizer step exclusively on the critic.
@@ -481,7 +511,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             reviewed, review_audit = replan.review_loss(net.critic.train(), items, audit)
             critic = .5 * (reviewed + score_loss(net.critic, examples[1:], True))
         else:
-            critic = score_loss(net.critic.train(), examples, True)
+            critic = score_loss(net.critic.train(), examples, True, listwise=matched)
     critic.backward()
     clip = torch.nn.utils.clip_grad_norm_
     norms = {"critic": clip(arm.parts["critic"], 1., error_if_nonfinite=True)}
@@ -501,7 +531,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     net.critic.eval().requires_grad_(False)
     try:
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            feedback = score_loss(net.critic, examples, False)
+            feedback = score_loss(net.critic, examples, False, listwise=matched)
             loss = JOINT_WEIGHT * feedback
             if reinforcement is not None:
                 loss = loss + pg.WEIGHT * reinforcement
@@ -555,6 +585,11 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             if not all(changes[k] > 0 for k in changes.keys() - exempt):
                 raise RuntimeError(f"Missing update in full training: {changes}")
         labels, mask = examples[1][1:]
+        if matched:
+            donor = [i for i, span in zip(sources, b.spans, strict=True) for _ in span]
+            if (not torch.equal(labels, examples[0][1][donor])
+                    or not torch.equal(mask, examples[0][2][donor])):
+                raise ValueError("Peer proposal supervision disagrees with its own outcomes")
         for span in b.spans:
             ix = list(span)
             if not (labels[ix] == labels[ix[0]]).all() or not (mask[ix] == mask[ix[0]]).all():
@@ -563,7 +598,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                       review=review_audit, task_pairs=task_audit, conditioned=evidence.get("conditioned"),
                       auxiliary=auxiliary, sampled_max_change=changes, norm_step=norm_proof,
                       grpo=trace, natural=examples[0][1].tolist(), shared=labels.tolist(),
-                      keep=mask.tolist(), spans=[list(span) for span in b.spans],
+                      keep=mask.tolist(), spans=[list(span) for span in b.spans], donors=sources,
                       clean=evidence.get("clean"), experience=evidence.get("experience"), loss=values.tolist())
     else:
         checks = None

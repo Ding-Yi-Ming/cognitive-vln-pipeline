@@ -2,7 +2,6 @@
 
 import argparse
 import copy
-import hashlib
 import os
 import subprocess
 from pathlib import Path
@@ -48,8 +47,7 @@ def parent_policy(ctx, parent, extra):
         raise ValueError("Data, schedule or parent changed")
     info = t.read(parent / "joint/summary.json")
     best = parent / "joint/best.pt"
-    with best.open("rb") as f:
-        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    checkpoint_info = t.file_info(best)
     state = torch.load(best, weights_only=True, mmap=True, map_location="cpu")
     if (
         state["tag"] != info["tag"]
@@ -96,7 +94,7 @@ def parent_policy(ctx, parent, extra):
         patience=t.WINDOW,
         initialized_from=str(best),
         initialized_tag=info["tag"],
-        parent_sha256=digest,
+        parent_checkpoint=checkpoint_info,
         original_tensors=len(state["weights"]),
         frozen_prefix=sum(p.numel() for p in net.lower.parameters()),
         frozen_reference=cfg.pop("frozen_reference_and_map"),
@@ -108,7 +106,7 @@ def parent_policy(ctx, parent, extra):
         "Strict warm start",
         best,
         ctx.tag,
-        digest,
+        checkpoint_info,
         cfg["original_tensors"],
         "tensors",
         flush=True,
@@ -116,7 +114,46 @@ def parent_policy(ctx, parent, extra):
     return net
 
 
-def make_arm(shared, net, mode):
+def selected_experience(previous, parent):
+    """Keep the winning experience model and the highest validated common policy."""
+    if any(
+        t.read(previous / f"{name}.exit")
+        for name in ("fit", "verify", "select", "runner")
+    ):
+        raise ValueError("Unverified A/B comparison")
+    record = t.read(previous / "winner.json")
+    scores = {
+        mode: t.k.validation_rank(t.read(previous / mode / "joint/summary.json")["r2r"])
+        for mode in MODES
+    }
+    winner = max(scores, key=scores.get)
+    if (
+        record["winner"] != winner
+        or Path(record["checkpoint"]) != previous / winner / "joint/best.pt"
+        or Path(t.read(previous / "config.json")["initialized_from"])
+        != parent / "joint/best.pt"
+        or scores[winner]
+        > t.k.validation_rank(t.read(parent / "joint/summary.json")["r2r"])
+    ):
+        raise ValueError(
+            "Unexpected selection or parent no longer the best full policy"
+        )
+    return winner
+
+
+def inherit_experience(refine, weights):
+    """Open the two residual outputs from zero, retaining the learned latent model."""
+    prefix = "navigation.refine."
+    source = {
+        k.removeprefix(prefix): v for k, v in weights.items() if k.startswith(prefix)
+    }
+    refine.load_state_dict(source, strict=True)
+    torch.nn.init.zeros_(refine.delta[-1].weight)
+    torch.nn.init.zeros_(refine.direction.weight)
+    return len(source) - 2
+
+
+def make_arm(shared, net, mode, *, previous=None):
     ctx = copy.copy(shared)
     ctx.out = shared.out / mode
     ctx.out.mkdir()
@@ -124,6 +161,36 @@ def make_arm(shared, net, mode):
     (ctx.out / "baseline").symlink_to(ctx.full_reference / "joint/best-eval/r2r")
     t.k.seed_all(t.k.SEED)
     refine = net.navigation.refine = AlongRoute(ctx.c, mode).cuda()
+    if previous is not None:
+        checkpoint = previous / mode / "joint/best.pt"
+        source = torch.load(
+            checkpoint, map_location="cpu", mmap=True, weights_only=True
+        )
+        if source["tag"] != t.read(previous / mode / "joint/summary.json")["tag"]:
+            raise ValueError("Wrong experience snapshot")
+        inherited = inherit_experience(refine, source["weights"])
+        cfg = t.read(shared.out / "config.json")
+        cfg.update(
+            mode="five-route-transfer",
+            arm=mode,
+            experience=t.file_info(checkpoint),
+            inherited_experience_tensors=inherited,
+            reset=["delta.1.weight", "direction.weight"],
+            experience_tag=source["tag"],
+            extra_train_peaks=0,
+            contrasts=[],
+            train_candidates="own five + intact five from the same task",
+            scoring="endpoint calibration and negative log probability of any valid success",
+        )
+        t.write(shared.out / "config.json", cfg)
+        print(
+            "Using selected arm",
+            mode,
+            source["tag"],
+            "inherited experience tensors",
+            inherited,
+            flush=True,
+        )
     groups = {
         "language": list(net.tail.parameters()),
         "critic": list(net.critic.parameters()),
@@ -158,6 +225,7 @@ def make_arm(shared, net, mode):
         module=net.eval(),
         opt=opt,
         parts=groups,
+        matched_five=previous is not None,
         folder=folder,
         rows=[],
         stop=False,
@@ -188,21 +256,25 @@ def audit(root, ctx, folder, dest, reference=None, split="r2r"):
     return t.read(dest)["counts"]["all"]
 
 
-def start(ctx, parent, novel, root):
+def start(ctx, parent, novel, root, previous=None):
     first = parent_policy(ctx, parent, novel)
-    second = copy.deepcopy(
-        first, {id(first.bank): first.bank, id(first.lower): first.lower}
-    )
-    arms = [
-        make_arm(ctx, net, mode)
-        for net, mode in zip((first, second), MODES, strict=True)
-    ]
-    if any(
-        a.data_ptr() == b.data_ptr()
-        for a, b in zip(first.parameters(), second.parameters())
-        if a.requires_grad
-    ):
-        raise RuntimeError("Trainable storage shared between arms")
+    if previous is None:
+        second = copy.deepcopy(
+            first, {id(first.bank): first.bank, id(first.lower): first.lower}
+        )
+        arms = [
+            make_arm(ctx, net, mode)
+            for net, mode in zip((first, second), MODES, strict=True)
+        ]
+        if any(
+            a.data_ptr() == b.data_ptr()
+            for a, b in zip(first.parameters(), second.parameters())
+            if a.requires_grad
+        ):
+            raise RuntimeError("Trainable storage shared between arms")
+    else:
+        winner = selected_experience(previous, parent)
+        arms = [make_arm(ctx, first, winner, previous=previous)]
     baseline = parent / "joint/best-eval"
     counts = audit(root, ctx, baseline, ctx.out / "control.json")
     if counts["success"] != ctx.control:
@@ -307,7 +379,7 @@ def select(out, arms):
     for ctx, arm in arms:
         best = t.read(arm.folder / "summary.json")
         scores[arm.name] = t.k.validation_rank(best["r2r"])
-    winner = max(MODES, key=scores.get)
+    winner = max(scores, key=scores.get)
     weights = out / winner / "joint/best.pt"
     record = {
         "winner": winner,
@@ -320,7 +392,7 @@ def select(out, arms):
     print("Selected", record, flush=True)
 
 
-def run(root, parent, out):
+def run(root, parent, out, previous=None):
     cfg = t.read(parent / "config.json")
     base, snapshot = Path(cfg["source"]), Path(cfg["snapshot"])
     prepared = snapshot.parent / "preflight"
@@ -328,7 +400,7 @@ def run(root, parent, out):
         common = t.setup(base, snapshot, prepared, out, "joint")
         extra = j.prepare(common, prepared)
     with t.k.stage(out, "features"):
-        arms = start(common, parent, extra, root)
+        arms = start(common, parent, extra, root, previous)
     with t.k.stage(out, "fit"):
         epoch = 0
         active = arms
@@ -360,4 +432,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for name in ("root", "parent", "out"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--previous", type=Path)
     run(**vars(parser.parse_args()))
