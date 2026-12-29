@@ -78,10 +78,34 @@ class DeparturePolicy(j.JointPolicy):
         return direct_plan(state, self.radius)
 
 
-def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
-    if any(t.read(parent / f"{name}.exit") for name in ("runner", "fit", "verify")):
+def verified_parent(parent, old):
+    """Resolve a completed run's winning policy, including its learned route model."""
+    if old["mode"] == "full":
+        run = parent
+        continuing = False
+    elif old["mode"] == "rotated-direct-and-diffusion" and old["arm"] == parent.name == "B":
+        run = parent.parent
+        if t.read(run / "select.exit") or t.read(parent / "verify.exit"):
+            raise ValueError("Unverified route selection")
+        winner = t.read(run / "winner.json")
+        best = parent / "joint/best.pt"
+        if (winner["winner"] != "B" or Path(winner["preferred_checkpoint"]) != best
+                or Path(winner["checkpoint"]) != best or not winner["beats_zero_update"]
+                or not winner["beats_parent"]):
+            raise ValueError("Must start from the best verified policy")
+        continuing = True
+    else:
+        raise ValueError("Unsupported parent policy")
+    if (run / "user-paused.json").exists() or any(
+        t.read(run / f"{name}.exit") for name in ("runner", "fit", "verify")
+    ):
         raise ValueError("Expected a completed full-network run")
+    return continuing
+
+
+def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
     old = t.read(parent / "config.json")
+    continuing = verified_parent(parent, old)
     cfg = t.read(ctx.out / "config.json")
     same = (
         "source",
@@ -89,7 +113,6 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
         "snapshot",
         "training",
         "scheduled",
-        "action_targets",
         "batches",
         "seed",
         "matched_groups",
@@ -97,7 +120,8 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
         "candidates",
         "grpo_interval",
     )
-    if old["mode"] != "full" or any(old[k] != cfg[k] for k in same):
+    actions = old["original_action_targets" if continuing else "action_targets"]
+    if actions != cfg["action_targets"] or any(old[k] != cfg[k] for k in same):
         raise ValueError("Data, schedule or parent changed")
     info = t.read(parent / "joint/summary.json")
     best = parent / "joint/best.pt"
@@ -124,6 +148,9 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
     net.lower.requires_grad_(False)
     net.map_encoder = FlatGraph(ctx.c).cuda()
     net.critic = j.ranking.EndpointCritic(ctx.c["model"], t.WIDTHS["endpoint"]).cuda()
+    if continuing:
+        net.navigation.refine = AlongRoute(ctx.c, "B").cuda()
+        net.average_frames = net.record_coverage = True
     net.load_state_dict(state["weights"], strict=True)
     net.eval()
     if len(net.lower.transformer_encoder) != 26 or len(net.tail.blocks) != 2:
@@ -131,6 +158,7 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
     ctx.ref = info
     ctx.tag = info["tag"]
     ctx.full_reference = parent
+    ctx.continuing = continuing
     ctx.control = info["r2r"]["counts"]["success"]
     ctx.geometry = {}
     ctx.encoded = ctx.end_epoch = None
@@ -155,6 +183,18 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
         updates="independent optimizers, all parameters outside the NeoBERT prefix",
         control=ctx.control,
     )
+    if continuing:
+        ctx.ev.decision = ctx.seen.decision = old["decision"]
+        cfg.update({k: old[k] for k in (
+            "mode", "map_frames", "destination_objective", "destination_fallback",
+            "supervised_count", "arm", "extra_train_peaks", "contrasts", "train_candidates",
+        )})
+        cfg.update(
+            reset=[], experience=checkpoint_info, experience_tag=info["tag"],
+            inherited_experience_tensors=len(net.navigation.refine.state_dict()),
+            optimizer="fresh AdamW for the new paired instruction objective",
+            scoring="endpoint calibration, selection and opposite-goal supervision",
+        )
     t.write(ctx.out / "config.json", cfg)
     print(
         "Strict warm start",
@@ -214,7 +254,9 @@ def make_arm(shared, net, mode, *, previous=None):
     (ctx.out / "user-paused.json").symlink_to("../user-paused.json")
     (ctx.out / "baseline").symlink_to(ctx.full_reference / "joint/best-eval/r2r")
     t.k.seed_all(t.k.SEED)
-    refine = net.navigation.refine = AlongRoute(ctx.c, mode).cuda()
+    if not ctx.continuing:
+        net.navigation.refine = AlongRoute(ctx.c, mode).cuda()
+    refine = net.navigation.refine
     if previous is not None:
         checkpoint = previous / mode / "joint/best.pt"
         source = torch.load(
@@ -288,8 +330,8 @@ def make_arm(shared, net, mode, *, previous=None):
         module=net.eval(),
         opt=opt,
         parts=groups,
-        matched_five=previous is not None,
-        turn_maps=previous is not None,
+        matched_five=ctx.continuing or previous is not None,
+        turn_maps=ctx.continuing or previous is not None,
         folder=folder,
         rows=[],
         stop=False,
@@ -328,7 +370,12 @@ def prepare_departures(root, ctx, arm):
     arm.module.record_coverage = True
     with t.k.stage(ctx.out, "departure"):
         folder = ctx.out / "departure"
-        result = ctx.ev.run(arm.module, ctx.maps, 0, folder / "r2r")
+        if ctx.continuing:
+            folder.mkdir()
+            (folder / "r2r").symlink_to("../untrained")
+            result = t.read(ctx.out / "untrained.json")
+        else:
+            result = ctx.ev.run(arm.module, ctx.maps, 0, folder / "r2r")
         report = audit(
             root, ctx, folder, folder / "analysis.json", ctx.out.parent / "control.json"
         )
@@ -340,6 +387,11 @@ def prepare_departures(root, ctx, arm):
     with t.k.stage(ctx.out, "labels"):
         original = ctx.points
         changes = prepare_direct(ctx, t.k.rxr_fit_pool.jobs, t.write, t.exit_if_paused)
+        if ctx.continuing and (
+            ctx.points != t.read(ctx.full_reference / "config.json")["action_targets"]
+            or t.read(ctx.out / "direct-targets.json") != t.read(ctx.full_reference / "direct-targets.json")
+        ):
+            raise ValueError("Paired grouping changed demonstration supervision")
         for path in (ctx.out.parent / "config.json", ctx.out / "config.json"):
             cfg = t.read(path)
             cfg.update(
@@ -355,9 +407,14 @@ def prepare_departures(root, ctx, arm):
 
 
 def start(ctx, parent, novel, root, previous=None):
-    policy = DeparturePolicy if previous is not None else j.JointPolicy
+    continuing = t.read(parent / "config.json")["mode"] == "rotated-direct-and-diffusion"
+    if continuing and previous is not None:
+        raise ValueError("A full route checkpoint cannot be mixed with another experience arm")
+    policy = DeparturePolicy if continuing or previous is not None else j.JointPolicy
     first = parent_policy(ctx, parent, novel, policy)
-    if previous is None:
+    if continuing:
+        arms = [make_arm(ctx, first, "B")]
+    elif previous is None:
         second = copy.deepcopy(
             first, {id(first.bank): first.bank, id(first.lower): first.lower}
         )
@@ -397,7 +454,7 @@ def start(ctx, parent, novel, root, previous=None):
             print(
                 "Verified zero-update replay", arm.name, initial["counts"], flush=True
             )
-        if previous is not None:
+        if continuing or previous is not None:
             prepare_departures(root, current, arm)
         t.check_frozen(current)
     return arms
@@ -512,7 +569,7 @@ def run(root, parent, out, previous=None):
     prepared = snapshot.parent / "preflight"
     with t.k.stage(out, "preflight"):
         common = t.setup(base, snapshot, prepared, out, "joint")
-        extra = j.prepare(common, prepared)
+        extra = j.prepare(common, prepared, pair_goals=cfg["mode"] == "rotated-direct-and-diffusion")
     with t.k.stage(out, "features"):
         arms = start(common, parent, extra, root, previous)
     with t.k.stage(out, "fit"):

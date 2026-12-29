@@ -18,6 +18,7 @@ import keypoint_plan_recovery as recovery
 import keypoint_ranking as ranking
 import keypoint_replan as replan
 import train_route_adaptation as t
+from keypoint_goal_pairs import align_groups, goal_loss
 from keypoint_plan import destination_loss
 from keypoint_yaw import check_view, pose_view
 
@@ -52,6 +53,7 @@ class Batch:
     labels: torch.Tensor | None
     choices: torch.Tensor | None
     sites: torch.Tensor | None
+    goal_pairs: tuple = ()
 
 
 def route_key(source, scene, e):
@@ -80,7 +82,7 @@ def pack(scene, source, groups):
     return Batch(scene, source, list(starts), list(rows), spans, labels, choices, sites)
 
 
-def regroup(data):
+def regroup(data, *, pair_goals=False):
     """Keep each instruction's own trajectory targets. Never split a matched task."""
     by_scene = defaultdict(list)
     for sc, src, starts, rows, labels, choices, sites in data:
@@ -102,24 +104,29 @@ def regroup(data):
         for item in items:
             groups[keys[item[0].eid]].append(item)
         counts[src] += len(groups)
-        pending, size = [], 0
+        bins, pending, size = [], [], 0
         for group in sorted(groups.values(), key=lambda g: max(len(i[0].words) for i in g)):
             if size + len(group) > 16:
-                result.append(pack(sc, src, pending))
+                bins.append(pending)
                 pending, size = [], 0
             pending.append(group)
             size += len(group)
         if pending:
-            result.append(pack(sc, src, pending))
+            bins.append(pending)
+        matches = align_groups(bins, keys) if pair_goals and src == "r2r" else {}
+        for i, groups_in_batch in enumerate(bins):
+            batch = pack(sc, src, groups_in_batch)
+            batch.goal_pairs = tuple(matches.get(i, ()))
+            result.append(batch)
     return result, counts
 
 
-def prepare(ctx, prepared):
+def prepare(ctx, prepared, *, pair_goals=False):
     folder = prepared.parent/"endpoint-only"
     extra, meta = t.extra_endpoints(folder, ctx.base, ctx.tag, ctx.info, ctx.inputs)
     texts = {e["id"]: e["text"] for entries in t.read(folder/"commands.json").values() for e in entries}
     novel = [(sc, s.eid, texts[s.eid], s.words) for sc, _, starts, *_ in extra for s in starts]
-    batches, counts = regroup(ctx.data + extra)
+    batches, counts = regroup(ctx.data + extra, pair_goals=pair_goals)
     if counts != GROUP_COUNTS:
         raise ValueError(f"Unexpected matched English tasks: {counts}")
     ctx.data = []
@@ -134,6 +141,17 @@ def prepare(ctx, prepared):
         raise ValueError("Unexpected volume of supervised actions or endpoints")
     cfg = t.read(ctx.out/"config.json")
     cfg["frozen_reference_and_map"] = cfg.pop("frozen")
+    if pair_goals:
+        pairs = [[b.scene, [[b.starts[i].eid for i in b.spans[g]] for g in pair]]
+                 for b in batches for pair in b.goal_pairs]
+        ids = [i for _, sides in pairs for side in sides for i in side]
+        if not pairs or len(set(ids)) != 6 * len(pairs):
+            raise ValueError("Missing or repeated training contrast")
+        cfg["goal_pairs"] = dict(pairs=len(pairs), instructions=len(ids),
+                                 batches=sum(bool(b.goal_pairs) for b in batches),
+                                 objective="opposite endpoint preferences at identical start poses")
+        t.write(ctx.out / "training-goals.json", pairs)
+        print("Training contrasts", cfg["goal_pairs"], flush=True)
     cfg.update(rates=RATES, batches=len(ctx.data), scheduled=expected, novel=meta,
                matched_groups=counts, novel_draws=t.NOVEL_DRAWS, action_targets=ctx.points,
                candidates=ranking.DRAWS+1, extra_train_peaks=ranking.EXTRA_STOPS,
@@ -548,6 +566,17 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             critic = .5 * (reviewed + score_loss(net.critic, examples[1:], True))
         else:
             critic = score_loss(net.critic.train(), examples, True, listwise=matched)
+    goal_audit = None
+    original_critic = critic.detach()
+    if b.goal_pairs:
+        if not matched or retrain or b.source != "r2r" or b.labels is None:
+            raise ValueError("Goal contrasts require fully supervised R2R training")
+        paired, goal_audit = goal_loss(net.critic, b, state.index, examples[0][0], net.budget, audit)
+        stats["goal_loss_sum"] = stats.get("goal_loss_sum", 0.) + paired.detach() * len(b.goal_pairs)
+        if audit:
+            grad, = torch.autograd.grad(paired, net.critic.predict[-1][-1].weight, retain_graph=True)
+            goal_audit["grad_norm"] = float(grad.norm())
+        critic = critic + paired
     critic.backward()
     clip = torch.nn.utils.clip_grad_norm_
     norms = {"critic": clip(arm.parts["critic"], 1., error_if_nonfinite=True)}
@@ -605,7 +634,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     if check_norm:
         previous_step = int(opt.state[net.tail.norm.weight].get("step", 0))
     opt.step()
-    values = torch.stack([supervised.detach(), critic.detach(), feedback.detach()])
+    values = torch.stack([supervised.detach(), original_critic, feedback.detach()])
     if audit:
         t.check_frozen(ctx)
         changes = None
@@ -656,6 +685,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             if teacher_view != online_view:
                 raise ValueError("Online and supervised map frames disagree")
             checks["map_view"] = teacher_view
+        if goal_audit is not None:
+            checks["goal_pairs"] = goal_audit
     else:
         checks = None
     return values, checks
@@ -692,6 +723,7 @@ def train_steps(ctx, arm, epoch, *, added=None):
     seen, points, batch_counts = Counter(), 0, Counter()
     added_counts, added_points = Counter(), 0
     view_counts = Counter()
+    pair_count = 0
     average = None
     if added is not None:
         if len(added) != len(ctx.data):
@@ -710,6 +742,8 @@ def train_steps(ctx, arm, epoch, *, added=None):
         if hasattr(arm.module.navigation, "refine"):
             audit |= (step + epoch * 173) % 409 == 0
         audit |= use_rl and stats[src]["online"]["batches"] % 40 == 0
+        audit |= bool(b.goal_pairs) and not pair_count
+        pair_count += len(b.goal_pairs)
         seed = t.k.SEED + epoch * len(ctx.data) + step
         extra = added[step-1] if added is not None else None
         if extra is not None:
@@ -755,9 +789,16 @@ def train_steps(ctx, arm, epoch, *, added=None):
                 or stats[src]["own"]["groups"] != seen[src] or stats[src]["shared"]["groups"] != seen[src]):
             raise ValueError("Incomplete joint updates")
     t.check_frozen(ctx)
+    pair_loss = None
+    if pair_count:
+        expected = t.read(ctx.out / "config.json")["goal_pairs"]["pairs"]
+        if pair_count != expected:
+            raise ValueError("Missing endpoint pairs in this epoch")
+        pair_loss = float(stats["r2r"].pop("goal_loss_sum") / pair_count)
+        print("Goal pairs", epoch, pair_count, "mean contrast loss", pair_loss, flush=True)
     print("Online policy rollouts", epoch, {src: s["online"] for src, s in stats.items()}, flush=True)
     yield dict(batches=len(ctx.data), examples=seen, points=points, seconds=elapsed, times=seconds,
-                batches_by_quarter_turn=view_counts,
+                batches_by_quarter_turn=view_counts, training_goal_pairs=pair_count, goal_loss=pair_loss,
                 added=added_counts, added_points=added_points,
                 loss=avg[0], critic=avg[1], feedback=avg[2], proposals=stats)
 
