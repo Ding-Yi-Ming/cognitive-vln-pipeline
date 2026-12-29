@@ -112,3 +112,21 @@ def test_restore_joint_preserves_each_groups_adam_steps_and_epoch(tmp_path, monk
         torch.testing.assert_close(p, q, rtol=0, atol=0)
     with pytest.raises(ValueError, match="Missing joint epoch"):
         joint.restore_joint(ctx, new_arm(), 2)
+
+
+def test_fork_reuse_respects_initial_heading_and_mask_for_identical_groups():
+    import numpy as np
+    from keypoint_comparison import forks
+
+    index = N(graph=N(xyz=np.array([[0., 0., 0.], [0., 0., -1.], [1., 0., 0.]], np.float32)),
+              column={0: 0, 1: 1, 2: 2})
+    g = [Proposal((1,), (0, 1), True), Proposal((2,), (0, 2), True),
+         Proposal((), (0,), False), Proposal((1,), (0, 1), True)]
+    a = N(node=0, rotation=[0., 0., 0., 1.])
+    b = N(node=0, rotation=[0., 1., 0., 0.])
+    split, motion, keep = forks(index, [g, g, g], [a, a, b])
+    assert not split.any()
+    assert keep.tolist() == [[True, True, False, False]]*3
+    np.testing.assert_array_equal(motion[0], motion[1])
+    np.testing.assert_array_equal(motion[:, 0, 1, 0], [1., 1., -1.])
+    assert not motion[:, 2].any() and not motion[:, :, 2].any()
