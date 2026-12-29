@@ -1,9 +1,4 @@
-"""On-policy comparison from a single verified navigation policy.
-
-Use the live executor and four online draws from keypoint_grpo. Compare a
-success-only policy update with matched supervised training. The original
-hit + 0.5 nDTW objective is evaluated on audit batches but never applied.
-"""
+"""Conditional endpoint GRPO matched to the archived supervised control."""
 
 import copy
 import math
@@ -15,7 +10,7 @@ import keypoint_grpo as pg
 from keypoint_plan import decision_geometry
 from keypoint_ranking import expand
 
-NAMES = ("supervised", "success_grpo")
+NAMES = ("endpoint_grpo",)
 INTERVAL = 4
 LEARNING_RATE = 1.e-5
 
@@ -24,35 +19,16 @@ def describe():
     return dict(arms=NAMES, map="frozen", neobert="frozen", train="reader and route policy",
                 draws=pg.DRAWS, interval_per_source=INTERVAL, weight=pg.WEIGHT,
                 lr=LEARNING_RATE, reward="executed_success", rollout_updates=1,
-                reduction="bnpo", steps="paired supervised updates",
-                training_dropout="shared seed", sampling_dropout=False)
+                credit="endpoint reveal only", share="count and pre-endpoint reveals",
+                stop_mass_temperature=pg.EXPLORATION_TEMP,
+                reduction="bnpo", steps="supervised plus online endpoint credit",
+                training_dropout="same seed as supervised control", sampling_dropout=False)
 
 
 def duplicate(parent):
     if parent.training or any(p.requires_grad for p in parent.parameters()):
         raise ValueError("Expected locked initialization")
     return {name: copy.deepcopy(parent).requires_grad_(True) for name in NAMES}
-
-
-def success_loss(logp, active, hits):
-    """GRPO with binary rewards and TRL's batch token reduction.
-
-    The detached behavior policy is the current sampling policy for one update.
-    All active decisions in the same successful plan get the same coefficient,
-    without dividing long plans by more tokens than short plans. Groups with
-    identical outcomes (including four failures) carry no policy gradient.
-    Keep their real decisions in the denominator to avoid amplifying a single
-    informative group when the rest of the batch is already solved.
-    """
-    if (hits.ndim != 2 or hits.size(1) != pg.DRAWS or hits.dtype != torch.bool
-            or logp.ndim != 2 or logp.shape != active.shape or active.dtype != torch.bool
-            or logp.size(0) != hits.numel()):
-        raise ValueError("Expected a binary outcome for each sampled full route")
-    y = hits.float()
-    advantage = (y - y.mean(1, keepdim=True)) / (y.std(1, keepdim=True) + 1.e-4)
-    ratio = (logp - logp.detach()).exp()
-    loss = -(ratio * advantage.flatten()[:, None]).masked_fill(~active, 0).sum()
-    return loss / active.sum().clamp_min(1), advantage
 
 
 def geometry(ctx, memory):
@@ -64,10 +40,10 @@ def geometry(ctx, memory):
     return ctx.geometry[memory.scene]
 
 
-def gradient_audit(logp, active, outcomes, current, params):
+def gradient_audit(logp, active, rewards, current, params):
     """Measure the three gradient directions before clipping or optimizer updates."""
-    old_rewards = logp.new_tensor([float(h)+pg.TRACKING*t for h, t, _ in outcomes])
-    old, _ = pg.group_loss(logp, active, old_rewards.view(-1, pg.DRAWS))
+    # Same sampled plans, different credit assignment. Only current is applied.
+    old, _ = pg.success_loss(logp, active, rewards)
     def grads(loss):
         return torch.autograd.grad(pg.WEIGHT * loss, params, allow_unused=True, retain_graph=True)
     vectors = ([p.grad for p in params], grads(old), grads(current))
@@ -102,31 +78,40 @@ def feedback(ctx, net, encoded, starts, rows, seed, check, counts):
     try:
         with torch.autocast(m.xyz.device.type, dtype=torch.bfloat16):
             state = net(encoded, starts)
-            plans, logp, active = pg.sample(net, state, geom, generator)
-        outcomes = pg.rewards(m.index, starts, plans, demos, stops, net.budget, net.radius)
-        hits = [int(h) for h, _, _ in outcomes]
+            plans, logp, active, terminal = pg.sample(net, state, geom, generator, branch_endpoints=True)
+        outcomes = pg.rewards(m.index, starts, plans, demos, stops, net.budget)
+        hits = [int(h) for h, _ in outcomes]
         mixed = sum(0 < sum(hits[i:i+pg.DRAWS]) < pg.DRAWS
                     for i in range(0, len(hits), pg.DRAWS))
         rewards = logp.new_tensor(hits, dtype=torch.bool).reshape(len(rows), pg.DRAWS)
-        loss, advantage = success_loss(logp, active, rewards)
+        loss, advantage = pg.success_loss(logp, active, rewards, credit=terminal)
         evidence = {}
         if check:
-            for j, (plan, (hit, _, status)) in enumerate(zip(plans, outcomes, strict=True)):
+            grouped = terminal.view(len(rows), pg.DRAWS, -1)
+            if (terminal[:, 0].any() or (terminal.sum(1) > 1).any() or (terminal & ~active).any()
+                    or not torch.equal(grouped, grouped[:, :1].expand_as(grouped))):
+                raise ValueError("Endpoint decisions must branch at the same reveal")
+            by_stop = {}
+            for j, (plan, (hit, status)) in enumerate(zip(plans, outcomes, strict=True)):
                 start = starts[j//pg.DRAWS]
+                if plan:
+                    key = (j//pg.DRAWS, plan[-1])
+                    if by_stop.setdefault(key, plan) != plan:
+                        raise ValueError("A repeated endpoint changed the coupled completion")
                 route = expand(m.index, start.node, plan, net.budget)
                 if (route.complete != (status == "STOP")
                         or hit != (route.complete and route.route[-1] in stops[start.eid])):
                     raise ValueError("Training reward disagrees with independent shortest path expansion")
-            angles = gradient_audit(logp, active, outcomes, loss, tuple(net.parameters()))
+            angles = gradient_audit(logp, active, rewards, loss, tuple(net.parameters()))
             if (angles["new_norm"] > 0) != bool(mixed):
                 raise ValueError("Success gradient disagrees with outcome diversity")
             evidence = dict(seed=seed, advantages=advantage.tolist(), gradients=angles,
-                            plans=plans, outcomes=outcomes, active=active.tolist())
+                            plans=plans, outcomes=outcomes, active=active.tolist(), terminal=terminal.tolist())
         if mixed:
             (pg.WEIGHT * loss).backward()
         counts.update(batches=1, groups=len(starts), mixed=mixed, policy_steps=int(bool(mixed)),
-                      rollouts=len(plans), successes=sum(hits), tracking_sum=sum(t for _,t,_ in outcomes),
-                      limited=sum(status=="MOVE_LIMIT" for _,_,status in outcomes))
+                      rollouts=len(plans), successes=sum(hits), endpoint_actions=int(terminal.sum()),
+                      limited=sum(status=="MOVE_LIMIT" for _,status in outcomes))
         return evidence
     finally:
         net.train()

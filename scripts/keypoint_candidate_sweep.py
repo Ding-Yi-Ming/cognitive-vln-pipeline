@@ -40,7 +40,7 @@ def more_routes(net, state, starts, geometry, seed):
     from keypoint_ranking import DRAWS, expand
 
     gen = torch.Generator(device=state.here.device).manual_seed(seed)
-    draws, _, _ = sample(net, state, geometry, gen, shared_noise=True)
+    draws, _, _, _ = sample(net, state, geometry, gen, shared_noise=True)
     # A truncated block should not always take the shortest length stratum first.
     order = list(range(DRAWS))
     random.Random(seed).shuffle(order)
@@ -52,7 +52,7 @@ def sweep(net, encoded, starts, times):
     """One shared map read. Preserve the first five candidates, scores and ordering."""
     import torch
     from keypoint_plan import decision_geometry
-    from keypoint_ranking import DRAWS, EVAL_SEED, RouteCritic, propose, utility
+    from keypoint_ranking import DRAWS, EVAL_SEED, EndpointCritic, propose
 
     torch.cuda.synchronize()
     begin = perf_counter()
@@ -63,8 +63,8 @@ def sweep(net, encoded, starts, times):
     for block in range(math.ceil((max(COUNTS)-1)/DRAWS)):
         if block:
             groups = more_routes(net, state, starts, geo, EVAL_SEED+block)
-        inputs = RouteCritic.inputs(state, groups, geo[1])
-        scores = utility(net.critic(net.navigation.mix, *inputs)).tolist()
+        inputs = EndpointCritic.inputs(state, groups, geo[1])
+        scores = net.critic(*inputs).sigmoid().tolist()
         for row, group, values in zip(rows, groups, scores):
             take = max(COUNTS) - len(row["scores"])
             row["scores"].extend(values[:take])
@@ -148,18 +148,18 @@ def generate(ctx, split):
 
 def run(args):
     import torch
-    from keypoint_ranking import RouteCritic, EVAL_SEED
+    from keypoint_ranking import EndpointCritic, EVAL_SEED
     from train_route_adaptation import setup, check_frozen
 
     ctx = setup(args.base, args.snapshot, args.prepared, args.out, "sweep")
     rank = read(args.rank/"config.json")
-    best = read(args.rank/"large/summary.json")
-    state = torch.load(args.rank/"large/best.pt", weights_only=True, map_location="cpu")
+    best = read(args.rank/"endpoint/summary.json")
+    state = torch.load(args.rank/"endpoint/best.pt", weights_only=True, map_location="cpu")
     if (rank["tag"] != ctx.tag or Path(rank["source"]) != ctx.base
             or rank["mode"] != "ranking" or best["tag"] != state["tag"]
             or best["baseline"] != ctx.tag or read(args.rank/"verify.exit") != 0):
         raise ValueError("Scorer and generator do not share the same verified parent")
-    head = RouteCritic(ctx.c["model"], rank["widths"]["large"])
+    head = EndpointCritic(ctx.c["model"], rank["widths"]["endpoint"])
     head.load_state_dict(state["weights"], strict=True)
     ctx.net.critic = head.cuda().eval().requires_grad_(False)
     ctx.frozen.extend((p, p._version) for p in ctx.net.critic.parameters())
@@ -283,7 +283,7 @@ def measure(args, split, cfg):
     from rxr_fit_pool import jobs
 
     started = perf_counter()
-    prior = old_runs(args.rank/"large/best-eval", split)
+    prior = old_runs(args.rank/"endpoint/best-eval", split)
     refs = references(cfg, split)
     counts = defaultdict(lambda: defaultdict(Counter))
     lengths = {}

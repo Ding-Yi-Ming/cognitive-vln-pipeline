@@ -1,54 +1,61 @@
 """On-policy GRPO for a single masked-diffusion itinerary at departure."""
 
-import math
 from itertools import groupby
 
 import torch
-from scipy.spatial.distance import cdist
 from torch.utils.checkpoint import checkpoint
 
 from cognitive_vln.map_policy.rollout import initialize
-from cognitive_vln.map_policy.scoring import resample
-from keypoint_paths import alignment_cost
 from keypoint_plan import decision_geometry, legal_slots
-from keypoint_ranking import DRAWS, TRACKING
+from keypoint_ranking import DRAWS
 from keypoint_rollout import execute
 
 INTERVAL = 8
 WEIGHT = 2.
 MASS_TEMP = .35
+EXPLORATION_TEMP = .7
 
 
-def group_loss(logp, active, rewards):
-    """One on-policy update per draw, per-route reduction as in TRL GRPO.
+def success_loss(logp, active, hits, *, credit=None):
+    """One on-policy update with binary group advantages and BNPO reduction.
 
-    With one iteration the old policy is the sampling policy and the ratio
-    is 1 in value. Its derivative gives the policy gradient. There is no
-    off-policy reuse, clipping effect or separate KL reference model.
+    Keep the same all-decision denominator as the supervised comparison.
+    Restricting credit to the stop must not also amplify it by route length.
+    Uniform groups have zero advantage and count towards the denominator.
     """
-    if (rewards.ndim != 2 or rewards.size(1) < 2 or logp.shape != active.shape
-            or logp.size(0) != rewards.numel()):
-        raise ValueError("Expected a group of plans per instruction")
-    rewards = rewards.detach().float()
-    diff = rewards - rewards.mean(1, keepdim=True)
-    advantage = diff / (rewards.std(1, keepdim=True) + 1e-4)
-    advantage = torch.where(rewards.amax(1, True) == rewards.amin(1, True), 0., advantage)
+    if (hits.ndim != 2 or hits.size(1) != DRAWS or hits.dtype != torch.bool
+            or logp.ndim != 2 or logp.shape != active.shape or active.dtype != torch.bool
+            or logp.size(0) != hits.numel()):
+        raise ValueError("Expected a binary outcome for each sampled full route")
+    if credit is None:
+        credit = active
+    if credit.shape != active.shape or credit.dtype != torch.bool:
+        raise ValueError("Expected a credit mask for every reveal")
+    y = hits.float()
+    advantage = (y - y.mean(1, keepdim=True)) / (y.std(1, keepdim=True) + 1.e-4)
     ratio = (logp - logp.detach()).exp()
-    objective = (ratio * active).sum(1) / active.sum(1)
-    return -(objective * advantage.flatten()).mean(), advantage
+    loss = -(ratio * advantage.flatten()[:, None]).masked_fill(~(active & credit), 0).sum()
+    return loss / active.sum().clamp_min(1), advantage
 
 
-def point_logits(scores, terminal, nearby):
+def point_logits(scores, terminal, nearby, temperature=MASS_TEMP):
     """Sample stops by covered probability, ordinary turns by node logits."""
     with torch.autocast(scores.device.type, enabled=False):
         mass = scores.float().softmax(-1) @ nearby.T
-        covered = (mass.clamp_min(1e-30).log() / MASS_TEMP).masked_fill(
+        covered = (mass.clamp_min(1e-30).log() / temperature).masked_fill(
             ~scores.isfinite(), -torch.inf)
         return torch.where(terminal[:, None], covered, scores.float())
 
 
-def sample(net, state, geometry, generator, *, shared_noise=False):
-    """Sample a length and successive conditional reveals, never using labels."""
+def sample(net, state, geometry, generator, *, shared_noise=False, branch_endpoints=False):
+    """Sample in confidence order. In RL share all draws until the stop slot.
+
+    The stop can be revealed before intermediate turns. After branching, finish
+    each plan conditioned on its own stop. The credit mask records the actual
+    reveal of the endpoint, independent of its position in the sampling loop.
+    """
+    if branch_endpoints and shared_noise:
+        raise ValueError("Deployment stratification cannot be used for RL")
     if net.training:
         raise ValueError("Sampling requires dropout off")
     logits = net.count_logits(state).float()
@@ -58,26 +65,34 @@ def sample(net, state, geometry, generator, *, shared_noise=False):
     options = torch.arange(logits.size(1), device=device)
     logits = logits.masked_fill(~mobile[:, None] & (options > 0), -torch.inf)
 
-    def draw(scores, initial=False):
+    def draw(scores, initial=False, stop=None):
         probs = scores.detach().softmax(1)
-        if not shared_noise:
+        if branch_endpoints and not initial:
+            # Couple the random quantile of every nonterminal decision, even
+            # after branching. Duplicate stops then get the same completion.
+            u = torch.rand((len(probs), 1), device=device, generator=generator)
+            u = torch.where(stop[:, None], u, u[::DRAWS].repeat_interleave(DRAWS, 0))
+        elif not shared_noise:
             return torch.multinomial(probs, DRAWS if initial else 1, True, generator=generator)
-        # Fixed stratified lengths and fixed per-step quantiles for deployment.
-        # No dependence on example ID, other routes in a batch or training RNG.
-        u = torch.rand(DRAWS, device=device, generator=generator)
-        if initial:
-            u = (torch.arange(DRAWS, device=device) + u) / DRAWS
-            u = u[None].expand(len(probs), -1)
         else:
-            u = u.repeat(len(probs)//DRAWS)[:, None]
+            # Fixed deployment quantiles independent of batch composition.
+            u = torch.rand(DRAWS, device=device, generator=generator)
+            if initial:
+                u = (torch.arange(DRAWS, device=device) + u) / DRAWS
+                u = u[None].expand(len(probs), -1)
+            else:
+                u = u.repeat(len(probs)//DRAWS)[:, None]
         cumulative = probs.cumsum(1)
         quantile = u.clamp_max(1.-1.e-6) * cumulative[:, -1:]
         return torch.searchsorted(cumulative, quantile.contiguous(), right=True)
 
     draws = draw(logits, initial=True)
+    if branch_endpoints:
+        draws = draws[:, :1].expand_as(draws)
     count = draws.flatten()
     logps = [logits.log_softmax(1).gather(1, draws).flatten()]
     live = [torch.ones_like(count, dtype=torch.bool)]
+    terminal = [torch.zeros_like(count, dtype=torch.bool)]
     width = int(count.max())
     tokens = count.new_full((len(count), width), -1)
     if width:
@@ -97,7 +112,8 @@ def sample(net, state, geometry, generator, *, shared_noise=False):
                 top = prob.masked_fill(~(pending & possible), -1.).argmax(1)
                 active = (pending & possible)[rows, top]
             chosen = scores[rows, top].masked_fill(~active[:, None], 0.)
-            return point_logits(chosen, top == count-1, nearby), top, active
+            temp = EXPLORATION_TEMP if branch_endpoints else MASS_TEMP
+            return point_logits(chosen, top == count-1, nearby, temp), top, active
 
         for _ in range(width):
             # Bound activation memory for unusually long sampled plans.
@@ -106,7 +122,9 @@ def sample(net, state, geometry, generator, *, shared_noise=False):
             else:
                 predicted, top, active = checkpoint(
                     reveal, tokens, use_reentrant=False, preserve_rng_state=False)
-            node = draw(predicted)
+            stop = active & (top == count-1)
+            terminal.append(stop)
+            node = draw(predicted, stop=stop)
             chosen = predicted.log_softmax(1).gather(1, node).flatten()
             logps.append(chosen.masked_fill(~active, 0.))
             live.append(active)
@@ -116,13 +134,13 @@ def sample(net, state, geometry, generator, *, shared_noise=False):
         # An impossible prefix is a failed rollout, never a free early STOP.
         plan = row[:length]
         plans.append(None if -1 in plan else tuple(int(state.index.rows[j]) for j in plan))
-    return plans, torch.stack(logps, 1), torch.stack(live, 1)
+    return plans, torch.stack(logps, 1), torch.stack(live, 1), torch.stack(terminal, 1)
 
 
-def score(index, start, plan, budget, reference, stops, radius):
-    """Use the deployment executor and training-only stop sets and map traces."""
+def score(index, start, plan, budget, stops):
+    """Check the actual stopped node with the deployment executor."""
     if plan is None:
-        return False, 0., "INCOMPLETE"
+        return False, "INCOMPLETE"
     state, run = initialize(index.graph, start)
     for target, _ in groupby(plan):
         execute(index.graph, index, state, run, target, budget)
@@ -131,24 +149,18 @@ def score(index, start, plan, budget, reference, stops, radius):
     else:
         execute(index.graph, index, state, run, None, budget)
     hit = run["status"] == "STOP" and state.node in stops
-    cost = alignment_cost(cdist(resample(run["path"]), reference))
-    tracking = math.exp(-cost / (radius * len(reference)))
-    return hit, tracking, run["status"]
+    return hit, run["status"]
 
 
-def rewards(index, starts, plans, demos, stops, budget, radius):
+def rewards(index, starts, plans, demos, stops, budget):
     if len(plans) != len(starts) * DRAWS:
         raise ValueError("Missing sampled itinerary")
     result = []
     for i, (start, demo) in enumerate(zip(starts, demos, strict=True)):
         if start.eid != demo.eid or start.node != demo.route[0] or demo.route[-1] not in stops[demo.eid]:
             raise ValueError("Mismatched training reference")
-        trace = [index.graph.xyz[start.node]]
-        for u, v in zip(demo.route, demo.route[1:]):
-            trace.extend(index.graph.edge(u, v).path[1:])
-        trace = resample(trace)
         for plan in plans[i*DRAWS:(i+1)*DRAWS]:
-            result.append(score(index, start, plan, budget, trace, stops[demo.eid], radius))
+            result.append(score(index, start, plan, budget, stops[demo.eid]))
     return result
 
 
@@ -172,23 +184,25 @@ class RouteGRPO:
         try:
             with torch.autocast(device.type, dtype=torch.bfloat16):
                 state = net(net.encode(maps(base)), starts)
-                plans, logp, active = sample(net, state, self.geometry[base.scene], generator)
-            outcomes = rewards(base.index, starts, plans, demos, stops, net.budget, net.radius)
-            values = [[float(hit) + TRACKING * tracking for hit, tracking, _ in outcomes[j:j+DRAWS]]
+                plans, logp, active, terminal = sample(net, state, self.geometry[base.scene], generator,
+                                                  branch_endpoints=True)
+            outcomes = rewards(base.index, starts, plans, demos, stops, net.budget)
+            values = [[bool(hit) for hit, _ in outcomes[j:j+DRAWS]]
                       for j in range(0, len(plans), DRAWS)]
-            loss, advantage = group_loss(logp, active, logp.new_tensor(values))
+            loss, advantage = success_loss(logp, active, logp.new_tensor(values, dtype=torch.bool),
+                                           credit=terminal)
             (WEIGHT * loss).backward()
         finally:
             net.train()
             maps.train()
-        hits = [int(hit) for hit, _, _ in outcomes]
+        hits = [int(hit) for hit, _ in outcomes]
         stats = dict(rl_batches=1, rl_groups=len(starts), rl_rollouts=len(plans),
-                     rl_successes=sum(hits), rl_tracking=sum(row[1] for row in outcomes),
+                     rl_successes=sum(hits), rl_endpoint_actions=int(terminal.sum()),
                      rl_mixed=sum(0 < sum(hits[i:i+DRAWS]) < DRAWS for i in range(0, len(hits), DRAWS)),
                      rl_signal=sum(max(group) > min(group) for group in values),
-                     rl_incomplete=plans.count(None), rl_limited=sum(s == "MOVE_LIMIT" for _, _, s in outcomes))
+                     rl_incomplete=plans.count(None), rl_limited=sum(s == "MOVE_LIMIT" for _, s in outcomes))
         evidence = {}
         if check:
             evidence = dict(seed=seed, plans=plans, outcomes=outcomes, rewards=values,
-                            advantages=advantage.tolist(), active=active.tolist(), logp=logp.detach().tolist())
+                            advantages=advantage.tolist(), terminal=terminal.tolist(), logp=logp.detach().tolist())
         return stats, evidence

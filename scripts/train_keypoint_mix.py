@@ -267,8 +267,8 @@ def run(out, folder, max_epochs, resume_from=None, long_routes=None, via_routes=
         if group:
             spec = dict(source=str(resume_from), draws=keypoint_grpo.DRAWS,
                         interval_per_source=keypoint_grpo.INTERVAL, sources=["r2r", "rxr"],
-                        success=1., tracking=keypoint_grpo.TRACKING, weight=keypoint_grpo.WEIGHT,
-                        stop_mass_temperature=keypoint_grpo.MASS_TEMP, updates_per_group=1,
+                        success=1., credit="endpoint reveal only", weight=keypoint_grpo.WEIGHT,
+                        stop_mass_temperature=keypoint_grpo.EXPLORATION_TEMP, updates_per_group=1,
                         reference_kl=0., anchor="all demonstration losses")
             write(manifests / "grpo.json", spec)
             print("On-policy GRPO", spec, flush=True)

@@ -7,8 +7,7 @@ import torch
 import keypoint_ranking as ranking
 import train_route_adaptation as adapt
 from keypoint_language import InstructionBank, InstructionTop
-from keypoint_layers import Block
-from train_route_adaptation import check_labels, low_return, reward_audit, update, verify_parent
+from train_route_adaptation import candidate_audit, check_labels, low_return, update, verify_parent
 
 
 def test_continue_pair_keeps_best_and_adamw_and_runs_all_extra_epochs(tmp_path, monkeypatch):
@@ -103,40 +102,61 @@ def test_neo_token_boundaries_and_padding():
     assert torch.count_nonzero(h.grad[1]) == 16
 
 
-def test_grpo_diagnosis_excludes_deterministic_plan():
-    labels = torch.zeros(4, 5, 2)
-    labels[0, 0, 0] = 1
-    labels[1, 1, 0] = 1
-    labels[2, 1:, 0] = 1
-    labels[2, 1, 1] = .9
-    labels[3, 1, 1] = .005
-    check_labels(labels, 4)
-    assert reward_audit(labels) == dict(groups=4, mixed=1, all_succeed=1, none_succeed=2,
-                                         tracking_only=2, tracking_only_under_01=1)
-    labels[1, 1, 0] = .8
+def test_endpoint_labels_ignore_incomplete_duplicates_and_reference_shape():
+    stop = ranking.Proposal((), (0,), True)
+    a = ranking.Proposal((2,), (0, 1, 2), True)
+    b = ranking.Proposal((3, 2), (0, 3, 2), True)
+    bad = ranking.Proposal((4,), (0, 2), False)
+    groups = [[bad, stop, a, b, stop, a, a, stop, bad]]
+    for ref in ((0, 1, 2), (0, 3, 2)):
+        labels, keep = ranking.targets(groups, [SimpleNamespace(eid="x", route=ref)], {"x": {2}})
+        check_labels(labels, keep, 1)
+        assert labels.tolist() == [[0, 0, 1, 1, 0, 1, 1, 0, 0]]
+        assert keep.tolist() == [[False, True, True, False, False, False, False, False, False]]
+        assert candidate_audit(labels, keep) == dict(groups=1, distinct=2, hits=1,
+                                                     anchor=0, available=1, mixed=1)
+    z = torch.zeros_like(labels, requires_grad=True)
+    loss = ranking.ranking_loss(z, labels, keep)
+    loss.backward()
+    assert z.grad[0, 2] < 0 < z.grad[0, 1] and z.grad[~keep].count_nonzero() == 0
+    labels[0, 1] = .8
     with pytest.raises(ValueError, match="Invalid"):
-        check_labels(labels, 4)
+        check_labels(labels, keep, 1)
 
 
-def test_no_candidate_order_or_reference_as_input_and_only_scorer_updates():
+def test_mining_competitors_respects_reachability_depth_and_duplicate_peaks():
+    index = SimpleNamespace(rows=list(range(6)), column=dict(enumerate(range(6))),
+                            path=lambda a, b: [b])
+    state = SimpleNamespace(index=index, task=[None], here=torch.tensor([0]),
+                            destination=torch.tensor([[1., 4., 2., 3., 5., 6.]]),
+                            depth=torch.tensor([[0, 1, 2, 3, 4, 5]]),
+                            reachable=torch.tensor([[1, 1, 1, 1, 0, 1]], dtype=torch.bool))
+    near = torch.eye(6)
+    near[2, 3] = near[3, 2] = 1.
+    group = [ranking.Proposal((1,), (0, 1), True)]
+    result, = ranking.alternatives(state, [group], near, 3)
+    assert [q.route[-1] for q in result if q.complete] == [1, 2, 0]
+    assert len(result) == 1 + ranking.EXTRA_STOPS
+
+
+def test_endpoint_critic_ignores_route_order_and_matches_untrained_coverage():
     torch.manual_seed(237)
-    net = ranking.RouteCritic(dict(hidden_dim=8, dropout=0), 16)
-    layers = torch.nn.ModuleList([torch.nn.ModuleList([Block(8, 2, 0), Block(8, 2, 0)])])
-    layers.requires_grad_(False).eval()
-    graph = SimpleNamespace(edge=lambda a,b: SimpleNamespace(length=1.))
-    index = SimpleNamespace(column={0: 0, 1: 1, 2: 2}, graph=graph)
+    net = ranking.EndpointCritic(dict(hidden_dim=8, attention_heads=2, dropout=0), 16)
+    index = SimpleNamespace(column={0: 0, 1: 1, 2: 2})
     state = SimpleNamespace(index=index, here=torch.tensor([0]), nodes=torch.randn(1, 3, 8),
                             task=torch.randn(1, 6, 8), valid=torch.ones(1, 6, dtype=torch.bool),
                             destination=torch.randn(1, 3))
     group = [ranking.Proposal((), (0,), True), ranking.Proposal((2,), (0, 1, 2), True)]
     def compute(g):
-        return net(layers, *net.inputs(state, [g], torch.eye(3)))
+        return net(*net.inputs(state, [g], torch.eye(3)))
     y = compute(group)
-    torch.testing.assert_close(y.flip(1), compute(group[::-1]))
-    loss = ranking.ranking_loss(y, torch.tensor([[[0., .01], [1., .99]]]))
+    torch.testing.assert_close(y.sigmoid(), .01 + .98 * state.destination.softmax(-1)[:, [0, 2]])
+    loss = ranking.ranking_loss(y, torch.tensor([[0., 1.]]), torch.ones_like(y, dtype=torch.bool))
     opt = torch.optim.AdamW(net.parameters(), lr=1e-4)
     assert update(loss, net, opt, True)["changed"] > 0
-    assert all(p.grad is None for p in layers.parameters())
+    torch.testing.assert_close(compute(group).flip(1), compute(group[::-1]))
+    detour = ranking.Proposal((1, 0, 2), (0, 1, 0, 2), True)
+    torch.testing.assert_close(compute(group), compute([group[0], detour]))
 
 
 def test_budget_and_impossible_proposals():

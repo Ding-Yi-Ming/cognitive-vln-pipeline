@@ -19,7 +19,7 @@ if [[ ${1:-} != --worker ]]; then
   if [[ $mode == sweep ]]; then
     rank=$(realpath -e "${6:?missing ranking directory}")
     test "$(cat "$rank/verify.exit")" = 0
-    test -s "$rank/large/best.pt"
+    test -s "$rank/endpoint/best.pt"
     extra+=("$rank")
   elif [[ $mode == policy && $# == 7 ]]; then
     previous=$(realpath -e "$6")
@@ -27,9 +27,7 @@ if [[ ${1:-} != --worker ]]; then
     test "$(cat "$previous/mode.txt")" = policy
     test "$(cat "$previous/runner.exit")" = 0
     test ! -e "$previous/user-paused.json"
-    for arm in supervised success_grpo; do
-      test -s "$previous/$arm/latest.pt"
-    done
+    test -s "$previous/endpoint_grpo/latest.pt"
     extra+=(--resume "$previous" --extra-epochs "$7")
   else
     [[ $mode == language || $mode == ranking || $mode == control || $mode == policy ]]
@@ -67,14 +65,14 @@ umask 077
 cd "$(dirname "$0")"
 printf '%s\n' "$$" >wake.pid
 stages=(--stage preflight.exit)
-message="导航继承权重对照 $(cat mode.txt)。先看 reports/navigation/研究问题与证据.md 及 runs/v3_research/PLAN.md 顶部。不要恢复第 25 组。优先修复故障，核查速度、梯度、冻结参数与真实执行。对照第 26 组第 11 轮，按实验类型查语言零更新、大小评分器对同一份候选的得失，或纯监督与成功奖励 GRPO 同轮配对及训练更新前的梯度方向。完整核对未见楼、同楼新路线、英语 RxR、长途与同路新表述。低收益及时停，后续从已验证的最佳权重初始化并继承已验证的改进，保持原评价标准和每小时、终态回执。持续自主推进，不打包。"
+message="导航继承权重对照 $(cat mode.txt)。先看 reports/navigation/研究问题与证据.md 及 runs/v3_research/PLAN.md 顶部。不恢复第 25、28、29 组。优先修复故障，核查速度、梯度、冻结参数与真实执行。对照第 26 组第 11 轮，按实验类型查语言零更新、纯终点评分器与未更新覆盖分的逐例得失，或历史纯监督与仅终点动作 GRPO 对照、有效奖励和训练更新前的梯度方向。完整核对未见楼、同楼新路线、英语 RxR、长途与同路新表述。评分器和策略各跑完六轮，后续从已验证的最佳权重初始化并继承已验证的改进，保持原评价标准和每小时、终态回执。持续自主推进，不打包。"
 if [[ $(cat mode.txt) == sweep ]]; then
   stages=(--stage generate.exit)
-  message="导航同权重多候选评测。先看 reports/navigation/研究问题与证据.md 及 runs/v3_research/PLAN.md 顶部。先处理可恢复的异常。核对第 26 组第 11 轮单路线和第 27 组大评分器的五候选实测复现，比较 1、5、10、20、50 条的实际成功、候选覆盖、逐例得失、重复、长途、同楼与未见楼和计时。核对英语 RxR、同路新说法和训练抽样。根据结果提出并直接开展下一项训练，不恢复第 25 组，不打包，保留小时及终态回执。"
+  message="导航同权重多候选评测。先看 reports/navigation/研究问题与证据.md 及 runs/v3_research/PLAN.md 顶部。先处理可恢复的异常。核对第 26 组第 11 轮单路线和纯终点评分器的五候选实测复现，比较 1、5、10、20、50 条的实际成功、候选覆盖、逐例得失、重复、长途、同楼与未见楼和计时。核对英语 RxR、同路新说法和训练抽样。根据结果提出并直接开展下一项训练，不恢复第 25 组，不打包，保留小时及终态回执。"
 elif [[ $(cat mode.txt) != control ]]; then
   stages+=(--stage features.exit --stage fit.exit)
   if [[ -s extra-epochs.txt ]]; then
-    message="导航第 28 组纯监督与 GRPO 双组续训。先读研究问题与证据、PLAN.md 顶部。第 25、29 组已停，不启动、不恢复、不发回执。用户要求两组都继续，按 resume.json 核对追加的 $(cat extra-epochs.txt) 轮，避免中途早停。失败先修复，两组均从已有权重及优化器接续。核验逐轮训练速度、奖励梯度、实际执行和完整验证，比较第 26 组第 11 轮及第 28 组前两轮，报告各自最佳、最后一轮与泛化表现，若仍有上升趋势继续判断续训。保留小时和终态回执，不打包。"
+    message="导航终点 GRPO 续训。先读研究问题与证据、PLAN.md 顶部。第 25、29 组已停，不启动、不恢复、不发回执。用户要求继续训练，按 resume.json 核对追加的 $(cat extra-epochs.txt) 轮，避免中途早停。失败先修复，从已有权重及优化器接续。核验逐轮训练速度、奖励梯度、实际执行和完整验证，比较第 26 组第 11 轮及第 28 组前两轮，报告各自最佳、最后一轮与泛化表现，若仍有上升趋势继续判断续训。保留小时和终态回执，不打包。"
   fi
 fi
 exec "$HOME/.local/share/research-tools/codex_wake_on_result.py" \
