@@ -459,6 +459,8 @@ def audit_modules(net):
     modules = {"map": net.map_encoder, "embedding": net.lower.encoder,
             "prefix": net.lower.transformer_encoder, "tail": net.tail.blocks, "norm": net.tail.norm,
             "reader": net.reader, "generator": net.navigation, "critic": net.critic}
+    if hasattr(net.critic, "reader_delta"):
+        modules["reader_delta"] = net.critic.reader_delta
     if hasattr(net.navigation, "refine"):
         modules["refine"] = net.navigation.refine
         modules["generator"] = net.navigation.mix
@@ -571,7 +573,9 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     if b.goal_pairs:
         if not matched or retrain or b.source != "r2r" or b.labels is None:
             raise ValueError("Goal contrasts require fully supervised R2R training")
-        paired, goal_audit = goal_loss(net.critic, b, state.index, examples[0][0], net.budget, audit)
+        paired, goal_audit = goal_loss(
+            net.critic, b, state.index, examples[0][0], net.budget, audit,
+            ranking_nodes=getattr(state, "ranking_nodes", None))
         stats["goal_loss_sum"] = stats.get("goal_loss_sum", 0.) + paired.detach() * len(b.goal_pairs)
         if audit:
             grad, = torch.autograd.grad(paired, net.critic.predict[-1][-1].weight, retain_graph=True)
@@ -580,6 +584,15 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     critic.backward()
     clip = torch.nn.utils.clip_grad_norm_
     norms = {"critic": clip(arm.parts["critic"], 1., error_if_nonfinite=True)}
+    if audit and hasattr(net.critic, "reader_delta"):
+        norms["reader_delta_after_clip"] = net.critic.reader_delta.weight.grad.norm()
+        for (features, _, _), group in zip(examples, (groups, shared), strict=True):
+            # Reconstruct endpoint columns from the executed paths independently.
+            ix = [[state.index.column[p.route[-1]] for p in row] for row in group]
+            ix = torch.tensor(ix, device=state.nodes.device)
+            rows = torch.arange(len(b.starts), device=ix.device)
+            if not torch.equal(features[8], state.nodes[rows[:, None], ix]):
+                raise ValueError("Wrong instruction row or candidate map column")
     if retrain and audit:
         grad = net.critic.review.read[-1].weight.grad
         if grad is None or not torch.isfinite(grad).all():

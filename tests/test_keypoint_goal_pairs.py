@@ -52,10 +52,12 @@ def test_goal_loss_sees_no_prior_and_isolated_words(monkeypatch):
     import keypoint_goal_pairs as p
 
     class Reader(torch.nn.Module):
-        def forward(self, ids, words, mask, sites, split, motion, unique, mass):
+        def forward(self, ids, words, mask, sites, split, motion, unique, mass, nodes):
             assert not self.training
             assert not words.requires_grad and not sites.requires_grad
             assert torch.all(mass == .5) and torch.all(ids == torch.tensor([0, 1]))
+            assert not nodes.requires_grad
+            assert torch.equal(nodes, expected[:, :2])
             return self.scale * words[:, 0]
 
     critic = Reader().train()
@@ -64,16 +66,20 @@ def test_goal_loss_sees_no_prior_and_isolated_words(monkeypatch):
     starts = [NS(node=0, rotation=(1,)) for _ in range(6)]
     rows = [dict(stops=[n], route=[0, n]) for n in [12]*3 + [13]*3]
     batch = NS(starts=starts, goal_pairs=((0, 1),), spans=[range(3), range(3, 6)], rows=rows)
-    words = torch.tensor([[1., 0.]] * 3 + [[0., 1.]] * 3, requires_grad=True)
+    words = torch.tensor([[0., 1.]] * 3 + [[1., 0.]] * 3, requires_grad=True)
     features = None, words[:, None], torch.ones(6, 1), torch.ones(2, 2, requires_grad=True)
     monkeypatch.setattr(p, "forks", lambda *args: (torch.zeros(1),)*3)
-    loss, proof = goal_loss(critic, batch, index, features, 4, True)
+    expected = torch.randn(6, 5, 2, requires_grad=True)
+    order = torch.tensor([3, 4, 5, 0, 1, 2])
+    batch.spans = [range(3, 6), range(3)]
+    batch.rows = [rows[i] for i in order]
+    loss, proof = goal_loss(critic, batch, index, features, 4, True, ranking_nodes=expected[order])
     loss.backward()
-    assert proof["rows"] == list(range(6)) and critic.training
-    assert critic.scale.grad < 0 and words.grad is None
+    assert proof["rows"] == order.tolist() and critic.training
+    assert critic.scale.grad < 0 and words.grad is None and expected.grad is None
     with pytest.raises(ValueError, match="Unexecutable"):
         goal_loss(critic, batch, index, features, 0, False)
-    batch.rows[-1]["stops"] = [12]
+    batch.rows[-1]["stops"] = [13]
     with pytest.raises(ValueError, match="pose or stop"):
         goal_loss(critic, batch, index, features, 4, False)
 

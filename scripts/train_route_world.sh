@@ -53,7 +53,7 @@ case "$1" in
     [[ $# == 2 || $# == 3 ]]
     tag=world
     if [[ -s "$1/../winner.json" && "$(basename "$1")" == B ]]; then
-      tag=world-goals
+      tag=world-nodes
     fi
     if [[ $# == 3 ]]; then
       previous=$(realpath -e "$3")

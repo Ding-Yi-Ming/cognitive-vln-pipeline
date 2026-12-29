@@ -1,8 +1,7 @@
 """Compare candidate stops at the first physical fork on their proposed walks.
 
-The independent evidence comes from language encoder tokens and raw map
-descriptions. No teacher route, goal, path alignment, route length or label is
-available to the scorer. The graph is directed.
+The endpoint evidence can include the planner's instruction-conditioned map
+read. No teacher route, goal, alignment label or path score is an input.
 """
 
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 from torch import nn
+from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 
 from keypoint_layers import Block, mlp
@@ -189,6 +189,15 @@ class EndpointCritic(nn.Module):
         nn.init.zeros_(self.predict[-1][-1].weight)
         nn.init.zeros_(self.predict[-1][-1].bias)
 
+    def connect_reader(self):
+        """Open a path from the existing map reader without changing its initial scores."""
+        if hasattr(self, "reader_delta"):
+            raise ValueError("Map reader is already connected")
+        ref = self.site[1].weight
+        d = ref.size(0)
+        self.reader_delta = nn.Linear(d, d, bias=False, device=ref.device, dtype=ref.dtype)
+        nn.init.zeros_(self.reader_delta.weight)
+
     @staticmethod
     def inputs(state, groups, nearby, starts):
         from keypoint_ranking import endpoint_ids
@@ -203,20 +212,35 @@ class EndpointCritic(nn.Module):
         sizes = to_device([len(s.words) for s in starts])
         visible = torch.arange(words.size(1), device=ids.device)[None] < sizes[:, None]
         mass = (state.destination.float().softmax(-1)[:, None] * nearby[ids]).sum(-1)
-        return (ids, words, visible, sites.descriptions, to_device(split),
-                to_device(motion), to_device(unique), mass)
+        features = (ids, words, visible, sites.descriptions, to_device(split),
+                    to_device(motion), to_device(unique), mass)
+        if hasattr(state, "ranking_nodes"):
+            # Rows correspond to the recipient instruction, even for another
+            # wording's proposals. IDs are columns of the physical point table.
+            rows = torch.arange(len(starts), device=ids.device)
+            return (*features, state.ranking_nodes[rows[:, None], ids])
+        return features
 
     @staticmethod
     def coverage_logits(mass):
         """Original score before the learned pairwise vote."""
         return torch.logit(.01 + .98 * mass)
 
-    def forward(self, ids, words, visible, sites, split, motion, unique, mass, *, natural=None, grounded=False):
+    def forward(self, ids, words, visible, sites, split, motion, unique, mass, nodes=None,
+                *, natural=None, grounded=False):
         task = self.words(words.float())
         # Shared map projection. Endpoints and branch nodes read the original
         # instruction independently of the generator's joint hidden state.
         table = self.site(sites.float())
         ends = self.ground(table[ids], task, visible[:, None])
+        if hasattr(self, "reader_delta") != (nodes is not None):
+            raise ValueError("Endpoint critic and map reader inputs disagree")
+        if nodes is not None:
+            if nodes.shape != ends.shape:
+                raise ValueError("Expected one map read per instruction and candidate")
+            # Reuse the same antisymmetric fork comparison. Common offsets
+            # cancel between alternatives, and a repeated stop cannot vote twice.
+            ends = ends + self.reader_delta(F.layer_norm(nodes.float(), (nodes.size(-1),)))
         action = ends[:, :, None] + self.turn(motion)
         pair = table[split] + (action - action.transpose(1, 2))
         read = self.compare(pair.flatten(1, 2), task, visible[:, None])

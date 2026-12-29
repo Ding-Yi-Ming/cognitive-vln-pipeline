@@ -74,7 +74,7 @@ def paired_preference(logits):
     return F.softplus(-change).mean(), gap
 
 
-def goal_loss(critic, batch, index, features, budget, audit):
+def goal_loss(critic, batch, index, features, budget, audit, *, ranking_nodes=None):
     """Keep both options fixed, detach the shared language and omit the stop prior."""
     _, words, mask, sites, *_ = features
     owners, candidates, rows, ends = [], [], [], []
@@ -107,15 +107,19 @@ def goal_loss(critic, batch, index, features, budget, audit):
     def repeat(x):
         return torch.as_tensor(x, device=device).repeat_interleave(6, dim=0)
     ix = torch.tensor(rows, device=device)
+    columns = repeat(ends)
+    # Use the demonstrated endpoints, not either wording's generated five.
+    # Every wording reads its own map states at the same two physical columns.
+    context = () if ranking_nodes is None else (ranking_nodes.detach()[ix[:, None], columns],)
     # Disable independent dropout masks across the two questions. This forward
     # computes only the additional preference, with the same two stops in order.
     training = critic.training
     try:
         critic.eval()
         with torch.autocast(device.type, enabled=False):
-            score = critic(repeat(ends), words.detach()[ix].float(), mask[ix],
+            score = critic(columns, words.detach()[ix].float(), mask[ix],
                            sites.detach().float(), repeat(split), repeat(motion).float(),
-                           repeat(unique), torch.full((len(rows), 2), .5, device=device))
+                           repeat(unique), torch.full((len(rows), 2), .5, device=device), *context)
             loss, gaps = paired_preference(score)
     finally:
         critic.train(training)

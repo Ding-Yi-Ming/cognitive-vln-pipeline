@@ -110,7 +110,7 @@ def choose(net, state, starts, *, record_coverage=False):
     if record_coverage:
         # Retain exactly the same five draws, including infeasible ones. Only
         # the normal learned winner above is executed and used for selection.
-        coverage = EndpointCritic.coverage_logits(features[-1]).sigmoid()
+        coverage = EndpointCritic.coverage_logits(features[7]).sigmoid()
         for (_, record), scores in zip(plans, coverage.tolist(), strict=True):
             record["coverage_scores"] = scores
     return plans
