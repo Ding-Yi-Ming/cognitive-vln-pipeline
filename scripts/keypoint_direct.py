@@ -6,7 +6,11 @@ from functools import lru_cache
 
 import numpy as np
 import torch
-from keypoint_plan import decision_geometry, destination_choice
+from keypoint_plan import decision_geometry, destination_choice, destination_loss
+
+
+def direct_sites(state):
+    return state.reachable & (state.depth <= state.remaining[:, None])
 
 
 @torch.no_grad()
@@ -15,7 +19,7 @@ def direct_plan(state, radius):
     geometry = getattr(state, "geometry", None)
     if geometry is None:
         geometry = decision_geometry(state.index, state.here.device, radius)
-    legal = state.reachable & (state.depth <= state.remaining[:, None])
+    legal = direct_sites(state)
     logits = state.destination.masked_fill(~legal, -torch.inf)
     end = destination_choice(logits, geometry[1])
     # The current point is legal. Its direct route has no movement before STOP.
@@ -23,6 +27,67 @@ def direct_plan(state, radius):
         () if u == start else (int(state.index.rows[u]),)
         for u, start in zip(end.tolist(), state.here.tolist(), strict=True)
     ]
+
+
+def stop_comparison(state, sites, geometry, *, audit=False):
+    """Compare executable stops in the same probability space as direct_plan.
+
+    Only the two non-overlapping sets of possible destinations can change the
+    order of the stops. Both sums share the same softmax denominator. Work in
+    log space so that rare, but informative, differences survive autocast.
+    """
+    logits = state.destination.float()
+    legal = direct_sites(state) & logits.isfinite()
+    nearby = geometry[1]
+    with torch.no_grad(), torch.autocast(logits.device.type, enabled=False):
+        # Use a spare column for -1 padding, which must not label node zero.
+        n = logits.size(1)
+        valid = legal.new_zeros(len(logits), n + 1)
+        valid.scatter_(1, sites.masked_fill(sites < 0, n), True)
+        valid = valid[:, :n]
+        prob = logits.masked_fill(~legal, -torch.inf).softmax(-1)
+        mass = prob @ nearby.T
+
+        def strongest(mask):
+            score = mass.masked_fill(~mask, -torch.inf)
+            tied = mask & (score == score.amax(1, keepdim=True))
+            return logits.masked_fill(~tied, -torch.inf).argmax(1)
+
+        hit, miss = legal & valid, legal & ~valid
+        good, bad = strongest(hit), strongest(miss)
+        difference = nearby[good] - nearby[bad]
+        positive = (difference > 0) & legal
+        negative = (difference < 0) & legal
+        use = hit.any(1) & miss.any(1) & positive.any(1) & negative.any(1)
+
+    def log_mass(mask):
+        # Keep logsumexp differentiable on rows without a contrast.
+        masked = logits.masked_fill(~mask, -torch.inf)
+        return masked.masked_fill(~use[:, None], 0.0).logsumexp(1)
+
+    win, lose = log_mass(positive), log_mass(negative)
+    # A nested pair cannot reverse order by reallocating probability. A
+    # segmented route may also reach a target outside the direct edge budget.
+    # Preserve the verified stop-set supervision on those rows.
+    loss = torch.where(use, torch.nn.functional.softplus(lose - win),
+                       destination_loss(logits, sites))
+    proof = {}
+    if audit:
+        chosen = destination_choice(logits.detach().masked_fill(~legal, -torch.inf), nearby)
+        wanted = valid.gather(1, chosen[:, None]).squeeze(1)
+        if not torch.equal(chosen, torch.where(wanted, good, bad)):
+            raise ValueError("Training and deployed stop selection disagree")
+        if not torch.isfinite(loss).all():
+            raise ValueError("Nonfinite stop comparison")
+        proof = dict(
+            active=use.tolist(), chosen=chosen.tolist(), success=wanted.tolist(),
+            positive=good.masked_fill(~hit.any(1), -1).tolist(),
+            negative=bad.masked_fill(~miss.any(1), -1).tolist(),
+            log_positive=win.detach().tolist(), log_negative=lose.detach().tolist(),
+            gap=(mass.gather(1, good[:, None]) - mass.gather(1, bad[:, None])).flatten().tolist(),
+            loss=loss.detach().tolist(),
+        )
+    return loss.mean(), proof
 
 
 def ordered_error(path, anchors):

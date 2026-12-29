@@ -191,13 +191,14 @@ class RoutePolicy(nn.Module):
         # Zero = an empty plan. Positive lengths include the final destination.
         return torch.cat((state.stop[:, None], self.navigation.lengths(state)), 1)
 
-    def objective(self, state, targets, choices, sites, *, audit=False):
+    def objective(self, state, targets, choices, sites, *, audit=False, destination=None):
         count = (targets >= 0).sum(1)
         if len(count) != len(state.here):
             raise ValueError("Expected one target sequence per departure")
         logits = self.count_logits(state)
         lengths = F.cross_entropy(logits, count)
-        destination = destination_loss(state.destination, sites).mean()
+        if destination is None:
+            destination = destination_loss(state.destination, sites).mean()
         # Both denoising tasks share a single map read. Every instruction is
         # trained from a fully blank route as well as a random mask pattern.
         noisy, hidden = corrupt(targets, count)

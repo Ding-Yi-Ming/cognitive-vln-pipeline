@@ -4,8 +4,84 @@ import numpy as np
 import pytest
 import torch
 
-from keypoint_direct import direct_plan, direct_target, ordered_error, shorten_batch
+from keypoint_direct import direct_plan, direct_target, ordered_error, shorten_batch, stop_comparison
+from keypoint_plan import destination_loss
 from train_joint_endpoints import Batch
+
+
+def decision_state(scores, nearby):
+    z = torch.tensor(scores, dtype=torch.float32, requires_grad=True)
+    return SimpleNamespace(
+        index=SimpleNamespace(rows=np.arange(z.size(1))),
+        here=torch.zeros(len(z), dtype=torch.long),
+        destination=z,
+        reachable=torch.ones_like(z, dtype=torch.bool),
+        depth=torch.zeros_like(z, dtype=torch.long),
+        remaining=torch.ones(len(z), dtype=torch.long),
+        geometry=(None, torch.tensor(nearby, dtype=torch.float32)),
+    )
+
+
+def test_stop_comparison_separates_competing_directed_neighborhoods():
+    # Stops 0 and 1 share site 2. Changing its logit cannot change their order.
+    s = decision_state([[1, 2, 4], [2, 1, 5]], [[1, 0, 1], [0, 1, 1], [0, 0, 1]])
+    loss, proof = stop_comparison(s, torch.tensor([[0, -1], [0, -1]]), s.geometry, audit=True)
+    assert proof["active"] == [True, True]
+    assert proof["success"] == [False, True]
+    assert proof["chosen"] == [1, 0]
+    assert direct_plan(s, 3) == [(1,), ()]
+    ref = torch.nn.functional.cross_entropy(s.destination[:, :2], torch.tensor([0, 0]))
+    torch.testing.assert_close(loss, ref)
+    loss.backward()
+    assert (s.destination.grad[:, 0] < 0).all()
+    assert (s.destination.grad[:, 1] > 0).all()
+    assert (s.destination.grad[:, 2] == 0).all()
+
+
+def test_stop_comparison_excludes_inaccessible_and_over_budget_and_padding():
+    s = decision_state([[2, 1, 10, 20, 0]], np.eye(5))
+    s.depth[0, 2] = 2
+    s.reachable[0, 3] = False
+    sites = torch.tensor([[1, 4, -1]])
+    loss, proof = stop_comparison(s, sites, s.geometry, audit=True)
+    assert proof["positive"] == [1] and proof["negative"] == [0]
+    assert proof["chosen"] == [0] and not proof["success"][0]
+    loss.backward()
+    assert torch.equal(s.destination.grad[0, 2:], torch.zeros(3))
+
+
+def test_stop_comparison_keeps_set_supervision_if_no_decisive_pair():
+    s = decision_state([[0, 1, 0]] * 3, [[1, 1, 1], [0, 1, 0], [0, 0, 1]])
+    # Nested neighborhoods, all hits, no direct hit within the edge budget.
+    s.depth[2, 2] = 2
+    sites = torch.tensor([[1, -1, -1], [0, 1, 2], [2, -1, -1]])
+    loss, proof = stop_comparison(s, sites, s.geometry, audit=True)
+    assert proof["active"] == [False] * 3
+    assert proof["negative"][1] == -1 and proof["positive"][2] == -1
+    ref = destination_loss(s.destination, sites).mean()
+    torch.testing.assert_close(loss, ref)
+    grad = torch.autograd.grad(loss, s.destination)[0]
+    torch.testing.assert_close(grad, torch.autograd.grad(ref, s.destination)[0])
+    assert torch.isfinite(grad).all()
+
+
+def test_stop_comparison_preserves_ties_and_extreme_logits():
+    s = decision_state([[0, 0, 0], [-1000, 10, -20]], np.eye(3))
+    loss, proof = stop_comparison(s, torch.tensor([[1], [0]]), s.geometry, audit=True)
+    assert proof["chosen"] == [0, 1]
+    assert proof["loss"][1] == pytest.approx(1010)
+    loss.backward()
+    assert torch.isfinite(s.destination.grad).all()
+
+
+def test_equal_coverage_uses_raw_logit_before_node_order_for_both_classes():
+    nearby = [[1, 1, 0, 0], [1, 1, 0, 0], [0, 0, 1, 1], [0, 0, 1, 1]]
+    s = decision_state([[-1, 2, 0, 1]], nearby)
+    loss, proof = stop_comparison(s, torch.tensor([[0, 1]]), s.geometry, audit=True)
+    assert proof["chosen"] == proof["positive"] == [1]
+    assert proof["negative"] == [3]
+    assert proof["active"] == [True]
+    assert torch.isfinite(loss)
 
 
 def test_departure_uses_reachable_coverage_not_a_single_node():

@@ -56,7 +56,7 @@ case "$1" in
       previous=$(realpath -e "$3")
       test -s "$previous/runner.pid"
       test ! -e "$previous/user-paused.json"
-      tag=world-direct
+      tag=world-stop
     fi
     root=$(cd "$(dirname "$0")/.." && pwd -P)
     parent=$(realpath -e "$1")

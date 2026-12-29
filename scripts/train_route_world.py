@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import torch
 import train_joint_endpoints as j
 import train_route_adaptation as t
-from keypoint_direct import direct_plan, prepare_direct
+from keypoint_direct import direct_plan, prepare_direct, stop_comparison
 from keypoint_layers import FlatGraph
 from keypoint_world import AUX_WEIGHT, AlongRoute
 
@@ -27,6 +27,8 @@ MODES = ("A", "B")
 
 class DeparturePolicy(j.JointPolicy):
     """Offer the global prediction alongside the four stochastic routes."""
+
+    stop_comparison = staticmethod(stop_comparison)
 
     def plan(self, state):
         if getattr(self, "verify_parent", False):
@@ -182,6 +184,8 @@ def make_arm(shared, net, mode, *, previous=None):
         cfg = t.read(shared.out / "config.json")
         cfg.update(
             mode="direct-and-diffusion",
+            destination_objective="strongest executable hit vs miss, exclusive coverage",
+            destination_fallback="original stop-set likelihood for inseparable pairs",
             arm=mode,
             experience=t.file_info(checkpoint),
             inherited_experience_tensors=inherited,

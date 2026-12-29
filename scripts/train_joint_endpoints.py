@@ -376,16 +376,26 @@ def score_loss(critic, examples, detach, *, listwise=False):
     return torch.stack(losses).mean()
 
 
-def supervision(net, encoded, b, audit, frozen, *, words=None):
+def supervision(net, encoded, b, audit, frozen, *, words=None, geometry=None):
     state = net(encoded, b.starts, frozen=frozen, words=words)
     if b.labels is None:
         # These additional human instructions have no verified action sequence.
         sites = pad_sequence([torch.tensor([state.index.column[u] for u in r["stops"]])
                               for r in b.rows], batch_first=True, padding_value=-1)
-        loss = destination_loss(state.destination, sites.cuda(non_blocking=True)).mean()
-        return loss, {}
-    y, opts, sites = [x.cuda(non_blocking=True) for x in (b.labels, b.choices, b.sites)]
-    loss, stats, evidence = net.objective(state, y, opts, sites, audit=audit)
+    else:
+        sites = b.sites
+    sites = sites.cuda(non_blocking=True)
+    destination, proof = None, {}
+    if hasattr(net, "stop_comparison"):
+        destination, proof = net.stop_comparison(state, sites, geometry, audit=audit)
+    if b.labels is None:
+        if destination is None:
+            destination = destination_loss(state.destination, sites).mean()
+        return destination, {"decision": proof}
+    y, opts = [x.cuda(non_blocking=True) for x in (b.labels, b.choices)]
+    loss, stats, evidence = net.objective(state, y, opts, sites, audit=audit, destination=destination)
+    if proof:
+        evidence["decision"] = proof
     if audit:
         if evidence["here"] != [state.index.column[s.node] for s in b.starts]:
             raise ValueError("Changed departure")
@@ -550,7 +560,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
         net.lower.eval()
     encoded = training_map(ctx, net, b.scene)
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        supervised, evidence = supervision(net, encoded, b, audit, frozen, words=words)
+        supervised, evidence = supervision(net, encoded, b, audit, frozen, words=words, geometry=geom)
     supervised.backward()
     auxiliary = None
     if extra is not None:
@@ -603,7 +613,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                       grpo=trace, natural=examples[0][1].tolist(), shared=labels.tolist(),
                       keep=mask.tolist(), spans=[list(span) for span in b.spans], donors=sources,
                       anchors=[p.route[-1] for p in anchors],
-                      clean=evidence.get("clean"), experience=evidence.get("experience"), loss=values.tolist())
+                      clean=evidence.get("clean"), experience=evidence.get("experience"),
+                      decision=evidence.get("decision"), loss=values.tolist())
     else:
         checks = None
     return values, checks
