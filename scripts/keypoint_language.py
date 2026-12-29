@@ -89,11 +89,14 @@ class InstructionBank:
             if not torch.isfinite(diff).all() or diff.max() > .01:
                 raise ValueError(f"NeoBERT split changed instruction features: {diff.max()}")
             worst = max(worst, float(diff.max()))
-            hidden = x.cpu()
+            # Keep the prefix on its original device. Keeping another copy of
+            # all token states in host RAM can exhaust the worker's cgroup.
+            hidden = x.detach()
             for i, (scene, eid, _, original) in enumerate(batch):
-                self.rows[scene, eid].append((original, hidden[i, :lengths[i]].clone()))
+                self.rows[scene, eid].append((original, hidden[i, :int(lengths[i])].clone()))
             if offset % 3200 == 0:
-                print("NeoBERT frozen inputs", offset+len(batch), "/", len(rows), worst, flush=True)
+                print("NeoBERT frozen inputs", offset+len(batch), "/", len(rows), worst,
+                      "device GiB", round(torch.cuda.memory_allocated()/2**30, 2), flush=True)
         return dict(inputs=len(rows), max_relative_error=worst)
 
 

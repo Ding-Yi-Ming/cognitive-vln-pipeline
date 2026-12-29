@@ -73,8 +73,10 @@ def get_data(prepared, base, info, out):
         scene, src = batch["scene"], batch["source"]
         if scene not in info["train"] or scene in info["unseen"] or src not in EXPECTED:
             raise ValueError("Invalid training building or split")
+        # Map the shared, immutable tensor storage instead of duplicating the
+        # tmpfs corpus in each worker's anonymous host memory.
         rows, labels, choices, sites = torch.load(cache / batch["file"], map_location="cpu",
-                                                  weights_only=True)
+                                                  weights_only=True, mmap=True)
         if (batch["ids"] != [r["eid"] for r in rows]
                 or len(rows) != len(labels) or labels.shape != choices.shape[:2]
                 or not torch.equal((choices == labels.unsqueeze(-1)).logical_and(choices >= 0).any(-1),
@@ -249,7 +251,9 @@ def make_features(ctx):
         labels = torch.tensor(ranking.targets(state.index, groups, demos, stops, ctx.net.radius))
         check_labels(labels, len(rows))
         reward_counts[src].update(reward_audit(labels))
-        examples.append((tuple(v.cpu() for v in features), labels))
+        # Frozen features have no graph. Retain them on the GPU and avoid
+        # repeated host copies on every update of both scorers.
+        examples.append((features, labels.cuda(non_blocking=True)))
         hits = labels[..., 0]
         counts["groups"] += len(rows)
         counts["anchor"] += int(hits[:, 0].sum())
@@ -275,6 +279,7 @@ def make_features(ctx):
                      points=[[list(map(int, r.points)) for r in g] for g in groups]))
         if j % 100 == 0:
             print("Frozen candidates", j+1, "/", len(ctx.data), dict(counts),
+                  "device GiB", round(torch.cuda.memory_allocated()/2**30, 2),
                   round(time.perf_counter()-started, 1), flush=True)
     if not counts["mixed"] or counts["groups"] != sum(EXPECTED.values()):
         raise ValueError("No independent ranking signal or incomplete candidate coverage")
@@ -324,9 +329,7 @@ def train_one(ctx, arms, features, epoch):
         seen[src] += len(starts)
         points += int((labels >= 0).sum())
         if ctx.mode == "ranking":
-            stored, truth = features[j]
-            data = tuple(t.cuda(non_blocking=True) for t in stored)
-            truth = truth.cuda(non_blocking=True)
+            data, truth = features[j]
         for arm in arms:
             arm.module.train()
             with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -436,10 +439,41 @@ def finish(ctx, arm):
     print("Verified", arm.name, tag, replay["success"], extra["rxr"]["sr"], flush=True)
 
 
+def verify_parent(ctx):
+    """Complete the inherited evaluation without loading the mixed training pool."""
+    with (ctx.base/"epochs.jsonl").open() as stream:
+        rows = [json.loads(line) for line in stream]
+    for i, row in enumerate(rows, 1):
+        if row["tag"] != f"joint-{i:02d}" or any(
+                read(ctx.base/f"{part}-{row['tag']}.exit") != 0 for part in ("fit", "r2r")):
+            raise ValueError("Incomplete history for inherited control")
+    best = max(rows, key=lambda r: k.validation_rank(r["r2r"]))
+    if best["tag"] != ctx.tag or best["r2r"] != ctx.ref["r2r"]:
+        raise ValueError("The selected parent is not the best complete epoch")
+    dest = ctx.out/"best-eval"
+    dest.mkdir()
+    (dest/"r2r").symlink_to("../baseline", target_is_directory=True)
+    write(dest/"checkpoint.json", dict(tag=ctx.tag, selection="R2R val_unseen"))
+    epoch = int(ctx.tag.split("-")[1])
+    extra = k.evaluate_auxiliary(ctx.out, ctx.c, ctx.net, ctx.maps, ctx.seen, ctx.ev, ctx.pools,
+                                 dest, "best", epoch)
+    wording_probe(ctx.base, ctx.c, ctx.net, ctx.maps, ctx.held, dest)
+    check_frozen(ctx)
+    full = dict(best, **extra, evaluation_dir=dest.name, wording=read(dest/"paired.json"))
+    write(ctx.out/"best.json", full)
+    write(ctx.out/"summary.json", dict(best_r2r=full, final=rows[-1], replay_verified=True,
+                                      completed_epochs=len(rows), source=str(ctx.base)))
+    print("Verified control", ctx.tag, best["r2r"]["counts"], extra["rxr"]["sr"], flush=True)
+
+
 def run(base, snapshot, prepared, out, mode):
     with k.stage(out, "preflight"):
         ctx = setup(base, snapshot, prepared, out, mode)
         baseline(ctx)
+    if mode == "control":
+        with k.stage(out, "verify"):
+            verify_parent(ctx)
+        return
     with k.stage(out, "features"):
         start = time.perf_counter()
         modules, features = make_features(ctx)
@@ -484,5 +518,5 @@ if __name__ == "__main__":
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("prepared", type=Path)
     parser.add_argument("out", type=Path)
-    parser.add_argument("mode", choices=["language", "ranking"])
+    parser.add_argument("mode", choices=["language", "ranking", "control"])
     run(**vars(parser.parse_args()))

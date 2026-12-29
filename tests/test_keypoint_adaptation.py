@@ -6,7 +6,7 @@ import torch
 import keypoint_ranking as ranking
 from keypoint_language import InstructionBank, InstructionTop
 from keypoint_layers import Block
-from train_route_adaptation import check_labels, low_return, reward_audit, update
+from train_route_adaptation import check_labels, low_return, reward_audit, update, verify_parent
 
 
 def test_two_full_validations_compare_with_inherited_and_later_best():
@@ -92,3 +92,20 @@ def test_budget_and_impossible_proposals():
     assert not b.complete and b.route == a.route
     assert ranking.winners(torch.tensor([[.1, .9]]), [[a,b]]).tolist() == [0]
     assert ranking.winners(torch.tensor([[.1, .9]]), [[b,b]]).tolist() == [0]
+
+
+def test_control_requires_both_stage_markers_for_completed_epochs(tmp_path):
+    (tmp_path/"epochs.jsonl").write_text('{"tag":"joint-01"}\n')
+    (tmp_path/"fit-joint-01.exit").write_text("0")
+    (tmp_path/"r2r-joint-01.exit").write_text("1")
+    with pytest.raises(ValueError, match="Incomplete history"):
+        verify_parent(SimpleNamespace(base=tmp_path))
+
+
+def test_control_rejects_wrong_inherited_score(tmp_path, monkeypatch):
+    (tmp_path/"epochs.jsonl").write_text('{"tag":"joint-01","r2r":{"count":2}}\n')
+    (tmp_path/"fit-joint-01.exit").write_text("0")
+    (tmp_path/"r2r-joint-01.exit").write_text("0")
+    monkeypatch.setattr("train_route_adaptation.k.validation_rank", lambda row: row["count"])
+    with pytest.raises(ValueError, match="best complete"):
+        verify_parent(SimpleNamespace(base=tmp_path, tag="joint-01", ref={"r2r":{"count":1}}))
