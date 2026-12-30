@@ -9,6 +9,7 @@ from scale_auto_labels import input_attributes, unlabelled, verify_sample
 from scale_landmark_confidence import fit, predict
 from scale_landmark_observations import localize
 from scale_mask_audit import assess
+from scale_provisional_audit import inspect_scene, labelled_audit, run as audit_export
 from scale_provisional_objects import clusters, learn_room_votes
 from scale_route_census import CODES, classify
 from scale_view_sample import check_texture, viewpoints
@@ -118,3 +119,79 @@ def test_calibration_has_no_training_or_label_argument_at_inference():
     assert 0 < lo < .5 < hi < 1
     with pytest.raises(ValueError):
         fit([[1],[1]], [True,True])
+
+
+def test_export_reprojects_first_view_and_distinguishes_sites():
+    cam = dict(id="a", site=0, ground=[0, 0, 0], position=[0, 1.25, 0],
+               cx=5., cy=5., fx=5.5, fy=5.5, rotation_xyzw=[0., 2**-.5, 0., 2**-.5])
+    obj = dict(evidence=["a", "b"], sites=[0], category="chair", reliability=.8,
+               position=[-2., 1.25, 0.], box=[4., 4., 6., 6.])
+    sample = dict(scene="s", source=dict(k="s", sha="revision"), status="provisional",
+                  hard_targets=False, cameras=[cam, dict(cam, id="b", rotation_xyzw=[0., 0., 0., 1.])],
+                  objects=[obj])
+    result = inspect_scene(sample, "s", "revision")
+    assert result["counts"] == dict(frames=2, landmarks=1, high=1, high_multi=0, outside_box=0)
+    obj["box"] = [0., 0., 1., 1.]
+    assert inspect_scene(sample, "s", "revision")["counts"]["outside_box"] == 1
+    for change, error in [(dict(position=[2., 1.25, 0.]), "depth"),
+                          (dict(position=[-2., 1.25, .1]), "pixel"),
+                          (dict(sites=[0, 1]), "evidence")]:
+        with pytest.raises(ValueError, match=error):
+            inspect_scene(dict(sample, objects=[dict(obj, **change)]), "s", "revision")
+    with pytest.raises(ValueError, match="provisional"):
+        inspect_scene(dict(sample, hard_targets=True), "s", "revision")
+
+
+def test_export_audit_replays_active_room_weights_and_forbids_overlap(tmp_path):
+    rooms = dict(buildings=["other"], priors={"living": .4, "bedroom": .6},
+                 likelihood={"chair": {"living": 2., "bedroom": 0.}})
+    predictions = {"held": {"one": .8, "two": .79, "three": .99}}
+    calibration = dict(training=["separate"])
+    objects = [dict(category="chair", mask=m, evidence=["v"], score=.9, position=[0., 1., 0.])
+               for m in predictions["held"]]
+    rows = [dict(scene="held", mask=m, image="v", category="chair", room="living",
+                 placed=m != "three", vote="bedroom") for m in predictions["held"]]
+    (tmp_path/"hypotheses").mkdir()
+    (tmp_path/"hypotheses/held.json").write_text(json.dumps(dict(scene="held", objects=objects)))
+    (tmp_path/"mask-rows.json").write_text(json.dumps(rows))
+    assert labelled_audit(tmp_path, predictions, calibration, rooms)["counts"] == dict(
+        high=2, placed=1, room_known=1, room_correct=1)
+    with pytest.raises(ValueError, match="overlap"):
+        labelled_audit(tmp_path, predictions, dict(training=["held"]), rooms)
+    with pytest.raises(ValueError, match="overlap"):
+        labelled_audit(tmp_path, predictions, calibration, dict(rooms, buildings=["held"]))
+    with pytest.raises(ValueError, match="match saved masks"):
+        labelled_audit(tmp_path, {"held": {"one": .9}}, calibration, rooms)
+
+
+def test_completed_export_checks_progress_and_training_split(tmp_path):
+    def write(name, data):
+        path = tmp_path/name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(data))
+        return path
+
+    official = tmp_path/"metadata.csv"
+    official.write_text("scene,split\nheld,train\nnew,train\nother,train\nreserved,val\n")
+    inputs = dict(official=input_attributes(official),
+                  calibration=input_attributes(write("fit", dict(training=["other"]))),
+                  rooms=input_attributes(write("rooms", dict(buildings=["other"]))))
+    write("settings.json", dict(inputs=inputs, scenes=["new"], revision="r"))
+    geometry = write("geo", {k: dict(semantics=k != "new") for k in ["new", "held", "other"]})
+    physical = write("routes", dict(scenes={k: dict(usable_geometry=2) for k in ["new", "held", "other"]}))
+    cam = dict(id="a", position=[0, 1.25, 0], ground=[0, 0, 0], rotation_xyzw=[0, 0, 0, 1], fx=1, fy=1)
+    write("provisional/new.json", dict(scene="new", source=dict(k="new", sha="r"),
+                                       status="provisional", hard_targets=False, cameras=[cam], objects=[]))
+    prediction = write("pred", {"held": {"one": .5}})
+    write("hypotheses/held.json", dict(scene="held", objects=[dict(category="lamp", mask="one", evidence=["a"])]))
+    write("mask-rows.json", [dict(scene="held", mask="one", category="lamp", image="a")])
+    args = (tmp_path, geometry, physical, tmp_path, prediction, tmp_path)
+    write("progress.json", dict(failed={}, totals=dict(scenes=1, frames=1)))
+    audit_export(*args)
+    assert json.loads((tmp_path/"audit.json").read_text())["geometry"]["no_high"] == 1
+    write("progress.json", dict(failed={}, totals=dict(scenes=1, frames=2)))
+    with pytest.raises(ValueError, match="different counts"):
+        audit_export(*args)
+    write("pred", {"reserved": {"one": .9}})
+    with pytest.raises(ValueError, match="separate labelled"):
+        audit_export(*args)
