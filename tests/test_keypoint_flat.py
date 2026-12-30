@@ -57,6 +57,58 @@ def case():
     return net,maps,m
 
 
+def test_four_way_ordered_features_keep_physical_directions_and_gradients(case):
+    from keypoint_ordered import OrderedPolicy
+    from keypoint_world import AlongRoute
+    from keypoint_yaw import pose_view
+
+    _, maps, m = case
+    m.link_features[:, :3] = m.xyz[m.links[1]] - m.xyz[m.links[0]]
+    cfg = dict(model=dict(hidden_dim=32, attention_heads=4, dropout=0., text_dim=768,
+                          language_ffn_dim=64, interaction_rounds=2),
+               policy=dict(edge_budget=7), navigation=dict(success_m=3.))
+    net = OrderedPolicy(cfg)
+    net.map_encoder = maps.model
+    net.navigation.refine = AlongRoute(cfg, "B")
+    net.eval()
+    here = torch.tensor([0, 1])
+    depth = torch.tensor([[0, 1, 2, 2, 3, 255], [1, 0, 1, 1, 2, 255]])
+    words = torch.randn(2, 5, 768)
+    rotation = torch.eye(3).repeat(2, 1, 1)
+    mask = torch.ones(2, 5).bool()
+    prefix, count = torch.tensor([[1, 2], [3, 4]]), torch.tensor([2, 2])
+
+    def read(turn, heading):
+        memory = net.encode(maps(m, turns=turn)).memory
+        assert memory.index is m.index and memory.rows is m.rows
+        inputs = here, depth.float(), depth, words, mask, pose_view(rotation, heading)
+        state = net.read_departure(memory, inputs)
+        task, left, node = net.progress(state, torch.arange(2), prefix, count)
+        return memory.native, memory.local, state.task, state.nodes, task, left, node
+
+    views = []
+    def capture(module, inputs, outputs):
+        outputs[1].retain_grad()
+        views.append(outputs[1])
+    hook = maps.model.register_forward_hook(capture)
+    ref = read(0, 0)
+    hook.remove()
+    ref[4].square().sum().backward()
+    assert len(views) == 4 and all(t.grad.norm() > 0 for t in views)
+    assert all(torch.equal(t.grad, views[0].grad) for t in views)
+    assert net.reader.pose[0].weight.grad.norm() > 0
+    with torch.no_grad():
+        for k in (1, 2, 3):
+            for actual, expected in zip(read(k, k), ref, strict=True):
+                torch.testing.assert_close(actual, expected)
+        # A real turn without moving the map must still change the observation.
+        assert not torch.allclose(read(0, 1)[3], ref[3])
+    net.train()
+    net.encode(maps(m, turns=1))
+    cached = net.map_encoder._structure[m.scene][0]
+    assert cached.native is None and cached.local is None
+
+
 def test_world_rotation_preserves_robot_and_landmark_frames(case):
     from keypoint_world import trace
     from keypoint_yaw import check_view, map_view, pose_view
@@ -211,6 +263,22 @@ def test_cached_map_inputs_follow_edits_and_leave_learning_live(case):
         assert graph.structure(other) is not graph._structure[m.scene][2]
     m.xyz.requires_grad_()
     assert graph.structure(m)[0].requires_grad
+
+
+def test_layout_shared_across_views_excludes_coordinates_and_follows_edits(case):
+    from keypoint_yaw import map_view
+    _, maps, m = case
+    graph = maps.model.train()
+    layout = graph.layout(m)
+    for k in range(4):
+        view = map_view(m, k)
+        assert graph.layout(view) is layout
+        torch.testing.assert_close(graph.structure(view), graph.raw_structure(view))
+    m.members[2, 0] = 0.
+    assert graph.layout(m) is not layout
+    torch.testing.assert_close(graph.structure(m), graph.raw_structure(m))
+    other = replace(m, links=m.links.flip(0))
+    assert graph.layout(m) is not graph.layout(other)
 
 
 def segment(m, seq, choices, words=None):

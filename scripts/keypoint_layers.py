@@ -40,18 +40,26 @@ class Block(nn.Module):
         return x + self.drop(self.ff(x))
 
 
-def relations(m):
-    # Direction, membership, approach and room-crossing links all use the
-    # original instance index. They cannot add movement edges.
+def relation_layout(m):
+    """Immutable row layout shared by all views of the same scene."""
     a, b = m.links
-    obj = m.link_features[:, -1].long()
     child, region = m.members.nonzero(as_tuple=True)
     room = m.regions[region]
     left, right = m.passages
     u = torch.cat((a, b, child, room, left))
     v = torch.cat((b, a, room, child, right))
-    kind = torch.cat((obj, obj+2, torch.full_like(child, 4),
+    tail = torch.cat((torch.full_like(child, 4),
                       torch.full_like(room, 5), torch.full_like(left, 6)))
+    order = v.argsort(stable=True)
+    return u[order], v[order], tail, order, torch.bincount(v, minlength=len(m.xyz))
+
+
+def relations(m, layout=None):
+    # Direction, membership, approach and room-crossing links all use the
+    # original instance index. They cannot add movement edges.
+    u, v, tail, order, counts = relation_layout(m) if layout is None else layout
+    obj = m.link_features[:, -1].long()
+    kind = torch.cat((obj, obj+2, tail))
     delta = m.xyz[u] - m.xyz[v]
     ok = m.valid[u] & m.valid[v]
     delta = delta.masked_fill(~ok[:, None], 0)
@@ -59,10 +67,8 @@ def relations(m):
     rel = torch.cat((delta / (1+dist), dist.log1p(), ok[:, None].float()), 1)
     # The recorded directed edge features include the metric passage length.
     extra = m.link_features.new_zeros((len(u), m.link_features.size(1)))
-    extra[:len(a)] = m.link_features
-    order = v.argsort(stable=True)
-    return (u[order], v[order], kind[order], torch.cat((rel, extra), 1)[order],
-            torch.bincount(v, minlength=len(m.xyz)))
+    extra[:len(obj)] = m.link_features
+    return u, v, kind[order], torch.cat((rel, extra[order]), 1), counts
 
 
 class GraphLayer(nn.Module):
@@ -104,27 +110,41 @@ class FlatGraph(nn.Module):
         self.layers = nn.ModuleList(GraphLayer(d, h, p) for _ in range(config["map_architecture"]["layers"]))
         self.norm = nn.LayerNorm(d)
         self._structure = {}
+        self._layouts = {}
 
     @staticmethod
-    def raw_structure(m):
+    def raw_structure(m, layout=None):
         offset = (m.xyz - m.xyz[m.rows].mean(0)).masked_fill(~m.valid[:, None], 0)
         geometry = torch.cat((offset / (1 + offset.norm(dim=1, keepdim=True)),
                               m.valid[:, None], m.flags), 1)
-        return geometry, relations(m)
+        return geometry, relations(m, layout)
+
+    def layout(self, m):
+        # A rotation changes xyz and link attributes, never the directed
+        # adjacency or membership. Keep only raw indices, never graph activations.
+        inputs = m.links, m.members, m.regions, m.passages
+        versions = (len(m.xyz), *(x._version for x in inputs))
+        prior = self._layouts.get(m.scene)
+        if (prior is None or prior[1] != versions
+                or any(old is not new for old, new in zip(prior[0], inputs, strict=True))):
+            prior = self._layouts[m.scene] = inputs, versions, relation_layout(m)
+        return prior[2]
 
     def structure(self, m):
         # Only immutable training inputs are shared. The learned graph features
         # and all dropout masks are recomputed after every optimizer step.
-        if not self.training or torch.is_inference_mode_enabled():
+        if torch.is_inference_mode_enabled() or (not self.training and not torch.is_grad_enabled()):
             return self.raw_structure(m)
         inputs = (m.xyz, m.rows, m.valid, m.flags, m.links, m.link_features,
                   m.members, m.regions, m.passages)
         if any(t.requires_grad or t.is_inference() for t in inputs):
             return self.raw_structure(m)
+        if not self.training:
+            return self.raw_structure(m, self.layout(m))
         versions = tuple(t._version for t in inputs)
         entry = self._structure.get(m.scene)
         if entry is None or entry[0] is not m or entry[1] != versions:
-            entry = self._structure[m.scene] = (m, versions, self.raw_structure(m))
+            entry = self._structure[m.scene] = (m, versions, self.raw_structure(m, self.layout(m)))
         return entry[2]
 
     def forward(self, m):

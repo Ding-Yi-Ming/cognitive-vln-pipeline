@@ -7,8 +7,8 @@ import torch
 from keypoint_comparison import ArrivalCritic
 from keypoint_plan import decision_geometry
 from keypoint_ranking import Proposal, targets
-from keypoint_verifier import (RouteCritic, matched_walks, prefix_labels, prefix_tree,
-                               train_evidence, verification_loss)
+from keypoint_verifier import (RouteCritic, fit_selection, matched_walks, prefix_labels, prefix_tree,
+                               read_instances, train_evidence, verification_loss)
 from test_keypoint_ordered import setup
 
 MODEL = dict(hidden_dim=16, attention_heads=4, dropout=0., text_dim=16)
@@ -32,6 +32,67 @@ def case():
     with torch.no_grad():
         scorer.predict[-1][-1].weight.normal_()
     return m, state, [first, other], starts, scorer
+
+
+def test_object_read_is_independent_of_the_site_key_and_can_abstain():
+    query = torch.zeros(2, 1, 16, requires_grad=True)
+    items = torch.randn(2, 1, 4, 16, requires_grad=True)
+    seen = torch.tensor([[[True, False, True, False]], [[False]*4]])
+    view = read_instances(query, items, seen)
+    # A neutral query gives equal mass to each visible instance and the null.
+    torch.testing.assert_close(view[0], (items[0, :, 0] + items[0, :, 2])/3)
+    assert view[1].count_nonzero() == 0
+    view.sum().backward()
+    assert query.grad[0].norm() > 0 and query.grad[1].count_nonzero() == 0
+    assert items.grad[seen].norm() > 0 and items.grad[~seen].count_nonzero() == 0
+
+
+def test_policy_reliability_is_learned_from_distinct_mixed_pairs():
+    scores = torch.tensor([[0., 0., 1.], [1., 1., 2.], [1., 2., -2.]])
+    good = torch.tensor([[1, 0, 0], [1, 0, 0], [0, 1, 0]])
+    keep = torch.tensor([[True, True, False], [True, True, False], [True, True, True]])
+    beta, stats = fit_selection(scores, good, keep)
+    assert stats["mixed"] == 3 and stats["pairs"] == 4
+    assert beta.min() > 0
+    # Ineligible duplicates and all-wrong groups have no preference to teach.
+    scores[~keep] = 99.
+    z = torch.zeros(1, 3)
+    adjusted, _ = fit_selection(torch.cat((scores, z)), torch.cat((good, z)),
+                                torch.cat((keep, ~z.bool())))
+    torch.testing.assert_close(adjusted, beta)
+    flipped, _ = fit_selection(scores, 1 - good, keep)
+    torch.testing.assert_close(flipped, -beta)
+    with pytest.raises(ValueError, match="mixed"):
+        fit_selection(scores, torch.zeros_like(good), keep)
+
+
+def test_selection_survives_checkpoint_and_restores_identity_only_for_older_weights():
+    net, _, _ = setup()
+    logits = torch.tensor([[0., 1., -1.], [1., 2., 4.]])
+    assert torch.equal(net.selection_scores(logits), logits.sigmoid())
+    net.selection_weights.copy_(torch.tensor([.8, 1.2]))
+    assert net.selection_scores(logits).argmax(-1).tolist() == [0, 2]
+    saved = net.state_dict()
+    assert "selection_weights" not in dict(net.named_parameters())
+    restored, _, _ = setup()
+    restored.load_state_dict(saved, strict=True)
+    assert torch.equal(restored.selection_scores(logits), net.selection_scores(logits))
+    del saved["selection_weights"]
+    with pytest.raises(RuntimeError, match="selection_weights"):
+        restored.load_state_dict(saved, strict=True)
+    saved._metadata[""]["version"] = 1
+    restored.load_state_dict(saved, strict=True)
+    assert torch.equal(restored.selection_scores(logits), logits.sigmoid())
+
+
+def test_comparison_rejects_unseen_scenes_before_reading_them(tmp_path):
+    import train_route_world as w
+    net, _, _ = setup()
+    b = SimpleNamespace(scene="held", starts=[SimpleNamespace(eid=1)]*12, source="rxr")
+    ctx = SimpleNamespace(maps=SimpleNamespace(allowed={"held"}, unseen={"held"}),
+                          data=[b], out=tmp_path)
+    with pytest.raises(ValueError, match="training scenes"):
+        w.calibrate_selection(ctx, net)
 
 
 def test_diverge_rejoin_duplicate_and_zero_edge_stop():

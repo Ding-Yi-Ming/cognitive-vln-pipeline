@@ -19,6 +19,7 @@ from keypoint_language import LanguagePolicy
 from keypoint_plan import decision_geometry, plan_losses
 from keypoint_policy import relative
 from keypoint_world import frame_vector, prepare_scene
+from keypoint_yaw import pooled_map, pooled_pose
 
 
 @dataclass
@@ -43,6 +44,7 @@ def metric_depth(memory):
 
 def poses(memory, here, rotation, prefix, remaining):
     """Pose after each confirmed leg. Use the *last edge*, never the chord."""
+    depth = metric_depth(memory)
     paths = memory.index._route_observations[0]
     ends = prefix.clamp_min(0)
     sources = torch.cat((here[:, None], ends[:, :-1]), 1)
@@ -57,7 +59,7 @@ def poses(memory, here, rotation, prefix, remaining):
     dx, dz = F.normalize(headings.gather(1, last[..., None].expand(-1, -1, 2)), dim=-1).unbind(-1)
     zero = torch.zeros_like(dx)
     frame = torch.stack((-dz, zero, -dx, zero, zero+1, zero, dx, zero, -dz), -1)
-    spent = metric_depth(memory)[sources, ends].long().masked_fill(~valid, 0).cumsum(1)
+    spent = depth[sources, ends].long().masked_fill(~valid, 0).cumsum(1)
     return frame, remaining[:, None] - spent
 
 
@@ -164,6 +166,7 @@ def branch_contrast(m, logits, here, left, choices, target, sites, terminal, exi
 
 class OrderedPolicy(LanguagePolicy):
     ordered = True
+    _version = 2
 
     def __init__(self, config):
         super().__init__(config)
@@ -173,9 +176,27 @@ class OrderedPolicy(LanguagePolicy):
         # Begin at the inherited length hazard and learn its arrival correction.
         self.halt = torch.nn.Linear(config["model"]["hidden_dim"], 1, bias=False)
         torch.nn.init.zeros_(self.halt.weight)
+        # Two statistics fitted on training tasks before validation. Restored
+        # along with the winning weights, never refitted on replay.
+        self.register_buffer("selection_weights", torch.tensor([1., 0.]))
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
+        key = prefix + "selection_weights"
+        if local_metadata.get("version", 1) < 2 and key not in state_dict:
+            # Earlier ordered rounds used the unmodified STOP score.
+            state_dict[key] = self.selection_weights.new_tensor([1., 0.])
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
+
+    def selection_scores(self, logits):
+        scale, greedy = self.selection_weights.unbind()
+        is_greedy = torch.arange(logits.size(1), device=logits.device) == 0
+        return (scale * logits.float() + greedy * is_greedy).sigmoid()
 
     def groups(self):
         return {name: (module,) for name, module in self.named_children()}
+
+    def encode(self, memory):
+        return super().encode(pooled_map(self.map_encoder, memory))
 
     def read_departure(self, m, inputs):
         here, distance, depth, text, mask, rotation = inputs
@@ -185,7 +206,7 @@ class OrderedPolicy(LanguagePolicy):
         remaining = torch.full_like(here, self.budget)
         task, valid, nodes = self.reader(
             m, words, mask, words[:, :0], mask[:, :0], current, m.xyz[current],
-            rotation, distance, visits, remaining)
+            rotation, distance, visits, remaining, pose_projection=pooled_pose)
         intent = self.intent(task[:, :1], task, valid[:, None])
         return OrderedContext(
             m.index, torch.cat((intent, task[:, 1:]), 1), valid, nodes, here, depth,
@@ -219,7 +240,8 @@ class OrderedPolicy(LanguagePolicy):
         prefix = prefix.masked_fill(~past, -1)
         frame, budget = poses(state.map_memory, state.here[owner], state.rotation[owner],
                               prefix, state.remaining[owner])
-        pose = self.reader.pose(torch.cat((frame, budget.clamp_min(0).float().log1p()[..., None]), -1))
+        pose_input = torch.cat((frame, budget.clamp_min(0).float().log1p()[..., None]), -1)
+        pose = pooled_pose(self.reader.pose, pose_input)
         history = state.nodes[owner[:, None], prefix.clamp_min(0)] + pose + self.navigation.position(pos)
         # Last confirmed arrival queries both the language and the preceding arrivals.
         row = torch.arange(len(count), device=pos.device)
@@ -444,7 +466,8 @@ class OrderedPolicy(LanguagePolicy):
     def select(self, state, starts):
         geom = decision_geometry(state.index, state.here.device, self.radius)
         groups = self.generate(state, starts, geom, None)
-        values = self.critic(*self.critic.inputs(state, groups, geom[1], starts)).sigmoid()
+        logits = self.critic(*self.critic.inputs(state, groups, geom[1], starts))
+        values = self.selection_scores(logits)
         selected = ranking.winners(values, groups).tolist()
         return [(grp[i].points, dict(chosen=i, scores=row, complete=[q.complete for q in grp],
                                      options=[[state.index.graph.ids[u] for u in q.points] for q in grp]))

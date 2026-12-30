@@ -11,6 +11,42 @@ from keypoint_ranking import Proposal, ranking_loss, targets
 from keypoint_world import frame_vector, prepare_scene
 
 
+def fit_selection(logits, hits, keep):
+    """Fit the relative reliability of the walker and the greedy policy.
+
+    Every training instruction gets one vote split among all distinct pairs
+    with different outcomes. The two inputs are the STOP logit and whether
+    the route was proposed by greedy decoding. No validation data, distance,
+    route annotations or handcrafted override threshold are used.
+    """
+    if logits.ndim != 2 or logits.shape != hits.shape or logits.shape != keep.shape:
+        raise ValueError("Mismatched training proposals")
+    if keep.dtype != torch.bool or not logits.isfinite().all():
+        raise ValueError("Non-finite selection examples or invalid mask")
+    positive, negative = keep & hits.bool(), keep & ~hits.bool()
+    pairs = positive[:, :, None] & negative[:, None, :]
+    n = pairs.sum((1, 2))
+    if not n.any():
+        raise ValueError("No mixed training outcomes for selection")
+    owner, good, bad = pairs.nonzero(as_tuple=True)
+    delta = torch.stack((logits[owner, good] - logits[owner, bad],
+                         (good == 0).long() - (bad == 0).long()), -1).double()
+    weight = n[owner].double().reciprocal()
+    # Two-variable logistic regression with unit L2 regularization. There
+    # is no intercept in a comparison between two interchangeable options.
+    eye = torch.eye(2, dtype=torch.double, device=delta.device)
+    beta = delta.new_zeros(2)
+    for _ in range(16):
+        p = (-delta @ beta).sigmoid()
+        gradient = delta.T @ (weight * p) - beta
+        curvature = delta.T @ ((weight * p * (1 - p))[:, None] * delta) + eye
+        beta += torch.linalg.solve(curvature, gradient)
+    if not beta.isfinite().all():
+        raise ValueError("Invalid comparison coefficients")
+    return beta.float(), dict(examples=len(n), mixed=int((n > 0).sum()), pairs=len(owner),
+                              coefficients=beta.float().tolist())
+
+
 def prefix_tree(index, groups, starts, device):
     """Share a state up to the last common edge, never after reconvergence.
 
@@ -77,6 +113,20 @@ def evidence(m, rotation, cols, parent, ancestors):
     return motion, landmarks, offsets.masked_fill((landmarks < 0)[..., None], 0.)
 
 
+def read_instances(query, items, seen):
+    """Attend to the visible oriented objects or abstain with zero evidence.
+
+    The place is already in the residual stream. Repeating it as a key makes
+    its self-similarity dominate the weights even on a fully furnished map.
+    A zero key and value also keep a geometry-only site well-defined.
+    """
+    values = F.pad(items, (0, 0, 1, 0))
+    keys = F.layer_norm(values, (values.size(-1),))
+    valid = F.pad(seen, (1, 0), value=True)
+    return F.scaled_dot_product_attention(
+        query[:, :, None], keys, values, valid[:, :, None]).squeeze(2)
+
+
 class RouteCritic(EndpointCritic):
     """Reuse the two trained blocks for grounding and causal history.
 
@@ -114,15 +164,13 @@ class RouteCritic(EndpointCritic):
         freq = torch.arange(0, place.size(-1), 2, device=place.device) / place.size(-1)
         phase = depth[..., None] * (10000. ** -freq)
         pos = torch.stack((phase.sin(), phase.cos()), -1).flatten(-2).to(place.dtype)
-        x = self.ground(place + pos, task, visible[:, None])
-
-        # Select among individual, oriented instances and the site itself.
-        # The site is always available, also on geometry-only maps.
-        items = torch.cat((local[:, :, None], objects + self.turn(offsets)), 2)
-        valid = F.pad(seen, (1, 0), value=True)
-        attended = F.scaled_dot_product_attention(
-            self.compare.norm(x)[:, :, None], items, items, valid[:, :, None]).squeeze(2)
-        history = self.compare(x + attended, visible=ancestors)
+        context = place + pos
+        x = self.ground(context, task, visible[:, None])
+        # Query with the instruction-conditioned update. Keep the spatial
+        # residual intact even when there are no observable landmarks.
+        items = objects + self.turn(offsets)
+        attended = read_instances(self.compare.norm(x - context), items, seen)
+        history = self.compare(x + local + attended, visible=ancestors)
         # A second read lets previously seen events change the word being checked.
         aligned = self.ground(history, task, visible[:, None])
         steps = self.predict(aligned).squeeze(-1).float()

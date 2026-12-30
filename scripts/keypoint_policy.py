@@ -114,7 +114,7 @@ class FullReader(nn.Module):
         self.norm = nn.LayerNorm(d)
 
     def forward(self, m, words, valid, history, history_mask, current, pos, rotation,
-                distance, visits, budget_left):
+                distance, visits, budget_left, *, pose_projection=None):
         delta = (m.xyz[None] - pos[:, None]) @ rotation
         delta = delta.float().masked_fill(~m.valid[None, :, None], 0)
         r = delta.norm(dim=2, keepdim=True)
@@ -127,7 +127,9 @@ class FullReader(nn.Module):
         location = self.spatial(space)
         graph = m.local[None] + location
         native = m.native[None] + location
-        pose = self.pose(torch.cat((rotation.flatten(1), budget_left[:, None].float().log1p()), 1))
+        pose_input = torch.cat((rotation.flatten(1), budget_left[:, None].float().log1p()), 1)
+        pose = (self.pose(pose_input) if pose_projection is None
+                else pose_projection(self.pose, pose_input))
         state = (pose + m.local[current])[:, None]
         task = torch.cat((state, words), 1)
         visible = F.pad(valid, (1, 0), value=True)

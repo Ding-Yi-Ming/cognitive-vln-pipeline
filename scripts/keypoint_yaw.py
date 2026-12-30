@@ -38,6 +38,42 @@ def pose_view(rotation, quarter):
     return turn(rotation.transpose(-1, -2), quarter).transpose(-1, -2).contiguous()
 
 
+def quarter_mean(values):
+    """Pool corresponding features in a cyclically symmetric reduction order."""
+    a, b, c, d = values
+    # Pair opposites first. A quarter turn then only exchanges the operands
+    # of individual adds, including on a BF16 map.
+    return ((a.float() + c.float()) + (b.float() + d.float())).mul_(.25).to(a.dtype)
+
+
+def pooled_map(encoder, memory):
+    """The caller has already verified and encoded the first physical view.
+
+    Only the learned features are pooled. The robot, the coordinate table,
+    approach links, shortest paths and all node IDs stay in the input frame.
+    This runs once per building at inference, before any instructions arrive.
+    """
+    device = memory.xyz.device.type
+    # The graph's structure cache can retain its input. Do not let any
+    # cached orientation hold an earlier step's activations or graph.
+    raw = replace(memory, native=None, local=None)
+    with torch.autocast(device, enabled=device == "cuda", dtype=torch.bfloat16):
+        views = [(memory.native, memory.local)]
+        for k in (1, 2, 3):
+            views.append(encoder(map_view(raw, k)))
+    native, local = (quarter_mean(xs) for xs in zip(*views, strict=True))
+    return replace(memory, native=native, local=local)
+
+
+def pooled_pose(project, inputs):
+    """Remove the world-axis choice from the absolute pose embedding only."""
+    frame = inputs[..., :9].unflatten(-1, (3, 3))
+    # Match the single-view projection shapes even for short BF16 batches.
+    # The actual heading is still used for all relative bearings.
+    return quarter_mean(project(torch.cat((pose_view(frame, k).flatten(-2),
+                                           inputs[..., 9:]), -1)) for k in range(4))
+
+
 def check_view(base, view, here, rotation, rotated, quarter):
     """Check the actual inputs, including object rows, on audited minibatches."""
     if view.index is not base.index or view.rows is not base.rows:

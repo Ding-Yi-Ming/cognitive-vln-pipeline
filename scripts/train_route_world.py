@@ -15,7 +15,7 @@ import torch
 import keypoint_added_routes as added
 import train_joint_endpoints as j
 import train_route_adaptation as t
-from keypoint_verifier import RouteCritic, matched_walks
+from keypoint_verifier import RouteCritic, fit_selection, matched_walks
 from keypoint_direct import direct_plan, direct_sites, prepare_direct, stop_comparison
 from keypoint_layers import FlatGraph
 from keypoint_ordered import OrderedPolicy, demonstrated_exits
@@ -33,8 +33,8 @@ RATES = {
 }
 MODES = ("A", "B")
 ORDERED = "ordered-masked-diffusion"
-ARRIVAL_READ = "confirmed-history-per-word-and-egocentric-map"
-ORDERED_CRITIC = "causal-physical-walk-stop"
+ARRIVAL_READ = "ordered-quarter-pooled-map-and-pose"
+ORDERED_CRITIC = "causal-walk-separate-instances"
 ORDERED_RATES = dict(RATES, policy=1.0e-5, critic=3.0e-5)
 
 
@@ -223,7 +223,8 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
             optimizer="fresh AdamW after changing the decoder",
             destination_objective=None, train_candidates="one greedy and four sampled rolling plans",
             extra_train_peaks=0, contrasts=[],
-            scoring="rank completed walks by causal STOP evidence, train on prefixes and paired commands",
+            scoring="causal STOP with separate instances and train-only pairwise policy calibration",
+            frame_pool="four static encodings per map, four absolute pose embeddings, one rolling policy",
             reward="executed success on the instruction's own samples",
             map_frames=dict(training="quarter turn map and pose jointly", execution="original frame"),
             catalog=str(ctx.catalog), available=ctx.expansion.counts, cycles=added.CYCLE,
@@ -534,6 +535,43 @@ def start(ctx, parent, novel, root, previous=None):
     return arms
 
 
+@torch.no_grad()
+def calibrate_selection(ctx, net):
+    """Use a fixed building-balanced panel of verified human training tasks."""
+    panel = {}
+    # One regular batch per building and source, excluding small tail
+    # batches only from the fit. All tasks still contribute to joint training.
+    for b in sorted(ctx.data, key=lambda b: (b.scene, b.source, b.starts[0].eid)):
+        if b.source in ("r2r", "rxr") and len(b.starts) >= 9:
+            panel.setdefault((b.scene, b.source), b)
+    if not panel or any(sc not in ctx.maps.allowed or sc in ctx.maps.unseen for sc, _ in panel):
+        raise ValueError("Selection requires verified training scenes only")
+    # The graph and weights are constant only during this short calibration.
+    # Aggregate examples after generating and scoring the unlabelled walks.
+    previous = None
+    rows, sources = [], {}
+    net.eval()
+    for (sc, source), batch in panel.items():
+        t.exit_if_paused(ctx.out)
+        if sc != previous:
+            encoded = j.training_map(ctx, net, sc)
+            geometry = t.policy_pair.geometry(ctx, encoded.memory)
+            previous = sc
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            state = net(encoded, batch.starts)
+            groups = net.generate(state, batch.starts, geometry, None)
+            logits = net.critic(*net.critic.inputs(state, groups, geometry[1], batch.starts))
+        stops = {row["eid"]: set(row["stops"]) for row in batch.rows}
+        truth, keep = j.ranking.targets(groups, batch.starts, stops)
+        rows.append((logits, truth, keep))
+        sources[source] = sources.get(source, 0) + len(groups)
+    scores, hits, keep = (torch.cat(xs).cpu() for xs in zip(*rows, strict=True))
+    beta, stats = fit_selection(scores, hits, keep)
+    net.selection_weights.copy_(beta)
+    stats.update(sources=sources, buildings=len({sc for sc, _ in panel}))
+    return stats
+
+
 def paired_epoch(arms, epoch):
     start_time = perf_counter()
     steps, totals = [], {}
@@ -553,9 +591,17 @@ def paired_epoch(arms, epoch):
             result = next(iterator)
             if result is not None:
                 results[arm.name] = result
-    elapsed = perf_counter() - start_time
     if len(results) != len(arms):
         raise RuntimeError("Inconsistent paired epoch")
+    for ctx, arm in arms:
+        if getattr(arm.module, "ordered", False):
+            bind(ctx, arm)
+            start = perf_counter()
+            fit = calibrate_selection(ctx, arm.module)
+            fit["seconds"] = perf_counter() - start
+            results[arm.name]["selection_fit"] = fit
+            print("Training-only selection fit", epoch, fit, flush=True)
+    elapsed = perf_counter() - start_time
     for name, expected in totals.items():
         if results[name]["added"] != expected:
             raise RuntimeError("Incomplete auxiliary data")
@@ -600,6 +646,7 @@ def validate_round(root, out, arms, results, epoch):
             if getattr(arm.module, "ordered", False):
                 stats["ordered_read"] = ARRIVAL_READ
                 stats["ordered_critic"] = ORDERED_CRITIC
+                stats["frame_pool"] = t.read(ctx.out / "config.json")["frame_pool"]
                 stats["paired_commands"] = len(ctx.walk_pairs)
             if hasattr(ctx, "spatial"):
                 stats["spatial_batches"] = ctx.spatial.groups
@@ -748,7 +795,7 @@ def resume_update(out, work, epoch, ctx, arm):
         if cfg["mode"] == ORDERED and changed:
             before.update(ordered_read=cfg["ordered_read"], branch_loss=cfg["branch_loss"],
                           objective_after=epoch, early_stop_control=ctx.control)
-            for key in ("ordered_critic", "scoring", "paired_commands"):
+            for key in ("ordered_critic", "scoring", "paired_commands", "frame_pool"):
                 if key in cfg:
                     before[key] = cfg[key]
         elif changed:
@@ -817,6 +864,9 @@ def replay_arm(out, arm):
             replay = copy.copy(arm)
             replay.module = cls.__new__(cls)
             replay.module.__setstate__(arm.module.__getstate__())
+            if "selection_fit" not in training:
+                replay.module._buffers = arm.module._buffers.copy()
+                replay.module._buffers.pop("selection_weights", None)
             if hasattr(arm.module, "critic"):
                 # The same weights have different meanings in the old scorer.
                 # Do not mutate the active model's shared module dictionary.
