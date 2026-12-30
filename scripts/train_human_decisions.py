@@ -14,6 +14,9 @@ from train_human_ordered import t, world
 
 RATES = dict(world.ORDERED_RATES, refine=1.e-5)
 ARCHIVE = "map_point_policy_joint_iteration_46_ordered"
+# Single-map validation keeps the same 32-start groups as the full policy.
+# The larger val_seen graphs exceed the 6.34 GiB training-only allowance.
+CRITIC_MEMORY_FRACTION = .15
 
 
 def selected_parent(parent, *, archive=False):
@@ -158,6 +161,7 @@ def critic_reference(root, ctx, arm):
     zero = ctx.out/"zero-update"
     zero.mkdir()
     start = zero/"r2r"
+    torch.cuda.reset_peak_memory_stats()
     if ctx.ref["training"]["ordered_read"] == world.ARRIVAL_READ:
         start.symlink_to(ctx.full_reference/"joint/best-eval/r2r")
     else:
@@ -171,7 +175,10 @@ def critic_reference(root, ctx, arm):
         elif split == "rxr-en":
             t.k.c8_rxr_validation.validate(ctx.c, net, ctx.maps, ctx.ev, 0, zero/split)
         result = world.audit(root, ctx, zero, zero/f"analysis-{split}.json", split=split)
-        print("Single-map zero-update", split, result, flush=True)
+        print("Single-map zero-update", split, result, "peak GiB",
+              round(torch.cuda.max_memory_allocated() / 2**30, 2), flush=True)
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
     panel = world.calibrate_selection(ctx, net)
     recalibrated = ctx.out/"calibration-only"
     if torch.equal(original, net.selection_weights):
@@ -303,7 +310,9 @@ def run(root, parent, out, objective="joint", roster_run=None):
     if objectives.critic_only:
         # The isolated verifier can run alongside the supervised trainer.
         # Bound its footprint, including the frozen text cache.
-        torch.cuda.set_per_process_memory_fraction(.08)
+        torch.cuda.set_per_process_memory_fraction(CRITIC_MEMORY_FRACTION)
+        limit = torch.cuda.get_device_properties(0).total_memory * CRITIC_MEMORY_FRACTION
+        print("Verifier allocator limit GiB", round(limit / 2**30, 2), flush=True)
     source = Path(old["reference_metrics"]).parents[1]
     ctx, arm = human.make_training_arm(root, source, out, check_control=False)
     with t.k.stage(out, "inherit"):
