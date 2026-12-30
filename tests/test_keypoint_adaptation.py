@@ -170,7 +170,7 @@ def test_endpoint_only_tasks_must_reach_a_stop_within_directed_budget():
     assert not reachable(edges, 2, {0}, 117)
 
 
-def test_endpoint_critic_connects_map_reads_without_changing_previous_scores():
+def test_endpoint_critic_compares_peers_and_ignores_generator_hidden_features():
     torch.manual_seed(237)
     model = dict(hidden_dim=8, attention_heads=2, dropout=0, text_dim=6)
     net = ranking.EndpointCritic(model, 16)
@@ -206,24 +206,6 @@ def test_endpoint_critic_connects_map_reads_without_changing_previous_scores():
     torch.testing.assert_close(z, compute(group))
     start.words = -start.words
     assert not torch.allclose(z, compute(group))
-    before = compute(group)
-    net.connect_reader()
-    with pytest.raises(ValueError, match="map reader inputs"):
-        compute(group)
-    state.ranking_nodes = torch.randn(1, 4, 8, requires_grad=True)
-    scored = compute(group)
-    assert torch.equal(scored, before)
-    scored[0, 0].backward()
-    assert net.reader_delta.weight.grad.abs().sum() > 0
-    assert state.ranking_nodes.grad.count_nonzero() == 0
-    with torch.no_grad():
-        net.reader_delta.weight.copy_(torch.eye(8))
-    updated = compute(group)
-    assert not torch.allclose(updated, before)
-    torch.testing.assert_close(updated.flip(1), compute(group[::-1]))
-    torch.testing.assert_close(updated, compute(group + [group[0]])[:, :2])
-    updated[0, 0].backward()
-    assert state.ranking_nodes.grad.abs().sum(-1).ne(0).tolist() == [[False, True, True, False]]
 
 
 def test_budget_and_impossible_proposals():

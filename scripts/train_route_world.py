@@ -14,6 +14,7 @@ import train_joint_endpoints as j
 import train_route_adaptation as t
 from keypoint_direct import direct_plan, direct_sites, prepare_direct, stop_comparison
 from keypoint_layers import FlatGraph
+from keypoint_spatial_training import SpatialTraining, WEIGHT
 from keypoint_world import AUX_WEIGHT, AlongRoute
 from keypoint_yaw import average_stops, map_view, pose_view
 
@@ -36,13 +37,9 @@ class DeparturePolicy(j.JointPolicy):
     def forward(self, encoded, starts, *, frozen=None, words=None):
         # GRPO and supervision use one sampled coordinate system per update.
         # Never change the original policy when replaying the parent checkpoint.
-        use_nodes = hasattr(getattr(self, "critic", None), "reader_delta")
         if (not self.average_frames or getattr(self, "verify_parent", False)
                 or self.training or torch.is_grad_enabled()):
-            state = super().forward(encoded, starts, frozen=frozen, words=words)
-            if use_nodes:
-                state.ranking_nodes = state.nodes
-            return state
+            return super().forward(encoded, starts, frozen=frozen, words=words)
         if frozen is None:
             frozen = self.frozen_inputs(encoded, starts)
         state = super().forward(encoded, starts, frozen=frozen, words=words)
@@ -56,22 +53,12 @@ class DeparturePolicy(j.JointPolicy):
                 views.append(replace(view, native=native, local=local))
             encoded.orientations = views
         logits = [state.destination]
-        # Each view keeps the same physical column order. Average the already
-        # computed evidence for scoring only. Diffusion retains its native frame.
-        if use_nodes:
-            node_sum = state.nodes.float().clone()
         here, distance, depth, _, mask, rotation = frozen
         for k, view in enumerate(encoded.orientations, 1):
             inputs = (here, distance, depth, state.joint_words, mask, pose_view(rotation, k))
-            read = self.read_departure(view, inputs)
-            logits.append(read.destination)
-            if use_nodes:
-                node_sum.add_(read.nodes)
-            del read
-        if use_nodes:
-            state.ranking_nodes = node_sum.div_(len(logits))
+            logits.append(self.read_departure(view, inputs).destination)
         # Keep the four original diffusion draws and their full route contexts.
-        # Only the direct proposal and the critic's stop prior use the probability mixture.
+        # Only the direct proposal and the critic's stop prior use this mixture.
         state.destination = average_stops(logits, direct_sites(state))
         return state
 
@@ -165,11 +152,7 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
     if continuing:
         net.navigation.refine = AlongRoute(ctx.c, "B").cuda()
         net.average_frames = net.record_coverage = True
-        if old.get("reader_to_critic"):
-            net.critic.connect_reader()
     net.load_state_dict(state["weights"], strict=True)
-    if continuing and not old.get("reader_to_critic"):
-        net.critic.connect_reader()
     net.eval()
     if len(net.lower.transformer_encoder) != 26 or len(net.tail.blocks) != 2:
         raise ValueError("Unexpected language split")
@@ -203,6 +186,8 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
     )
     if continuing:
         ctx.ev.decision = ctx.seen.decision = old["decision"]
+        ctx.spatial = SpatialTraining(ctx.out / "spatial.json", ctx.maps, net, tok)
+        spatial = ctx.spatial.summary
         cfg.update({k: old[k] for k in (
             "mode", "map_frames", "destination_objective", "destination_fallback",
             "supervised_count", "arm", "extra_train_peaks", "contrasts", "train_candidates",
@@ -210,14 +195,10 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
         cfg.update(
             reset=[], experience=checkpoint_info, experience_tag=info["tag"],
             inherited_experience_tensors=len(net.navigation.refine.state_dict()),
-            optimizer="fresh AdamW for joint node and endpoint scoring",
-            reader_to_critic=dict(
-                source="instruction-conditioned point before diffusion",
-                inference="mean over the same physical column in all four map frames",
-                parameters=net.critic.reader_delta.weight.numel(),
-                initialized="inherited" if old.get("reader_to_critic") else "zero",
-            ),
-            scoring="endpoint calibration, selection and opposite-goal supervision with map reads",
+            optimizer="fresh AdamW for matched spatial tasks with reduced maps",
+            scoring="endpoint calibration and negative log probability of any valid success",
+            spatial=dict(summary=spatial, weight=WEIGHT, labels="paired departure and blank diffusion",
+                         examples_per_epoch=sum(ctx.expected.values())+spatial["all"]["examples"]),
         )
     t.write(ctx.out / "config.json", cfg)
     print(
@@ -593,7 +574,7 @@ def run(root, parent, out, previous=None):
     prepared = snapshot.parent / "preflight"
     with t.k.stage(out, "preflight"):
         common = t.setup(base, snapshot, prepared, out, "joint")
-        extra = j.prepare(common, prepared, pair_goals=cfg["mode"] == "rotated-direct-and-diffusion")
+        extra = j.prepare(common, prepared)
     with t.k.stage(out, "features"):
         arms = start(common, parent, extra, root, previous)
     with t.k.stage(out, "fit"):

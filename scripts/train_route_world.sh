@@ -53,9 +53,10 @@ case "$1" in
     [[ $# == 2 || $# == 3 ]]
     tag=world
     if [[ -s "$1/../winner.json" && "$(basename "$1")" == B ]]; then
-      tag=world-nodes
-    fi
-    if [[ $# == 3 ]]; then
+      tag=world-spatial
+      spatial=$(realpath -e "${3:?Pass the audited training pairs}")
+      test -s "$spatial"
+    elif [[ $# == 3 ]]; then
       previous=$(realpath -e "$3")
       test -s "$previous/runner.pid"
       test ! -e "$previous/user-paused.json"
@@ -76,7 +77,9 @@ case "$1" in
     fi
     mkdir "$out"
     mkdir "$out/code"
-    if [[ $# == 3 ]]; then
+    if [[ $tag == world-spatial ]]; then
+      cp "$spatial" "$out/spatial.json"
+    elif [[ $# == 3 ]]; then
       printf '%s\n' "$previous" > "$out/previous.path"
     fi
     cp scripts/*.py scripts/keypoint_paths.cpp scripts/train_route_world.sh "$out/code/"

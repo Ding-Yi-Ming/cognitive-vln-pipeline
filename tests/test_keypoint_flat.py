@@ -106,7 +106,6 @@ def test_stop_average_preserves_legal_mask_and_mixes_probabilities():
 
 
 def test_four_view_inference_is_invariant_and_preserves_diffusion_inputs(case):
-    from keypoint_comparison import EndpointCritic
     from keypoint_yaw import pose_view
     from train_route_world import DeparturePolicy
 
@@ -116,8 +115,6 @@ def test_four_view_inference_is_invariant_and_preserves_diffusion_inputs(case):
                policy=dict(edge_budget=117), navigation=dict(success_m=3.))
     net = DeparturePolicy(cfg)
     net.map_encoder = maps.model
-    net.critic = EndpointCritic(cfg["model"], 16)
-    net.critic.connect_reader()
     net.tail = torch.nn.Identity()
     net.average_frames = True
     net.eval()
@@ -140,18 +137,14 @@ def test_four_view_inference_is_invariant_and_preserves_diffusion_inputs(case):
         read(enc, 0)
         assert enc.orientations is cached
         assert not torch.equal(base.destination, first.destination)
-        assert not torch.equal(first.ranking_nodes, base.nodes)
-        assert torch.equal(first.nodes, base.nodes)
         for key in ("keys", "task", "stop", "rotation"):
             assert torch.equal(getattr(first, key), getattr(base, key))
         for k in (1, 2, 3):
             rotated = read(net.encode(maps(m, turns=k)), k)
             torch.testing.assert_close(first.destination, rotated.destination)
-            torch.testing.assert_close(first.ranking_nodes, rotated.ranking_nodes)
     # Online training runs in eval mode with gradients. It uses only one view.
     fresh = net.encode(maps(m, turns=1))
     state = read(fresh, 1)
-    assert state.ranking_nodes is state.nodes
     assert not hasattr(fresh, "orientations")
     state.destination[:, 0].sum().backward()
     assert net.map_encoder.geometry.weight.grad.abs().sum() > 0
