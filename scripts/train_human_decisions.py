@@ -1,4 +1,4 @@
-"""Continue only a finished, independently verified human-supervised winner."""
+"""Use a verified winner, keeping the label roster separate from the model source."""
 
 import argparse
 import gzip
@@ -13,19 +13,27 @@ from train_human_ordered import t, world
 
 
 RATES = dict(world.ORDERED_RATES, refine=1.e-5)
+ARCHIVE = "map_point_policy_joint_iteration_46_ordered"
 
 
-def selected_parent(parent):
+def selected_parent(parent, *, archive=False):
     """Must run before loading any training data, CUDA model or optimizer."""
     run = parent.parent
-    if parent.name != "B" or (run/"user-paused.json").exists():
+    # A completed experiment can be read as a checkpoint archive while its
+    # later, cancelled continuation stays paused. Never resume that worker.
+    if parent.name != "B" or (archive and run.name != ARCHIVE):
+        raise ValueError("Unexpected checkpoint archive")
+    if not archive and (run/"user-paused.json").exists():
         raise ValueError("Expected active supervised parent B")
     for stage in ("runner", "preflight", "features", "fit", "verify", "B/verify", "select"):
         marker = run/f"{stage}.exit"
         if not marker.is_file() or t.read(marker) != 0:
             raise ValueError(f"Supervised stage {stage} has not completed successfully")
     cfg = t.read(run/"config.json")
-    if (cfg["mode"] != "human-supervised-ordered" or cfg["grpo"] or cfg["dagger"]
+    if archive:
+        if cfg["mode"] != world.ORDERED or cfg["arm"] != "B":
+            raise ValueError("Expected ordered diffusion archive B")
+    elif (cfg["mode"] != "human-supervised-ordered" or cfg["grpo"] or cfg["dagger"]
             or cfg["expansion"] or cfg["unique_instructions"] != 30554
             or cfg["ordered_read"] != world.ARRIVAL_READ):
         raise ValueError("Expected complete human supervision and single-map execution")
@@ -36,13 +44,21 @@ def selected_parent(parent):
         raise ValueError("The supervised run has not reached its stopping condition")
     for i, row in enumerate(rows, 1):
         train = row["training"]
-        if (row["tag"] != f"joint-{i:02}" or row["r2r"]["episodes"] != 1839
-                or train["examples"] != cfg["scheduled"] or train["policy_gradient_batches"]
+        if row["tag"] != f"joint-{i:02}" or row["r2r"]["episodes"] != 1839:
+            raise ValueError("Incomplete validation")
+        if archive:
+            continue
+        if (train["examples"] != cfg["scheduled"] or train["policy_gradient_batches"]
                 or train["points"] != cfg["action_targets"] or train["batches"] != cfg["batches"]
                 or train["added"] or any(s.get("decisions") for s in train["proposals"].values())):
             raise ValueError("Incomplete epoch, extra data or non-supervised updates")
     selected = max(rows, key=lambda row: t.k.validation_rank(row["r2r"]))
     summary = t.read(folder/"summary.json")
+    if archive:
+        replay = t.read(folder/"best-eval/r2r/rollout.json")
+        if (selected["tag"] != "joint-07" or selected["r2r"]["counts"]["success"] != 1217
+                or t.k.validation_rank(replay) != t.k.validation_rank(selected["r2r"])):
+            raise ValueError("Expected group 46 epoch 7 with verified replay")
     if (winner["winner"] != parent.name or Path(winner["checkpoint"]) != folder/"best.pt"
             or selected["tag"] != selection["best"] or selected["tag"] != summary["tag"]
             or selected["tag"] != t.read(folder/"best-eval/checkpoint.json")["tag"]
@@ -51,8 +67,8 @@ def selected_parent(parent):
     return cfg, summary
 
 
-def restore_selected(ctx, arm, parent, summary):
-    """Weights and moments must come from the same winning epoch."""
+def restore_selected(ctx, arm, parent, summary, *, fresh=False):
+    """Never pair selected weights with optimizer moments from another epoch."""
     folder = parent/"joint"
     def load(name):
         checkpoint = torch.load(folder/name, map_location="cpu", weights_only=True, mmap=True)
@@ -60,30 +76,40 @@ def restore_selected(ctx, arm, parent, summary):
             raise ValueError(f"Wrong selected epoch in {name}")
         return checkpoint
     best = load("best.pt")
-    saved = load("best-state.pt")
     weights = best["weights"]
-    if (weights.keys() != saved["weights"].keys() or
-            any(not torch.equal(p, saved["weights"][name]) for name, p in weights.items())):
-        raise ValueError("Best model and optimizer snapshot disagree")
+    if fresh:
+        if arm.opt.state or not isinstance(arm.opt, torch.optim.AdamW):
+            raise ValueError("Controls require a fresh AdamW")
+    else:
+        saved = load("best-state.pt")
+        if (weights.keys() != saved["weights"].keys() or
+                any(not torch.equal(p, saved["weights"][name]) for name, p in weights.items())):
+            raise ValueError("Best model and optimizer snapshot disagree")
+        groups = saved["optimizer"]["param_groups"]
+        expected = arm.opt.state_dict()["param_groups"]
+        if (len(groups) != len(expected) or
+                any(a["name"] != b["name"] or a["params"] != b["params"] for a, b in zip(groups, expected))):
+            raise ValueError("Different optimizer layout")
     for key, p in arm.module.lower.state_dict().items():
         if not torch.equal(p.cpu(), weights["lower."+key]):
             raise ValueError("Unexpected change to frozen text prefix")
-    groups = saved["optimizer"]["param_groups"]
-    expected = arm.opt.state_dict()["param_groups"]
-    if (len(groups) != len(expected) or
-            any(a["name"] != b["name"] or a["params"] != b["params"] for a, b in zip(groups, expected))):
-        raise ValueError("Different optimizer layout")
+    if weights.keys() != arm.module.state_dict().keys():
+        raise ValueError("Incomplete selected model")
     arm.module.load_state_dict(weights, strict=True)
-    arm.opt.load_state_dict(saved["optimizer"])
+    if fresh:
+        if any(not torch.equal(p.cpu(), weights[k]) for k, p in arm.module.state_dict().items()):
+            raise ValueError("Archive weights changed on import")
+    else:
+        arm.opt.load_state_dict(saved["optimizer"])
     for g in arm.opt.param_groups:
         g["lr"] = RATES[g["name"]]
-        if not any(arm.opt.state[p].get("step", 0) > 0 for p in g["params"]):
+        if not fresh and not any(arm.opt.state[p].get("step", 0) > 0 for p in g["params"]):
             raise ValueError(f"No optimized parameters for {g['name']}")
     del arm.lr_schedule
     ctx.frozen = [(p, p._version) for p in arm.module.lower.parameters()]
     t.check_frozen(ctx)
     return dict(tag=best["tag"], initialized_from=str(folder/"best.pt"),
-                inherited_tensors=len(weights), optimizer_from=str(folder/"best-state.pt"),
+                inherited_tensors=len(weights), optimizer_from=None if fresh else str(folder/"best-state.pt"),
                 optimizer_states=len(arm.opt.state), rates=RATES)
 
 
@@ -119,18 +145,28 @@ def proposals(folder):
 
 
 @torch.no_grad()
-def critic_reference(ctx, arm):
+def critic_reference(root, ctx, arm):
     """Cross verifier weights with calibration, always using the same five proposals."""
     world.bind(ctx, arm)
     net = arm.module.eval()
     original = net.selection_weights.clone()
-    start = ctx.out/"original"
+    zero = ctx.out/"zero-update"
+    zero.mkdir()
+    start = zero/"r2r"
     if ctx.ref["training"]["ordered_read"] == world.ARRIVAL_READ:
         start.symlink_to(ctx.full_reference/"joint/best-eval/r2r")
     else:
         # A winner from before the change of frames needs a zero-update
         # single-map reference. Never credit a frame switch to the verifier.
         ctx.ev.run(net, ctx.maps, 0, start)
+    for split in ("r2r", "val_seen", "rxr-en"):
+        t.exit_if_paused(ctx.out)
+        if split == "val_seen":
+            ctx.seen.run(net, ctx.maps, 0, zero/split)
+        elif split == "rxr-en":
+            t.k.c8_rxr_validation.validate(ctx.c, net, ctx.maps, ctx.ev, 0, zero/split)
+        result = world.audit(root, ctx, zero, zero/f"analysis-{split}.json", split=split)
+        print("Single-map zero-update", split, result, flush=True)
     panel = world.calibrate_selection(ctx, net)
     recalibrated = ctx.out/"calibration-only"
     if torch.equal(original, net.selection_weights):
@@ -160,7 +196,7 @@ def critic_comparison(ctx, arm, parent):
         ctx.ev.run(net, ctx.maps, 0, fixed)
     finally:
         net.selection_weights.copy_(fitted)
-    start, calibrated = ctx.out/"original", ctx.out/"calibration-only"
+    start, calibrated = ctx.out/"zero-update/r2r", ctx.out/"calibration-only"
     reference = proposals(start)
     if len(reference) != 1839 or any(proposals(p) != reference for p in (calibrated, fixed, learned)):
         raise ValueError("Proposals changed in the frozen verifier comparison")
@@ -224,7 +260,9 @@ def compare_trial(out, objective):
             analysis = Path(f"best-eval/analysis-{split}.json")
             reference = folder/f"best-eval/parent-{split}.json"
         actual = t.read(folder/analysis)["episodes"]
-        result = {"vs_original": paired_effect(t.read(reference)["episodes"], actual, n)}
+        zero = t.read(out.parent/"critic/B/zero-update"/f"analysis-{split}.json")["episodes"]
+        result = {"vs_archive": paired_effect(t.read(reference)["episodes"], actual, n),
+                  "vs_zero_update": paired_effect(zero, actual, n)}
         if paired:
             baseline = t.read(control/"B/joint"/analysis)["episodes"]
             result["vs_supervised"] = paired_effect(baseline, actual, n)
@@ -233,17 +271,36 @@ def compare_trial(out, objective):
     print("Compared", objective, comparisons, flush=True)
 
 
-def run(root, parent, out, objective="joint"):
+def run(root, parent, out, objective="joint", roster_run=None):
     objectives = decisions.OBJECTIVES[objective]
-    old, summary = selected_parent(parent)
+    trial = objective != "joint"
+    if trial:
+        if (roster_run is None or parent != root/"runs"/ARCHIVE/"B"
+                or roster_run == parent.parent or (roster_run/"user-paused.json").exists()):
+            raise ValueError("Independent controls require the group 46 archive and a separate roster")
+        # The roster provides inputs and the scheduling gate, never the weights.
+        old = t.read(roster_run/"config.json")
+        if (old["mode"] != "human-supervised-ordered" or old["unique_instructions"] != 30554
+                or Path(old["reference_metrics"]) != parent/"joint/summary.json"):
+            raise ValueError("Unexpected human roster or reference")
+        if not objectives.critic_only:
+            selected_parent(roster_run/"B")
+        _, summary = selected_parent(parent, archive=True)
+    else:
+        if roster_run is not None:
+            raise ValueError("Separate rosters are only for independent controls")
+        old, summary = selected_parent(parent)
+        roster_run = parent.parent
     t.exit_if_paused(out)
-    print("Selected supervised checkpoint", summary["tag"], summary["r2r"]["counts"], flush=True)
-    # Prepare exactly the same train labels. The previous reference directory
-    # supplies the stop enumeration only, never the starting weights.
+    print("Selected checkpoint", parent, summary["tag"], summary["r2r"]["counts"], flush=True)
+    if objectives.critic_only:
+        # The isolated verifier can run alongside the supervised trainer.
+        # Bound its footprint, including the frozen text cache.
+        torch.cuda.set_per_process_memory_fraction(.08)
     source = Path(old["reference_metrics"]).parents[1]
     ctx, arm = human.make_training_arm(root, source, out, check_control=False)
     with t.k.stage(out, "inherit"):
-        human.verify_inputs(parent.parent, out)
+        human.verify_inputs(roster_run, out)
         ctx.full_reference, ctx.ref, ctx.tag = parent, summary, summary["tag"]
         (ctx.out/"baseline").unlink()
         (ctx.out/"baseline").symlink_to(parent/"joint/best-eval/r2r")
@@ -251,17 +308,18 @@ def run(root, parent, out, objective="joint"):
         ctx.control = summary["r2r"]["counts"]["success"]
         if baseline["success"] != ctx.control:
             raise ValueError("Incorrect control replay")
-        restored = restore_selected(ctx, arm, parent, summary)
+        restored = restore_selected(ctx, arm, parent, summary, fresh=trial)
         ctx.train_ids = {s.eid for b in ctx.data for s in b.starts}
         if len(ctx.train_ids) != old["unique_instructions"]:
             raise ValueError("Repeated training ID")
         ctx.supervised_only = objective == "supervised"
         ctx.decision_phase = not ctx.supervised_only
         ctx.objectives = objectives
-        if objective != "joint":
+        if trial:
             ctx.end_epoch = 1
-            ctx.draw_offset = t.read(parent/"joint/selection.json")["epochs"]
+            ctx.draw_offset = int(summary["tag"].split("-")[1])
         if objectives.critic_only:
+            ctx.prefix_cache = world.j.FrozenPrefixCache(limit=0)
             t.write(ctx.out/"trainable.json", isolate_critic(ctx, arm))
         for folder in (out, ctx.out):
             cfg = t.read(folder/"config.json")
@@ -270,7 +328,9 @@ def run(root, parent, out, objective="joint"):
                        hard_pairs=objectives.hard_pairs, end_epoch=ctx.end_epoch,
                        draw_offset=getattr(ctx, "draw_offset", 0),
                        reference_metrics=str(parent/"joint/summary.json"),
-                       navigation_initialization="selected human-supervised weights and AdamW",
+                       roster_run=str(roster_run),
+                       navigation_initialization=("group 46 selected weights, fresh AdamW" if trial
+                                                  else "selected human-supervised weights and AdamW"),
                        warmup_batches=0, decay_epochs=None,
                        online_policy_weight=decisions.GRPO_WEIGHT if objectives.grpo else 0.,
                        dagger_weight=decisions.DAGGER_WEIGHT if objectives.dagger else 0.,
@@ -289,9 +349,9 @@ def run(root, parent, out, objective="joint"):
                            rates={"critic": RATES["critic"]}, event_loss_weight=0.)
             t.write(folder/"config.json", cfg)
         t.write(out/"inherited.json", restored)
-        print("Verified supervised winner, initializing", objective, restored, flush=True)
+        print("Verified winner, initializing", objective, restored, flush=True)
         if objectives.critic_only:
-            critic_reference(ctx, arm)
+            critic_reference(root, ctx, arm)
     world.train_and_evaluate(root, parent, out, [(ctx, arm)], 0)
     if objectives.critic_only:
         with t.k.stage(out, "fixed-candidates"):
@@ -306,4 +366,5 @@ if __name__ == "__main__":
     for name in ("root", "parent", "out"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--objective", choices=decisions.OBJECTIVES, default="joint")
+    parser.add_argument("--roster-run", type=Path)
     run(**vars(parser.parse_args()))

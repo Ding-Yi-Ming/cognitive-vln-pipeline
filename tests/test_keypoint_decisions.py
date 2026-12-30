@@ -294,3 +294,39 @@ def test_wrong_epoch_adam_moments_are_rejected(tmp_path):
     torch.save(dict(tag="joint-03", weights={}), tmp_path/"joint/best-state.pt")
     with pytest.raises(ValueError, match="Wrong selected epoch"):
         phase.restore_selected(None, None, tmp_path, dict(tag="joint-01"))
+
+
+def test_archive_controls_never_attach_moments_from_latest_epoch(tmp_path):
+    import train_human_decisions as phase
+    archive = tmp_path/phase.ARCHIVE
+    parent = archive/"B"
+    folder = parent/"joint"
+    folder.mkdir(parents=True)
+    (archive/"user-paused.json").write_text('{"epoch":10}')
+    model = torch.nn.Module()
+    model.lower = torch.nn.Linear(2, 2).requires_grad_(False).eval()
+    model.reader = torch.nn.Linear(2, 1)
+    opt = torch.optim.AdamW([dict(name="policy", params=model.reader.parameters())])
+    arm = N(module=model, opt=opt, lr_schedule=True)
+    ctx = N(net=model, maps=N(training=False), decision_phase=True)
+    original = model.reader.weight.detach().clone()
+    torch.save(dict(tag="joint-07", weights=model.state_dict()), folder/"best.pt")
+    with torch.no_grad():
+        model.reader.weight.add_(42.)
+    torch.save(dict(tag="joint-09", weights=model.state_dict(), optimizer={}), folder/"latest.pt")
+    proof = phase.restore_selected(ctx, arm, parent, dict(tag="joint-07"), fresh=True)
+    assert torch.equal(model.reader.weight, original)
+    assert proof["optimizer_states"] == 0 and proof["optimizer_from"] is None
+    assert proof["initialized_from"] == str(folder/"best.pt")
+    assert opt.param_groups[0]["lr"] == phase.RATES["policy"]
+    assert (archive/"user-paused.json").exists()
+    with pytest.raises(ValueError, match="active supervised"):
+        phase.selected_parent(parent)
+    with pytest.raises(ValueError, match="archive"):
+        phase.selected_parent(tmp_path/"other"/"B", archive=True)
+    with pytest.raises(ValueError, match="separate roster"):
+        phase.run(tmp_path, parent, tmp_path/"trial", objective="dagger")
+    model.reader(torch.ones(1, 2)).sum().backward()
+    opt.step()
+    with pytest.raises(ValueError, match="fresh"):
+        phase.restore_selected(ctx, arm, parent, dict(tag="joint-07"), fresh=True)
