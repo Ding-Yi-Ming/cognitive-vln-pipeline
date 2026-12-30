@@ -434,8 +434,17 @@ def evaluate_auxiliary(out, c, net, maps, seen_ev, ev, pools, dest, tag, epoch):
                 c, net, maps, ev, epoch, dest / "rxr-en"
             )["all"]
             phase_rank(transfer, "rxr")
+    return finish_auxiliary(out, c, net, maps, pools, dest, tag, seen, transfer)
+
+
+def finish_auxiliary(out, c, net, maps, pools, dest, tag, seen, transfer, partial=None):
     with stage(out, "probes-" + tag):
-        diag = probes(c, net, maps, pools.values(), dest / "train")
+        if partial is None:
+            diag = probes(c, net, maps, pools.values(), dest / "train")
+        else:
+            diag = probes(c, net, maps, pools.values(), dest / "train",
+                          reuse_paths=[partial / "paths.jsonl"])
+            join_probe_traces(partial, dest / "train")
         metrics = read(dest / "train/metrics.json")
         if set(diag) != set(pools) or set(metrics) != set(pools):
             raise ValueError("Missing training source diagnostics")
@@ -447,6 +456,42 @@ def evaluate_auxiliary(out, c, net, maps, seen_ev, ev, pools, dest, tag, epoch):
                 raise ValueError("Training success count mismatch")
         write(dest / "train/result.json", diag)
     return {"train_probe": diag, "val_seen": seen, **transfer}
+
+
+def join_probe_traces(partial, complete):
+    """Merge the recorded prefix and new suffix only when every scored path matches."""
+    target = complete / "trajectories.jsonl.gz"
+    merged = complete / "merged.jsonl.gz"
+    with (complete / "paths.jsonl").open() as paths, gzip.open(merged, "wt") as result:
+        for source in (partial / target.name, target):
+            with gzip.open(source, "rt") as stream:
+                for trace in stream:
+                    recorded = json.loads(trace)
+                    row = next(paths, None)
+                    if not row or any(recorded[k] != v for k, v in json.loads(row).items()):
+                        raise ValueError("Probe trajectory does not match the scored path")
+                    result.write(trace)
+        if next(paths, None):
+            raise ValueError("Missing probe trajectories")
+    merged.replace(target)
+
+
+def resume_auxiliary(out, c, net, maps, pools, dest):
+    """Only resume a failed training probe after the two validation splits succeeded."""
+    if (read(out / "seen-best.exit") or read(out / "rxr-best.exit")
+            or read(out / "probes-best.exit") == 0):
+        raise ValueError("Expected completed validation and interrupted probes")
+    seen = read(dest / "val_seen/rollout.json")
+    rxr = read(dest / "rxr-en/result.json")
+    if (seen["episodes"] != 778 or seen["split"] != "val_seen"
+            or rxr["split"] != "rxr_en_val_unseen"):
+        raise ValueError("Invalid saved validation splits")
+    transfer = {"rxr": rxr["all"]}
+    phase_rank(transfer, "rxr")
+    partial = dest / "train-interrupted"
+    if not partial.exists():
+        (dest / "train").rename(partial)
+    return finish_auxiliary(out, c, net, maps, pools, dest, "best", seen, transfer, partial)
 
 
 def selection_row(dest, tag, phase, r2r):

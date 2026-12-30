@@ -494,21 +494,86 @@ def run_controls(root, parent, out, roster_run, old, summary, prior):
             if not arm.stop:
                 raise ValueError("Expected exactly one matched epoch")
     t.write(out/"r2r.exit", 0)
+    # Replaying the first policy can require a large temporary map read.
+    # None of the saved optimizers are needed after the last training step.
+    for _, arm in arms:
+        arm.opt.zero_grad(set_to_none=True)
+        arm.opt.state.clear()
+    torch.cuda.empty_cache()
     for name, (ctx, arm) in zip(CONTROLS, arms, strict=True):
+        # Replaying a winner reloads its prefix. Isolate this load from
+        # the remaining frozen version checks.
+        t.check_frozen(ctx)
+        arm.module.lower = copy.deepcopy(arm.module.lower)
+        ctx.frozen = [(p, p._version) for p in arm.module.parameters() if not p.requires_grad]
+        verify_trial(root, parent, out, name, ctx, arm)
+
+
+def verify_trial(root, parent, out, name, ctx, arm):
+    trial = out/name
+    with t.k.stage(out, "trial-"+name):
+        world.verify_and_select(root, parent, trial, [(ctx, arm)])
+        if name == "critic":
+            with t.k.stage(trial, "fixed-candidates"):
+                critic_comparison(ctx, arm, parent)
+        with t.k.stage(trial, "comparison"):
+            compare_trial(trial, name)
+
+
+def verified_training(out):
+    """Reject a missing batch, an unfinished epoch or a mixed checkpoint series."""
+    t.exit_if_paused(out)
+    if ((out/"control-series").read_text().split() != list(CONTROLS)
+            or t.read(out/"initialized.exit") or t.read(out/"r2r.exit")):
+        raise ValueError("Expected a completed series of matched controls")
+    revision = (out/"revision.txt").read_text().strip()
+    for name in CONTROLS:
         trial = out/name
-        with t.k.stage(out, "trial-"+name):
-            # Replaying a winner reloads its prefix. Isolate this load from
-            # the remaining frozen version checks, and release Adam moments.
-            t.check_frozen(ctx)
-            arm.opt.state.clear()
-            arm.module.lower = copy.deepcopy(arm.module.lower)
-            ctx.frozen = [(p, p._version) for p in arm.module.parameters() if not p.requires_grad]
-            world.verify_and_select(root, parent, trial, [(ctx, arm)])
-            if name == "critic":
-                with t.k.stage(trial, "fixed-candidates"):
-                    critic_comparison(ctx, arm, parent)
-            with t.k.stage(trial, "comparison"):
-                compare_trial(trial, name)
+        for stage in ("preflight", "features", "inherit", "fit", "training-01", "B/r2r-01", "evaluation-01"):
+            if t.read(trial/f"{stage}.exit"):
+                raise ValueError(f"Incomplete training stage {name}/{stage}")
+        folder = trial/"B/joint"
+        selected, row = t.read(folder/"selection.json"), t.read(folder/"best.json")
+        audit = t.read(trial/"analysis-01.json")["B"]
+        if (not selected["stop"] or selected["best"] != "joint-01" or row["tag"] != "joint-01"
+                or audit["best"] != selected or not (folder/"best.pt").is_file()
+                or audit["counts"]["success"] != row["r2r"]["counts"]["success"]
+                or row["training"]["revision"] != revision or row["r2r"]["episodes"] != 1839
+                or list(map(json.loads, (folder/"epochs.jsonl").read_text().splitlines())) != [row]
+                or t.read(trial/"config.json")["objective"] != name):
+            raise ValueError(f"Unexpected trained control {name}")
+
+
+def finish_controls(root, parent, out, roster_run, work):
+    """Evaluate saved selections sequentially with one model and no training loop."""
+    verified_training(out)
+    sources(root, parent, roster_run, trial=True)
+    if out != roster_run/"controls" or parent != Path((out/"archive.path").read_text().strip()):
+        raise ValueError("Different control inputs")
+    torch.cuda.set_per_process_memory_fraction(CONTROL_MEMORY_FRACTION)
+    ctx, arm = human.make_training_arm(root, parent, work, check_control=False)
+    human.verify_inputs(roster_run, work)
+    ctx.supervised_only, ctx.decision_phase = False, True
+    for name in CONTROLS:
+        done = out/f"trial-{name}.exit"
+        if done.exists() and t.read(done) == 0:
+            if t.read(out/name/"comparison.exit") or not (out/name/"comparison.json").is_file():
+                raise ValueError("Missing completed comparison")
+            continue
+        ctx.out = out/name/"B"
+        arm.folder = ctx.out/"joint"
+        ctx.resume_train_probes = (arm.folder/"best-eval").exists()
+        ctx.objectives = decisions.OBJECTIVES[name]
+        if any(t.read(work/f) != t.read(out/name/f) for f in ("roster.json", "text-checks.json")):
+            raise ValueError("Evaluation inputs differ from the trained control")
+        t.exit_if_paused(ctx.out)
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        print("Replay only", name, "resume training diagnostics", ctx.resume_train_probes, flush=True)
+        verify_trial(root, parent, out, name, ctx, arm)
+        print("Verified", name, "peak GiB", round(torch.cuda.max_memory_allocated()/2**30, 2), flush=True)
+        if arm.opt.state or any(p.grad is not None for p in arm.module.parameters()):
+            raise RuntimeError("Unexpected optimizer or gradient during verification")
 
 
 def run(root, parent, out, objective, roster_run=None, prior=None, from_supervised=False):
@@ -546,4 +611,13 @@ if __name__ == "__main__":
                         help="Restore the verified supervision winner and its AdamW state")
     parser.add_argument("--prior", type=Path)
     parser.add_argument("--roster-run", type=Path)
-    run(**vars(parser.parse_args()))
+    parser.add_argument("--verify-only", type=Path, metavar="WORK",
+                        help="Recover interrupted control evaluation in a fresh working directory")
+    args = vars(parser.parse_args())
+    work = args.pop("verify_only")
+    if work is None:
+        run(**args)
+    else:
+        if args["objective"] != "controls" or args["from_supervised"] or args["prior"] is not None:
+            parser.error("--verify-only requires the matched controls")
+        finish_controls(args["root"], args["parent"], args["out"], args["roster_run"], work)

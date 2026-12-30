@@ -625,14 +625,24 @@ def finish(ctx, arm):
         ctx.frozen = [(p, p._version) for p in arm.module.lower.parameters()]
     epoch = int(tag.split("-")[1])
     dest = arm.folder/"best-eval"
-    dest.mkdir()
-    write(dest/"checkpoint.json", dict(tag=tag, selection="R2R val_unseen"))
-    replay = ctx.ev.run(ctx.net, ctx.maps, epoch, dest/"r2r")
+    resume = getattr(ctx, "resume_train_probes", False)
+    identity = dict(tag=tag, selection="R2R val_unseen")
+    if resume:
+        if read(dest/"checkpoint.json") != identity:
+            raise ValueError("Interrupted evaluation used a different checkpoint")
+        replay = read(dest/"r2r/rollout.json")
+    else:
+        dest.mkdir()
+        write(dest/"checkpoint.json", identity)
+        replay = ctx.ev.run(ctx.net, ctx.maps, epoch, dest/"r2r")
     if (k.validation_rank(replay) != k.validation_rank(best["r2r"]) or
             plan_outcomes(dest/"r2r") != plan_outcomes(arm.folder/tag/"r2r")):
         raise ValueError("Independent adapter replay changed")
-    extra = k.evaluate_auxiliary(arm.folder, ctx.c, ctx.net, ctx.maps, ctx.seen,
-                                 ctx.ev, ctx.pools, dest, "best", epoch)
+    if resume:
+        extra = k.resume_auxiliary(arm.folder, ctx.c, ctx.net, ctx.maps, ctx.pools, dest)
+    else:
+        extra = k.evaluate_auxiliary(arm.folder, ctx.c, ctx.net, ctx.maps, ctx.seen,
+                                     ctx.ev, ctx.pools, dest, "best", epoch)
     wording_probe(ctx.base, ctx.c, ctx.net, ctx.maps, ctx.held, dest)
     check_frozen(ctx)
     summary = dict(**best, **extra, wording=read(dest/"paired.json"), baseline=ctx.tag,

@@ -335,6 +335,63 @@ def test_wrong_epoch_adam_moments_are_rejected(tmp_path):
         phase.restore_selected(None, None, tmp_path, dict(tag="joint-01"))
 
 
+def test_replay_skips_completed_controls_without_training(tmp_path, monkeypatch):
+    import json
+    import train_human_decisions as phase
+
+    out = tmp_path/"controls"
+    parent = tmp_path/"old/B"
+    for name in phase.CONTROLS:
+        path = out/name/"B/joint"
+        path.mkdir(parents=True)
+        if name == "grpo":
+            (path/"best-eval").mkdir()
+        for key in ("text-checks", "roster"):
+            (out/name/f"{key}.json").write_text("[]")
+            (tmp_path/f"{key}.json").write_text("[]")
+    (out/"archive.path").write_text(str(parent))
+    for key in ("trial-dagger.exit", "dagger/comparison.exit", "dagger/comparison.json"):
+        (out/key).write_text(json.dumps(0))
+    ctx = N()
+    arm = N(module=torch.nn.Linear(2, 2), opt=N(state={}))
+    monkeypatch.setattr(phase, "verified_training", lambda *a: None)
+    monkeypatch.setattr(phase, "sources", lambda *a, **kw: None)
+    monkeypatch.setattr(phase.human, "make_training_arm", lambda *a, **kw: (ctx, arm))
+    monkeypatch.setattr(phase.human, "verify_inputs", lambda *a: None)
+    for key in ("set_per_process_memory_fraction", "empty_cache", "reset_peak_memory_stats", "max_memory_allocated"):
+        monkeypatch.setattr(torch.cuda, key, lambda *a: 0)
+    seen = []
+    def verify(root, ref, folder, name, context, trial):
+        assert trial.folder == folder/name/"B/joint"
+        assert context.objectives == d.OBJECTIVES[name]
+        seen.append((name, context.resume_train_probes))
+    monkeypatch.setattr(phase, "verify_trial", verify)
+    monkeypatch.setattr(phase.world, "paired_epoch", lambda *a: pytest.fail("training"))
+    phase.finish_controls(tmp_path, parent, out, tmp_path, tmp_path)
+    assert seen == [("grpo", True), ("critic", False)]
+
+
+def test_partial_probe_traces_are_complete_and_match_score_inputs(tmp_path):
+    import gzip
+    import json
+    from train_k4 import join_probe_traces
+
+    old, new = tmp_path/"old", tmp_path/"new"
+    rows = [dict(episode=i, nodes=[i+1]) for i in (1, 2)]
+    for directory, row in zip([old, new], rows):
+        directory.mkdir()
+        with gzip.open(directory/"trajectories.jsonl.gz", "wt") as stream:
+            print(json.dumps(dict(row, decisions=[])), file=stream)
+    paths = new/"paths.jsonl"
+    paths.write_text("".join(json.dumps(r)+"\n" for r in reversed(rows)))
+    with pytest.raises(ValueError, match="scored path"):
+        join_probe_traces(old, new)
+    paths.write_text("".join(json.dumps(r)+"\n" for r in rows))
+    join_probe_traces(old, new)
+    with gzip.open(new/"trajectories.jsonl.gz", "rt") as stream:
+        assert [json.loads(row)["episode"] for row in stream] == [1, 2]
+
+
 def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_path, monkeypatch):
     import json
     import train_human_decisions as phase
