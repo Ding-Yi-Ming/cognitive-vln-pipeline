@@ -58,7 +58,7 @@ def case():
 
 
 @pytest.mark.parametrize("previous_frame", [False, True])
-def test_four_way_ordered_features_keep_physical_directions_and_gradients(case, previous_frame):
+def test_single_map_preserves_physical_directions_and_gradients(case, previous_frame):
     from train_route_world import bind
     from keypoint_ordered import OrderedPolicy
     from keypoint_world import AlongRoute
@@ -76,7 +76,7 @@ def test_four_way_ordered_features_keep_physical_directions_and_gradients(case, 
         maps.prepare_frame = align_building
         assert maps(m).axes is not None
     bind(SimpleNamespace(maps=maps), SimpleNamespace(module=net))
-    assert maps.prepare_frame is None
+    assert maps.prepare_frame is align_building
     net.navigation.refine = AlongRoute(cfg, "B")
     net.eval()
     here = torch.tensor([0, 1])
@@ -89,7 +89,7 @@ def test_four_way_ordered_features_keep_physical_directions_and_gradients(case, 
     def read(turn, heading):
         memory = net.encode(maps(m, turns=turn)).memory
         assert memory.index is m.index and memory.rows is m.rows
-        assert memory.axes is None
+        assert memory.axes is not None
         inputs = here, depth.float(), depth, words, mask, pose_view(rotation, heading)
         if turn == heading:
             check_view(m, memory, here, rotation, inputs[-1], turn)
@@ -105,8 +105,7 @@ def test_four_way_ordered_features_keep_physical_directions_and_gradients(case, 
     ref = read(0, 0)
     hook.remove()
     ref[4].square().sum().backward()
-    assert len(views) == 4 and all(t.grad.norm() > 0 for t in views)
-    assert all(torch.equal(t.grad, views[0].grad) for t in views)
+    assert len(views) == 1 and views[0].grad.norm() > 0
     assert net.reader.pose[0].weight.grad.norm() > 0
     with torch.no_grad():
         for k in (1, 2, 3):

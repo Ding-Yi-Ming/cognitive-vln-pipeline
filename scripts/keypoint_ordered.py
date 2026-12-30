@@ -19,7 +19,7 @@ from keypoint_language import LanguagePolicy
 from keypoint_plan import decision_geometry, plan_losses
 from keypoint_policy import relative
 from keypoint_world import frame_vector, prepare_scene
-from keypoint_yaw import pooled_map, pooled_pose
+from keypoint_yaw import align_building, body_in_map, relative_frames
 
 
 @dataclass
@@ -195,18 +195,19 @@ class OrderedPolicy(LanguagePolicy):
     def groups(self):
         return {name: (module,) for name, module in self.named_children()}
 
-    def encode(self, memory):
-        return super().encode(pooled_map(self.map_encoder, memory))
+    # A single building frame for graph features. All physical poses remain distinct.
+    prepare_frame = staticmethod(align_building)
 
     def read_departure(self, m, inputs):
         here, distance, depth, text, mask, rotation = inputs
+        rotation = body_in_map(m, rotation)
         words, _ = self.reader.language(text, mask)
         visits = torch.zeros_like(distance).scatter_(1, here[:, None], 1.)
         current = m.rows[here]
         remaining = torch.full_like(here, self.budget)
         task, valid, nodes = self.reader(
             m, words, mask, words[:, :0], mask[:, :0], current, m.xyz[current],
-            rotation, distance, visits, remaining, pose_projection=pooled_pose)
+            rotation, distance, visits, remaining)
         intent = self.intent(task[:, :1], task, valid[:, None])
         return OrderedContext(
             m.index, torch.cat((intent, task[:, 1:]), 1), valid, nodes, here, depth,
@@ -240,8 +241,9 @@ class OrderedPolicy(LanguagePolicy):
         prefix = prefix.masked_fill(~past, -1)
         frame, budget = poses(state.map_memory, state.here[owner], state.rotation[owner],
                               prefix, state.remaining[owner])
-        pose_input = torch.cat((frame, budget.clamp_min(0).float().log1p()[..., None]), -1)
-        pose = pooled_pose(self.reader.pose, pose_input)
+        relative_pose = relative_frames(state.rotation[owner], frame)
+        pose_input = torch.cat((relative_pose, budget.clamp_min(0).float().log1p()[..., None]), -1)
+        pose = self.reader.pose(pose_input)
         history = state.nodes[owner[:, None], prefix.clamp_min(0)] + pose + self.navigation.position(pos)
         # Last confirmed arrival queries both the language and the preceding arrivals.
         row = torch.arange(len(count), device=pos.device)

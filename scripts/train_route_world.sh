@@ -6,7 +6,7 @@ session=navigation-research
 wake="$HOME/.local/share/research-tools/codex_wake_on_result.py"
 msg="扩散导航对照或择优续训，先查 config.json 和训练目录确认臂、权重及训练目标。先读 reports/navigation/研究问题与证据.md 与 runs/v3_research/PLAN.md 顶部。每轮分析完整 R2R 的逐题得失、五候选覆盖与错选、长路线、方位与物体、训练实样和速度，区分地图证据、生成与评分。按实证提出可证伪假设再改进。只冻结继承的 NeoBERT 词嵌入和前 26 层。以正式 R2R 成功数、SPL、nDTW 择优，核对最佳回放、英语 RxR 和同楼泛化。主动修复失败，按用户指示从胜者继续迭代，保持小时与终态回执，不恢复旧组，不打包。"
 if [[ -s ${2:-}/human-only || -s ${2:-}/../human-only ]]; then
-  msg="第47组仅使用R2R和英语RxR。导航随机初始化，公开NeoBERT只微调尾两层和归一化。禁用GRPO、DAgger和扩充数据。核对每轮30554条、完整R2R验证及最终分开回放。第46组第十轮已删除，下载继续暂停。$msg"
+  msg="第47组仅使用R2R和英语RxR。导航随机初始化，公开NeoBERT只微调尾两层和归一化。第3轮起单图编码与相对转向。保持本阶段纯监督，结束后再从最佳权重启动同前缀决策阶段，先核对最新PLAN.md与新阶段的队列，禁止重复启动。核对每轮30554条、完整R2R验证及最终分开回放。第46组第十轮已删除，下载继续暂停。$msg"
 fi
 case "$1" in
   --queue-update)
@@ -103,7 +103,6 @@ PY
     fi
     entry=train_route_world.py
     if test -s "$out/human-only"; then
-      [[ ${#args[@]} == 0 ]]
       entry=train_human_ordered.py
     fi
     "$root/.model/bin/python" "$code/$entry" "$root" "$parent" "$out" "${args[@]}" &

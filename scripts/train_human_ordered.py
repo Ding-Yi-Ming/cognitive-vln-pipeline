@@ -217,18 +217,20 @@ def initialize(ctx, extra, cfg):
                decision=ctx.ev.decision, paired_commands=len(ctx.walk_pairs),
                trainable_language="original NeoBERT blocks 27-28 and final norm",
                navigation_initialization="random map, reader, diffusion, motion, STOP and verifier",
-               frame_pool="four static encodings per map, four absolute pose embeddings, one rolling policy")
+               frame_pool=world.FRAME_DESCRIPTION)
     t.write(ctx.out / "config.json", cfg)
     return net
 
 
-def run(root, reference, out):
+def make_training_arm(root, reference, out, *, check_control):
+    """Recreate immutable input tables. Never re-run a completed optimizer step."""
     research = root / "runs/v3_research"
     with t.k.stage(out, "preflight"):
         common, extra, cfg = prepare(research, research / "human47-labels", reference, out)
-        baseline = world.audit(root, common, reference / "joint/best-eval", out / "control.json")
-        if baseline["success"] != common.ref["r2r"]["counts"]["success"]:
-            raise ValueError("Invalid comparison metrics")
+        if check_control:
+            baseline = world.audit(root, common, reference / "joint/best-eval", out / "control.json")
+            if baseline["success"] != common.ref["r2r"]["counts"]["success"]:
+                raise ValueError("Invalid comparison metrics")
     with t.k.stage(out, "features"):
         cfg.update(ordered_read=world.ARRIVAL_READ, ordered_critic=world.ORDERED_CRITIC)
         net = initialize(common, extra, cfg)
@@ -236,12 +238,71 @@ def run(root, reference, out):
         arm.lr_schedule = partial(set_rates, batches=len(ctx.data))
         if arm.opt.state or any(hasattr(ctx, name) for name in ("panorama", "spatial", "expansion")):
             raise ValueError("Expected a new optimizer and only human data")
+    return ctx, arm
+
+
+def verify_inputs(out, work):
+    old, new = [t.read(path / "config.json") for path in (out, work)]
+    allowed = {"frame_pool", "ordered_read", "objective_after"}
+    if {k: v for k, v in old.items() if k not in allowed} != {
+            k: v for k, v in new.items() if k not in allowed}:
+        raise ValueError("Changed human training configuration")
+    for name in ("roster.json", "B/trainable.json", "text-checks.json"):
+        if t.read(out / name) != t.read(work / name):
+            raise ValueError(f"Human input mismatch in {name}")
+
+
+def restore_supervised(ctx, arm, out, work, epoch):
+    world.check_boundary(out, epoch)
+    verify_inputs(out, work)
+    ctx.out, arm.folder = out / "B", out / "B/joint"
+    ctx.update_dir = work
+    # Compare with the actual dynamic rate saved at the last optimizer step.
+    arm.lr_schedule(arm.opt, epoch * len(ctx.data))
+    saved = torch.load(arm.folder / "latest.pt", map_location="cpu", mmap=True, weights_only=True)
+    for k, v in arm.module.lower.state_dict().items():
+        if not torch.equal(v.cpu(), saved["weights"]["lower." + k]):
+            raise ValueError("NeoBERT frozen prefix differs from the public checkpoint")
+    proof = j.restore_joint(ctx, arm, epoch)
+    ctx.frozen = [(p, p._version) for p in arm.module.lower.parameters()]
+    t.check_frozen(ctx)
+    world.bind(ctx, arm)
+    old = t.read(out / "config.json")
+    changed = old["ordered_read"] != world.ARRIVAL_READ
+    if changed:
+        ctx.control = max(row["r2r"]["counts"]["success"] for row in arm.rows)
+        ctx.objective_after = epoch
+    elif "objective_after" in old:
+        ctx.objective_after = old["objective_after"]
+    for rel in ("config.json", "B/config.json"):
+        prior = t.read(out / rel)
+        if changed:
+            t.write(work / ("previous-" + rel.replace("/", "-")), prior)
+            prior.update(ordered_read=world.ARRIVAL_READ, frame_pool=world.FRAME_DESCRIPTION,
+                         objective_after=epoch)
+            t.write(out / rel, prior)
+    proof.update(ordered_read=world.ARRIVAL_READ, completed_updates=epoch*len(ctx.data),
+                 rates={g["name"]: g["lr"] for g in arm.opt.param_groups})
+    t.write(work / "resumed.json", proof)
+    (out / "active-code.path").write_text(str(Path(__file__).resolve().parent) + "\n")
+    print("Resumed supervised training", proof, flush=True)
+
+
+def run(root, reference, out, after=0):
+    if after:
+        world.check_boundary(out, after)
+    work = world.update_dir(out, after) if after else out
+    ctx, arm = make_training_arm(root, reference, work, check_control=not after)
+    if after:
+        restore_supervised(ctx, arm, out, work, after)
+    else:
         print("Fresh supervised training. No warm start, GRPO, DAgger or synthetic data.", flush=True)
-    world.train_and_evaluate(root, reference, out, [(ctx, arm)], 0)
+    world.train_and_evaluate(root, reference, out, [(ctx, arm)], after)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("root", "reference", "out"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--after", type=int, default=0)
     run(**vars(parser.parse_args()))

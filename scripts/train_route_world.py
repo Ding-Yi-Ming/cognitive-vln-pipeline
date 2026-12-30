@@ -34,7 +34,8 @@ RATES = {
 }
 MODES = ("A", "B")
 ORDERED = "ordered-masked-diffusion"
-ARRIVAL_READ = "ordered-quarter-pooled-map-and-pose"
+ARRIVAL_READ = "single-building-frame-relative-arrival"
+FRAME_DESCRIPTION = "one aligned graph per forward, local bearings, arrival relative to departure"
 ORDERED_CRITIC = "causal-walk-independent-contrasts"
 ORDERED_RATES = dict(RATES, policy=1.0e-5, critic=3.0e-5)
 
@@ -229,7 +230,7 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
             destination_objective=None, train_candidates="one greedy and four sampled rolling plans",
             extra_train_peaks=0, contrasts=[],
             scoring="full causal STOP on own walks, no parent context on shared walks and reciprocal pairs",
-            frame_pool="four static encodings per map, four absolute pose embeddings, one rolling policy",
+            frame_pool=FRAME_DESCRIPTION,
             reward="executed success on the instruction's own samples",
             map_frames=dict(training="quarter turn map and pose jointly", execution="original frame"),
             catalog=str(ctx.catalog), available=ctx.expansion.counts, cycles=added.CYCLE,
@@ -407,6 +408,8 @@ def bind(ctx, arm):
     # boundary, never within a gradient, checkpoint recomputation or validation.
     ctx.maps.model = arm.module.map_encoder
     ctx.maps.prepare_frame = getattr(arm.module, "prepare_frame", None)
+    if hasattr(ctx, "endpoint_maps"):
+        ctx.endpoint_maps.prepare_frame = ctx.maps.prepare_frame
 
 
 def audit(root, ctx, folder, dest, reference=None, split="r2r"):
@@ -940,6 +943,8 @@ def train_and_evaluate(root, parent, out, arms, epoch):
             with t.k.stage(ctx.out, "verify"):
                 replay = replay_arm(out, arm)
                 bind(ctx, replay)
+                if getattr(ctx, "supervised_only", False):
+                    ctx.net = replay.module
                 t.finish(t.evaluation_context(ctx, replay), replay)
                 dest = arm.folder / "best-eval"
                 for split in ("rxr-en", "val_seen"):

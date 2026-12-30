@@ -77,3 +77,17 @@ def test_endpoint_only_reads_just_the_scenes_with_extra_commands(monkeypatch, tm
     monkeypatch.setattr(human.t, "load", features)
     assert len(human.endpoints(ctx, tmp_path, tmp_path)) == 1
     assert ctx.data[0][4:] == (None, None, None)
+
+
+def test_resume_checks_roster_even_when_counts_match(tmp_path):
+    before, after = tmp_path / "original", tmp_path / "next"
+    for path in (before, after):
+        (path / "B").mkdir(parents=True)
+        human.t.write(path / "config.json", dict(batches=2, frame_pool=str(path), ordered_read=str(path)))
+        human.t.write(path / "B/trainable.json", dict(map=19))
+        human.t.write(path / "text-checks.json", dict(train=8))
+        human.t.write(path / "roster.json", ["a", "b"])
+    human.verify_inputs(before, after)
+    human.t.write(after / "roster.json", ["b", "a"])
+    with pytest.raises(ValueError, match="roster"):
+        human.verify_inputs(before, after)
