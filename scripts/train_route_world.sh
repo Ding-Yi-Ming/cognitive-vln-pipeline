@@ -4,20 +4,26 @@ set -euo pipefail
 umask 077
 session=navigation-research
 wake="$HOME/.local/share/research-tools/codex_wake_on_result.py"
+controls=(critic supervised dagger grpo)
 msg="扩散导航对照或择优续训，先查 config.json 和训练目录确认臂、权重及训练目标。先读 reports/navigation/研究问题与证据.md 与 runs/v3_research/PLAN.md 顶部。每轮分析完整 R2R 的逐题得失、五候选覆盖与错选、长路线、方位与物体、训练实样和速度，区分地图证据、生成与评分。按实证提出可证伪假设再改进。只冻结继承的 NeoBERT 词嵌入和前 26 层。以正式 R2R 成功数、SPL、nDTW 择优，核对最佳回放、英语 RxR 和同楼泛化。主动修复失败，按用户指示从胜者继续迭代，保持小时与终态回执，不恢复旧组，不打包。"
-if [[ -s ${2:-}/decision-phase || -s ${2:-}/../decision-phase ]]; then
+if [[ -s ${2:-}/control-series || -s ${2:-}/../control-mode ]]; then
+  msg="第47组独立单项对照。从复测监督最佳及同轮AdamW分别开始，各一整轮。按 controls 下 critic、supervised、dagger、grpo 排队，单训评分器时冻结其余模块。完整核对实际训练、固定候选、校准、官方验证、分组得失及速度。收到单轮结果时余下阶段由队列自动接续，保持每小时和终态回执，不重复启动，不恢复旧联合队列、第46组或下载。先核对PLAN.md和研究问题与证据。"
+elif [[ -s ${2:-}/decision-phase || -s ${2:-}/../decision-phase ]]; then
   msg="第47组决策阶段，等待纯监督完整终态并从复测最佳参数继承。等待期间禁止提前启用、重复启动和下载。先看继承记录，确认训练楼与指令清单、纠错位置和恢复、同前缀不同选择、每次选择两条续走、全错回退或跳过、困难对和成功率。保留监督最佳。$msg"
 elif [[ -s ${2:-}/human-only || -s ${2:-}/../human-only ]]; then
   msg="第47组仅使用R2R和英语RxR。导航随机初始化，公开NeoBERT只微调尾两层和归一化。第3轮起单图编码与相对转向。保持本阶段纯监督，结束后再从最佳权重启动同前缀决策阶段，先核对最新PLAN.md与新阶段的队列，禁止重复启动。核对每轮30554条、完整R2R验证及最终分开回放。第46组第十轮已删除，下载继续暂停。$msg"
 fi
 case "$1" in
-  --queue-decisions)
+  --queue-decisions|--queue-controls)
     [[ $# == 2 ]]
     root=$(cd "$(dirname "$0")/.." && pwd -P)
     cd "$root"
     run=$(realpath -e "$2")
     parent="$run/B"
     out="$run/decisions"
+    if [[ $1 == --queue-controls ]]; then
+      out="$run/controls"
+    fi
     test "$(cat "$run/human-only")" = human-supervised-ordered
     test ! -e "$run/user-paused.json"
     test ! -e "$out"
@@ -30,24 +36,28 @@ case "$1" in
     git ls-files --error-unmatch scripts/keypoint_decisions.py scripts/train_human_decisions.py >/dev/null
     "$wake" --thread "$(cat "$run/codex-thread.txt")" --probe
     tmux has-session -t "=$session" 2>/dev/null || tmux new-session -d -s "$session" -n work -c "$root"
-    if tmux list-windows -t "$session" -F '#W' | grep -Eq '^human-decisions-(wait|fit|watch)$'; then
+    if tmux list-windows -t "$session" -F '#W' | grep -Eq '^human-(decisions|controls)-(wait|fit|watch)$'; then
       echo "Decision queue already active" >&2
       exit 1
     fi
     mkdir "$out" "$out/code"
+    if [[ $1 == --queue-controls ]]; then
+      printf '%s\n' "${controls[@]}" >"$out/control-series"
+    fi
     echo "wait for verified supervised best" >"$out/decision-phase"
     ln -s ../user-paused.json "$out/user-paused.json"
     cp "$run/codex-thread.txt" "$out/"
     cp scripts/*.py scripts/keypoint_paths.cpp scripts/train_route_world.sh "$out/code/"
     git rev-parse HEAD >"$out/revision.txt"
     echo "$out/code" >"$out/active-code.path"
-    tmux new-window -d -t "$session" -n human-decisions-wait -c "$root" bash "$out/code/train_route_world.sh" --run "$root" "$out" "$parent"
+    job=human-$(basename "$out")
+    tmux new-window -d -t "$session" -n "$job-wait" -c "$root" bash "$out/code/train_route_world.sh" --run "$root" "$out" "$parent"
     for i in {1..100}; do
       if test -s "$out/runner.pid"; then break; fi
       sleep .1
     done
     test -s "$out/runner.pid"
-    tmux new-window -d -t "$session" -n human-decisions-watch -c "$root" bash "$out/code/train_route_world.sh" --watch "$out"
+    tmux new-window -d -t "$session" -n "$job-watch" -c "$root" bash "$out/code/train_route_world.sh" --watch "$out"
     echo "Deferred until verified supervision completes. Attach with tmux attach -t $session" ;;
   --queue-update)
     # Only publish a complete revision. The running interpreter owns the switch.
@@ -103,12 +113,19 @@ PY
     fi
     echo "$$" > wake.pid
     checks=()
-    if test -s decision-phase; then
-      checks+=(--stage supervised.exit --stage inherit.exit)
+    if test -s control-series; then
+      checks+=(--stage supervised.exit)
+      for name in "${controls[@]}"; do
+        checks+=(--stage "trial-$name.exit")
+      done
+    else
+      if test -s decision-phase; then
+        checks+=(--stage supervised.exit --stage inherit.exit)
+      fi
+      checks+=(--stage preflight.exit --stage features.exit --stage fit.exit --stage verify.exit --stage select.exit)
     fi
     exec "$wake" --thread "$(cat codex-thread.txt)" --directory "$PWD" "${checks[@]}" \
-      --stage "runner.exit:$(cat runner.pid)" --stage preflight.exit --stage features.exit \
-      --stage fit.exit --stage verify.exit --stage select.exit --progress-interval 3600 \
+      --stage "runner.exit:$(cat runner.pid)" --progress-interval 3600 \
       --description "$msg" >>wake.log 2>&1 ;;
   --run)
     root=$2
@@ -145,7 +162,7 @@ if (out/"user-paused.json").exists() or not (run/"winner.json").is_file():
     raise RuntimeError("Paused or missing final model selection")
 (out/"supervised.exit").write_text("0"+chr(10))
 PYWAIT
-      tmux rename-window -t "$TMUX_PANE" human-decisions-fit
+      tmux rename-window -t "$TMUX_PANE" "human-$(basename "$out")-fit"
     fi
     exec 9>"$root/runs/route-adaptation.lock"
     flock -x 9
@@ -160,6 +177,38 @@ PYWAIT
     export TOKENIZERS_PARALLELISM=false MKL_THREADING_LAYER=SEQUENTIAL
     cd "$src"
     date -u
+    if test -s "$out/control-series"; then
+      # Keep a single experiment lock. Every child reopens the original
+      # winner in a new interpreter, so neither weights nor caches can leak.
+      for name in "${controls[@]}"; do
+        test ! -e "$out/user-paused.json"
+        trial="$out/$name"
+        if [[ -s $out/trial-$name.exit && $(cat "$out/trial-$name.exit") == 0 ]]; then
+          test "$(cat "$trial/comparison.exit")" = 0
+          continue
+        fi
+        mkdir "$trial"
+        for file in codex-thread.txt user-paused.json revision.txt code; do
+          ln -s "../$file" "$trial/$file"
+        done
+        echo "$name" >"$trial/control-mode"
+        echo "Starting $name" "$(date -u)"
+        "$root/.model/bin/python" "$code/train_human_decisions.py" "$root" "$parent" "$trial" \
+          --objective "$name" >>"$trial/train.log" 2>&1 &
+        pid=$!
+        echo "$pid" >"$trial/trainer.pid"
+        echo "$pid" >"$out/trainer.pid"
+        rc=0
+        wait "$pid" || rc=$?
+        echo "$rc" >"$out/trial-$name.exit"
+        ((rc == 0)) || exit "$rc"
+        for stage in preflight features inherit fit verify select comparison; do
+          test "$(cat "$trial/$stage.exit")" = 0
+        done
+        echo "Verified $name" "$(date -u)"
+      done
+      exit 0
+    fi
     args=()
     if test -s "$out/ordered"; then
       args+=(--ordered)

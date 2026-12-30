@@ -23,6 +23,34 @@ HARD_WEIGHT = .5
 
 
 @dataclass(frozen=True)
+class Objectives:
+    dagger: bool = False
+    grpo: bool = False
+    hard_pairs: bool = False
+    critic_only: bool = False
+
+    def verify(self, counts):
+        """Check what was actually trained rather than just reporting flags."""
+        if (bool(counts["dagger"]) != self.dagger
+                or bool(counts["hard_pairs"]) != self.hard_pairs
+                or bool(counts["forks"]) != self.grpo
+                or (not self.grpo and counts["gradient_batches"])
+                or (not self.dagger and counts["fallback"])
+                or counts["continuations"] != counts["alternatives"]*CONTINUATIONS
+                or counts["all_failed"] != counts["fallback"] + counts["skipped"]):
+            raise ValueError("Decision updates disagreed with the selected objectives")
+
+
+OBJECTIVES = {
+    "joint": Objectives(dagger=True, grpo=True, hard_pairs=True),
+    "supervised": Objectives(),
+    "dagger": Objectives(dagger=True),
+    "grpo": Objectives(grpo=True),
+    "critic": Objectives(hard_pairs=True, critic_only=True),
+}
+
+
+@dataclass(frozen=True)
 class Decision:
     owner: int
     prefix: tuple  # real committed graph nodes, excluding the starting point
@@ -402,8 +430,10 @@ def branches(net, state, tasks, accepted, nearby, gen, counts, audit):
     return loss, proof
 
 
-def learn(net, state, batch, groups, scores, seed, step, stats, audit):
+def learn(net, state, batch, groups, scores, seed, step, stats, audit, *, objectives=OBJECTIVES["joint"]):
     """Aggregate online states into this update, retaining the full clean replay."""
+    if not (objectives.dagger or objectives.grpo):
+        raise ValueError("No decision objective enabled")
     if len(batch.rows) != len(groups) or len(groups) != len(scores):
         raise ValueError("Unmatched decision contexts")
     rng = random.Random(seed)
@@ -437,6 +467,10 @@ def learn(net, state, batch, groups, scores, seed, step, stats, audit):
     # Every trusted prefix is supervised, including an all-failed group.
     # No advantage or alternate expert is fabricated for untrusted rows.
     candidates = [t for t in tasks if len(t.prefix) < net.budget and t.spent < net.budget]
+    if not objectives.dagger:
+        # Use the same location selection rule, but no expert target, gradient
+        # or all-failed fallback may enter a GRPO-only update.
+        candidates = [replace(t, targets=(), stop=False) for t in candidates]
     teacher = [t for t in candidates if t.trusted]
     gen = torch.Generator(device=state.here.device).manual_seed(seed+12037)
     if teacher:
@@ -459,7 +493,7 @@ def learn(net, state, batch, groups, scores, seed, step, stats, audit):
                     or left.tolist() != [net.budget-t.spent for t in teacher]):
                 raise ValueError("Invalid expert, prefix position or remaining distance")
             proof.update(expert=[asdict(t) for t in teacher], used=actual, dagger=float(dagger.detach()))
-    if candidates and (step-1) % INTERVAL == 0:
+    if objectives.grpo and candidates and (step-1) % INTERVAL == 0:
         # Prefer branches after actual motion. Do not let frequent first
         # moves crowd out recoveries or reward multiple copies of one state.
         rng.shuffle(candidates)

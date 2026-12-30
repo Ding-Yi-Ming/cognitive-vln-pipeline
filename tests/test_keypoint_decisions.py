@@ -131,6 +131,92 @@ def test_end_to_end_synthetic_fork_and_real_reachable_terminal_only():
     assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
 
 
+@pytest.mark.parametrize("arm", ["grpo", "dagger"])
+def test_single_objective_never_uses_other_method(arm, monkeypatch):
+    model, m, state = toy()
+    model.eval()
+    state.geometry = decision_geometry(m.index, "cpu", 3.)
+    groups = [[expand(m.index, start, seq, 7) for seq in ((), (4,), (3,), (4, 5), (3, 5, 6))]
+              for start in (0, 2)]
+    rows = [dict(eid=i, stops=[3], route=([0, 2, 3] if i == 0 else [2, 3])) for i in range(2)]
+    batch = N(labels=True, starts=[N(eid=0), N(eid=1)], rows=rows)
+    def forbidden(*args, **kwargs):
+        pytest.fail("An isolated decision objective called the other method")
+    monkeypatch.setattr(d, "branches" if arm == "dagger" else "expert_loss", forbidden)
+    stats = Counter()
+    config = d.OBJECTIVES[arm]
+    loss, proof = d.learn(model, state, batch, groups, torch.tensor([[0., 4., 1., 3., 2.]]*2),
+                          572, 1, stats, True, objectives=config)
+    config.verify(stats)
+    assert ("branches" in proof) == config.grpo
+    assert ("expert" in proof) == config.dagger
+    if config.grpo:
+        assert not any(q["stop"] or q["targets"] for q in proof["branches"]["decisions"])
+        assert stats["all_failed"] == stats["skipped"]
+    loss.backward()
+    assert any(p.grad is not None for p in model.parameters())
+    with pytest.raises(ValueError, match="objectives"):
+        d.OBJECTIVES["joint"].verify(stats)
+
+
+def test_frozen_generator_and_optimizer_do_not_change_in_verifier_only():
+    import train_human_decisions as phase
+    model = torch.nn.Module()
+    model.lower = torch.nn.Linear(2, 1)
+    model.critic = torch.nn.Linear(2, 1)
+    ctx = N(net=model, maps=N(training=False), decision_phase=True)
+    arm = N(module=model, parts={"language": list(model.lower.parameters()),
+                                "critic": list(model.critic.parameters())})
+    opt = torch.optim.AdamW(model.parameters(), lr=.01)
+    x = torch.ones(2, 2)
+    (model.lower(x)+model.critic(x)).sum().backward()
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+    old = {k: p.detach().clone() for k, p in model.named_parameters()}
+    assert phase.isolate_critic(ctx, arm) == {"language": 0, "critic": 3}
+    (model.lower(x)+model.critic(x)).sum().backward()
+    opt.step()
+    phase.t.check_frozen(ctx)
+    for k, p in model.named_parameters():
+        assert torch.equal(p, old[k]) == k.startswith("lower.")
+        assert int(opt.state[p]["step"]) == (1 if k.startswith("lower.") else 2)
+
+
+def test_fixed_candidates_check_includes_order_unattached_and_duplicates(tmp_path):
+    import gzip
+    import json
+    import train_human_decisions as phase
+    group = dict(scene="a", episode=1, nodes=[8], status="STOP",
+                 ranking=dict(options=[[3], [8], [4], [5], [6]], complete=[True]*5))
+    missing = dict(scene="a", episode=2, status="NO_ATTACHMENT")
+    def write(*rows):
+        with gzip.open(tmp_path/"trajectories.jsonl.gz", "wt") as file:
+            file.writelines(json.dumps(r)+"\n" for r in rows)
+    write(group, missing)
+    previous = phase.proposals(tmp_path)
+    assert previous["a", 2] is None
+    group["ranking"]["options"].reverse()
+    write(missing, group)
+    assert phase.proposals(tmp_path) != previous
+    write(group, group)
+    with pytest.raises(ValueError, match="Duplicate"):
+        phase.proposals(tmp_path)
+
+
+def test_matched_coverage_does_not_count_selection_swaps_as_new_proposals():
+    import train_human_decisions as phase
+    original = dict(enumerate(["success", "misrank", "no_hit", "unattached", "success"]))
+    updated = dict(enumerate(["misrank", "success", "success", "unattached", "no_hit"]))
+    assert phase.paired_effect(original, updated, 5) == dict(
+        n=5, success=2, reference=2, won=2, lost=2, coverage_gain=1, coverage_loss=1,
+        both_covered=2, recovered=1, misranked=1)
+    for key, value in [(3, "no_hit"), (0, "unexpected")]:
+        with pytest.raises(ValueError):
+            phase.paired_effect(original, {**updated, key: value}, 5)
+    with pytest.raises(ValueError):
+        phase.paired_effect(original, updated, 6)
+
+
 
 def test_no_change_to_generated_plans_when_recording_low_probability_alternatives():
     model, m, state = toy()
