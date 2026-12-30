@@ -1,12 +1,22 @@
 """Render independent RGB-D observations from ScaleVLN training viewpoints, without labels."""
 import argparse
-from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
+import struct
 from zipfile import ZipFile
 
 import numpy as np
+
+
+def check_texture(mesh, key, size):
+    """Validate the assigned scene and the 12-byte GLB header before rendering."""
+    if (mesh.parent.name != key or mesh.name != key[6:]+".basis.glb"
+            or not mesh.is_file() or size < 12 or mesh.stat().st_size != size):
+        raise ValueError("Unexpected scene texture")
+    with mesh.open("rb") as stream:
+        if stream.read(12) != struct.pack("<4sII", b"glTF", 2, size):
+            raise ValueError("Invalid GLB header")
 
 
 def viewpoints(rows, limit):
@@ -83,8 +93,7 @@ def build(source, archive, work, *, sites=16, size=384, surfaces=None):
                 raise RuntimeError("Paused")
             key = rec["k"]
             mesh = source/"assets"/rec["file"]
-            if mesh.name != key[6:]+".basis.glb" or sha256(mesh.read_bytes()).hexdigest() != rec["hash"]:
-                raise ValueError("Unexpected scene texture")
+            check_texture(mesh, key, rec["bytes"])
             if shutil.disk_usage(work).free < 3*2**30:
                 raise RuntimeError("Insufficient space alongside training")
             name = f"r2r_preprocess_data/connectivity/{key}_connectivity.json"

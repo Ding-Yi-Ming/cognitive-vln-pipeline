@@ -1,6 +1,5 @@
 """Rebuild missing HM3D training navigation surfaces, without modifying source meshes."""
 import argparse
-from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
@@ -10,7 +9,7 @@ from zipfile import ZipFile
 
 import numpy as np
 
-from scale_view_sample import viewpoints
+from scale_view_sample import check_texture, viewpoints
 
 
 def build(mesh, output, settings):
@@ -46,8 +45,7 @@ def fetch(repo, rev, record, root):
                     "--local-dir", str(root), "--max-workers", "1", "--format", "quiet"],
                    check=True, stdout=subprocess.DEVNULL)
     mesh = root/path
-    if sha256(mesh.read_bytes()).hexdigest() != record["lfs"]["sha256"]:
-        raise ValueError("Texture checksum mismatch")
+    check_texture(mesh, path.split("/")[1], record["size"])
     return mesh
 
 

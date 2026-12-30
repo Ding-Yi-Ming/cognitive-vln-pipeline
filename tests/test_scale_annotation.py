@@ -5,13 +5,47 @@ import numpy as np
 import pytest
 
 import scale_annotation_census as census
-from scale_auto_labels import unlabelled
+from scale_auto_labels import input_attributes, unlabelled, verify_sample
 from scale_landmark_confidence import fit, predict
 from scale_landmark_observations import localize
 from scale_mask_audit import assess
 from scale_provisional_objects import clusters, learn_room_votes
 from scale_route_census import CODES, classify
-from scale_view_sample import viewpoints
+from scale_view_sample import check_texture, viewpoints
+
+
+def test_mesh_validation_reads_only_glb_header_and_checks_building(tmp_path, monkeypatch):
+    key = "00012-abc"
+    path = tmp_path/key/"abc.basis.glb"
+    path.parent.mkdir()
+    header = b"glTF" + (2).to_bytes(4, "little") + (20).to_bytes(4, "little")
+    path.write_bytes(header + bytes(8))
+    monkeypatch.setattr(type(path), "read_bytes", lambda *_: pytest.fail("full file"))
+    check_texture(path, key, 20)
+    with pytest.raises(ValueError):
+        check_texture(path, "00342-abc", 20)
+    with pytest.raises(ValueError):
+        check_texture(path, key, 21)
+    path.write_bytes(bytes(20))
+    with pytest.raises(ValueError, match="header"):
+        check_texture(path, key, 20)
+
+
+def test_resume_uses_input_attributes_and_provisional_source(tmp_path):
+    weight = tmp_path/"model.pt"
+    weight.write_bytes(b"abc")
+    old = input_attributes(weight)
+    assert old == dict(path=str(weight.resolve()), bytes=3, mtime_ns=weight.stat().st_mtime_ns)
+    weight.write_bytes(b"abcd")
+    assert input_attributes(weight) != old
+    record = dict(path="train/00012-abc/abc.basis.glb", size=20)
+    src = dict(k="00012-abc", file=record["path"], sha="revision")
+    sample = dict(scene=src["k"], source=src, bytes=20, hard_targets=False, cameras=[1])
+    verify_sample(sample, src["k"], record, "revision")
+    for change in (dict(bytes=22), dict(hard_targets=True), dict(cameras=[]),
+                   dict(source=dict(src, sha="other")), dict(source=dict(src, file="elsewhere"))):
+        with pytest.raises(ValueError, match="output mismatch"):
+            verify_sample(dict(sample, **change), src["k"], record, "revision")
 
 
 def test_release_links_are_directed_and_are_not_physical_edges():

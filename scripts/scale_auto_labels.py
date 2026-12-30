@@ -2,7 +2,6 @@
 import argparse
 from collections import Counter
 import csv
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -35,9 +34,22 @@ def unlabelled(geometry, counts, training):
     return [k for k in sorted(geometry) if not geometry[k]["semantics"] and counts[k].get("usable_geometry")]
 
 
+def input_attributes(path):
+    info = path.stat()
+    return dict(path=str(path.resolve()), bytes=info.st_size, mtime_ns=info.st_mtime_ns)
+
+
+def verify_sample(sample, key, record, rev):
+    source = sample["source"]
+    if (sample["scene"] != key or sample["hard_targets"] or not sample["cameras"]
+            or source["k"] != key or source["file"] != record["path"]
+            or source["sha"] != rev or sample["bytes"] != record["size"]):
+        raise ValueError("Provisional output mismatch")
+
+
 def annotate(args, key, stage, record, rev, model, calibration, rooms, render_env):
     mesh = fetch("bingCS/hm3d", rev, record, stage/"assets")
-    meta = dict(k=key, file=record["path"], sha=rev, hash=record["lfs"]["sha256"])
+    meta = dict(k=key, file=record["path"], sha=rev, bytes=record["size"])
     publish(stage/"manifest.json", [meta])
     images = stage/"rgbd"
     images.mkdir()
@@ -61,7 +73,7 @@ def annotate(args, key, stage, record, rev, model, calibration, rooms, render_en
         if not np.isfinite(obj["position"]).all() or not 0 <= value <= 1:
             raise ValueError("Invalid provisional landmark")
     # Keep only two example views for later visual spot checks. Full poses and
-    # source hashes allow independent re-rendering without storing the RGB-D set.
+    # the pinned dataset revision allow independent re-rendering.
     if objects:
         ranked = sorted(objects, key=lambda o:-o["reliability"])
         for obj in (ranked[0], ranked[len(ranked)//2]):
@@ -90,8 +102,8 @@ def run(args):
             or set(rooms["buildings"]) & set(pending)):
         raise ValueError("Calibration or room vocabulary mismatch")
     meta = dict(revision=rev, sites=args.sites, scenes=pending,
-                hashes={p.name:sha256(p.read_bytes()).hexdigest() for p in
-                        (args.weights, args.rooms, args.calibration, args.official)})
+                inputs={name: input_attributes(getattr(args, name)) for name in
+                        ("weights", "rooms", "calibration", "official", "archive")})
     manifest = args.out/"settings.json"
     if manifest.exists() and meta != read(manifest):
         raise ValueError("Cannot resume with different sources")
@@ -126,9 +138,7 @@ def run(args):
                         time.sleep(5)
         if target.exists():
             sample = read(target)
-            if (sample["scene"] != key or sample["hard_targets"] or not sample["cameras"]
-                    or sample["source"]["hash"] != textures[key]["lfs"]["sha256"]):
-                raise ValueError("Provisional output mismatch")
+            verify_sample(sample, key, textures[key], rev)
             totals.update(scenes=1, frames=len(sample["cameras"]), landmarks=len(sample["objects"]),
                           high=sum(o["reliability"] >= .8 for o in sample["objects"]))
         publish(args.out/"progress.json", dict(totals=totals, failed=errors, last=key))
