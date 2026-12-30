@@ -610,7 +610,10 @@ def paired_epoch(arms, epoch):
         if getattr(arm.module, "ordered", False):
             bind(ctx, arm)
             start = perf_counter()
-            fit = calibrate_selection(ctx, arm.module)
+            if getattr(getattr(ctx, "objectives", None), "choice_only", False):
+                fit = dict(frozen=True, weights=arm.module.selection_weights.tolist())
+            else:
+                fit = calibrate_selection(ctx, arm.module)
             fit["seconds"] = perf_counter() - start
             results[arm.name]["selection_fit"] = fit
             print("Training-only selection fit", epoch, fit, flush=True)

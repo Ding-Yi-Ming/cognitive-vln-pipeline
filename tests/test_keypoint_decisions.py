@@ -121,6 +121,80 @@ def test_early_stop_overshoot_and_accepted_alternate():
     assert first.prefix == (70,) and first.stop and not first.targets
 
 
+def test_selected_anchor_targets_only_verified_dispatches_and_safe_recoveries():
+    graph = fork()
+    demo = (10, 30, 50, 60, 70)
+    bad = expand(graph, 10, (30, 90), 12)
+    found = d.corrections(graph, 0, bad, [], demo, {70}, 12)
+    targets = d.narrow_expert(found, bad, [], [30, 70])
+    assert [t.targets for t in targets] == [(70,), (70,)]
+    assert targets[1].recovery
+    assert d.narrow_expert(found, bad, [], [30]) == []
+    assert d.narrow_expert(found, bad, [expand(graph, 10, (30, 60, 70), 12)], [70])[0].targets == (60, 70)
+    late = expand(graph, 10, (70, 30), 12)
+    assert d.narrow_expert(d.corrections(graph, 0, late, [], demo, {70}, 12), late, [], [70])[0].stop
+
+
+def test_selected_dagger_protects_correct_choices_and_ignores_endpoint_only_rows():
+    model, m, state = toy()
+    model.eval()
+    state.geometry = decision_geometry(m.index, "cpu", 3.)
+    groups = [[expand(m.index, start, seq, 7) for seq in ((), (4,), (3,), (4, 5), (3, 5, 6))]
+              for start in (0, 2)]
+    rows = [dict(eid=i, stops=[3], route=([0, 2, 3] if i == 0 else [2, 3])) for i in range(2)]
+    batch = N(labels=torch.tensor([[m.index.column[3]]]*2), starts=[N(eid=0), N(eid=1)], rows=rows)
+    config = d.OBJECTIVES["dagger-selected"]
+    model.selection_weights.copy_(torch.tensor([1., 0.]))
+    scores = torch.tensor([[0., 4., 1., 3., 2.], [0., 3., 4., 1., 2.]])
+    stats = Counter()
+    loss, proof = d.learn(model, state, batch, groups, scores, 572, 1, stats, True, objectives=config)
+    config.verify(stats)
+    assert stats["screened"] == 2 and stats["protected"] == stats["selected_wrong"] == 1
+    assert proof["selected_slots"] == [1, 2] and all(t["owner"] == 0 for t in proof["expert"])
+    assert all(t["targets"] == (3,) for t in proof["expert"])
+    assert torch.isfinite(loss)
+    loss.backward()
+    groups[0][0] = groups[0][2]
+    stats.clear()
+    loss, _ = d.learn(model, state, batch, groups, scores, 572, 1, stats, True, objectives=config)
+    assert stats["protected"] == 2 and not loss
+    batch.labels = None
+    stats.clear()
+    loss, _ = d.learn(model, state, batch, groups, scores, 572, 1, stats, True, objectives=config)
+    assert stats["without_demo"] == 2 and not loss
+
+
+def test_credit_requires_two_consistent_actions_with_opposite_results():
+    z = torch.randn(3, 4, requires_grad=True)
+    hits = torch.tensor([[[0,0],[1,1],[1,0],[0,0]], [[0,1],[1,0],[1,1],[1,1]], [[0,0]]*4]).bool()
+    active = torch.ones_like(z).bool()
+    active[0, 3] = False
+    credited = d.confirmed_actions(active, hits)
+    loss, adv, info = d.group_loss(z.log_softmax(1), torch.arange(4).expand(3,-1), credited, hits)
+    assert info.tolist() == [True, False, False] and not adv[~credited].any()
+    loss.backward()
+    assert z.grad[0, 1] < 0 < z.grad[0, 0]
+    assert not z.grad[1:].any() and torch.allclose(z.grad[0, 2:], torch.zeros(2), atol=1.e-7)
+
+
+def test_choice_loss_accounts_for_prior_distinct_walks_and_homogeneous_rows():
+    import keypoint_verifier as verifier
+    z = torch.zeros(3, 4, requires_grad=True)
+    ref = torch.zeros_like(z, requires_grad=True)
+    last = torch.tensor([[0, 1, 1, 2]]*3)
+    truth = torch.tensor([[0,1,1,1],[0,0,0,0],[1,1,1,1]])
+    loss, mixed, valid, first, live = verifier.choice_loss(z, ref, truth, last, torch.tensor([2., 1.]))
+    assert mixed.tolist() == [True, False, False]
+    assert not first.any() and not live.any() and valid.sum() == 9
+    loss.backward()
+    assert z.grad[0,0] > 0 > z.grad[0,1] == z.grad[0,3] and not z.grad[0,2]
+    assert not z.grad[1:].any() and ref.grad is None
+    other = z.detach().clone().requires_grad_(True)
+    loss = verifier.choice_loss(other, ref, truth*0, last, torch.tensor([2., 1.]))[0]
+    loss.backward()
+    assert not other.grad.any() and loss == 0
+
+
 def test_equal_failures_and_equal_success_rates_have_exactly_zero_credit():
     z = torch.randn(4, 6, requires_grad=True)
     choices = torch.arange(4).expand(4, -1)
@@ -530,7 +604,8 @@ def test_partial_probe_traces_are_complete_and_match_score_inputs(tmp_path):
         assert [json.loads(row)["episode"] for row in stream] == [1, 2]
 
 
-@pytest.mark.parametrize("objective", ["grpo", "grpo-stop", "grpo-peer", "supervised"])
+@pytest.mark.parametrize("objective", ["grpo", "grpo-stop", "grpo-peer", "supervised",
+                                      "dagger-selected", "critic-choice", "grpo-confirmed"])
 def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_path, monkeypatch, objective):
     import json
     import train_human_decisions as phase
@@ -549,6 +624,9 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
     model = torch.nn.Module()
     model.lower = torch.nn.Linear(2, 2).requires_grad_(False).eval()
     model.reader = torch.nn.Linear(2, 1)
+    if objective == "critic-choice":
+        model.map_encoder = torch.nn.Linear(2, 2)
+        model.critic = torch.nn.Linear(2, 1)
     opt = torch.optim.AdamW([dict(name="policy", params=model.reader.parameters())])
     model.reader(torch.ones(2, 2)).sum().backward()
     opt.step()
@@ -564,6 +642,9 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
     ctx = N(net=model, out=out/"B", maps=N(training=False), supervised_only=True,
             data=[N(starts=[N(eid="a")])], end_epoch=None)
     arm = N(module=model, opt=opt, lr_schedule=True)
+    if objective == "critic-choice":
+        arm.parts = {"critic": list(model.critic.parameters()), "policy": list(model.reader.parameters())}
+        monkeypatch.setattr(phase, "critic_comparison", lambda *args: None)
     def selected(p, *, archive=False):
         assert p == parent and not archive
         return old, summary
@@ -578,6 +659,14 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
         if objective == "supervised":
             assert not ctx.decision_phase and ctx.supervised_only
             assert ctx.epoch_probes and ctx.end_epoch == 4 and ctx.objectives == d.SUPERVISED
+        elif objective in phase.REFINEMENTS:
+            assert ctx.end_epoch == 1 and ctx.decision_phase and not ctx.supervised_only
+            assert ctx.objectives == d.OBJECTIVES[objective]
+            if objective == "critic-choice":
+                assert ctx.reference_critic is not model.critic
+                assert not ctx.reference_critic.weight.requires_grad and model.critic.weight.requires_grad
+                assert not model.reader.weight.requires_grad and not model.map_encoder.weight.requires_grad
+                assert (ctx.out/"zero-update/r2r").resolve() == folder/"best-eval/r2r"
         else:
             assert ctx.end_epoch is None
             assert ctx.decision_phase and not ctx.supervised_only
@@ -596,12 +685,15 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
     assert called == [True]
     cfg = json.loads((out/"config.json").read_text())
     assert cfg["optimizer_from"] == str(folder/"best-state.pt") and cfg["draw_offset"] == 8
-    assert cfg["supervision_retained"]
-    assert cfg["grpo"] == (cfg["online_policy_weight"] > 0) == (objective != "supervised")
+    assert cfg["supervision_retained"] == (objective != "critic-choice")
+    assert cfg["grpo"] == (cfg["online_policy_weight"] > 0) == objective.startswith("grpo")
     assert cfg["compare_omitted_stop"] == (objective == "grpo-stop")
-    assert cfg["peer_weight"] == (d.PEER_WEIGHT if objective == "grpo-peer" else 0.)
-    assert not cfg["dagger"] and not cfg["hard_pairs"] and not cfg["critic_only"]
-    assert cfg["dagger_weight"] == cfg["hard_pair_weight"] == 0
+    assert cfg["peer_weight"] == (d.PEER_WEIGHT if objective in ("grpo-peer", "grpo-confirmed") else 0.)
+    assert cfg["dagger"] == cfg["selected_and_greedy_failed"] == (objective == "dagger-selected")
+    assert cfg["confirmed_actions_only"] == (objective == "grpo-confirmed")
+    assert cfg["fixed_calibration"] == cfg["critic_only"] == (objective == "critic-choice")
+    assert not cfg["hard_pairs"] and cfg["hard_pair_weight"] == 0
+    assert cfg["dagger_weight"] == (d.DAGGER_WEIGHT if cfg["dagger"] else 0.)
 
 
 def test_extension_panel_rejects_leaks_and_counts_closed_loop_outcomes(tmp_path, monkeypatch):

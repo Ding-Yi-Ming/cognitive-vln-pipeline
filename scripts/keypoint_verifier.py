@@ -279,6 +279,54 @@ def train_evidence(critic, state, batch, groups, stops, examples, pairs, audit):
     return (hit, valid, extra), proof
 
 
+def choice_loss(logits, reference, truth, last, weights):
+    """Fit the actual five-way choice. Preserve relative preferences of the parent."""
+    if logits.ndim != 2 or logits.shape != truth.shape or logits.shape != last.shape:
+        raise ValueError("Mismatched candidate axes")
+    # Equal terminal trie indices mean identical *walks*. Two different
+    # approaches to the same point can have different instruction evidence.
+    order = torch.arange(logits.size(1), device=logits.device)
+    repeated = ((last[..., None] == last[:, None, :]) & (order < order[:, None])).any(-1)
+    valid = ~repeated
+    hits = truth.bool() & valid
+    mixed = hits.any(-1) & (valid & ~hits).any(-1)
+    scale, prior = weights.detach().unbind()
+
+    def calibrated(raw):
+        return (scale * raw.float() + prior * (order == 0)).masked_fill(repeated, -torch.inf)
+
+    score, base = calibrated(logits), calibrated(reference.detach())
+    # No all-negative logsumexp and no 0 * infinity in the KL term.
+    allowed = torch.where(mixed[:, None], hits, valid)
+    loss = score.logsumexp(1) - score.masked_fill(~allowed, -torch.inf).logsumexp(1)
+    logq = base.log_softmax(1).masked_fill(repeated, 0.)
+    logp = score.log_softmax(1).masked_fill(repeated, 0.)
+    keep = (base.softmax(1) * (logq-logp)).sum(1)
+    total = (loss + keep).masked_fill(~mixed, 0.).sum() / mixed.sum().clamp_min(1)
+    return total, mixed, valid, base.argmax(1), score.detach().argmax(1)
+
+
+def fit_choices(critic, original, example, weights, counts, audit):
+    features, truth, _ = example
+    inputs = tuple(x.detach() for x in features)
+    with torch.no_grad():
+        base = original(*inputs)
+    raw = critic(*inputs)
+    loss, mixed, valid, first, current = choice_loss(raw, base, truth, features[2], weights)
+    old = truth.gather(1, first[:, None]).flatten().bool()
+    new = truth.gather(1, current[:, None]).flatten().bool()
+    n, guard, rescued, broken, distinct = torch.stack(
+        (mixed.sum(), (mixed & old).sum(), (~old & new).sum(), (old & ~new).sum(), valid.sum())).tolist()
+    counts.update(choice_seen=len(truth), choice_mixed=n, choice_protect=guard, choice_fix=n-guard,
+                  choice_won=rescued, choice_lost=broken, choice_distinct=distinct,
+                  choice_updates=int(n > 0), choice_skipped_batches=int(n == 0))
+    proof = None
+    if audit:
+        proof = dict(mixed=mixed.tolist(), distinct=valid.tolist(), reference=first.tolist(),
+                     current=current.tolist(), weights=weights.tolist(), updated=n > 0)
+    return loss, bool(n), proof
+
+
 def verification_loss(critic, examples, supervision, detach, *, fork_pairs=None, capture=None):
     """Verify the deployed walk and learn a second reading of the same map.
 

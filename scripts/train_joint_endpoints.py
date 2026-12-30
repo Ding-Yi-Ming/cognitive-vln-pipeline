@@ -553,6 +553,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     matched = getattr(arm, "matched_five", False)
     sources = None
     fork_pairs, captured, decision_audit, peer_audit = None, None, None, None
+    critic_step, choice_audit, pair_audit = True, None, None
     if critical:
         if (not ordered or not matched or not walking or b.scene not in ctx.maps.allowed
                 or b.scene in ctx.maps.unseen or step is None
@@ -622,8 +623,18 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                 fork_pairs, pair_audit = decisions.hard_pairs(
                     groups, [stops[s.eid] for s in b.starts],
                     decisions.observations_for(state), stats["decisions"], audit, likelihood)
-            critic = verifier.verification_loss(net.critic.train(), examples, verification, True,
-                                                 fork_pairs=fork_pairs)
+            if objectives.selected_only:
+                # Decide which mistake belongs to this policy before the
+                # verifier has been trained against this batch's answers.
+                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                    captured.append(net.critic.eval()(*examples[0][0]))
+            if objectives.choice_only:
+                critic, critic_step, choice_audit = verifier.fit_choices(
+                    net.critic.eval(), ctx.reference_critic, examples[0], net.selection_weights,
+                    stats["decisions"], audit)
+            else:
+                critic = verifier.verification_loss(net.critic.train(), examples, verification, True,
+                                                     fork_pairs=fork_pairs)
         elif retrain:
             items = replan.train_review(net, state, b, groups, examples, stops, geom, deploy, audit)
             reviewed, review_audit = replan.review_loss(net.critic.train(), items, audit)
@@ -643,7 +654,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     groups_to_update = [k for k in arm.parts if k != "critic"]
     if audit and any(p.grad is not None for k in groups_to_update for p in arm.parts[k]):
         raise ValueError("Critic update reached the sampling policy")
-    opt.step()
+    if critic_step:
+        opt.step()
     opt.zero_grad(set_to_none=True)
 
     if objectives.critic_only:
@@ -656,11 +668,12 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
         if audit:
             t.check_frozen(ctx)
             changes = {k: float((v-before[k]).abs().max()) for k, v in sample_weights(net).items()}
-            if changes["critic"] <= 0 or any(v for k, v in changes.items() if k != "critic"):
+            if (changes["critic"] > 0) != critic_step or any(v for k, v in changes.items() if k != "critic"):
                 raise RuntimeError("Invalid isolated verifier update")
             checks = dict(seed=seed, critic_only=True, sampled_max_change=changes,
                           norms={"critic": float(norms["critic"])}, loss=values.tolist(),
                           policy_gradient=False, endpoint_only=b.labels is None,
+                          choice=choice_audit,
                           map_view=online_view, walk_verifier=walk_audit, hard_pairs=pair_audit,
                           natural=examples[0][1].tolist(), keep=examples[0][2].tolist(),
                           proposals=[[p.points for p in group] for group in groups])
@@ -672,7 +685,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     try:
         with torch.autocast("cuda", dtype=torch.bfloat16):
             feedback = (verifier.verification_loss(net.critic, examples, verification, False,
-                                                    fork_pairs=fork_pairs, capture=captured)
+                                                    fork_pairs=fork_pairs,
+                                                    capture=None if objectives.selected_only else captured)
                         if walking else score_loss(net.critic, examples, False, listwise=matched))
             loss = JOINT_WEIGHT * feedback
             if reinforcement is not None:
@@ -954,6 +968,12 @@ def train_steps(ctx, arm, epoch, *, added=None):
     if critical:
         counts = sum((s["decisions"] for s in stats.values()), Counter())
         objectives.verify(counts)
+        if objectives.choice_only and (counts["choice_seen"] != sum(seen.values())
+                or counts["choice_updates"] + counts["choice_skipped_batches"] != len(ctx.data)
+                or counts["choice_protect"] + counts["choice_fix"] != counts["choice_mixed"]):
+            raise ValueError("Incomplete selection supervision")
+        if objectives.selected_only and counts["screened"] != sum(seen.values()):
+            raise ValueError("Incomplete correction screening")
         if objectives.peer and counts["peer_seen"] != sum(n for src, n in seen.items()
                                                         if not src.endswith("_endpoint")):
             raise ValueError("Incomplete peer supervision")

@@ -19,7 +19,8 @@ from train_human_ordered import t, world
 RATES = dict(world.ORDERED_RATES, refine=1.e-5)
 ARCHIVE = "map_point_policy_joint_iteration_46_ordered"
 CONTROLS = ("dagger", "grpo", "critic")
-CONTINUATIONS = ("supervised", "dagger", "grpo", "grpo-stop", "grpo-peer")
+REFINEMENTS = ("critic-choice", "dagger-selected", "grpo-confirmed")
+CONTINUATIONS = ("supervised", "dagger", "grpo", "grpo-stop", "grpo-peer", *REFINEMENTS)
 EXTRA_SUPERVISED_EPOCHS = 4
 CONTROL_MEMORY_FRACTION = .175
 
@@ -208,11 +209,16 @@ def critic_comparison(ctx, arm, parent):
     learned = arm.folder/"best-eval/r2r"
     fixed = ctx.out/"fixed-calibration"
     fitted = net.selection_weights.clone()
-    try:
-        net.selection_weights.copy_(previous["selection_weights"])
-        ctx.ev.run(net, ctx.maps, 0, fixed)
-    finally:
-        net.selection_weights.copy_(fitted)
+    if ctx.objectives.choice_only:
+        if not torch.equal(fitted.cpu(), previous["selection_weights"]):
+            raise ValueError("Selection weights changed in the isolated trial")
+        fixed = learned
+    else:
+        try:
+            net.selection_weights.copy_(previous["selection_weights"])
+            ctx.ev.run(net, ctx.maps, 0, fixed)
+        finally:
+            net.selection_weights.copy_(fitted)
     start, calibrated = ctx.out/"zero-update/r2r", ctx.out/"calibration-only"
     reference = proposals(start)
     if len(reference) != 1839 or any(proposals(p) != reference for p in (calibrated, fixed, learned)):
@@ -317,7 +323,8 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
     trial = not from_supervised
     if supervised and trial:
         raise ValueError("Additional supervision requires the selected supervised optimizer")
-    if from_supervised and (roster_run != parent.parent or objectives.critic_only or prior is not None):
+    if from_supervised and (roster_run != parent.parent or prior is not None
+                            or (objectives.critic_only and not objectives.choice_only)):
         raise ValueError("Continuation requires the selected policy's own data and optimizer")
     t.exit_if_paused(out)
     print("Selected checkpoint", parent, summary["tag"], summary["r2r"]["counts"], flush=True)
@@ -339,7 +346,7 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
         ctx.objectives = objectives
         # Restart validation history but keep draws aligned to the winning checkpoint.
         ctx.draw_offset = int(summary["training"].get("draw_epoch", summary["tag"].split("-")[1]))
-        if trial:
+        if trial or objective in REFINEMENTS:
             ctx.end_epoch = 1
         if supervised:
             ctx.end_epoch = EXTRA_SUPERVISED_EPOCHS
@@ -347,7 +354,10 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
             ctx.graph_cache = GraphCache(limit=9 * 2**30)
             ctx.prefix_cache = world.j.FrozenPrefixCache(limit=6 * 2**30)
         if objectives.critic_only:
-            ctx.prefix_cache = world.j.FrozenPrefixCache(limit=0)
+            if objectives.choice_only:
+                ctx.reference_critic = copy.deepcopy(arm.module.critic).eval().requires_grad_(False)
+            else:
+                ctx.prefix_cache = world.j.FrozenPrefixCache(limit=0)
             t.write(ctx.out/"trainable.json", isolate_critic(ctx, arm))
         for folder in (out, ctx.out):
             cfg = t.read(folder/"config.json")
@@ -355,6 +365,9 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
                                        else "human-decision-continuation"), objective=objective,
                        dagger=objectives.dagger, grpo=objectives.grpo, critic_only=objectives.critic_only,
                        compare_omitted_stop=objectives.compare_stop,
+                       selected_and_greedy_failed=objectives.selected_only,
+                       confirmed_actions_only=objectives.confirmed,
+                       fixed_calibration=objectives.choice_only,
                        peer_weight=decisions.PEER_WEIGHT if objectives.peer else 0.,
                        hard_pairs=objectives.hard_pairs, end_epoch=ctx.end_epoch,
                        draw_offset=getattr(ctx, "draw_offset", 0),
@@ -373,7 +386,9 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
                        supervision_retained=not objectives.critic_only,
                        decision_source=(None if supervised else
                                         "online, train only, supervised demonstration or verified continuation"),
-                       reward=("signed final success at fork plus the exact immediate STOP outcome "
+                       reward=("unanimous success against unanimous failure at the same fork"
+                               if objectives.confirmed else
+                               "signed final success at fork plus the exact immediate STOP outcome "
                                "against mean movement return only when STOP was omitted"
                                if objectives.compare_stop else
                                "signed final success per independent continuation, credited only at fork"
@@ -384,11 +399,17 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
                 cfg.update(trainable_language="none", critic_feedback_weight=0., action_targets=0,
                            frozen_map=sum(p.numel() for p in arm.module.map_encoder.parameters()),
                            rates={"critic": RATES["critic"]}, event_loss_weight=0.)
+            if objectives.choice_only:
+                cfg.update(critic_loss="mixed own walks, calibrated success mass + KL(parent || live)",
+                           decision_source="own train proposals only, no prefix or shared losses")
             t.write(folder/"config.json", cfg)
         t.write(out/"inherited.json", restored)
         print("Verified winner, initializing", objective, restored, flush=True)
         if objectives.critic_only:
-            if prior is None:
+            if objectives.choice_only:
+                (ctx.out/"zero-update").symlink_to(parent/"joint/best-eval")
+                (ctx.out/"calibration-only").symlink_to(parent/"joint/best-eval/r2r")
+            elif prior is None:
                 critic_reference(root, ctx, arm)
             else:
                 reuse_reference(prior, out)

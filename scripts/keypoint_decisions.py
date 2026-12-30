@@ -31,6 +31,9 @@ class Objectives:
     critic_only: bool = False
     compare_stop: bool = False
     peer: bool = False
+    selected_only: bool = False
+    choice_only: bool = False
+    confirmed: bool = False
 
     def verify(self, counts):
         """Check what was actually trained rather than just reporting flags."""
@@ -45,6 +48,14 @@ class Objectives:
                 or (self.compare_stop and (not self.grpo or self.dagger or self.critic_only
                                            or counts["stop_checked"] != counts["forks"]))
                 or (not self.compare_stop and counts["stop_checked"])
+                or self.choice_only != bool(counts["choice_mixed"])
+                or self.selected_only != bool(counts["screened"])
+                or (self.selected_only and (counts["failed_routes"] != counts["selected_wrong"]
+                    or counts["screened"] != counts["protected"] + counts["failed_routes"]
+                    + counts["without_demo"]))
+                or self.confirmed != bool(counts["consistent_actions"] + counts["split_actions"])
+                or (self.confirmed and (counts["consistent_actions"] + counts["split_actions"]
+                                        != counts["alternatives"] or not counts["informative"]))
                 or self.peer != bool(counts["peer_used"])
                 or counts["peer_misses"] != counts["peer_no_donor"] + counts["peer_with_donor"]
                 or counts["peer_with_donor"] != (counts["peer_skipped"] + counts["peer_used"]
@@ -61,6 +72,9 @@ OBJECTIVES = {
     "grpo-stop": Objectives(grpo=True, compare_stop=True),
     "grpo-peer": Objectives(grpo=True, peer=True),
     "critic": Objectives(hard_pairs=True, critic_only=True),
+    "critic-choice": Objectives(critic_only=True, choice_only=True),
+    "dagger-selected": Objectives(dagger=True, selected_only=True),
+    "grpo-confirmed": Objectives(grpo=True, peer=True, confirmed=True),
 }
 
 
@@ -191,6 +205,27 @@ def corrections(index, owner, bad, good, demo, stops, budget):
         result.append(Decision(owner, bad.points[:k+1], here, arrival, split,
                                tuple(sorted(back)), here in stops, True))
     return result
+
+
+def narrow_expert(found, bad, good, anchors):
+    """Retain executable dispatches to verified keypoints, never every crossed node."""
+    out = []
+    for t in found:
+        if t.stop:
+            out.append(t)
+            continue
+        allowed = set(anchors)
+        history = bad.route[:t.spent+1]
+        for success in good:
+            if success.route[:t.spent+1] == history:
+                allowed.update(success.points)
+        allowed.difference_update(history)
+        targets = tuple(u for u in t.targets if u in allowed)
+        # If this very dispatch has a verified continuation, the blame
+        # cannot be localized to it. Do not train against it or repeat it.
+        if targets and (len(t.prefix) == len(bad.points) or bad.points[len(t.prefix)] not in t.targets):
+            out.append(replace(t, targets=targets))
+    return out
 
 
 @dataclass(frozen=True)
@@ -402,7 +437,7 @@ def local_policy(net, state, owners, prefix, nearby, gen, *, sample):
     return logp, here, left
 
 
-def expert_loss(logp, tasks, index):
+def expert_loss(logp, tasks, index, *, min_count=1):
     # Negative log mass of the whole verified set. Do not contrast one
     # legitimate next point against another or teach a synthetic shortcut.
     targets = [([0] if t.stop else [1+index.column[u] for u in t.targets]) for t in tasks]
@@ -412,7 +447,7 @@ def expert_loss(logp, tasks, index):
     valid = selected.isfinite().any(1)
     # Do not backpropagate through a logsumexp row of all -inf.
     loss = -selected.masked_fill(~valid[:, None], 0.).logsumexp(1)
-    return loss.masked_fill(~valid, 0.).sum()/valid.sum().clamp_min(1), valid
+    return loss.masked_fill(~valid, 0.).sum()/valid.sum().clamp_min(min_count), valid
 
 
 def peer_contrast(logp, forks, index):
@@ -572,7 +607,12 @@ def branch_outcomes(choice, active, hits, informative, trusted, stop_here, gap=N
     return result
 
 
-def branches(net, state, tasks, accepted, nearby, gen, counts, audit, *, compare_stop=False):
+def confirmed_actions(active, hits):
+    """A split pair has no reproducible sign. Only compare unanimous outcomes."""
+    return active & (hits.all(-1) | ~hits.any(-1))
+
+
+def branches(net, state, tasks, accepted, nearby, gen, counts, audit, *, compare_stop=False, confirmed=False):
     owner, prefix = pack(state, tasks)
     logp, here, left = local_policy(net, state, owner, prefix, nearby, gen, sample=True)
     choice, active = different_actions(logp, gen)
@@ -582,7 +622,11 @@ def branches(net, state, tasks, accepted, nearby, gen, counts, audit, *, compare
     r, c = owner.new_tensor(valid).T
     allowed[r, c] = True
     hits = allowed[torch.arange(len(tasks), device=owner.device)[:, None, None], ends] & active[..., None]
-    loss, advantage, informative = group_loss(logp, choice, active, hits)
+    credited = confirmed_actions(active, hits) if confirmed else active
+    loss, advantage, informative = group_loss(logp, choice, credited, hits)
+    if confirmed:
+        stable, split = torch.stack((credited.sum(), (active & ~credited).sum())).tolist()
+        counts.update(consistent_actions=stable, split_actions=split)
     trusted = owner.new_tensor([t.trusted for t in tasks]).bool()
     stop_here = allowed.gather(1, here[:, None]).flatten()
     gap = None
@@ -602,6 +646,8 @@ def branches(net, state, tasks, accepted, nearby, gen, counts, audit, *, compare
                      here=here.tolist(), left=left.tolist(), action_columns=(choice-1).tolist(),
                      active=active.tolist(), terminal_columns=ends.tolist(), hits=hits.tolist(),
                      advantage=advantage.tolist(), suffix_grad=histories.requires_grad)
+        if confirmed:
+            proof["credited"] = credited.tolist()
         if compare_stop:
             proof.update(stop_gap=gap.tolist(), stop_probability=logp[:, 0].detach().exp().tolist())
         # Re-execute each sampled plan on the host, independently of tensor
@@ -637,12 +683,21 @@ def learn(net, state, batch, groups, scores, seed, step, stats, audit, *, object
     counts = Counter()
     ranks = net.selection_scores(scores.detach()).argsort(1, descending=True).tolist()
     accepted = [set(r["stops"]) for r in batch.rows]
+    labels = batch.labels.tolist() if objectives.selected_only and batch.labels is not None else None
     tasks = []
     for i, (group, stops, row) in enumerate(zip(groups, accepted, batch.rows, strict=True)):
         if row["eid"] != batch.starts[i].eid or not stops:
             raise ValueError("Unmatched task or missing training outcome")
         good = [q for q in group if q.route[-1] in stops]
         failures = [j for j in ranks[i] if group[j].route[-1] not in stops]
+        if objectives.selected_only:
+            counts.update(screened=1)
+            if labels is None:
+                counts.update(without_demo=1)
+                continue
+            if ranks[i][0] not in failures or 0 not in failures:
+                counts.update(protected=1)
+                continue
         if not failures:
             continue
         # Replay what the selector actually got wrong. If it was right,
@@ -657,10 +712,17 @@ def learn(net, state, batch, groups, scores, seed, step, stats, audit, *, object
             k = rng.randrange(len(bad.points))
             edge = boundaries(state.index, bad)[k]
             found = [Decision(i, bad.points[:k], bad.route[edge], edge, edge)]
-        tasks.extend(found)
         counts.update(failed_routes=1, selected_wrong=int(j == ranks[i][0]),
                       interior=int(found[0].split > found[0].spent))
+        if objectives.selected_only:
+            anchors = [int(state.index.rows[col]) for col in labels[i] if col >= 0]
+            filtered = narrow_expert(found, bad, good, anchors)
+            counts.update(discarded_states=len(found)-len(filtered))
+            found = filtered
+        tasks.extend(found)
     proof, result = {}, scores.new_zeros(())
+    if audit and objectives.selected_only:
+        proof["selected_slots"] = [r[0] for r in ranks]
     # Every trusted prefix is supervised, including an all-failed group.
     # No advantage or alternate expert is fabricated for untrusted rows.
     candidates = [t for t in tasks if len(t.prefix) < net.budget and t.spent < net.budget]
@@ -673,7 +735,8 @@ def learn(net, state, batch, groups, scores, seed, step, stats, audit, *, object
     if teacher:
         owner, prefix = pack(state, teacher)
         policy, here, left = local_policy(net, state, owner, prefix, state.geometry[1], gen, sample=False)
-        dagger, valid = expert_loss(policy, teacher, state.index)
+        dagger, valid = expert_loss(policy, teacher, state.index,
+                                    min_count=len(groups) if objectives.selected_only else 1)
         actual = valid.tolist()
         counts.update(dagger=sum(actual), unsupported=len(valid)-sum(actual),
                       dagger_stop=sum(t.stop and v for t, v in zip(teacher, actual)),
@@ -698,7 +761,8 @@ def learn(net, state, batch, groups, scores, seed, step, stats, audit, *, object
         selected = later[:FORKS//2]
         selected += [t for t in candidates if t not in selected][:FORKS-len(selected)]
         pg_loss, trace = branches(net, state, selected, accepted, state.geometry[1],
-                                  gen, counts, audit, compare_stop=objectives.compare_stop)
+                                  gen, counts, audit, compare_stop=objectives.compare_stop,
+                                  confirmed=objectives.confirmed)
         result = result + GRPO_WEIGHT * pg_loss
         if audit:
             proof.update(branches=trace)
