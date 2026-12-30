@@ -174,16 +174,15 @@ def save_panel(panel, features, hits, keep, initial, sc, ids):
 
 
 @torch.no_grad()
-def panels_for(args, net, tok, cfg, split):
+def generated_batches(args, net, tok, cfg, split, partitions):
+    """Replay the same policy and simulator labels for both scorer studies."""
     saved = t.read(args.reference / "decision-audit.json")["episodes"]
     with gzip.open(args.reference / "r2r/trajectories.jsonl.gz", "rt") as f:
         archive = {r["episode"]: r for r in map(json.loads, f)}
     roster = swap.ValidationRollout(cfg, split="val_unseen").scenes
     if set(roster) & set().union(*split.values()) or len(archive) != 1839:
         raise ValueError("Invalid evaluation split")
-    panels = {}
-    for name in ("unseen", "calibration", "select"):
-        panel = dict(batches=[], sites={}, ids=[], truth=[], keep=[], initial=[])
+    for name in partitions:
         for sc in (roster if name == "unseen" else split[name]):
             exit_if_paused(args.out)
             enc, geom = encode(cfg, net, sc)
@@ -196,6 +195,7 @@ def panels_for(args, net, tok, cfg, split):
             else:
                 texts, batches = text_of_scene(sc), read_batches(args.data, sc)
             for batch in batches:
+                exit_if_paused(args.out)
                 if name == "unseen":
                     starts = [s for s in batch if s.node is not None]
                     if not starts:
@@ -220,8 +220,19 @@ def panels_for(args, net, tok, cfg, split):
                             [index.graph.ids[n] for n in g[i].route] == archive[k]["nodes"]
                             for k, g, i in zip(ids, groups, picks, strict=True)):
                         raise ValueError("Selected policy did not replay")
-                save_panel(panel, features, hits, keep, initial, sc, ids)
-            print("panel", name, sc, len(panel["ids"]), flush=True)
+                yield (name, sc, enc.memory, texts, starts, groups, features, hits, keep,
+                       initial, None if name == "unseen" else batch["rows"])
+
+
+@torch.no_grad()
+def panels_for(args, net, tok, cfg, split):
+    saved = t.read(args.reference / "decision-audit.json")["episodes"]
+    panels = {name: dict(batches=[], sites={}, ids=[], truth=[], keep=[], initial=[])
+              for name in ("unseen", "calibration", "select")}
+    for name, sc, _, _, starts, _, features, hits, keep, initial, _ in generated_batches(
+            args, net, tok, cfg, split, panels):
+        save_panel(panels[name], features, hits, keep, initial, sc, [s.eid for s in starts])
+    for name, panel in panels.items():
         for key in ("truth", "keep", "initial"):
             panel[key] = torch.cat(panel[key])
         if len(set(panel["ids"])) != len(panel["ids"]):
@@ -233,7 +244,7 @@ def panels_for(args, net, tok, cfg, split):
             panel["long"] = torch.tensor([saved[k]["long"] for k in panel["ids"]])
             if int(panel["truth"].gather(1, panel["old"][:,None]).sum()) != 1217:
                 raise ValueError("Seventh round replay did not reproduce 1,217 successes")
-        panels[name] = panel
+        print("panel", name, len(panel["ids"]), flush=True)
     return panels
 
 @torch.no_grad()
