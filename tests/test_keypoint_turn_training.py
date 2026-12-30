@@ -5,7 +5,7 @@ import pytest
 import torch
 from keypoint_model import KeypointMap
 from keypoint_spatial_audit import check_pair
-from keypoint_spatial_training import branch_loss, restricted_map, schedule
+from keypoint_spatial_training import SpatialTraining, branch_loss, restricted_map, schedule
 from train_route_world import t, verified_parent
 
 
@@ -32,6 +32,49 @@ def test_spatial_schedule_covers_both_types_once_without_changing_step_count():
     assert len(a) == 4 and a == schedule(data, 4, 123) and a != schedule(data, 4, 456)
     assert sorted(x for jobs in a for _, _, pairs in jobs for x in pairs) == list(range(65))
     assert all((x < 47) == objects for jobs in a for _, objects, pairs in jobs for x in pairs)
+
+
+def test_two_map_views_share_labels_and_weight_without_dropping_a_task():
+    from collections import Counter
+
+    trainer = SpatialTraining.__new__(SpatialTraining)
+    trainer.summary = {"geometry": {"examples": 4}, "objects": {"examples": 2},
+                       "all": {"examples": 6}}
+    trainer.buckets = [("x", False, [1, 2], 1), ("x", True, [3], 1)]
+    net = SimpleNamespace(map_encoder=object(), training=True)
+    trainer.maps = SimpleNamespace(model=net.map_encoder)
+    trainer.start(2, 117)
+    views = [SimpleNamespace(rows=[0, 1], xyz=torch.eye(2)) for _ in range(2)]
+    calls = []
+
+    def render(*args):
+        return (views, [0, 1], object(), object(), object())
+
+    def record(model, base, full, starts, frozen, sites, via, pairs, objects, turns, checks):
+        assert model is net and base is views[int(full)]
+        calls.append((pairs[0], objects, full, starts, frozen, sites, via, turns))
+        key = ("full_" if full else "") + ("objects" if objects else "geometry")
+        trainer.seen[key] += len(starts)
+        trainer.totals[key] = torch.zeros(8)
+
+    trainer.batch = render
+    trainer.backward_view = record
+    for step in (1, 2):
+        trainer.backward(net, step, step, True)
+    assert trainer.examples_per_epoch == 12 and trainer.average == 6
+    assert Counter(x[0] for x in calls) == {1: 2, 2: 2, 3: 2}
+    for a, b in zip(calls[::2], calls[1::2], strict=True):
+        assert a[:2] == b[:2] and not a[2] and b[2]
+        assert a[3:] == b[3:]
+    result = trainer.finish()
+    assert {k: v["examples"] for k, v in result.items()} == {
+        "geometry": 4, "objects": 2, "full_geometry": 4, "full_objects": 2}
+    trainer.seen["full_geometry"] -= 2
+    with pytest.raises(ValueError, match="full_geometry"):
+        trainer.finish()
+    views[1].xyz[0, 0] += 1
+    with pytest.raises(ValueError, match="position"):
+        trainer.backward(net, 1, 0, True)
 
 
 def test_reduced_inputs_exclude_room_tokens_roles_and_cached_landmark_ids():

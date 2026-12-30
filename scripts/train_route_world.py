@@ -195,10 +195,11 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
         cfg.update(
             reset=[], experience=checkpoint_info, experience_tag=info["tag"],
             inherited_experience_tensors=len(net.navigation.refine.state_dict()),
-            optimizer="fresh AdamW for matched spatial tasks with reduced maps",
+            optimizer="fresh AdamW for paired reduced and full map inputs",
             scoring="endpoint calibration and negative log probability of any valid success",
             spatial=dict(summary=spatial, weight=WEIGHT, labels="paired departure and blank diffusion",
-                         examples_per_epoch=sum(ctx.expected.values())+spatial["all"]["examples"]),
+                         views=["reduced", "full"], unique_spatial_inputs=spatial["all"]["examples"],
+                         examples_per_epoch=sum(ctx.expected.values())+ctx.spatial.examples_per_epoch),
         )
     t.write(ctx.out / "config.json", cfg)
     print(

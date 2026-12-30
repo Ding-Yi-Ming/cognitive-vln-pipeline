@@ -146,9 +146,15 @@ class SpatialTraining:
             raise ValueError("Partial spatial dataset")
         self.prefix = encode_prefix(net, tokenizer, sorted(texts))
 
+    @property
+    def examples_per_epoch(self):
+        return 2 * self.summary["all"]["examples"]
+
     def start(self, steps, seed):
         self.jobs = schedule(self.buckets, steps, seed)
-        self.average = self.summary["all"]["examples"] / steps
+        # Both observations of each physical task contribute equally. Preserve
+        # the total weight of auxiliary supervision relative to human examples.
+        self.average = self.examples_per_epoch / steps
         self.totals = {}
         self.seen = Counter()
         self.groups = 0
@@ -158,6 +164,11 @@ class SpatialTraining:
         if key not in self.views:
             self.views[key] = restricted_map(self.maps.memories[scene], objects)
         m = map_view(self.views[key], turns)
+        full = map_view(self.maps.memories[scene], turns)
+        # Share only the physical inputs, labels and frozen text prefix.
+        # Map features, word refinements and all policy activations stay live.
+        if m.index.column is not full.index.column or m.index.graph is not full.index.graph:
+            raise ValueError("Mismatched physical index for spatial views")
         starts, sequences, sites, via = [], [], [], []
         for pair in pairs:
             for text, stops in zip(pair["texts"], pair["stops"], strict=True):
@@ -170,7 +181,7 @@ class SpatialTraining:
         hidden = pad_sequence(sequences, batch_first=True)
         frozen = (here, dist, depth, hidden, mask, pose_view(r, turns))
         targets = pad_sequence(sites, batch_first=True, padding_value=-1).to(m.xyz.device)
-        return m, starts, frozen, targets, torch.tensor(via, device=m.xyz.device)
+        return (m, full), starts, frozen, targets, torch.tensor(via, device=m.xyz.device)
 
     def backward(self, net, step, turns, audit):
         """Accumulate the extra examples before the original optimizer update."""
@@ -178,67 +189,84 @@ class SpatialTraining:
         for scene, objects, pairs in self.jobs[step-1]:
             if not net.training or self.maps.model is not net.map_encoder:
                 raise RuntimeError("Spatial training needs the live trainable map")
-            base, starts, frozen, sites, via = self.batch(scene, objects, pairs, turns)
-            n = len(starts)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                native, local = net.map_encoder(base)
-                enc = net.encode(replace(base, native=native, local=local))
-                words = net.tail(frozen[3], frozen[4].sum(1)+2)
-                state = net(enc, starts, frozen=frozen, words=words)
-                direct, preference = branch_loss(state.destination, sites)
-                # No goal ID, pivot ID or path coordinates are fed to the policy.
-                # The route length conditions denoising as in human training.
-                owners = torch.arange(n, device=via.device)
-                counts = 1 + (via >= 0).long()
-                width = 2 if any(p["via"] for p in pairs) else 1
-                blank = via.new_full((n, width), -1)
-                scores = net.navigation(state, blank, counts, owners, keys=state.keys)
-                route, route_preference = branch_loss(scores[owners, counts-1], sites)
-                pivot = F.cross_entropy(scores[:, 0].float(), via, ignore_index=-1, reduction="none")
-                losses = .5 * (direct + (route+pivot) / counts)
-                weight = WEIGHT / self.average
-                loss = losses.sum() * weight
-            if audit:
-                # Verify the auxiliary signal independently from the human gradient.
-                gradients = torch.autograd.grad(loss, (state.destination, scores, words, local),
-                                                retain_graph=True)
-                norms = [float(g.float().norm()) for g in gradients]
-                if not all(0. < x < float("inf") for x in norms):
-                    raise ValueError(f"Missing spatial gradient {norms}")
-                if (base.members.numel() or base.regions.numel() or base.passages.numel()
-                        or base.flags.any() or base.descriptions[base.rows].any()
-                        or (base.kind > int(objects)).any()):
-                    raise ValueError("Unexpected semantic signal in reduced input")
-                checks.append(dict(scene=scene, objects=objects, pairs=len(pairs), turns=turns,
-                                   ids=[p["start"] for p in pairs], kinds=[p["kind"] for p in pairs],
-                                   texts=[p["texts"] for p in pairs], goals=[p["ends"] for p in pairs],
-                                   pose=frozen[-1].tolist(), here=state.here.tolist(), via=via.tolist(),
-                                   sites=sites.tolist(), norms=norms, loss=float(loss.detach()),
-                                   counts=counts.tolist(), nodes=len(base.rows),
-                                   instances=int((base.kind == 1).sum())))
-            loss.backward()
-            group = "objects" if objects else "geometry"
-            self.seen[group] += n
-            self.groups += 1
-            with torch.no_grad():
-                stats = torch.stack((losses.sum(), direct.sum(), route.sum(), pivot.sum(),
-                                     (preference > 0).sum(), (route_preference > 0).sum(),
-                                     (preference.reshape(-1, 2) > 0).all(1).sum(),
-                                     (route_preference.reshape(-1, 2) > 0).all(1).sum()))
-                if group not in self.totals:
-                    self.totals[group] = torch.zeros_like(stats)
-                self.totals[group] += stats
+            views, starts, frozen, sites, via = self.batch(scene, objects, pairs, turns)
+            if audit and not torch.equal(views[0].xyz[views[0].rows], views[1].xyz[views[1].rows]):
+                raise ValueError("Map reduction changed a physical position")
+            for full, base in zip((False, True), views, strict=True):
+                self.backward_view(net, base, full, starts, frozen, sites, via, pairs,
+                                   objects, turns, checks if audit else None)
         return checks
+
+    def backward_view(self, net, base, full, starts, frozen, sites, via, pairs,
+                      objects, turns, checks):
+        """Release each view's graph after backward, before encoding its counterpart."""
+        n = len(starts)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            native, local = net.map_encoder(base)
+            enc = net.encode(replace(base, native=native, local=local))
+            words = net.tail(frozen[3], frozen[4].sum(1)+2)
+            state = net(enc, starts, frozen=frozen, words=words)
+            direct, preference = branch_loss(state.destination, sites)
+            # No goal ID, pivot ID or path coordinates are fed to the policy.
+            # The route length conditions denoising as in human training.
+            owners = torch.arange(n, device=via.device)
+            counts = 1 + (via >= 0).long()
+            width = 2 if any(p["via"] for p in pairs) else 1
+            blank = via.new_full((n, width), -1)
+            scores = net.navigation(state, blank, counts, owners, keys=state.keys)
+            route, route_preference = branch_loss(scores[owners, counts-1], sites)
+            pivot = F.cross_entropy(scores[:, 0].float(), via, ignore_index=-1, reduction="none")
+            losses = .5 * (direct + (route+pivot) / counts)
+            weight = WEIGHT / self.average
+            loss = losses.sum() * weight
+        if checks is not None:
+            # Verify the auxiliary signal independently from the human gradient.
+            gradients = torch.autograd.grad(loss, (state.destination, scores, words, local),
+                                            retain_graph=True)
+            norms = [float(g.float().norm()) for g in gradients]
+            if not all(0. < x < float("inf") for x in norms):
+                raise ValueError(f"Missing spatial gradient {norms}")
+            if full:
+                if not base.regions.numel() or not base.members.any():
+                    raise ValueError("Expected region context on the full map")
+            elif (base.members.numel() or base.regions.numel() or base.passages.numel()
+                    or base.flags.any() or base.descriptions[base.rows].any()
+                    or (base.kind > int(objects)).any()):
+                raise ValueError("Unexpected semantic signal in reduced input")
+            checks.append(dict(scene=base.scene, objects=objects, full=full, pairs=len(pairs),
+                               regions=len(base.regions), turns=turns,
+                               ids=[p["start"] for p in pairs], kinds=[p["kind"] for p in pairs],
+                               texts=[p["texts"] for p in pairs], goals=[p["ends"] for p in pairs],
+                               pose=frozen[-1].tolist(), here=state.here.tolist(), via=via.tolist(),
+                               sites=sites.tolist(), norms=norms, loss=float(loss.detach()),
+                               counts=counts.tolist(), nodes=len(base.rows),
+                               instances=int((base.kind == 1).sum())))
+        loss.backward()
+        group = "objects" if objects else "geometry"
+        if full:
+            group = "full_" + group
+        self.seen[group] += n
+        self.groups += 1
+        with torch.no_grad():
+            stats = torch.stack((losses.sum(), direct.sum(), route.sum(), pivot.sum(),
+                                 (preference > 0).sum(), (route_preference > 0).sum(),
+                                 (preference.reshape(-1, 2) > 0).all(1).sum(),
+                                 (route_preference.reshape(-1, 2) > 0).all(1).sum()))
+            if group not in self.totals:
+                self.totals[group] = torch.zeros_like(stats)
+            self.totals[group] += stats
 
     def finish(self):
         result = {}
-        for name in ("geometry", "objects"):
-            n = self.summary[name]["examples"]
+        for name in ("geometry", "objects", "full_geometry", "full_objects"):
+            n = self.summary[name.removeprefix("full_")]["examples"]
             if self.seen[name] != n or not torch.isfinite(self.totals[name]).all():
                 raise ValueError(f"Incomplete or invalid spatial supervision for {name}")
             values = (self.totals[name] / n).tolist()
             result[name] = dict(examples=n, mean_loss=values[0], direct=values[1], route=values[2],
                                 pivot=values[3], prefer=values[4], route_prefer=values[5],
                                 both_prefer=2*values[6], both_route_prefer=2*values[7])
+        if self.seen.total() != self.examples_per_epoch:
+            raise ValueError("Incomplete or duplicated spatial view")
         print("Spatial examples", self.groups, result, flush=True)
         return result
