@@ -4,6 +4,7 @@ import argparse
 import copy
 import os
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
@@ -502,7 +503,7 @@ def feedback(out, epoch):
         "-c",
         str(folder),
         "bash",
-        str(out / "code/train_route_world.sh"),
+        str(Path(__file__).with_name("train_route_world.sh")),
         "--feedback",
         str(folder),
     ]
@@ -516,7 +517,9 @@ def validate_round(root, out, arms, results, epoch):
         bind(ctx, arm)
         with t.k.stage(ctx.out, f"r2r-{epoch:02}"):
             stats = results[arm.name]
-            stats["revision"] = (out / "revision.txt").read_text().strip()
+            stats["revision"] = (getattr(ctx, "update_dir", out) / "revision.txt").read_text().strip()
+            if hasattr(ctx, "objective_after"):
+                stats["objective_after"] = ctx.objective_after
             t.validate(t.evaluation_context(ctx, arm), arm, epoch, stats)
             row = arm.rows[-1]
             dest = arm.folder / row["tag"]
@@ -569,7 +572,108 @@ def select(out, arms):
     print("Selected", record, flush=True)
 
 
-def run(root, parent, out, previous=None):
+def update_dir(out, epoch):
+    return out / "epoch-updates" / f"joint-{epoch:02d}"
+
+
+def check_boundary(out, epoch):
+    """Never accept a partially written training epoch or an unverified evaluation."""
+    t.exit_if_paused(out)
+    for stage in (f"training-{epoch:02d}", f"evaluation-{epoch:02d}", f"B/r2r-{epoch:02d}",
+                  f"round-{epoch:02d}/analysis"):
+        if t.read(out / f"{stage}.exit") != 0:
+            raise ValueError(f"Bad epoch update boundary: {stage}")
+    report = t.read(out / f"analysis-{epoch:02d}.json")["B"]
+    selected = t.read(out / "B/joint/selection.json")
+    if (report["best"] != selected or selected["epochs"] != epoch
+            or (out / f"training-{epoch+1:02d}.exit").exists()):
+        raise ValueError("Outdated or incomplete update boundary")
+
+
+def prepare_update(root, parent, out, work):
+    """Rebuild immutable inputs separately. Never replay old training steps."""
+    old = t.read(out / "config.json")
+    if (old["arm"] != "B" or old["mode"] != "rotated-direct-and-diffusion"
+            or Path(old["initialized_from"]) != parent / "joint/best.pt"
+            or not (work / "spatial.json").samefile(out / "spatial.json")):
+        raise ValueError("Expected the original input corpus and model lineage")
+    base, snapshot = Path(old["source"]), Path(old["snapshot"])
+    prepared = snapshot.parent / "preflight"
+    with t.k.stage(work, "preflight"):
+        common = t.setup(base, snapshot, prepared, work, "joint")
+        extra = j.prepare(common, prepared)
+    with t.k.stage(work, "features"):
+        net = parent_policy(common, parent, extra, DeparturePolicy)
+        ctx, arm = make_arm(common, net, "B")
+        bind(ctx, arm)
+        net.verify_parent = False
+        net.record_coverage = True
+        if ctx.ev.decision != old["decision"] or ctx.seen.decision != old["decision"]:
+            raise ValueError("Changed execution or validation rule")
+        prepare_direct(ctx, t.k.rxr_fit_pool.jobs, t.write, t.exit_if_paused)
+        for file in ("B/trainable.json", "B/direct-targets.json"):
+            if t.read(work / file) != t.read(out / file):
+                raise ValueError(f"Continuation changed {file}")
+        cfg = t.read(work / "config.json")
+        for key in ("scheduled", "rates", "original_tensors", "frozen_prefix", "seed",
+                    "frozen_map", "map_frames", "grpo_interval", "candidates", "batches"):
+            if old[key] != cfg[key]:
+                raise ValueError(f"Continuation changed {key}")
+        if old["action_targets"] != ctx.points or cfg["spatial"]["summary"] != old["spatial"]["summary"]:
+            raise ValueError("Training targets changed across the boundary")
+        t.check_frozen(ctx)
+        ctx.out, arm.folder = out / "B", out / "B/joint"
+        ctx.update_dir = work
+    return ctx, arm
+
+
+def resume_update(out, work, epoch, ctx, arm):
+    check_boundary(out, epoch)
+    result = j.restore_joint(ctx, arm, epoch, updated_objective=True)
+    last = arm.rows[-1]
+    if last["r2r"]["counts"]["success"] != t.read(out / f"analysis-{epoch:02d}.json")["B"]["counts"]["success"]:
+        raise ValueError("Mismatched saved evaluation")
+    ctx.objective_after = epoch
+    cfg = t.read(work / "config.json")
+    result.update(revision=(work / "revision.txt").read_text().strip(),
+                  old_revision=last["training"]["revision"], first_epoch=epoch+1,
+                  spatial=cfg["spatial"], learning_rates={g["name"]: g["lr"] for g in arm.opt.param_groups})
+    for name in ("config.json", "B/config.json"):
+        before = t.read(out / name)
+        t.write(work / Path(name).parent / "prior-config.json", before)
+        before.update(spatial=cfg["spatial"], optimizer="continued AdamW, original moments and steps",
+                      objective_after=epoch, active_revision=result["revision"])
+        t.write(out / name, before)
+    t.write(work / "resumed.json", result)
+    print("Continued validated route epoch", result, flush=True)
+
+
+def apply_pending(root, parent, out, epoch):
+    """Re-exec at a validated boundary under the original writer lock and watch."""
+    work = update_dir(out, epoch)
+    if not (work / "ready.json").exists():
+        return
+    check_boundary(out, epoch)
+    ready = t.read(work / "ready.json")
+    if (ready["through"] != epoch or ready["out"] != str(out)
+            or ready["revision"] != (work / "revision.txt").read_text().strip()
+            or (work / "resumed.json").exists()):
+        raise ValueError("Stale route update")
+    code = work / "code"
+    env = dict(os.environ, PYTHONPATH=str(code) + os.pathsep + os.environ["PYTHONPATH"])
+    os.execve(sys.executable, [sys.executable, str(code / "train_route_world.py"),
+              str(root), str(parent), str(out), "--after", str(epoch)], env)
+
+
+def run(root, parent, out, previous=None, after=0):
+    if after:
+        if after < 0 or previous is not None:
+            raise ValueError("Expected a validated joint epoch")
+        check_boundary(out, after)
+        work = update_dir(out, after)
+        ctx, arm = prepare_update(root, parent, out, work)
+        resume_update(out, work, after, ctx, arm)
+        return train_and_evaluate(root, parent, out, [(ctx, arm)], after)
     cfg = t.read(parent / "config.json")
     base, snapshot = Path(cfg["source"]), Path(cfg["snapshot"])
     prepared = snapshot.parent / "preflight"
@@ -578,8 +682,11 @@ def run(root, parent, out, previous=None):
         extra = j.prepare(common, prepared)
     with t.k.stage(out, "features"):
         arms = start(common, parent, extra, root, previous)
+    train_and_evaluate(root, parent, out, arms, 0)
+
+
+def train_and_evaluate(root, parent, out, arms, epoch):
     with t.k.stage(out, "fit"):
-        epoch = 0
         active = arms
         while active:
             t.exit_if_paused(out)
@@ -589,6 +696,7 @@ def run(root, parent, out, previous=None):
             with t.k.stage(out, f"evaluation-{epoch:02}"):
                 validate_round(root, out, active, stats, epoch)
             feedback(out, epoch)
+            apply_pending(root, parent, out, epoch)
             active = [(ctx, arm) for ctx, arm in active if not arm.stop]
     with t.k.stage(out, "verify"):
         for ctx, arm in arms:
@@ -610,4 +718,5 @@ if __name__ == "__main__":
     for name in ("root", "parent", "out"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--previous", type=Path)
+    parser.add_argument("--after", type=int, default=0)
     run(**vars(parser.parse_args()))

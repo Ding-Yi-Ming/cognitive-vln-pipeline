@@ -569,7 +569,14 @@ def validate(ctx, arm, epoch, training):
     arm.rows.append(row)
     state = k.phase_status(arm.rows, "joint")
     successes = [r["r2r"]["counts"]["success"] for r in arm.rows]
-    state.update(stop=low_return(ctx.control, successes), control=ctx.control,
+    # A changed objective needs its own measurements. Ranking above still
+    # compares every validated epoch, including the ones before the change.
+    boundary = getattr(ctx, "objective_after", 0)
+    if boundary:
+        if not 0 < boundary < epoch:
+            raise ValueError("Invalid objective update boundary")
+        state["objective_after"] = boundary
+    state.update(stop=low_return(ctx.control, successes[boundary:]), control=ctx.control,
                  patience=WINDOW, min_gain=MIN_GAIN)
     if ctx.end_epoch is not None:
         state.update(stop=epoch >= ctx.end_epoch, end_epoch=ctx.end_epoch,

@@ -136,3 +136,36 @@ def test_reuse_of_verified_whole_model_requires_a_winning_arm(tmp_path):
     t.write(tmp_path / "winner.json", dict(winner, preferred_checkpoint="earlier"))
     with pytest.raises(ValueError, match="best verified"):
         verified_parent(arm, cfg)
+
+
+def test_boundary_update_requires_completed_validation_and_consistent_selection(tmp_path, monkeypatch):
+    import train_route_world as w
+
+    out = tmp_path
+    parent = tmp_path / "source"
+    update = w.update_dir(out, 2)
+    update.mkdir(parents=True)
+    for folder in ("round-02", "B/joint"):
+        (out / folder).mkdir(parents=True)
+    for stage in ("training-02", "evaluation-02", "B/r2r-02", "round-02/analysis"):
+        t.write(out / (stage + ".exit"), 0)
+    state = {"epochs": 2, "stop": True, "best": "joint-01"}
+    t.write(out / "analysis-02.json", {"B": {"best": state}})
+    t.write(out / "B/joint/selection.json", state)
+    (update / "revision.txt").write_text("new\n")
+    t.write(update / "ready.json", {"revision": "new", "through": 2, "out": str(out)})
+    calls = []
+    monkeypatch.setattr(w.os, "execve", lambda *a: calls.append(a))
+    w.apply_pending(tmp_path, parent, out, 1)
+    assert not calls
+    w.apply_pending(tmp_path, parent, out, 2)
+    assert calls[0][1][-2:] == ["--after", "2"]
+    assert calls[0][2]["PYTHONPATH"].split(w.os.pathsep)[0] == str(update / "code")
+    t.write(out / "evaluation-02.exit", 1)
+    with pytest.raises(ValueError, match="Bad epoch"):
+        w.apply_pending(tmp_path, parent, out, 2)
+    t.write(out / "evaluation-02.exit", 0)
+    t.write(out / "B/joint/selection.json", dict(state, epochs=3))
+    with pytest.raises(ValueError, match="Outdated"):
+        w.apply_pending(tmp_path, parent, out, 2)
+    assert len(calls) == 1

@@ -769,8 +769,8 @@ def train_steps(ctx, arm, epoch, *, added=None):
                 loss=avg[0], critic=avg[1], feedback=avg[2], proposals=stats)
 
 
-def restore_joint(ctx, arm, through):
-    """Resume after the last *validated* update, including the three AdamW groups."""
+def restore_joint(ctx, arm, through, *, updated_objective=False):
+    """Resume a validated epoch, preserving each optimizer group's own counters."""
     folder = arm.folder
     rows = [json.loads(line) for line in (folder/"epochs.jsonl").read_text().splitlines()]
     selection = t.read(folder/"selection.json")
@@ -780,7 +780,8 @@ def restore_joint(ctx, arm, through):
     if (through <= 0 or (ctx.end_epoch is not None and through >= ctx.end_epoch)
             or len(rows) != through or selection["epochs"] != through
             or selection.get("end_epoch") != ctx.end_epoch or status["best"] != best["tag"]
-            or best not in rows or selection["stop"] or last["tag"] != rows[-1]["tag"]
+            or best not in rows or (selection["stop"] and not updated_objective)
+            or last["tag"] != rows[-1]["tag"] or arm.rows
             or any(r["training"]["batches"] != len(ctx.data)
                    or r["training"]["examples"] != ctx.expected
                    or r["training"]["points"] != ctx.points for r in rows)):

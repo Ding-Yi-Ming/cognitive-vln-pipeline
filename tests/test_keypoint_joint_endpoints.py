@@ -242,6 +242,16 @@ def test_restore_joint_preserves_each_groups_adam_steps_and_epoch(tmp_path, monk
         torch.testing.assert_close(p, q, rtol=0, atol=0)
     with pytest.raises(ValueError, match="Missing joint epoch"):
         joint.restore_joint(ctx, new_arm(), 2)
+    sel = tmp_path / "selection.json"
+    sel.write_text(json.dumps({**json.loads(sel.read_text()), "stop": True}))
+    with pytest.raises(ValueError, match="Missing joint epoch"):
+        joint.restore_joint(ctx, new_arm(), 1)
+    resumed = new_arm()
+    assert joint.restore_joint(ctx, resumed, 1, updated_objective=True) == restored
+    assert resumed.rows == [row]
+    for p, q in zip(original.module.parameters(), resumed.module.parameters(), strict=True):
+        # The previous optimizer step was not applied to the saved checkpoint.
+        assert resumed.opt.state[q]["step"].item() + 1 == original.opt.state[p]["step"].item()
 
 
 def test_fork_reuse_respects_initial_heading_and_mask_for_identical_groups():

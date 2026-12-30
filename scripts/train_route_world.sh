@@ -6,6 +6,44 @@ session=navigation-research
 wake="$HOME/.local/share/research-tools/codex_wake_on_result.py"
 msg="扩散导航对照或择优续训，先查 config.json 和训练目录确认臂、权重及训练目标。先读 reports/navigation/研究问题与证据.md 与 runs/v3_research/PLAN.md 顶部。每轮分析完整 R2R 的逐题得失、五候选覆盖与错选、长路线、方位与物体、训练实样和速度，区分地图证据、生成与评分。按实证提出可证伪假设再改进。只冻结继承的 NeoBERT 词嵌入和前 26 层。以正式 R2R 成功数、SPL、nDTW 择优，核对最佳回放、英语 RxR 和同楼泛化。主动修复失败，按用户指示从胜者继续迭代，保持小时与终态回执，不恢复旧组，不打包。"
 case "$1" in
+  --queue-update)
+    # Only publish a complete revision. The running interpreter owns the switch.
+    [[ $# == 3 && $3 =~ ^[1-9][0-9]*$ ]]
+    out=$(realpath -e "$2")
+    root=$(cd "$(dirname "$0")/.." && pwd -P)
+    cd "$root"
+    git diff --exit-code HEAD -- scripts
+    test ! -e "$out/user-paused.json"
+    test ! -e "$out/runner.exit"
+    test -s "$out/spatial.json"
+    kill -0 "$(cat "$out/trainer.pid")"
+    epoch=$(printf '%02d' "$3")
+    test ! -e "$out/evaluation-$epoch.exit"
+    work="$out/epoch-updates/joint-$epoch"
+    mkdir -p "$out/epoch-updates"
+    mkdir "$work" "$work/code"
+    ln -s "$out/spatial.json" "$work/spatial.json"
+    ln -s "$out/user-paused.json" "$work/user-paused.json"
+    cp scripts/*.py scripts/keypoint_paths.cpp scripts/train_route_world.sh "$work/code/"
+    git rev-parse HEAD >"$work/revision.txt"
+    python3 - "$out" "$3" "$work" <<'PY'
+import json
+from pathlib import Path
+import sys
+out, n, path = sys.argv[1:]
+work = Path(path)
+cfg = json.loads((Path(out) / "config.json").read_text())
+if cfg["arm"] != "B" or cfg["mode"] != "rotated-direct-and-diffusion":
+    raise ValueError("Expected a single continuation arm")
+if (Path(out) / f"evaluation-{int(n):02d}.exit").exists():
+    raise ValueError("Missed update window")
+record = dict(through=int(n), out=out, revision=(work / "revision.txt").read_text().strip())
+tmp = work / "ready.tmp"
+tmp.write_text(json.dumps(record))
+tmp.replace(work / "ready.json")
+print("Staged revision for epoch", int(n)+1, record)
+PY
+    ;;
   --feedback)
     cd "$2"
     echo "$$" > wake.pid
@@ -31,7 +69,8 @@ case "$1" in
     test ! -e "$out/user-paused.json"
     src=$(cat runs/map_point_policy_joint_c8/source.path)
     nav=$(cat runs/static_map_spatial_c9/source.path)
-    export PYTHONPATH="$nav:$out/code:$root/artifacts/static-map-20261218/deps:$src"
+    code=$(cd "$(dirname "$0")" && pwd -P)
+    export PYTHONPATH="$nav:$code:$root/artifacts/static-map-20261218/deps:$src"
     export CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
     export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True XFORMERS_IGNORE_FLASH_VERSION_CHECK=1
     export PYTHONUNBUFFERED=1 MAGNUM_LOG=quiet HABITAT_SIM_LOG=quiet HF_HUB_OFFLINE=1
@@ -39,13 +78,17 @@ case "$1" in
     cd "$src"
     date -u
     args=()
-    if test -s "$out/previous.path"; then
+    if [[ $# == 5 ]]; then
+      [[ $5 =~ ^[1-9][0-9]*$ ]]
+      test "$code" = "$out/epoch-updates/joint-$(printf '%02d' "$5")/code"
+      args+=(--after "$5")
+    elif test -s "$out/previous.path"; then
       previous=$(cat "$out/previous.path")
       test "$(cat "$previous/runner.exit")" = 0
       test ! -e "$previous/user-paused.json"
       args+=(--previous "$previous")
     fi
-    "$root/.model/bin/python" "$out/code/train_route_world.py" "$root" "$parent" "$out" "${args[@]}" &
+    "$root/.model/bin/python" "$code/train_route_world.py" "$root" "$parent" "$out" "${args[@]}" &
     echo "$!" >"$out/trainer.pid"
     wait "$!"
     date -u ;;
