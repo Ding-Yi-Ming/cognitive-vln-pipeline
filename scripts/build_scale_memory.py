@@ -11,10 +11,11 @@ from cognitive_vln.static_map.common import load, save
 from cognitive_vln.static_map.text import encode
 
 
-def vocabulary(c):
+def vocabulary(c, device="cuda"):
     import torch
 
-    torch.cuda.set_per_process_memory_fraction(0.065)
+    if device == "cuda":
+        torch.cuda.set_per_process_memory_fraction(0.065)
     root = Path(c["run"]) / "source"
     scenes = read(root / "index.json")["scenes"]
     names = sorted(
@@ -26,7 +27,7 @@ def vocabulary(c):
         }
     )
     texts = descriptors(names, sorted(ROOMS))
-    table, meta = encode("neobert", texts, Path(c["data"]["text_root"]).parent, "cuda")
+    table, meta = encode("neobert", texts, Path(c["data"]["text_root"]).parent, device)
     save(
         directory(c) / "scale/text.pt",
         {"texts": texts, "vectors": table, "metadata": meta},
@@ -63,9 +64,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("config", type=Path)
     parser.add_argument("stage", choices=["vocabulary", "prepare", "pilot", "geometry"])
+    parser.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     a = parser.parse_args()
     c = read(a.config)
     if a.stage == "vocabulary":
-        vocabulary(c)
+        vocabulary(c, a.device)
     else:
         prepare(c, a.stage == "pilot", a.stage == "geometry")

@@ -195,8 +195,10 @@ def grounded_steps(row, graph, names):
     return align_events(row, graph, mentions)
 
 
-def scale(job):
+def scale(job, *, original_only=False):
     folder, scene, labelled = job
+    if original_only and not labelled:
+        raise ValueError("Original language supervision requires checked semantic evidence")
     c = read(folder / "config.json")
     g = GeometryGraph.load(c, scene)
     path = folder / "data/scale" / scene
@@ -241,6 +243,8 @@ def scale(job):
                     rejected["event_order"] += 1
                 else:
                     out.append(dict(original, landmark_steps=steps))
+            if original_only:
+                continue
             command = landmark_command(g, nodes, names, heading, rng)
             if command:
                 out.append(dict(row, source="landmarks", id=key.replace("scale/", "landmarks/", 1),
