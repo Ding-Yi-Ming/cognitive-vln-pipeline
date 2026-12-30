@@ -141,11 +141,11 @@ def room_edges(index, device):
 
 class KeypointMaps(torch.nn.Module):
     """Raw scene directories are immutable. Only the new graph layers are learned."""
-    def __init__(self, c, english, device):
+    def __init__(self, c, english, device, *, shared_training_encoder=None):
         super().__init__()
         self.device = torch.device(device)
         self.load_split()
-        self.model = FlatGraph(c).to(device)
+        self.model = FlatGraph(c).to(device) if shared_training_encoder is None else shared_training_encoder
         self.eval()
         self.config = c
         if self.allowed != set(english["train"]) or self.unseen != set(
@@ -155,6 +155,8 @@ class KeypointMaps(torch.nn.Module):
         self.memories = {}
         self.graphs = {}
         for split, scenes in (("train", self.allowed), ("val_unseen", self.unseen)):
+            if shared_training_encoder is not None and split != "train":
+                continue
             for scene in sorted(scenes):
                 adapter = GraphInputs(c, scene)
                 graph = GeometryGraph.load(c, scene)

@@ -307,7 +307,7 @@ def inherit_experience(refine, weights):
     return len(source) - 2
 
 
-def make_arm(shared, net, mode, *, previous=None):
+def make_arm(shared, net, mode, *, previous=None, rates=None):
     ctx = copy.copy(shared)
     ctx.out = shared.out / mode
     ctx.out.mkdir()
@@ -374,7 +374,8 @@ def make_arm(shared, net, mode, *, previous=None):
         or excluded != {p for p in net.parameters() if not p.requires_grad}
     ):
         raise RuntimeError("Missing, duplicated or frozen parameters")
-    rates = ORDERED_RATES if getattr(net, "ordered", False) else RATES
+    if rates is None:
+        rates = ORDERED_RATES if getattr(net, "ordered", False) else RATES
     opt = torch.optim.AdamW(
         [{"params": v, "name": k, "lr": rates[k]} for k, v in groups.items()],
         weight_decay=0.01,
@@ -393,8 +394,8 @@ def make_arm(shared, net, mode, *, previous=None):
         module=net.eval(),
         opt=opt,
         parts=groups,
-        matched_five=ctx.continuing or previous is not None,
-        turn_maps=ctx.continuing or previous is not None,
+        matched_five=ctx.continuing or previous is not None or getattr(net, "ordered", False),
+        turn_maps=ctx.continuing or previous is not None or getattr(net, "ordered", False),
         folder=folder,
         rows=[],
         stop=False,
@@ -930,7 +931,8 @@ def train_and_evaluate(root, parent, out, arms, epoch):
             with t.k.stage(out, f"evaluation-{epoch:02}"):
                 validate_round(root, out, active, stats, epoch)
             feedback(out, epoch)
-            apply_pending(root, parent, out, epoch)
+            if not getattr(arms[0][0], "supervised_only", False):
+                apply_pending(root, parent, out, epoch)
             active = [(ctx, arm) for ctx, arm in active if not arm.stop]
     with t.k.stage(out, "verify"):
         for ctx, arm in arms:

@@ -5,6 +5,9 @@ umask 077
 session=navigation-research
 wake="$HOME/.local/share/research-tools/codex_wake_on_result.py"
 msg="扩散导航对照或择优续训，先查 config.json 和训练目录确认臂、权重及训练目标。先读 reports/navigation/研究问题与证据.md 与 runs/v3_research/PLAN.md 顶部。每轮分析完整 R2R 的逐题得失、五候选覆盖与错选、长路线、方位与物体、训练实样和速度，区分地图证据、生成与评分。按实证提出可证伪假设再改进。只冻结继承的 NeoBERT 词嵌入和前 26 层。以正式 R2R 成功数、SPL、nDTW 择优，核对最佳回放、英语 RxR 和同楼泛化。主动修复失败，按用户指示从胜者继续迭代，保持小时与终态回执，不恢复旧组，不打包。"
+if [[ -s ${2:-}/human-only || -s ${2:-}/../human-only ]]; then
+  msg="第47组仅使用R2R和英语RxR。导航随机初始化，公开NeoBERT只微调尾两层和归一化。禁用GRPO、DAgger和扩充数据。核对每轮30554条、完整R2R验证及最终分开回放。第46组第十轮已删除，下载继续暂停。$msg"
+fi
 case "$1" in
   --queue-update)
     # Only publish a complete revision. The running interpreter owns the switch.
@@ -98,14 +101,21 @@ PY
       test ! -e "$previous/user-paused.json"
       args+=(--previous "$previous")
     fi
-    "$root/.model/bin/python" "$code/train_route_world.py" "$root" "$parent" "$out" "${args[@]}" &
+    entry=train_route_world.py
+    if test -s "$out/human-only"; then
+      [[ ${#args[@]} == 0 ]]
+      entry=train_human_ordered.py
+    fi
+    "$root/.model/bin/python" "$code/$entry" "$root" "$parent" "$out" "${args[@]}" &
     echo "$!" >"$out/trainer.pid"
     wait "$!"
     date -u ;;
   *)
     [[ $# == 2 || $# == 3 ]]
     tag=world
-    if [[ ${3:-} == --ordered ]]; then
+    if [[ ${3:-} == --human-only ]]; then
+      tag=human-ordered
+    elif [[ ${3:-} == --ordered ]]; then
       test -s "$1/../winner.json"
       tag=world-ordered
     elif [[ -s "$1/../winner.json" && "$(basename "$1")" == B ]]; then
@@ -121,9 +131,15 @@ PY
     root=$(cd "$(dirname "$0")/.." && pwd -P)
     parent=$(realpath -e "$1")
     out=$(realpath -m "$2")
-    test -f "$parent/joint/best.pt"
     test "$(cat "$parent/verify.exit")" = 0
-    test ! -e "$parent/user-paused.json"
+    if [[ $tag == human-ordered ]]; then
+      test -s "$parent/joint/summary.json"
+      test -s "$parent/joint/best-eval/r2r/trajectories.jsonl.gz"
+      test -s "$root/runs/v3_research/human47-labels/coverage.json"
+    else
+      test -f "$parent/joint/best.pt"
+      test ! -e "$parent/user-paused.json"
+    fi
     cd "$root"
     "$wake" --thread "$CODEX_THREAD_ID" --probe
     tmux has-session -t "=$session" 2>/dev/null || tmux new-session -d -s "$session" -n work -c "$root"
@@ -133,7 +149,10 @@ PY
     fi
     mkdir "$out"
     mkdir "$out/code"
-    if [[ $tag == world-ordered ]]; then
+    if [[ $tag == human-ordered ]]; then
+      echo "human-supervised-ordered" >"$out/human-only"
+      printf '%s\n' "$out/code" >"$out/active-code.path"
+    elif [[ $tag == world-ordered ]]; then
       echo "ordered-masked-diffusion" >"$out/ordered"
       printf '%s\n' "$out/code" >"$out/active-code.path"
     elif [[ $tag == world-spatial ]]; then

@@ -66,11 +66,11 @@ class InstructionBank:
         raise ValueError(f"Unverified instruction {scene}/{start.eid}")
 
     @torch.no_grad()
-    def fill(self, out, rows, tokenizer, lower, top):
+    def fill(self, out, rows, tokenizer, lower, top, *, tokens_only=False):
         states = {p.requires_grad for p in lower.parameters()}
         if len(states) != 1:
             raise ValueError("Ambiguous NeoBERT prefix training state")
-        tokens_only = states.pop()
+        tokens_only = tokens_only or states.pop()
         rows = sorted(rows, key=lambda r: len(r[3]))
         worst = 0.
         for offset in range(0, len(rows), 64):

@@ -255,7 +255,8 @@ def setup(base, snapshot, prepared, out, mode):
 
 
 def check_frozen(ctx):
-    if ctx.net.training or ctx.maps.training or any(
+    locked = ctx.net.lower if getattr(ctx, "supervised_only", False) else ctx.net
+    if locked.training or ctx.maps.training or any(
             p.requires_grad or p.grad is not None or p._version != version
             for p, version in ctx.frozen):
         raise RuntimeError("The base generator or map encoder changed")
@@ -568,7 +569,7 @@ def validate(ctx, arm, epoch, training):
         raise ValueError("Validation changes disagree with success count")
     row = dict(tag=tag, phase="joint", training=training, r2r=result, changes=changes,
                validation_seconds=time.perf_counter()-t0)
-    if hasattr(ctx, "full_reference"):
+    if hasattr(ctx, "full_reference") and not getattr(ctx, "supervised_only", False):
         row["vs_parent"] = compare(ctx.out/"untrained", dest/"r2r")
         print("Replanning vs full parent", tag, row["vs_parent"], flush=True)
     elif ctx.mode in ("ranking", "joint"):
@@ -609,7 +610,14 @@ def finish(ctx, arm):
     tag = best["tag"]
     if checkpoint["tag"] != tag:
         raise ValueError("Different best epoch")
+    if getattr(ctx, "supervised_only", False):
+        for key, value in arm.module.lower.state_dict().items():
+            if not torch.equal(value.cpu(), checkpoint["weights"]["lower." + key]):
+                raise ValueError("Frozen NeoBERT prefix changed in selected checkpoint")
     arm.module.load_state_dict(checkpoint["weights"], strict=True)
+    if getattr(ctx, "supervised_only", False):
+        # load_state_dict increments version counters even for identical values.
+        ctx.frozen = [(p, p._version) for p in arm.module.lower.parameters()]
     epoch = int(tag.split("-")[1])
     dest = arm.folder/"best-eval"
     dest.mkdir()

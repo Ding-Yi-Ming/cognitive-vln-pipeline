@@ -528,6 +528,10 @@ def backward_online(loss, words, proxy):
 
 def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, average=None, turns=0, step=None):
     net, opt = arm.module, arm.opt
+    if getattr(ctx, "supervised_only", False) and (
+            use_rl or extra is not None or getattr(arm, "recover", False)
+            or any(hasattr(ctx, key) for key in ("panorama", "spatial", "expansion"))):
+        raise ValueError("Unexpected reinforcement, recovery or additional data in supervised training")
     ordered = getattr(net, "ordered", False)
     walking = getattr(net.critic, "route_verifier", False)
     retrain = hasattr(net.critic, "review")
@@ -637,7 +641,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     if hasattr(net.navigation, "refine"):
         net.lower.eval()
     if ordered and b.labels is None:
-        # The endpoint-only population has real rewards and critic labels, no route labels.
+        # Only the verifier and its shared features have supervision here.
         supervised, evidence = feedback.new_zeros(()), {"decision": {"outcome_only": True}}
     else:
         encoded = training_map(ctx, net, b.scene, turns=turns)
@@ -718,6 +722,9 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                 raise ValueError("Online and supervised map frames disagree")
             checks["map_view"] = teacher_view
         if ordered:
+            checks["policy_gradient"] = use_rl
+            checks["endpoint_only"] = b.labels is None
+            checks["map_view_source"] = ctx.maps.config["data"]["memory_root"]
             checks["greedy_plans"] = [p.points for p in anchors]
             checks["proposals"] = [[p.points for p in group] for group in groups]
             if walking:
@@ -729,15 +736,15 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     return values, checks
 
 
-def schedule(data, epoch):
-    """One quarter online per source, remaining batches include deployment-like draws."""
+def schedule(data, epoch, *, supervised_only=False):
+    """Shuffle every ID, with optional online policy-gradient batches."""
     order = list(range(len(data)))
     random.Random(t.k.SEED + epoch).shuffle(order)
     batches, draws = Counter(), Counter()
     for index in order:
         batch = data[index]
         source = batch.source
-        use_rl = batches[source] % t.policy_pair.INTERVAL == 0
+        use_rl = not supervised_only and batches[source] % t.policy_pair.INTERVAL == 0
         # At most one fixed-noise proposal set for each repeated novel batch.
         deploy = not use_rl and (not draws[id(batch)] if batch.labels is None
                                  else batches[source] % 2 == 1)
@@ -781,7 +788,16 @@ def train_steps(ctx, arm, epoch, *, added=None):
     seconds = Counter()
     started = time.perf_counter()
     torch.cuda.reset_peak_memory_stats()
-    for step, (b, use_rl, deploy) in enumerate(schedule(ctx.data, epoch), 1):
+    supervised_only = getattr(ctx, "supervised_only", False)
+    endpoint_ctx = ctx
+    if hasattr(ctx, "endpoint_maps"):
+        # The two audited graphs cover the same buildings with different node
+        # indices. Share the encoder and text cache, never the distance tables.
+        endpoint_ctx = copy.copy(ctx)
+        endpoint_ctx.maps = ctx.endpoint_maps
+        endpoint_ctx.geometry = ctx.endpoint_geometry
+    batches = schedule(ctx.data, epoch, supervised_only=supervised_only)
+    for step, (b, use_rl, deploy) in enumerate(batches, 1):
         t.exit_if_paused(ctx.out)
         before = time.perf_counter()
         src, n = b.source, len(b.starts)
@@ -799,7 +815,10 @@ def train_steps(ctx, arm, epoch, *, added=None):
         # Independent of batch ordering, policy sampling and dropout streams.
         turns = random.Random(seed).randrange(4) if getattr(arm, "turn_maps", False) else 0
         view_counts[turns] += 1
-        values, checks = update(ctx, arm, b, seed, use_rl, deploy, audit, stats[src],
+        current = endpoint_ctx if b.labels is None else ctx
+        if hasattr(arm, "lr_schedule"):
+            arm.lr_schedule(arm.opt, (epoch - 1) * len(ctx.data) + step)
+        values, checks = update(current, arm, b, seed, use_rl, deploy, audit, stats[src],
                                 extra=extra, average=average, turns=turns, step=step)
         total += values
         seen[src] += n
@@ -829,7 +848,9 @@ def train_steps(ctx, arm, epoch, *, added=None):
     for src, count in batch_counts.items():
         online_counts = stats[src]["online"]
         interval = t.policy_pair.INTERVAL
-        if (online_counts["batches"] != (count+interval-1)//interval
+        expected_online = 0 if supervised_only else (count+interval-1)//interval
+        if (online_counts["batches"] != expected_online
+                or (supervised_only and online_counts)
                 or online_counts["rollouts"] != online_counts["groups"]*pg.DRAWS
                 or online_counts["all_wrong"] + online_counts["mixed"] + online_counts["all_right"] != online_counts["groups"]
                 or (getattr(arm, "recover", False) and online_counts["all_wrong"] !=
@@ -850,6 +871,8 @@ def train_steps(ctx, arm, epoch, *, added=None):
                        bytes=cache.used, limit=cache.limit)
         print("Frozen text prefix", epoch, caching, flush=True)
     yield dict(batches=len(ctx.data), examples=seen, points=points, seconds=elapsed, times=seconds,
+                policy_gradient_batches=sum(s["online"]["batches"] for s in stats.values()),
+                rates={g["name"]: g["lr"] for g in arm.opt.param_groups},
                 prefix_cache=caching,
                 batches_by_quarter_turn=view_counts, spatial=spatial.finish() if spatial else None,
                 panorama=panorama.finish() if panorama is not None else None,
