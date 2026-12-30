@@ -308,9 +308,12 @@ def sources(root, parent, roster_run, *, trial):
     return old, summary, roster_run
 
 
-def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx, arm, prior=None):
+def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx, arm, prior=None,
+                     *, from_supervised=False):
     objectives = decisions.OBJECTIVES[objective]
-    trial = objective != "joint"
+    trial = not from_supervised
+    if from_supervised and (roster_run != parent.parent or objectives.critic_only or prior is not None):
+        raise ValueError("Continuation requires the selected policy's own data and optimizer")
     t.exit_if_paused(out)
     print("Selected checkpoint", parent, summary["tag"], summary["r2r"]["counts"], flush=True)
     with t.k.stage(out, "inherit"):
@@ -328,9 +331,10 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
             raise ValueError("Repeated training ID")
         ctx.supervised_only, ctx.decision_phase = False, True
         ctx.objectives = objectives
+        # Restart validation history but keep draws aligned to the winning checkpoint.
+        ctx.draw_offset = int(summary["training"].get("draw_epoch", summary["tag"].split("-")[1]))
         if trial:
             ctx.end_epoch = 1
-            ctx.draw_offset = int(summary["tag"].split("-")[1])
         if objectives.critic_only:
             ctx.prefix_cache = world.j.FrozenPrefixCache(limit=0)
             t.write(ctx.out/"trainable.json", isolate_critic(ctx, arm))
@@ -507,9 +511,13 @@ def run_controls(root, parent, out, roster_run, old, summary, prior):
                 compare_trial(trial, name)
 
 
-def run(root, parent, out, objective="joint", roster_run=None, prior=None):
-    old, summary, roster_run = sources(root, parent, roster_run, trial=objective != "joint")
-    if objective != "joint":
+def run(root, parent, out, objective, roster_run=None, prior=None, from_supervised=False):
+    if from_supervised and (objective not in ("grpo", "dagger") or prior is not None):
+        raise ValueError("Select one tested policy objective for supervised continuation")
+    if objective not in (*CONTROLS, "controls"):
+        raise ValueError("Expected a named control or a single continuation objective")
+    old, summary, roster_run = sources(root, parent, roster_run, trial=not from_supervised)
+    if not from_supervised:
         torch.cuda.set_per_process_memory_fraction(CONTROL_MEMORY_FRACTION)
         limit = torch.cuda.get_device_properties(0).total_memory * CONTROL_MEMORY_FRACTION
         print("Control allocator limit GiB", round(limit / 2**30, 2), flush=True)
@@ -518,12 +526,13 @@ def run(root, parent, out, objective="joint", roster_run=None, prior=None):
     objectives = decisions.OBJECTIVES[objective]
     source = Path(old["reference_metrics"]).parents[1]
     ctx, arm = human.make_training_arm(root, source, out, check_control=False)
-    initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx, arm, prior)
+    initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx, arm, prior,
+                     from_supervised=from_supervised)
     world.train_and_evaluate(root, parent, out, [(ctx, arm)], 0)
     if objectives.critic_only:
         with t.k.stage(out, "fixed-candidates"):
             critic_comparison(ctx, arm, parent)
-    if objective != "joint":
+    if not from_supervised:
         with t.k.stage(out, "comparison"):
             compare_trial(out, objective)
 
@@ -532,7 +541,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("root", "parent", "out"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--objective", choices=(*decisions.OBJECTIVES, "controls"), default="joint")
+    parser.add_argument("--objective", choices=(*CONTROLS, "controls"), required=True)
+    parser.add_argument("--from-supervised", action="store_true",
+                        help="Restore the verified supervision winner and its AdamW state")
     parser.add_argument("--prior", type=Path)
     parser.add_argument("--roster-run", type=Path)
     run(**vars(parser.parse_args()))

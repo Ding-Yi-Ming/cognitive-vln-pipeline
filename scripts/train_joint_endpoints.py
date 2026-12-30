@@ -527,14 +527,22 @@ def backward_online(loss, words, proxy):
         words.backward(proxy.grad, retain_graph=True)
 
 
-def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, average=None, turns=0, step=None):
-    net, opt = arm.module, arm.opt
+def decision_objectives(ctx):
     critical = getattr(ctx, "decision_phase", False)
-    objectives = getattr(ctx, "objectives", decisions.OBJECTIVES["joint"] if critical else decisions.SUPERVISED)
+    objectives = getattr(ctx, "objectives", decisions.SUPERVISED)
     if not critical and objectives != decisions.SUPERVISED:
         raise ValueError("Decision updates require a verified parent")
     if critical and getattr(ctx, "supervised_only", False):
         raise ValueError("Decision learning is forbidden in the supervised phase")
+    if critical and objectives not in decisions.OBJECTIVES.values():
+        raise ValueError("Decision learning requires explicit objectives")
+    return objectives
+
+
+def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, average=None, turns=0, step=None):
+    net, opt = arm.module, arm.opt
+    critical = getattr(ctx, "decision_phase", False)
+    objectives = decision_objectives(ctx)
     if t.human_data(ctx) and (
             use_rl or extra is not None or getattr(arm, "recover", False)
             or any(hasattr(ctx, key) for key in ("panorama", "spatial", "expansion"))):
@@ -836,7 +844,7 @@ def train_steps(ctx, arm, epoch, *, added=None):
     if panorama is not None:
         panorama.start(ctx, epoch)
     critical = getattr(ctx, "decision_phase", False)
-    objectives = getattr(ctx, "objectives", decisions.OBJECTIVES["joint"] if critical else decisions.SUPERVISED)
+    objectives = decision_objectives(ctx)
     start_norm = (arm.module.tail.norm.weight.detach().clone()
                   if hasattr(arm.module.navigation, "refine") and not objectives.critic_only else None)
     seen, points, batch_counts = Counter(), 0, Counter()

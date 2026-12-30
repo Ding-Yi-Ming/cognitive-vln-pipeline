@@ -124,7 +124,7 @@ def test_end_to_end_synthetic_fork_and_real_reachable_terminal_only():
     batch = N(labels=True, starts=[N(eid=0), N(eid=1)], rows=rows)
     stats = Counter()
     loss, proof = d.learn(model, state, batch, groups, torch.tensor([[0., 4., 1., 3., 2.]]*2),
-                          572, 1, stats, True)
+                          572, 1, stats, True, objectives=d.OBJECTIVES["joint"])
     assert stats["dagger"] >= 2 and stats["forks"] and proof["branches"]["prefix"]
     loss.backward()
     assert model.navigation.query[1].weight.grad.abs().sum()
@@ -276,6 +276,9 @@ def test_cannot_start_while_supervised_or_with_validation_tasks():
     with pytest.raises(ValueError, match="forbidden"):
         j.update(ctx, arm, None, 1, False, False, False, {})
     ctx.supervised_only = False
+    with pytest.raises(ValueError, match="explicit objectives"):
+        j.update(ctx, arm, None, 1, False, False, False, {})
+    ctx.objectives = d.OBJECTIVES["grpo"]
     ctx.train_ids = {"a"}
     ctx.maps = N(allowed={1}, unseen={2})
     for scene, eid in [(1, "held"), (2, "a")]:
@@ -330,6 +333,70 @@ def test_wrong_epoch_adam_moments_are_rejected(tmp_path):
     torch.save(dict(tag="joint-03", weights={}), tmp_path/"joint/best-state.pt")
     with pytest.raises(ValueError, match="Wrong selected epoch"):
         phase.restore_selected(None, None, tmp_path, dict(tag="joint-01"))
+
+
+def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_path, monkeypatch):
+    import json
+    import train_human_decisions as phase
+
+    run = tmp_path/"human"
+    parent = run/"B"
+    folder = parent/"joint"
+    out = run/"decisions-grpo"
+    (folder/"best-eval/r2r").mkdir(parents=True)
+    (out/"B").mkdir(parents=True)
+    (out/"B/baseline").symlink_to(tmp_path/"archive")
+    old = dict(unique_instructions=1, reference_metrics=str(tmp_path/"archive/joint/summary.json"))
+    for path in (out, run):
+        for file in ("config.json", "B/config.json", "text-checks.json", "B/trainable.json", "roster.json"):
+            (path/file).write_text(json.dumps(old))
+    model = torch.nn.Module()
+    model.lower = torch.nn.Linear(2, 2).requires_grad_(False).eval()
+    model.reader = torch.nn.Linear(2, 1)
+    opt = torch.optim.AdamW([dict(name="policy", params=model.reader.parameters())])
+    model.reader(torch.ones(2, 2)).sum().backward()
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+    target = model.reader.weight.detach().clone()
+    summary = dict(tag="joint-08", training=dict(draw_epoch=8), r2r=dict(counts=dict(success=1097)))
+    state = dict(tag=summary["tag"], weights=model.state_dict())
+    torch.save(state, folder/"best.pt")
+    torch.save(dict(**state, optimizer=opt.state_dict()), folder/"best-state.pt")
+    with torch.no_grad():
+        model.reader.weight.zero_()
+    opt.state.clear()
+    ctx = N(net=model, out=out/"B", maps=N(training=False), supervised_only=True,
+            data=[N(starts=[N(eid="a")])], end_epoch=None)
+    arm = N(module=model, opt=opt, lr_schedule=True)
+    def selected(p, *, archive=False):
+        assert p == parent and not archive
+        return old, summary
+    monkeypatch.setattr(phase, "selected_parent", selected)
+    monkeypatch.setattr(phase.human, "make_training_arm", lambda *a, **kw: (ctx, arm))
+    monkeypatch.setattr(phase.world, "audit", lambda *args: dict(success=1097))
+    called = []
+    def check_fit(root, reference, path, arms, epoch):
+        assert reference == parent and path == out and epoch == 0
+        assert arms[0][1] is arm and arms[0][0] is ctx
+        assert ctx.end_epoch is None and ctx.draw_offset == 8
+        assert ctx.decision_phase and not ctx.supervised_only
+        assert ctx.objectives == d.Objectives(grpo=True)
+        assert torch.equal(model.reader.weight, target)
+        assert opt.state[model.reader.weight]["step"].item() == 1
+        called.append(True)
+    monkeypatch.setattr(phase.world, "train_and_evaluate", check_fit)
+    for name in ("critic", "joint", "controls"):
+        with pytest.raises(ValueError, match="one tested"):
+            phase.run(tmp_path, parent, out, name, from_supervised=True)
+    with pytest.raises(ValueError, match="Separate rosters"):
+        phase.run(tmp_path, parent, out, "grpo", from_supervised=True, roster_run=tmp_path)
+    phase.run(tmp_path, parent, out, "grpo", from_supervised=True)
+    assert called == [True]
+    cfg = json.loads((out/"config.json").read_text())
+    assert cfg["optimizer_from"] == str(folder/"best-state.pt") and cfg["draw_offset"] == 8
+    assert cfg["grpo"] and cfg["supervision_retained"] and cfg["online_policy_weight"] > 0
+    assert not cfg["dagger"] and not cfg["hard_pairs"] and not cfg["critic_only"]
+    assert cfg["dagger_weight"] == cfg["hard_pair_weight"] == 0
 
 
 def test_live_roster_never_needs_a_selected_policy_for_archived_controls(tmp_path, monkeypatch):

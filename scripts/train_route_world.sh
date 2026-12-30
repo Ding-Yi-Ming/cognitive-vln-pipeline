@@ -9,7 +9,7 @@ msg="扩散导航对照或择优续训，先查 config.json 和训练目录确�
 if [[ -s ${2:-}/control-series || -s ${2:-}/../control-mode ]]; then
   msg="三项对照从第46组joint-07原权重和全新AdamW分别出发，使用47组人工清单与单图方式。46组的DAgger、GRPO和单独评分器对照立即交替各跑一整轮。47组继续纯监督，到瓶颈并完成选模后只接入对照实证有效的方法，从47组最佳继续迭代。复查一直错、反复错和新错题，按证据微调训练或结构。取消单独监督续训对照。核对固定候选、校准、单图零更新、两种策略逐题得失及速度。队列自动接续，保持每小时和终态回执，不重复启动，不恢复旧联合队列、第46组或下载。先核对PLAN.md和研究问题与证据。"
 elif [[ -s ${2:-}/decision-phase || -s ${2:-}/../decision-phase ]]; then
-  msg="第47组决策阶段，等待纯监督完整终态并从复测最佳参数继承。等待期间禁止提前启用、重复启动和下载。先看继承记录，确认训练楼与指令清单、纠错位置和恢复、同前缀不同选择、每次选择两条续走、全错回退或跳过、困难对和成功率。保留监督最佳。$msg"
+  msg="第47组从复测后的监督最佳参数和AdamW继续。核对decision-phase指定的单项、继承和真实更新、全量人工数据和固定错题，不启用其他额外目标。保留监督最佳。$msg"
 elif [[ -s ${2:-}/human-only || -s ${2:-}/../human-only ]]; then
   msg="第47组仅使用R2R和英语RxR。导航随机初始化，公开NeoBERT只微调尾两层和归一化。第3轮起单图编码与相对转向。保持本阶段纯监督，到瓶颈选模后核对46单项对照实测，仅将有效的方法接入47最佳继续迭代，先核对最新PLAN.md与新阶段的队列，禁止重复启动。核对每轮30554条、完整R2R验证及最终分开回放。第46组第十轮已删除，下载继续暂停。$msg"
 fi
@@ -26,16 +26,18 @@ case "$1" in
       test -s "$archive/joint/best.pt"
       test "$(cat "$archive/verify.exit")" = 0
     else
-      [[ $# == 2 ]]
+      [[ $# == 3 && ( $3 == grpo || $3 == dagger ) ]]
+      objective=$3
     fi
     root=$(cd "$(dirname "$0")/.." && pwd -P)
     cd "$root"
     run=$(realpath -e "$2")
     parent="$run/B"
-    out="$run/decisions"
     if [[ $1 == --queue-controls ]]; then
       test "$archive" = "$root/runs/map_point_policy_joint_iteration_46_ordered/B"
       out="$run/controls"
+    else
+      out="$run/decisions-$objective"
     fi
     test "$(cat "$run/human-only")" = human-supervised-ordered
     test ! -e "$run/user-paused.json"
@@ -43,16 +45,20 @@ case "$1" in
     if [[ $1 == --queue-controls ]]; then
       test "$(cat "$run/features.exit")" = 0
       test -s "$run/roster.json"
-    elif test -s "$run/runner.exit"; then
-      test "$(cat "$run/runner.exit")" = 0
     else
-      kill -0 "$(cat "$run/runner.pid")"
+      # Launch only after both evaluations have finished. No pre-queued
+      # joint worker may race the single objective selected from controls.
+      for stage in runner fit verify B/verify select controls/runner "controls/trial-$objective"; do
+        test "$(cat "$run/$stage.exit")" = 0
+      done
+      test -s "$run/controls/$objective/comparison.json"
+      test -s "$run/winner.json"
     fi
     git diff --exit-code HEAD -- scripts
     git ls-files --error-unmatch scripts/keypoint_decisions.py scripts/train_human_decisions.py >/dev/null
     "$wake" --thread "$(cat "$run/codex-thread.txt")" --probe
     tmux has-session -t "=$session" 2>/dev/null || tmux new-session -d -s "$session" -n work -c "$root"
-    if tmux list-windows -t "$session" -F '#W' | grep -Eq '^human-(decisions|controls)-(wait|fit|watch|critic)$'; then
+    if tmux list-windows -t "$session" -F '#W' | grep -Eq '^human-(decisions(-[a-z]+)?|controls)-(wait|fit|watch|critic)$'; then
       echo "Decision queue already active" >&2
       exit 1
     fi
@@ -62,7 +68,7 @@ case "$1" in
       printf '%s\n' "$archive" >"$out/archive.path"
       if [[ $# == 4 ]]; then echo "$prior" >"$out/reference.path"; fi
     else
-      echo "wait for verified supervised best" >"$out/decision-phase"
+      echo "$objective" >"$out/decision-phase"
     fi
     ln -s ../user-paused.json "$out/user-paused.json"
     cp "$run/codex-thread.txt" "$out/"
@@ -198,32 +204,10 @@ PY
       exit 0
     fi
     if test -s "$out/decision-phase"; then
-      # Sleep on the actual parent worker exit. No GPU context, dataset
-      # preload, experiment lock or model import until the verified finish.
-      echo "Waiting for successful supervision, replay and selection at $parent"
-      python3 - "$parent" "$out" <<'PYWAIT'
-import json, os, select, sys
-from pathlib import Path
-parent, out = map(Path, sys.argv[1:])
-run = parent.parent
-if not (run/"runner.exit").is_file():
-    try:
-        fd = os.pidfd_open(int((run/"runner.pid").read_text()))
-    except ProcessLookupError:
-        if not (run/"runner.exit").exists():
-            raise
-    else:
-        poller = select.poll()
-        poller.register(fd, select.POLLIN)
-        poller.poll()
-        os.close(fd)
-for stage in ("runner", "fit", "verify", "B/verify", "select"):
-    if json.loads((run/f"{stage}.exit").read_text()) != 0:
-        raise RuntimeError(f"Supervised {stage} failed")
-if (out/"user-paused.json").exists() or not (run/"winner.json").is_file():
-    raise RuntimeError("Paused or missing final model selection")
-(out/"supervised.exit").write_text("0"+chr(10))
-PYWAIT
+      objective=$(cat "$out/decision-phase")
+      [[ $objective == grpo || $objective == dagger ]]
+      test "$(cat "$parent/../runner.exit")" = 0
+      echo 0 >"$out/supervised.exit"
       tmux rename-window -t "$TMUX_PANE" "human-$(basename "$out")-fit"
     fi
     exec 9>"$root/runs/route-adaptation.lock"
@@ -245,6 +229,7 @@ PYWAIT
     entry=train_route_world.py
     if test -s "$out/decision-phase"; then
       entry=train_human_decisions.py
+      args+=(--from-supervised --objective "$objective")
     elif test -s "$out/human-only"; then
       entry=train_human_ordered.py
     fi

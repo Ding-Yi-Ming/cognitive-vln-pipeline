@@ -430,7 +430,7 @@ def branches(net, state, tasks, accepted, nearby, gen, counts, audit):
     return loss, proof
 
 
-def learn(net, state, batch, groups, scores, seed, step, stats, audit, *, objectives=OBJECTIVES["joint"]):
+def learn(net, state, batch, groups, scores, seed, step, stats, audit, *, objectives):
     """Aggregate online states into this update, retaining the full clean replay."""
     if not (objectives.dagger or objectives.grpo):
         raise ValueError("No decision objective enabled")
