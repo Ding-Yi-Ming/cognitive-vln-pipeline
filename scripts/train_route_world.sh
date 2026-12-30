@@ -4,10 +4,10 @@ set -euo pipefail
 umask 077
 session=navigation-research
 wake="$HOME/.local/share/research-tools/codex_wake_on_result.py"
-controls=(critic supervised dagger grpo)
+controls=(critic dagger grpo)
 msg="扩散导航对照或择优续训，先查 config.json 和训练目录确认臂、权重及训练目标。先读 reports/navigation/研究问题与证据.md 与 runs/v3_research/PLAN.md 顶部。每轮分析完整 R2R 的逐题得失、五候选覆盖与错选、长路线、方位与物体、训练实样和速度，区分地图证据、生成与评分。按实证提出可证伪假设再改进。只冻结继承的 NeoBERT 词嵌入和前 26 层。以正式 R2R 成功数、SPL、nDTW 择优，核对最佳回放、英语 RxR 和同楼泛化。主动修复失败，按用户指示从胜者继续迭代，保持小时与终态回执，不恢复旧组，不打包。"
 if [[ -s ${2:-}/control-series || -s ${2:-}/../control-mode ]]; then
-  msg="第47组独立单项对照。所有对照只读第46组joint-07原权重和全新AdamW，使用47组人工清单与单图方式。先冻结其他模块单训评分器，再等待主监督复测选模通过，随后跑supervised、dagger、grpo各一整轮，绝不用47组权重替代。完整核对实际训练、固定候选、校准、官方验证、分组得失及速度。收到单轮结果时余下阶段由队列自动接续，保持每小时和终态回执，不重复启动，不恢复旧联合队列、第46组或下载。先核对PLAN.md和研究问题与证据。"
+  msg="三项对照从第46组joint-07原权重和全新AdamW分别出发，使用47组人工清单与单图方式。先冻结其他模块单训评分器，等第47组主监督复测选模通过后，分别跑DAgger、GRPO各一整轮。取消单独监督续训对照。核对固定候选、校准、单图零更新、两种策略逐题得失及速度。队列自动接续，保持每小时和终态回执，不重复启动，不恢复旧联合队列、第46组或下载。先核对PLAN.md和研究问题与证据。"
 elif [[ -s ${2:-}/decision-phase || -s ${2:-}/../decision-phase ]]; then
   msg="第47组决策阶段，等待纯监督完整终态并从复测最佳参数继承。等待期间禁止提前启用、重复启动和下载。先看继承记录，确认训练楼与指令清单、纠错位置和恢复、同前缀不同选择、每次选择两条续走、全错回退或跳过、困难对和成功率。保留监督最佳。$msg"
 elif [[ -s ${2:-}/human-only || -s ${2:-}/../human-only ]]; then

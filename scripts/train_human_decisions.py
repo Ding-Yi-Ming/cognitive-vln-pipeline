@@ -90,13 +90,18 @@ def restore_selected(ctx, arm, parent, summary, *, fresh=False):
         if (len(groups) != len(expected) or
                 any(a["name"] != b["name"] or a["params"] != b["params"] for a, b in zip(groups, expected))):
             raise ValueError("Different optimizer layout")
-    for key, p in arm.module.lower.state_dict().items():
-        if not torch.equal(p.cpu(), weights["lower."+key]):
-            raise ValueError("Unexpected change to frozen text prefix")
+        # Only the human-supervised winner started from public NeoBERT.
+        # Archive controls inherit a previously fine-tuned prefix. Its
+        # immutable reference is the selected checkpoint after strict load.
+        for key, p in arm.module.lower.state_dict().items():
+            if not torch.equal(p.cpu(), weights["lower."+key]):
+                raise ValueError("Unexpected change to frozen text prefix")
     if weights.keys() != arm.module.state_dict().keys():
         raise ValueError("Incomplete selected model")
     arm.module.load_state_dict(weights, strict=True)
     if fresh:
+        if any(p.requires_grad or p.grad is not None for p in arm.module.lower.parameters()):
+            raise ValueError("Expected frozen inherited text prefix")
         if any(not torch.equal(p.cpu(), weights[k]) for k, p in arm.module.state_dict().items()):
             raise ValueError("Archive weights changed on import")
     else:
@@ -238,8 +243,10 @@ def compare_trial(out, objective):
             or train["added"] or (not cfg["grpo"] and train["policy_gradient_batches"])):
         raise ValueError("Incomplete or contaminated control run")
     comparisons = {}
-    control = out.parent/"supervised"
-    paired = objective in ("dagger", "grpo")
+    # Each policy starts from the same archive. Compare completed policies
+    # directly without attributing their shared supervision to either method.
+    control = out.parent/"dagger"
+    paired = objective == "grpo" and (control/"comparison.exit").is_file()
     if paired:
         previous = t.read(control/"B/joint/summary.json")["training"]
         if (t.read(control/"comparison.exit") or t.read(control/"inherited.json") != t.read(out/"inherited.json")
@@ -265,7 +272,7 @@ def compare_trial(out, objective):
                   "vs_zero_update": paired_effect(zero, actual, n)}
         if paired:
             baseline = t.read(control/"B/joint"/analysis)["episodes"]
-            result["vs_supervised"] = paired_effect(baseline, actual, n)
+            result["vs_dagger"] = paired_effect(baseline, actual, n)
         comparisons[split] = result
     t.write(out/"comparison.json", comparisons)
     print("Compared", objective, comparisons, flush=True)
@@ -312,8 +319,7 @@ def run(root, parent, out, objective="joint", roster_run=None):
         ctx.train_ids = {s.eid for b in ctx.data for s in b.starts}
         if len(ctx.train_ids) != old["unique_instructions"]:
             raise ValueError("Repeated training ID")
-        ctx.supervised_only = objective == "supervised"
-        ctx.decision_phase = not ctx.supervised_only
+        ctx.supervised_only, ctx.decision_phase = False, True
         ctx.objectives = objectives
         if trial:
             ctx.end_epoch = 1

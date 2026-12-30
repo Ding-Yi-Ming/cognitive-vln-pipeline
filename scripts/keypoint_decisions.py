@@ -41,9 +41,9 @@ class Objectives:
             raise ValueError("Decision updates disagreed with the selected objectives")
 
 
+SUPERVISED = Objectives()
 OBJECTIVES = {
     "joint": Objectives(dagger=True, grpo=True, hard_pairs=True),
-    "supervised": Objectives(),
     "dagger": Objectives(dagger=True),
     "grpo": Objectives(grpo=True),
     "critic": Objectives(hard_pairs=True, critic_only=True),

@@ -530,8 +530,8 @@ def backward_online(loss, words, proxy):
 def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, average=None, turns=0, step=None):
     net, opt = arm.module, arm.opt
     critical = getattr(ctx, "decision_phase", False)
-    objectives = getattr(ctx, "objectives", decisions.OBJECTIVES["joint" if critical else "supervised"])
-    if not critical and objectives != decisions.OBJECTIVES["supervised"]:
+    objectives = getattr(ctx, "objectives", decisions.OBJECTIVES["joint"] if critical else decisions.SUPERVISED)
+    if not critical and objectives != decisions.SUPERVISED:
         raise ValueError("Decision updates require a verified parent")
     if critical and getattr(ctx, "supervised_only", False):
         raise ValueError("Decision learning is forbidden in the supervised phase")
@@ -836,7 +836,7 @@ def train_steps(ctx, arm, epoch, *, added=None):
     if panorama is not None:
         panorama.start(ctx, epoch)
     critical = getattr(ctx, "decision_phase", False)
-    objectives = getattr(ctx, "objectives", decisions.OBJECTIVES["joint" if critical else "supervised"])
+    objectives = getattr(ctx, "objectives", decisions.OBJECTIVES["joint"] if critical else decisions.SUPERVISED)
     start_norm = (arm.module.tail.norm.weight.detach().clone()
                   if hasattr(arm.module.navigation, "refine") and not objectives.critic_only else None)
     seen, points, batch_counts = Counter(), 0, Counter()

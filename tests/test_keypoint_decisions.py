@@ -217,6 +217,42 @@ def test_matched_coverage_does_not_count_selection_swaps_as_new_proposals():
         phase.paired_effect(original, updated, 6)
 
 
+def test_decision_trials_compare_with_zero_and_each_other_without_a_supervised_trial(tmp_path):
+    import json
+    import train_human_decisions as phase
+
+    assert "supervised" not in d.OBJECTIVES
+    def write(path, obj):
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text(json.dumps(obj))
+    for arm in ("dagger", "grpo"):
+        trial = tmp_path/arm
+        folder = trial/"B/joint"
+        train = dict(examples={"r2r": 10}, points=25, added={}, batches=1, draw_epoch=8,
+                     rates={}, batches_by_quarter_turn={}, revision="same", policy_gradient_batches=int(arm == "grpo"))
+        write(trial/"config.json", dict(objective=arm, scheduled=train["examples"], batches=1,
+                                        action_targets=25, grpo=arm == "grpo"))
+        write(trial/"inherited.json", {"tag": "joint-07"})
+        write(folder/"summary.json", dict(tag="joint-01", training=train))
+        write(trial/"B/audits.jsonl", dict(step=1, seed=5, source="r2r", ids=["train"]))
+        for split, n in (("r2r", 1839), ("val_seen", 778), ("rxr-en", 3669)):
+            ref = trial/"control.json" if split == "r2r" else folder/f"best-eval/parent-{split}.json"
+            actual = folder/("joint-01/analysis.json" if split == "r2r" else f"best-eval/analysis-{split}.json")
+            labels = {"episodes": {str(i): "misrank" for i in range(n)}}
+            write(ref, labels)
+            write(tmp_path/"critic/B/zero-update"/f"analysis-{split}.json", labels)
+            if arm == "grpo":
+                labels["episodes"]["0"] = "success"
+            write(actual, labels)
+        phase.compare_trial(trial, arm)
+        write(trial/"comparison.exit", 0)
+        for metrics in json.loads((trial/"comparison.json").read_text()).values():
+            assert "vs_supervised" not in metrics
+            assert "vs_zero_update" in metrics
+            if arm == "grpo":
+                assert metrics["vs_dagger"]["won"] == 1
+
+
 
 def test_no_change_to_generated_plans_when_recording_low_probability_alternatives():
     model, m, state = toy()
@@ -310,12 +346,16 @@ def test_archive_controls_never_attach_moments_from_latest_epoch(tmp_path):
     arm = N(module=model, opt=opt, lr_schedule=True)
     ctx = N(net=model, maps=N(training=False), decision_phase=True)
     original = model.reader.weight.detach().clone()
+    inherited = model.lower.weight.detach().clone()
     torch.save(dict(tag="joint-07", weights=model.state_dict()), folder/"best.pt")
     with torch.no_grad():
+        model.lower.weight.add_(1.)
         model.reader.weight.add_(42.)
     torch.save(dict(tag="joint-09", weights=model.state_dict(), optimizer={}), folder/"latest.pt")
     proof = phase.restore_selected(ctx, arm, parent, dict(tag="joint-07"), fresh=True)
     assert torch.equal(model.reader.weight, original)
+    assert torch.equal(model.lower.weight, inherited)
+    assert not model.lower.weight.requires_grad
     assert proof["optimizer_states"] == 0 and proof["optimizer_from"] is None
     assert proof["initialized_from"] == str(folder/"best.pt")
     assert opt.param_groups[0]["lr"] == phase.RATES["policy"]
@@ -328,5 +368,7 @@ def test_archive_controls_never_attach_moments_from_latest_epoch(tmp_path):
         phase.run(tmp_path, parent, tmp_path/"trial", objective="dagger")
     model.reader(torch.ones(1, 2)).sum().backward()
     opt.step()
+    phase.t.check_frozen(ctx)
+    assert torch.equal(model.lower.weight, inherited)
     with pytest.raises(ValueError, match="fresh"):
         phase.restore_selected(ctx, arm, parent, dict(tag="joint-07"), fresh=True)
