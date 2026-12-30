@@ -45,7 +45,10 @@ def decision_geometry(index, device, radius):
     """Directed distances from each possible stop to each possible destination."""
     # A train-scene probe may populate this cache before GRPO needs to save
     # nearby for its backward pass. Keep cached tensors usable in either order.
-    distances = index.distances()[0]
+    return distance_masks(index.distances()[0], device, radius)
+
+
+def distance_masks(distances, device, radius):
     reach = torch.as_tensor(np.isfinite(distances), device=device)
     nearby = torch.as_tensor(distances < radius, dtype=torch.float32, device=device)
     return reach, nearby

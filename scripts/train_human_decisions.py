@@ -1,8 +1,12 @@
 """Use a verified winner, keeping the label roster separate from the model source."""
 
 import argparse
+import copy
 import gzip
 import json
+import shutil
+from collections import OrderedDict
+from contextlib import ExitStack
 from pathlib import Path
 
 import torch
@@ -14,9 +18,8 @@ from train_human_ordered import t, world
 
 RATES = dict(world.ORDERED_RATES, refine=1.e-5)
 ARCHIVE = "map_point_policy_joint_iteration_46_ordered"
-# Single-map validation keeps the same 32-start groups as the full policy.
-# The larger val_seen graphs exceed the 6.34 GiB training-only allowance.
-CRITIC_MEMORY_FRACTION = .15
+CONTROLS = ("dagger", "grpo", "critic")
+CONTROL_MEMORY_FRACTION = .175
 
 
 def selected_parent(parent, *, archive=False):
@@ -285,36 +288,31 @@ def compare_trial(out, objective):
     print("Compared", objective, comparisons, flush=True)
 
 
-def run(root, parent, out, objective="joint", roster_run=None):
-    objectives = decisions.OBJECTIVES[objective]
-    trial = objective != "joint"
+def sources(root, parent, roster_run, *, trial):
     if trial:
         if (roster_run is None or parent != root/"runs"/ARCHIVE/"B"
                 or roster_run == parent.parent or (roster_run/"user-paused.json").exists()):
             raise ValueError("Independent controls require the group 46 archive and a separate roster")
-        # The roster provides inputs and the scheduling gate, never the weights.
+        # This run supplies immutable inputs only. Its current epoch, weights
+        # and eventual winner have no bearing on an archive comparison.
         old = t.read(roster_run/"config.json")
         if (old["mode"] != "human-supervised-ordered" or old["unique_instructions"] != 30554
                 or Path(old["reference_metrics"]) != parent/"joint/summary.json"):
             raise ValueError("Unexpected human roster or reference")
-        if not objectives.critic_only:
-            selected_parent(roster_run/"B")
         _, summary = selected_parent(parent, archive=True)
     else:
         if roster_run is not None:
             raise ValueError("Separate rosters are only for independent controls")
         old, summary = selected_parent(parent)
         roster_run = parent.parent
+    return old, summary, roster_run
+
+
+def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx, arm, prior=None):
+    objectives = decisions.OBJECTIVES[objective]
+    trial = objective != "joint"
     t.exit_if_paused(out)
     print("Selected checkpoint", parent, summary["tag"], summary["r2r"]["counts"], flush=True)
-    if objectives.critic_only:
-        # The isolated verifier can run alongside the supervised trainer.
-        # Bound its footprint, including the frozen text cache.
-        torch.cuda.set_per_process_memory_fraction(CRITIC_MEMORY_FRACTION)
-        limit = torch.cuda.get_device_properties(0).total_memory * CRITIC_MEMORY_FRACTION
-        print("Verifier allocator limit GiB", round(limit / 2**30, 2), flush=True)
-    source = Path(old["reference_metrics"]).parents[1]
-    ctx, arm = human.make_training_arm(root, source, out, check_control=False)
     with t.k.stage(out, "inherit"):
         human.verify_inputs(roster_run, out)
         ctx.full_reference, ctx.ref, ctx.tag = parent, summary, summary["tag"]
@@ -366,7 +364,161 @@ def run(root, parent, out, objective="joint", roster_run=None):
         t.write(out/"inherited.json", restored)
         print("Verified winner, initializing", objective, restored, flush=True)
         if objectives.critic_only:
-            critic_reference(root, ctx, arm)
+            if prior is None:
+                critic_reference(root, ctx, arm)
+            else:
+                reuse_reference(prior, out)
+
+
+def reuse_reference(prior, out):
+    """Reuse completed pre-update rollouts only for the same frozen verifier."""
+    if t.read(prior/"inherit.exit") or t.read(prior/"config.json") != t.read(out/"config.json"):
+        raise ValueError("Different or incomplete verifier reference")
+    for name in ("inherited.json", "roster.json", "text-checks.json", "B/trainable.json", "control.json"):
+        if t.read(prior/name) != t.read(out/name):
+            raise ValueError(f"Changed reference input {name}")
+    base = prior/"B/zero-update"
+    for split, n in (("r2r", 1839), ("val_seen", 778), ("rxr-en", 3669)):
+        rows = t.read(base/f"analysis-{split}.json")["episodes"]
+        paired_effect(rows, rows, n)
+    if (t.read(prior/"B/reference.json")["calibration_only"] != t.compare(
+            base/"r2r", prior/"B/calibration-only")
+            or proposals(base/"r2r") != proposals(prior/"B/calibration-only")):
+        raise ValueError("Different fixed proposals or calibration")
+    for name in ("zero-update", "calibration-only", "reference.json"):
+        (out/"B"/name).symlink_to(prior/"B"/name)
+    print("Reusing verified zero-update rollouts", prior, flush=True)
+
+
+class GraphCache:
+    """Bound quadratic scene tables shared across matched batches on one GPU."""
+    def __init__(self, limit=768 * 2**20):
+        self.limit = limit
+        self.tables = OrderedDict()
+        self.used = 0
+
+    def visit(self, memory, geometry):
+        index = memory.index
+        if index in self.tables:
+            self.tables.move_to_end(index)
+            return
+        # int16[4] event paths, uint8 metric steps, bool reachability,
+        # float32 neighbourhoods. The active graph is always kept whole.
+        cost = 14 * len(memory.rows)**2
+        while self.tables and self.used + cost > self.limit:
+            self.evict()
+        self.tables[index] = (geometry, memory.scene, cost)
+        self.used += cost
+
+    def evict(self):
+        index, (geometry, scene, cost) = self.tables.popitem(last=False)
+        self.used -= cost
+        geometry.pop(scene, None)
+        for key in ("_metric_edges", "_route_observations", "metric_depth", "_endpoint_sites"):
+            if hasattr(index, key):
+                delattr(index, key)
+
+    def clear(self):
+        while self.tables:
+            self.evict()
+
+
+def clone_arm(ctx, arm, out):
+    """Copy the policy, leaving the data and verified token IDs read-only."""
+    base = ctx.out.parent
+    with t.k.stage(out, "preflight"):
+        for name in ("config.json", "roster.json", "text-checks.json"):
+            shutil.copyfile(base/name, out/name)
+    with t.k.stage(out, "features"):
+        shared = copy.copy(ctx)
+        shared.out = out
+        original = arm.module
+        net = copy.deepcopy(original, {id(original.bank): original.bank,
+                                       id(original.training_exits): original.training_exits})
+        shared.net = net
+        other, trial = world.make_arm(shared, net, "B", rates=human.RATES)
+        trial.lr_schedule = arm.lr_schedule
+    return other, trial
+
+
+def run_controls(root, parent, out, roster_run, old, summary, prior):
+    """Alternate complete updates on identical batches, never exchange learned weights."""
+    if (out/"control-series").read_text().split() != list(CONTROLS):
+        raise ValueError("Unexpected independent controls")
+    first = human.make_training_arm(root, parent, out/CONTROLS[0], check_control=False)
+    arms = [first] + [clone_arm(*first, out/name) for name in CONTROLS[1:]]
+    cache = GraphCache()
+    prefix = world.j.FrozenPrefixCache(limit=64 * 2**20)
+    params = set()
+    for name, (ctx, arm) in zip(CONTROLS, arms, strict=True):
+        arm.name = name
+        ctx.graph_cache = cache
+        arm.module.reader.read_budget = 16_384
+        world.bind(ctx, arm)
+        initialize_trial(root, parent, out/name, name, roster_run, old, summary, ctx, arm, prior)
+        if arm.opt.state:
+            raise ValueError("Expected a fresh optimizer for each control")
+        # Each archive was strictly loaded and checked before sharing this
+        # frozen, dropout-free prefix. All other parameters are independent.
+        arm.module.lower = first[1].module.lower
+        ctx.frozen = [(p, p._version) for p in arm.module.parameters() if not p.requires_grad]
+        ctx.prefix_cache = prefix
+        own = {p.data_ptr() for p in arm.module.parameters() if p.requires_grad}
+        if not own or params & own:
+            raise ValueError("An optimized parameter is shared between controls")
+        params.update(own)
+        t.check_frozen(ctx)
+    for trial, _ in arms:
+        for index in (m.index for m in trial.maps.memories.values()):
+            for key in ("_metric_edges", "_route_observations", "metric_depth", "_endpoint_sites"):
+                if hasattr(index, key):
+                    delattr(index, key)
+        trial.geometry.clear()
+    torch.cuda.empty_cache()
+    t.write(out/"initialized.exit", 0)
+    with ExitStack() as fitting:
+        with ExitStack() as training:
+            for name in CONTROLS:
+                fitting.enter_context(t.k.stage(out/name, "fit"))
+                training.enter_context(t.k.stage(out/name, "training-01"))
+            results = world.paired_epoch(arms, 1)
+        cache.clear()
+        for name, (ctx, arm) in zip(CONTROLS, arms, strict=True):
+            arm.name = "B"
+            with t.k.stage(out/name, "evaluation-01"):
+                world.validate_round(root, out/name, [(ctx, arm)], {"B": results[name]}, 1)
+            if not arm.stop:
+                raise ValueError("Expected exactly one matched epoch")
+    t.write(out/"r2r.exit", 0)
+    for name, (ctx, arm) in zip(CONTROLS, arms, strict=True):
+        trial = out/name
+        with t.k.stage(out, "trial-"+name):
+            # Replaying a winner reloads its prefix. Isolate this load from
+            # the remaining frozen version checks, and release Adam moments.
+            t.check_frozen(ctx)
+            arm.opt.state.clear()
+            arm.module.lower = copy.deepcopy(arm.module.lower)
+            ctx.frozen = [(p, p._version) for p in arm.module.parameters() if not p.requires_grad]
+            world.verify_and_select(root, parent, trial, [(ctx, arm)])
+            if name == "critic":
+                with t.k.stage(trial, "fixed-candidates"):
+                    critic_comparison(ctx, arm, parent)
+            with t.k.stage(trial, "comparison"):
+                compare_trial(trial, name)
+
+
+def run(root, parent, out, objective="joint", roster_run=None, prior=None):
+    old, summary, roster_run = sources(root, parent, roster_run, trial=objective != "joint")
+    if objective != "joint":
+        torch.cuda.set_per_process_memory_fraction(CONTROL_MEMORY_FRACTION)
+        limit = torch.cuda.get_device_properties(0).total_memory * CONTROL_MEMORY_FRACTION
+        print("Control allocator limit GiB", round(limit / 2**30, 2), flush=True)
+    if objective == "controls":
+        return run_controls(root, parent, out, roster_run, old, summary, prior)
+    objectives = decisions.OBJECTIVES[objective]
+    source = Path(old["reference_metrics"]).parents[1]
+    ctx, arm = human.make_training_arm(root, source, out, check_control=False)
+    initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx, arm, prior)
     world.train_and_evaluate(root, parent, out, [(ctx, arm)], 0)
     if objectives.critic_only:
         with t.k.stage(out, "fixed-candidates"):
@@ -380,6 +532,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("root", "parent", "out"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--objective", choices=decisions.OBJECTIVES, default="joint")
+    parser.add_argument("--objective", choices=(*decisions.OBJECTIVES, "controls"), default="joint")
+    parser.add_argument("--prior", type=Path)
     parser.add_argument("--roster-run", type=Path)
     run(**vars(parser.parse_args()))

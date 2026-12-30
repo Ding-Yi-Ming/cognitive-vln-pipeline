@@ -115,6 +115,25 @@ class FullReader(nn.Module):
 
     def forward(self, m, words, valid, history, history_mask, current, pos, rotation,
                 distance, visits, budget_left, *, pose_projection=None):
+        args = (words, valid, history, history_mask, current, pos, rotation,
+                distance, visits, budget_left)
+        # These rows are independent through all rounds. Cross-instruction
+        # comparisons happen downstream, on the reassembled full batch.
+        budget = getattr(self, "read_budget", None)
+        if (budget and torch.is_grad_enabled() and len(words)*len(m.local) > budget
+                and pose_projection is None):
+            size = max(1, budget // len(m.local))
+            parts = []
+            with torch.autocast(words.device.type, enabled=torch.is_autocast_enabled(words.device.type),
+                                cache_enabled=False):
+                for start in range(0, len(words), size):
+                    chunk = (x[start:start+size] for x in args)
+                    parts.append(checkpoint(self._read, m, *chunk, use_reentrant=False))
+            return tuple(torch.cat(values) for values in zip(*parts, strict=True))
+        return self._read(m, *args, pose_projection=pose_projection)
+
+    def _read(self, m, words, valid, history, history_mask, current, pos, rotation,
+              distance, visits, budget_left, *, pose_projection=None):
         delta = (m.xyz[None] - pos[:, None]) @ rotation
         delta = delta.float().masked_fill(~m.valid[None, :, None], 0)
         r = delta.norm(dim=2, keepdim=True)

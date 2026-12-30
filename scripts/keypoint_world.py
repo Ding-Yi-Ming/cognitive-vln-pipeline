@@ -16,11 +16,11 @@ AUX_WEIGHT = 0.15
 
 @torch.inference_mode(False)
 @torch.no_grad()
-def prepare_scene(m):
+def prepare_scene(m, *, tables=None):
     """Static, label-free inputs. Do not cache a learned map or a language feature."""
     device = m.rows.device
     with torch.autocast(device.type, enabled=False):
-        meters, paths = m.index.distances(events=True)
+        meters, paths = m.index.distances(events=True) if tables is None else tables
         paths = torch.as_tensor(paths, device=device)
         objects, points = m.links[:, m.link_features[:, -1].bool()]
         column = torch.full_like(m.kind, -1, dtype=torch.long)

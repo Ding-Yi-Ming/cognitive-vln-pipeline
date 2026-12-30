@@ -47,6 +47,24 @@ def test_object_read_is_independent_of_the_site_key_and_can_abstain():
     assert items.grad[seen].norm() > 0 and items.grad[~seen].count_nonzero() == 0
 
 
+def test_object_attention_tiles_preserve_every_prefix_and_both_gradients():
+    import torch.nn.functional as F
+    q = torch.randn(5, 319, 16, requires_grad=True)
+    x = torch.randn(5, 319, 4, 16, requires_grad=True)
+    seen = torch.rand(5, 319, 4) > .35
+    seen[:, -1] = False
+    values = F.pad(x, (0, 0, 1, 0))
+    expected = F.scaled_dot_product_attention(
+        q[:, :, None], F.layer_norm(values, (16,)), values,
+        F.pad(seen, (1, 0), value=True)[:, :, None]).squeeze(2)
+    tiled = read_instances(q, x, seen)
+    torch.testing.assert_close(tiled, expected)
+    grad = torch.randn_like(q)
+    for a, b in zip(torch.autograd.grad(tiled, (q, x), grad),
+                    torch.autograd.grad(expected, (q, x), grad), strict=True):
+        torch.testing.assert_close(a, b)
+
+
 def test_policy_reliability_is_learned_from_distinct_mixed_pairs():
     scores = torch.tensor([[0., 0., 1.], [1., 1., 2.], [1., 2., -2.]])
     good = torch.tensor([[1, 0, 0], [1, 0, 0], [0, 1, 0]])

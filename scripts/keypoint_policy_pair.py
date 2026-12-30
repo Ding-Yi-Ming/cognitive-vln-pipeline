@@ -34,6 +34,16 @@ def duplicate(parent):
 def geometry(ctx, memory):
     if memory.scene not in ctx.maps.allowed or memory.scene in ctx.maps.unseen:
         raise ValueError("The policy reward is training-only")
+    if hasattr(ctx, "graph_cache"):
+        ctx.graph_cache.visit(memory, ctx.geometry)
+        if memory.scene not in ctx.geometry:
+            # A bounded cache may revisit the same building frequently.
+            # Compute the physical paths and the two masks in one traversal.
+            from keypoint_world import prepare_scene
+            from keypoint_plan import distance_masks
+            tables = memory.index.distances(events=True)
+            memory.index._route_observations = prepare_scene(memory, tables=tables)
+            ctx.geometry[memory.scene] = distance_masks(tables[0], memory.xyz.device, ctx.net.radius)
     if memory.scene not in ctx.geometry:
         ctx.geometry[memory.scene] = decision_geometry(
             memory.index, memory.xyz.device, ctx.net.radius)

@@ -332,6 +332,62 @@ def test_wrong_epoch_adam_moments_are_rejected(tmp_path):
         phase.restore_selected(None, None, tmp_path, dict(tag="joint-01"))
 
 
+def test_live_roster_never_needs_a_selected_policy_for_archived_controls(tmp_path, monkeypatch):
+    import json
+    import train_human_decisions as phase
+    parent = tmp_path/"runs"/phase.ARCHIVE/"B"
+    roster = tmp_path/"human"
+    roster.mkdir()
+    (roster/"config.json").write_text(json.dumps(dict(mode="human-supervised-ordered",
+        unique_instructions=30554, reference_metrics=str(parent/"joint/summary.json"))))
+    seen = []
+    def selected(path, *, archive=False):
+        seen.append((path, archive))
+        return {}, {"tag": "joint-07"}
+    monkeypatch.setattr(phase, "selected_parent", selected)
+    _, best, actual = phase.sources(tmp_path, parent, roster, trial=True)
+    assert seen == [(parent, True)] and best["tag"] == "joint-07" and actual == roster
+    (roster/"user-paused.json").touch()
+    with pytest.raises(ValueError):
+        phase.sources(tmp_path, parent, roster, trial=True)
+
+
+def test_interleaving_rebinds_both_maps_and_separates_same_named_graphs():
+    import train_human_decisions as phase
+    first, second = fork(), fork()
+    cache = phase.GraphCache(limit=1)
+    g1, g2 = {"room": 1}, {"room": 2}
+    first._metric_edges, second._metric_edges = 1, 2
+    for graph, store in ((first, g1), (first, g1), (second, g2)):
+        cache.visit(N(index=graph, rows=graph.rows, scene="room"), store)
+    assert not g1 and g2 and not hasattr(first, "_metric_edges") and second._metric_edges == 2
+    cache.clear()
+    assert not g2 and cache.used == 0
+    ctx = N(maps=N(), endpoint_maps=N())
+    for model in (object(), object()):
+        phase.world.bind(ctx, N(module=N(map_encoder=model)))
+        assert ctx.maps.model is ctx.endpoint_maps.model is model
+
+
+def test_evicted_training_graph_rebuilds_the_original_distances_and_events():
+    import train_human_decisions as phase
+    import keypoint_policy_pair as pair
+    from test_keypoint_world import scene
+    from keypoint_world import prepare_scene
+    m = scene()
+    m.scene = "room"
+    ctx = N(geometry={}, graph_cache=phase.GraphCache(), net=N(radius=3.),
+            maps=N(allowed={"room"}, unseen=set()))
+    expected = decision_geometry(m.index, m.xyz.device, 3.)
+    reference = prepare_scene(m)
+    for _ in range(2):
+        actual = pair.geometry(ctx, m)
+        assert pair.geometry(ctx, m) is actual
+        for x, y in zip((*actual, *m.index._route_observations), (*expected, *reference), strict=True):
+            assert torch.equal(x, y)
+        ctx.graph_cache.clear()
+
+
 def test_archive_controls_never_attach_moments_from_latest_epoch(tmp_path):
     import train_human_decisions as phase
     archive = tmp_path/phase.ARCHIVE

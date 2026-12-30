@@ -4,19 +4,24 @@ set -euo pipefail
 umask 077
 session=navigation-research
 wake="$HOME/.local/share/research-tools/codex_wake_on_result.py"
-controls=(critic dagger grpo)
+controls=(dagger grpo critic)
 msg="扩散导航对照或择优续训，先查 config.json 和训练目录确认臂、权重及训练目标。先读 reports/navigation/研究问题与证据.md 与 runs/v3_research/PLAN.md 顶部。每轮分析完整 R2R 的逐题得失、五候选覆盖与错选、长路线、方位与物体、训练实样和速度，区分地图证据、生成与评分。按实证提出可证伪假设再改进。只冻结继承的 NeoBERT 词嵌入和前 26 层。以正式 R2R 成功数、SPL、nDTW 择优，核对最佳回放、英语 RxR 和同楼泛化。主动修复失败，按用户指示从胜者继续迭代，保持小时与终态回执，不恢复旧组，不打包。"
 if [[ -s ${2:-}/control-series || -s ${2:-}/../control-mode ]]; then
-  msg="三项对照从第46组joint-07原权重和全新AdamW分别出发，使用47组人工清单与单图方式。先冻结其他模块单训评分器，等第47组主监督复测选模通过后，分别跑DAgger、GRPO各一整轮。取消单独监督续训对照。核对固定候选、校准、单图零更新、两种策略逐题得失及速度。队列自动接续，保持每小时和终态回执，不重复启动，不恢复旧联合队列、第46组或下载。先核对PLAN.md和研究问题与证据。"
+  msg="三项对照从第46组joint-07原权重和全新AdamW分别出发，使用47组人工清单与单图方式。46组的DAgger、GRPO和单独评分器对照立即交替各跑一整轮。47组继续纯监督，到瓶颈并完成选模后只接入对照实证有效的方法，从47组最佳继续迭代。复查一直错、反复错和新错题，按证据微调训练或结构。取消单独监督续训对照。核对固定候选、校准、单图零更新、两种策略逐题得失及速度。队列自动接续，保持每小时和终态回执，不重复启动，不恢复旧联合队列、第46组或下载。先核对PLAN.md和研究问题与证据。"
 elif [[ -s ${2:-}/decision-phase || -s ${2:-}/../decision-phase ]]; then
   msg="第47组决策阶段，等待纯监督完整终态并从复测最佳参数继承。等待期间禁止提前启用、重复启动和下载。先看继承记录，确认训练楼与指令清单、纠错位置和恢复、同前缀不同选择、每次选择两条续走、全错回退或跳过、困难对和成功率。保留监督最佳。$msg"
 elif [[ -s ${2:-}/human-only || -s ${2:-}/../human-only ]]; then
-  msg="第47组仅使用R2R和英语RxR。导航随机初始化，公开NeoBERT只微调尾两层和归一化。第3轮起单图编码与相对转向。保持本阶段纯监督，结束后再从最佳权重启动同前缀决策阶段，先核对最新PLAN.md与新阶段的队列，禁止重复启动。核对每轮30554条、完整R2R验证及最终分开回放。第46组第十轮已删除，下载继续暂停。$msg"
+  msg="第47组仅使用R2R和英语RxR。导航随机初始化，公开NeoBERT只微调尾两层和归一化。第3轮起单图编码与相对转向。保持本阶段纯监督，到瓶颈选模后核对46单项对照实测，仅将有效的方法接入47最佳继续迭代，先核对最新PLAN.md与新阶段的队列，禁止重复启动。核对每轮30554条、完整R2R验证及最终分开回放。第46组第十轮已删除，下载继续暂停。$msg"
 fi
 case "$1" in
   --queue-decisions|--queue-controls)
     if [[ $1 == --queue-controls ]]; then
-      [[ $# == 3 ]]
+      [[ $# == 3 || $# == 4 ]]
+      if [[ $# == 4 ]]; then
+        prior=$(realpath -e "$4")
+        test "$(cat "$prior/inherit.exit")" = 0
+        test -s "$prior/B/reference.json"
+      fi
       archive=$(realpath -e "$3")
       test -s "$archive/joint/best.pt"
       test "$(cat "$archive/verify.exit")" = 0
@@ -35,7 +40,10 @@ case "$1" in
     test "$(cat "$run/human-only")" = human-supervised-ordered
     test ! -e "$run/user-paused.json"
     test ! -e "$out"
-    if test -s "$run/runner.exit"; then
+    if [[ $1 == --queue-controls ]]; then
+      test "$(cat "$run/features.exit")" = 0
+      test -s "$run/roster.json"
+    elif test -s "$run/runner.exit"; then
       test "$(cat "$run/runner.exit")" = 0
     else
       kill -0 "$(cat "$run/runner.pid")"
@@ -52,8 +60,10 @@ case "$1" in
     if [[ $1 == --queue-controls ]]; then
       printf '%s\n' "${controls[@]}" >"$out/control-series"
       printf '%s\n' "$archive" >"$out/archive.path"
+      if [[ $# == 4 ]]; then echo "$prior" >"$out/reference.path"; fi
+    else
+      echo "wait for verified supervised best" >"$out/decision-phase"
     fi
-    echo "wait for verified supervised best" >"$out/decision-phase"
     ln -s ../user-paused.json "$out/user-paused.json"
     cp "$run/codex-thread.txt" "$out/"
     cp scripts/*.py scripts/keypoint_paths.cpp scripts/train_route_world.sh "$out/code/"
@@ -123,7 +133,7 @@ PY
     echo "$$" > wake.pid
     checks=()
     if test -s control-series; then
-      checks+=(--stage supervised.exit)
+      checks+=(--stage initialized.exit --stage r2r.exit)
       for name in "${controls[@]}"; do
         checks+=(--stage "trial-$name.exit")
       done
@@ -155,46 +165,37 @@ PY
     export TOKENIZERS_PARALLELISM=false MKL_THREADING_LAYER=SEQUENTIAL
     cd "$src"
     date -u
-    run_control() {
-      local name=$1 trial pid rc file stage
-      test ! -e "$out/user-paused.json"
-      trial="$out/$name"
-      if [[ -s $out/trial-$name.exit && $(cat "$out/trial-$name.exit") == 0 ]]; then
-        test "$(cat "$trial/comparison.exit")" = 0
-        return 0
-      fi
-      mkdir "$trial"
-      for file in codex-thread.txt user-paused.json revision.txt code; do
-        ln -s "../$file" "$trial/$file"
-      done
-      echo "$name" >"$trial/control-mode"
-      echo "Starting $name from $archive/joint/best.pt" "$(date -u)"
-      "$root/.model/bin/python" "$code/train_human_decisions.py" "$root" "$archive" "$trial" \
-        --objective "$name" --roster-run "$roster" >>"$trial/train.log" 2>&1 &
-      pid=$!
-      echo "$pid" >"$trial/trainer.pid"
-      echo "$pid" >"$out/trainer.pid"
-      rc=0
-      wait "$pid" || rc=$?
-      rm -f "$out/trainer.pid"
-      echo "$rc" >"$out/trial-$name.exit"
-      ((rc == 0)) || exit "$rc"
-      for stage in preflight features inherit fit verify select comparison; do
-        test "$(cat "$trial/$stage.exit")" = 0
-      done
-      echo "Verified $name" "$(date -u)"
-    }
     if test -s "$out/control-series"; then
       exec 8>"$out/control.lock"
       flock -n 8
       archive=$(cat "$out/archive.path")
       roster=$(dirname "$parent")
       test "$archive" = "$root/runs/map_point_policy_joint_iteration_46_ordered/B"
-      # The verifier has a bounded memory footprint. It never changes the
-      # main policy or loads the active trainer's weights.
-      tmux rename-window -t "$TMUX_PANE" human-controls-critic
-      run_control critic
-      tmux rename-window -t "$TMUX_PANE" human-controls-wait
+      tmux rename-window -t "$TMUX_PANE" human-controls-fit
+      for name in "${controls[@]}"; do
+        trial="$out/$name"
+        mkdir "$trial"
+        for file in codex-thread.txt user-paused.json revision.txt code train.log; do
+          ln -s "../$file" "$trial/$file"
+        done
+        echo "$name" >"$trial/control-mode"
+      done
+      args=(--objective controls --roster-run "$roster")
+      if test -s "$out/reference.path"; then
+        args+=(--prior "$(cat "$out/reference.path")")
+      fi
+      "$root/.model/bin/python" "$code/train_human_decisions.py" "$root" "$archive" "$out" "${args[@]}" &
+      pid=$!
+      echo "$pid" >"$out/trainer.pid"
+      wait "$pid"
+      for name in "${controls[@]}"; do
+        test "$(cat "$out/trial-$name.exit")" = 0
+        for stage in preflight features inherit fit verify select comparison; do
+          test "$(cat "$out/$name/$stage.exit")" = 0
+        done
+      done
+      date -u
+      exit 0
     fi
     if test -s "$out/decision-phase"; then
       # Sleep on the actual parent worker exit. No GPU context, dataset
@@ -227,12 +228,6 @@ PYWAIT
     fi
     exec 9>"$root/runs/route-adaptation.lock"
     flock -x 9
-    if test -s "$out/control-series"; then
-      for name in "${controls[@]:1}"; do
-        run_control "$name"
-      done
-      exit 0
-    fi
     args=()
     if test -s "$out/ordered"; then
       args+=(--ordered)

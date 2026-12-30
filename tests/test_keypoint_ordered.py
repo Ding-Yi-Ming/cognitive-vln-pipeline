@@ -28,6 +28,26 @@ def setup():
     return model, m, state
 
 
+def test_large_graph_read_keeps_all_rows_and_joint_gradients():
+    net, m, state = setup()
+    net.eval()
+    m.local.requires_grad_(True)
+    text = torch.randn(2, 3, 16, requires_grad=True)
+    here = state.here
+    depth = metric_depth(m)[here].long()
+    args = (here, depth.float().masked_fill(depth == 255, torch.inf), depth, text,
+            torch.ones(2, 3).bool(), torch.eye(3).repeat(2, 1, 1))
+    def read():
+        result = net.read_departure(m, args)
+        loss = result.task.square().sum() + result.nodes.square().mean()
+        grads = torch.autograd.grad(loss, (text, m.local, net.reader.spatial[0].weight))
+        return result.task, result.nodes, result.valid, *grads
+    baseline = read()
+    net.reader.read_budget = 1
+    for a, b in zip(baseline, read(), strict=True):
+        torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-4)
+
+
 def test_relative_arrivals_distinguish_opposite_turns_under_world_yaw():
     from keypoint_yaw import pose_view, relative_frames
 

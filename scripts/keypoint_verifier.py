@@ -123,6 +123,17 @@ def read_instances(query, items, seen):
     values = F.pad(items, (0, 0, 1, 0))
     keys = F.layer_norm(values, (values.size(-1),))
     valid = F.pad(seen, (1, 0), value=True)
+    # Every walk prefix has its own independent object set. CUDA's efficient
+    # SDPA backward reserves ~4 GiB of scratch for 15 x 527 such one-query
+    # heads. Tile the independent prefixes only, never the object softmax.
+    width = max(1, 768 // max(1, len(query)))
+    if torch.is_grad_enabled() and query.size(1) > width:
+        return torch.cat([
+            F.scaled_dot_product_attention(
+                query[:, i:i+width, None], keys[:, i:i+width], values[:, i:i+width],
+                valid[:, i:i+width, None]).squeeze(2)
+            for i in range(0, query.size(1), width)
+        ], 1)
     return F.scaled_dot_product_attention(
         query[:, :, None], keys, values, valid[:, :, None]).squeeze(2)
 

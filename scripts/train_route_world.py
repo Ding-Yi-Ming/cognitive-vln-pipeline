@@ -409,6 +409,7 @@ def bind(ctx, arm):
     ctx.maps.model = arm.module.map_encoder
     ctx.maps.prepare_frame = getattr(arm.module, "prepare_frame", None)
     if hasattr(ctx, "endpoint_maps"):
+        ctx.endpoint_maps.model = arm.module.map_encoder
         ctx.endpoint_maps.prepare_frame = ctx.maps.prepare_frame
 
 
@@ -599,6 +600,8 @@ def paired_epoch(arms, epoch):
         for (ctx, arm), iterator in zip(arms, steps, strict=True):
             bind(ctx, arm)
             result = next(iterator)
+            if getattr(ctx, "graph_cache", None) is not None:
+                arm.opt.zero_grad(set_to_none=True)
             if result is not None:
                 results[arm.name] = result
     if len(results) != len(arms):
@@ -941,6 +944,10 @@ def train_and_evaluate(root, parent, out, arms, epoch):
             if not t.human_data(arms[0][0]):
                 apply_pending(root, parent, out, epoch)
             active = [(ctx, arm) for ctx, arm in active if not arm.stop]
+    verify_and_select(root, parent, out, arms)
+
+
+def verify_and_select(root, parent, out, arms):
     with t.k.stage(out, "verify"):
         for ctx, arm in arms:
             t.exit_if_paused(out)
