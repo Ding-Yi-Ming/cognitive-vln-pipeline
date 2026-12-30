@@ -1,3 +1,5 @@
+import random
+import re
 from collections import Counter, defaultdict
 from types import SimpleNamespace as N
 
@@ -9,7 +11,53 @@ from keypoint_direction_language import cloze, expressions, pool
 from keypoint_direction_real import contrast_keys, swap_word
 from keypoint_direction_score import check_view, summary
 from keypoint_plan import departure
+from keypoint_turn_pairs import FINISH, checked_forks, instruction_pairs
 from scipy.spatial.transform import Rotation
+
+
+@pytest.mark.parametrize("finish", FINISH)
+@pytest.mark.parametrize("angle", [0., .7, -1.8, np.pi])
+def test_reciprocal_training_poses_ground_the_last_turn_in_arrival_coordinates(angle, finish, monkeypatch):
+    monkeypatch.setattr("keypoint_turn_pairs.FINISH", (finish,))
+    f = np.array([np.sin(angle), -np.cos(angle)])
+    fork = dict(start=0, pivot=1, left=2, right=3, forward=f.tolist())
+    pairs = list(instruction_pairs(fork, random.Random(13)))
+    assert len(pairs) == 5
+    assert pairs[0]["texts"] == pairs[1]["texts"]
+    assert pairs[0]["ends"] == pairs[1]["ends"][::-1]
+    for pair in pairs:
+        a, b = (re.findall(r"\w+|[^\w\s]", t) for t in pair["texts"])
+        assert len(a) == len(b)
+        assert [(x, y) for x, y in zip(a, b) if x != y] == [("left", "right")]
+        pose = Rotation.from_quat(pair["rotation"])
+        heading = pose.apply([0, 0, -1])[[0, 2]]
+        if pair["via"]:
+            assert pair["via"] == [1] and pair["start"] == 0
+            if pair["kind"] in ("left", "right"):
+                heading = pose.apply([-1 if pair["kind"] == "left" else 1, 0, 0])[[0, 2]]
+            np.testing.assert_allclose(heading, f, atol=1e-6)
+        else:
+            assert pair["start"] == 1
+        sign = 1 if pair["ends"][0] == 2 else -1
+        np.testing.assert_allclose(heading, sign * f, atol=1e-6)
+
+
+def test_turn_training_excludes_off_mesh_edges_and_overlapping_stop_regions():
+    xyz = np.array([[0, 0, 4], [0, 0, 0], [-4, 0, 0], [4, 0, 0]], dtype=float)
+    graph = N(xyz=xyz, edge=lambda a, b: N(path=[xyz[a], xyz[b]]))
+    index = N(graph=graph, rows=range(4), path=lambda u, v: [v])
+    surf = N(distance=lambda a, b: np.linalg.norm(a - b),
+             pf=N(is_navigable=lambda x, tol: True))
+    row = dict(start=0, pivot=1, left=2, right=3, forward=[0, -1])
+    counts = Counter()
+    item, = checked_forks(index, surf, [row], counts)
+    assert item["left_stops"] == [2] and item["right_stops"] == [3]
+    surf.pf.is_navigable = lambda x, tol: abs(x[0] - 2) > .1
+    assert not list(checked_forks(index, surf, [row], counts))
+    assert counts["mesh_rejected"] == 1
+    xyz[3] = xyz[2]
+    assert not list(checked_forks(index, surf, [row], counts))
+    assert counts["ambiguous"] == 1
 
 
 @pytest.mark.parametrize("angle", [0, 35, 90, 180, 270])
