@@ -67,6 +67,34 @@ def test_equal_failures_and_equal_success_rates_have_exactly_zero_credit():
     assert not z.grad[:3].any() and z.grad[3, 0] < 0 < z.grad[3, 1]
 
 
+def test_stop_credit_depends_on_sampled_actions_not_just_varying_outcomes():
+    # First two actually compare STOP. The rest sample only movements,
+    # including a padded zero and two sets of equally unsuccessful actions.
+    choices = torch.tensor([[0, 1, 2], [1, 0, 2], [1, 2, 0], [1, 2, 3],
+                            [1, 2, 3], [1, 2, 3]])
+    active = torch.ones_like(choices).bool()
+    active[2, 2] = False
+    hits = torch.zeros(6, 3, d.CONTINUATIONS).bool()
+    hits[:4, 0] = True
+    valid_stop = torch.tensor([True, False, True, False, True, False])
+    trusted = torch.tensor([False, False, False, False, True, False])
+    stop = torch.zeros(6, 1, requires_grad=True)
+    moves = torch.zeros(6, 3, requires_grad=True)
+    logp = torch.cat((stop, moves.log_softmax(1)), 1).log_softmax(1)
+    loss, adv, info = d.group_loss(logp, choices, active, hits)
+    metrics = d.branch_outcomes(choices, active, hits, info, trusted, valid_stop)
+    assert metrics == dict(gradient_batches=1, alternatives=17, continuations=17*d.CONTINUATIONS,
+                           successes=4*d.CONTINUATIONS, informative=4, all_failed=2,
+                           fallback=1, skipped=1, stop_sampled=2, stop_promoted=1,
+                           stop_discouraged=1, moves_only_informative=2, missed_valid_stop=2,
+                           missed_invalid_stop=1, all_failed_at_valid_stop=1)
+    loss.backward()
+    assert stop.grad[0] < 0 < stop.grad[1]
+    assert stop.grad[2:].abs().max() < 1.e-6
+    assert moves.grad[2:4].abs().sum() > 0
+    assert not adv[4:].any() and not moves.grad[4:].any()
+
+
 def test_multitarget_action_mass_and_no_unsupported_gradient():
     idx = fork()
     logp = torch.tensor([[.1, .05, .25, .25, .10, .1, .05, .10]]).log().repeat(2, 1).requires_grad_()
@@ -106,6 +134,7 @@ def test_different_prefix_lengths_replay_every_continuation_and_only_credit_fork
     loss, proof = d.branches(model, state, tasks, [{3, 5}, {5}], geom[1], gen, counts, True)
     assert proof["left"] == [7, 6, 5]
     assert proof["here"] == [0, 2, 3] and not proof["suffix_grad"]
+    assert proof["stop_here"] == [False, False, False]
     assert counts["alternatives"] == 10 and counts["continuations"] == 20
     for cols, valid in zip(proof["action_columns"], proof["active"]):
         choices = [c for c, use in zip(cols, valid) if use]

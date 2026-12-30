@@ -37,6 +37,8 @@ class Objectives:
                 or (not self.grpo and counts["gradient_batches"])
                 or (not self.dagger and counts["fallback"])
                 or counts["continuations"] != counts["alternatives"]*CONTINUATIONS
+                or counts["informative"] != (counts["stop_promoted"] + counts["stop_discouraged"]
+                                              + counts["moves_only_informative"])
                 or counts["all_failed"] != counts["fallback"] + counts["skipped"]):
             raise ValueError("Decision updates disagreed with the selected objectives")
 
@@ -382,6 +384,30 @@ def group_loss(logp, choice, active, hits):
     return per_state.sum()/informative.sum().clamp_min(1), advantage, informative
 
 
+def branch_outcomes(choice, active, hits, informative, trusted, stop_here):
+    """Count direct STOP credit and missed comparisons after sampling, without changing rewards."""
+    failures = ~hits.any((1, 2))
+    sampled = ((choice == 0) & active).any(1)
+    # STOP is deterministic at a fixed prefix. With only movement draws,
+    # the common log P(GO) coefficient sums to zero after group centering.
+    different = ((hits != stop_here[:, None, None]) & active[..., None]).any((1, 2))
+    metrics = dict(
+        gradient_batches=informative.any(), alternatives=active.sum(), successes=hits.sum(),
+        informative=informative.sum(), all_failed=failures.sum(), fallback=(failures & trusted).sum(),
+        skipped=(failures & ~trusted).sum(), stop_sampled=sampled.sum(),
+        stop_promoted=(sampled & informative & stop_here).sum(),
+        stop_discouraged=(sampled & informative & ~stop_here).sum(),
+        moves_only_informative=(~sampled & informative).sum(),
+        missed_valid_stop=(~sampled & stop_here & different).sum(),
+        missed_invalid_stop=(~sampled & ~stop_here & different).sum(),
+        all_failed_at_valid_stop=(failures & stop_here).sum(),
+    )
+    # One device transfer for all counters. No extra navigation or policy calls.
+    result = dict(zip(metrics, torch.stack(tuple(metrics.values())).tolist(), strict=True))
+    result["continuations"] = result["alternatives"] * CONTINUATIONS
+    return result
+
+
 def branches(net, state, tasks, accepted, nearby, gen, counts, audit):
     owner, prefix = pack(state, tasks)
     logp, here, left = local_policy(net, state, owner, prefix, nearby, gen, sample=True)
@@ -393,19 +419,18 @@ def branches(net, state, tasks, accepted, nearby, gen, counts, audit):
     allowed[r, c] = True
     hits = allowed[torch.arange(len(tasks), device=owner.device)[:, None, None], ends] & active[..., None]
     loss, advantage, informative = group_loss(logp, choice, active, hits)
-    failures = ~hits.any((1, 2))
     trusted = owner.new_tensor([t.trusted for t in tasks]).bool()
-    counts.update(branch_batches=1, gradient_batches=int(informative.any()), forks=len(tasks), after_start=sum(bool(t.prefix) for t in tasks),
-                  alternatives=int(active.sum()), continuations=int(active.sum())*CONTINUATIONS,
-                  successes=int(hits.sum()), informative=int(informative.sum()),
-                  all_failed=int(failures.sum()), fallback=int((failures & trusted).sum()),
-                  skipped=int((failures & ~trusted).sum()))
+    stop_here = allowed.gather(1, here[:, None]).flatten()
+    counts.update(branch_batches=1, forks=len(tasks), after_start=sum(bool(t.prefix) for t in tasks),
+                  **branch_outcomes(choice, active, hits, informative, trusted, stop_here))
     proof = {}
     if audit:
+        failures = ~hits.any((1, 2))
         if (not torch.isfinite(loss) or not torch.isfinite(advantage).all()
                 or (advantage[failures] != 0).any() or not logp.requires_grad):
             raise ValueError("Invalid policy credit")
         proof = dict(decisions=[asdict(t) for t in tasks], prefix=prefix.tolist(),
+                     stop_here=stop_here.tolist(),
                      here=here.tolist(), left=left.tolist(), action_columns=(choice-1).tolist(),
                      active=active.tolist(), terminal_columns=ends.tolist(), hits=hits.tolist(),
                      advantage=advantage.tolist(), suffix_grad=histories.requires_grad)
