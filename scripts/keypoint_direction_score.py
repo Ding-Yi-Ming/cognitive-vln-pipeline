@@ -98,6 +98,31 @@ def evaluate(surface, index, row, prob, target, opposite, pivot, side):
     }
 
 
+def heading_summary(rows):
+    """Compare both commands at both headings against the same two physical targets."""
+    views = defaultdict(dict)
+    for r in rows:
+        site, flip, arm = r["id"].rsplit(":", 2)
+        key = (int(flip), int(arm))
+        if key in views[site] or int(arm) != r["arm"]:
+            raise ValueError("Duplicate or inconsistent orientation probe")
+        views[site][key] = r
+    stats = dict(sites=len(views), fixed_target=0, all_preferred=0, all_side=0, tied_sites=0)
+    for cases in views.values():
+        if set(cases) != {(0, 0), (0, 1), (1, 0), (1, 1)}:
+            raise ValueError("Incomplete heading comparison")
+        stats["all_side"] += int(all(r["side"] for r in cases.values()))
+        if any(r["mass"] == r["opposite"] for r in cases.values()):
+            stats["tied_sites"] += 1
+            continue
+        # Reversing the pose swaps the physical targets for the two commands.
+        winners = {flip ^ arm ^ int(r["mass"] < r["opposite"])
+                   for (flip, arm), r in cases.items()}
+        stats["fixed_target"] += int(len(winners) == 1)
+        stats["all_preferred"] += int(all(r["mass"] > r["opposite"] for r in cases.values()))
+    return stats
+
+
 def summary(items):
     result = {}
     groups = defaultdict(list)
@@ -129,7 +154,7 @@ def summary(items):
             raise ValueError("Incomplete pair")
         stats["pairs"] = len(pairs)
         stats["same_end"] = sum(a["end"] == b["end"] for a, b in pairs.values())
-        for k in ("preferred", "more_side", "side", "hit", "via_hit"):
+        for k in ("preferred", "more_side", "available", "side", "hit", "via_hit"):
             stats["both_" + k] = sum(a[k] and b[k] for a, b in pairs.values())
         for tag, good, other in (
             ("targets", "mass", "opposite"),
@@ -201,6 +226,8 @@ def run(base, out):
         raise ValueError("Non-evaluated cases")
     stats = summary(items)
     for k, s in stats.items():
+        if k.startswith("direct_"):
+            s["opposite_headings"] = heading_summary(r for r in items if r["kind"] == k)
         print(k, s)
     (out / "measured.json").write_text(json.dumps(items, allow_nan=False))
     (out / "summary.json").write_text(json.dumps(stats, indent=2))

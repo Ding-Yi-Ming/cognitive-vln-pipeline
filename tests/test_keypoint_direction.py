@@ -9,7 +9,7 @@ import torch
 from keypoint_direction_cases import probes, right
 from keypoint_direction_language import cloze, expressions, pool
 from keypoint_direction_real import contrast_keys, swap_word
-from keypoint_direction_score import check_view, summary
+from keypoint_direction_score import check_view, heading_summary, summary
 from keypoint_plan import departure
 from keypoint_turn_pairs import FINISH, checked_forks, instruction_pairs
 from scipy.spatial.transform import Rotation
@@ -117,6 +117,28 @@ def test_reverse_relation_and_composition_are_balanced():
     assert not torch.equal(pool(x, True), pool(x.flip(0), True))
 
 
+def test_heading_comparison_distinguishes_physical_bias_from_word_and_pose():
+    def example(flip, arm, correct):
+        return dict(id=f"room:0:direct_lr:{flip}:{arm}", arm=arm, side=correct,
+                    mass=.7 if correct else .1, opposite=.1 if correct else .7)
+
+    keys = [(1, 0), (0, 1), (0, 0), (1, 1)]
+    fixed = [example(f, a, f == a) for f, a in keys]
+    assert heading_summary(fixed)["fixed_target"] == 1
+    same_word = [example(f, a, a == 0) for f, a in keys]
+    assert heading_summary(same_word)["fixed_target"] == 0
+    correct = [example(f, a, True) for f, a in keys]
+    assert heading_summary(correct) == dict(
+        sites=1, fixed_target=0, all_preferred=1, all_side=1, tied_sites=0)
+    fixed[0]["mass"] = fixed[0]["opposite"]
+    assert heading_summary(fixed)["fixed_target"] == 0
+    assert heading_summary(fixed)["tied_sites"] == 1
+    with pytest.raises(ValueError, match="Incomplete heading"):
+        heading_summary(fixed[:-1])
+    with pytest.raises(ValueError, match="Duplicate"):
+        heading_summary(fixed + [fixed[0]])
+
+
 def test_pair_shift_can_be_positive_without_flipping_choice():
     template = {
         "kind": "direct_lr",
@@ -149,6 +171,7 @@ def test_pair_shift_can_be_positive_without_flipping_choice():
     result = summary([a, b])["direct_lr"]
     assert (
         result["targets_toward"] == 1
+        and result["both_available"] == 0
         and result["both_preferred"] == 0
         and result["same_end"] == 1
     )
