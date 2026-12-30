@@ -689,7 +689,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                 loss = loss + extra_loss
             if audit:
                 decision_audit["hard_pairs"] = pair_audit if objectives.hard_pairs else []
-                if decision_audit["counts"].get("informative", 0):
+                if decision_audit["counts"].get("gradient_batches", 0):
                     # A group-centered loss can be numerically zero. Check
                     # the isolated derivative before supervised gradients mix in.
                     grad, = torch.autograd.grad(extra_loss, state.joint_words, retain_graph=True)
@@ -792,7 +792,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             checks["policy_gradient"] = use_rl
             if decision_audit is not None:
                 checks["critical"] = decision_audit
-                checks["policy_gradient"] = decision_audit["counts"].get("informative", 0) > 0
+                checks["policy_gradient"] = decision_audit["counts"].get("gradient_batches", 0) > 0
             checks["endpoint_only"] = b.labels is None
             checks["map_view_source"] = ctx.maps.config["data"]["memory_root"]
             checks["greedy_plans"] = [p.points for p in anchors]

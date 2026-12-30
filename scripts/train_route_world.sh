@@ -26,7 +26,7 @@ case "$1" in
       test -s "$archive/joint/best.pt"
       test "$(cat "$archive/verify.exit")" = 0
     else
-      [[ $# == 3 && ( $3 == grpo || $3 == dagger ) ]]
+      [[ $# == 3 && ( $3 == grpo || $3 == dagger || $3 == grpo-stop ) ]]
       objective=$3
     fi
     root=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -48,17 +48,25 @@ case "$1" in
     else
       # Launch only after both evaluations have finished. No pre-queued
       # joint worker may race the single objective selected from controls.
-      for stage in runner fit verify B/verify select controls/runner "controls/trial-$objective"; do
+      control=${objective%-stop}
+      for stage in runner fit verify B/verify select controls/runner "controls/trial-$control"; do
         test "$(cat "$run/$stage.exit")" = 0
       done
-      test -s "$run/controls/$objective/comparison.json"
+      test -s "$run/controls/$control/comparison.json"
+      if [[ $objective == grpo-stop ]]; then
+        for stage in runner fit verify B/verify select; do
+          test "$(cat "$run/decisions-grpo/$stage.exit")" = 0
+        done
+      fi
       test -s "$run/winner.json"
     fi
     git diff --exit-code HEAD -- scripts
     git ls-files --error-unmatch scripts/keypoint_decisions.py scripts/train_human_decisions.py >/dev/null
     "$wake" --thread "$(cat "$run/codex-thread.txt")" --probe
     tmux has-session -t "=$session" 2>/dev/null || tmux new-session -d -s "$session" -n work -c "$root"
-    if tmux list-windows -t "$session" -F '#W' | grep -Eq '^human-(decisions(-[a-z]+)?|controls)-(wait|fit|watch|critic)$'; then
+    # A completed run's watcher can still be delivering its terminal receipt.
+    # Only a live worker can compete for the training slot.
+    if tmux list-windows -t "$session" -F '#W' | grep -Eq '^human-(decisions(-[a-z]+)*|controls)-(wait|fit|critic)$'; then
       echo "Decision queue already active" >&2
       exit 1
     fi
@@ -205,7 +213,7 @@ PY
     fi
     if test -s "$out/decision-phase"; then
       objective=$(cat "$out/decision-phase")
-      [[ $objective == grpo || $objective == dagger ]]
+      [[ $objective == grpo || $objective == dagger || $objective == grpo-stop ]]
       test "$(cat "$parent/../runner.exit")" = 0
       echo 0 >"$out/supervised.exit"
       tmux rename-window -t "$TMUX_PANE" "human-$(basename "$out")-fit"

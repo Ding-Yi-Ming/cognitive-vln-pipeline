@@ -19,6 +19,7 @@ from train_human_ordered import t, world
 RATES = dict(world.ORDERED_RATES, refine=1.e-5)
 ARCHIVE = "map_point_policy_joint_iteration_46_ordered"
 CONTROLS = ("dagger", "grpo", "critic")
+CONTINUATIONS = ("dagger", "grpo", "grpo-stop")
 CONTROL_MEMORY_FRACTION = .175
 
 
@@ -342,6 +343,7 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
             cfg = t.read(folder/"config.json")
             cfg.update(restored, mode="human-decision-continuation", objective=objective,
                        dagger=objectives.dagger, grpo=objectives.grpo, critic_only=objectives.critic_only,
+                       compare_omitted_stop=objectives.compare_stop,
                        hard_pairs=objectives.hard_pairs, end_epoch=ctx.end_epoch,
                        draw_offset=getattr(ctx, "draw_offset", 0),
                        reference_metrics=str(parent/"joint/summary.json"),
@@ -358,8 +360,11 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
                        interval=decisions.INTERVAL if objectives.grpo else 0,
                        supervision_retained=not objectives.critic_only,
                        decision_source="online, train only, supervised demonstration or verified continuation",
-                       reward="signed final success per independent continuation, credited only at fork"
-                              if objectives.grpo else None)
+                       reward=("signed final success at fork plus the exact immediate STOP outcome "
+                               "against mean movement return only when STOP was omitted"
+                               if objectives.compare_stop else
+                               "signed final success per independent continuation, credited only at fork"
+                               if objectives.grpo else None))
             if objectives.critic_only:
                 cfg.update(trainable_language="none", critic_feedback_weight=0., action_targets=0,
                            frozen_map=sum(p.numel() for p in arm.module.map_encoder.parameters()),
@@ -582,9 +587,9 @@ def finish_controls(root, parent, out, roster_run, work):
 
 
 def run(root, parent, out, objective, roster_run=None, prior=None, from_supervised=False):
-    if from_supervised and (objective not in ("grpo", "dagger") or prior is not None):
+    if from_supervised and (objective not in CONTINUATIONS or prior is not None):
         raise ValueError("Select one tested policy objective for supervised continuation")
-    if objective not in (*CONTROLS, "controls"):
+    if not from_supervised and objective not in (*CONTROLS, "controls"):
         raise ValueError("Expected a named control or a single continuation objective")
     old, summary, roster_run = sources(root, parent, roster_run, trial=not from_supervised)
     if not from_supervised:
@@ -611,7 +616,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("root", "parent", "out"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--objective", choices=(*CONTROLS, "controls"), required=True)
+    parser.add_argument("--objective", choices=(*CONTROLS, "controls", "grpo-stop"), required=True)
     parser.add_argument("--from-supervised", action="store_true",
                         help="Restore the verified supervision winner and its AdamW state")
     parser.add_argument("--prior", type=Path)

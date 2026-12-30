@@ -28,6 +28,7 @@ class Objectives:
     grpo: bool = False
     hard_pairs: bool = False
     critic_only: bool = False
+    compare_stop: bool = False
 
     def verify(self, counts):
         """Check what was actually trained rather than just reporting flags."""
@@ -39,7 +40,10 @@ class Objectives:
                 or counts["continuations"] != counts["alternatives"]*CONTINUATIONS
                 or counts["informative"] != (counts["stop_promoted"] + counts["stop_discouraged"]
                                               + counts["moves_only_informative"])
-                or counts["all_failed"] != counts["fallback"] + counts["skipped"]):
+                or (self.compare_stop and (not self.grpo or self.dagger or self.critic_only
+                                           or counts["stop_checked"] != counts["forks"]))
+                or (not self.compare_stop and counts["stop_checked"])
+                or counts["all_failed"] != counts["fallback"] + counts["skipped"] + counts["stop_only_win"]):
             raise ValueError("Decision updates disagreed with the selected objectives")
 
 
@@ -48,6 +52,7 @@ OBJECTIVES = {
     "joint": Objectives(dagger=True, grpo=True, hard_pairs=True),
     "dagger": Objectives(dagger=True),
     "grpo": Objectives(grpo=True),
+    "grpo-stop": Objectives(grpo=True, compare_stop=True),
     "critic": Objectives(hard_pairs=True, critic_only=True),
 }
 
@@ -384,7 +389,27 @@ def group_loss(logp, choice, active, hits):
     return per_state.sum()/informative.sum().clamp_min(1), advantage, informative
 
 
-def branch_outcomes(choice, active, hits, informative, trusted, stop_here):
+def omitted_stop_credit(logp, choice, active, hits, stop_here):
+    """Compare stopping now with the observed movement slate if STOP was not drawn.
+
+    A fixed prefix determines the exact STOP outcome. Keep the original four
+    draws and the relative movement gradients. For a movement-only slate their
+    common log P(GO) gradient cancels. Integrate over the binary decision here,
+    using the empirical mean of the distinct movements for the GO return.
+    Neither the sampled actions nor their continuation rewards are changed.
+    """
+    moves = active & (choice != 0)
+    omitted = moves.any(1) & ~((choice == 0) & active).any(1)
+    p = logp[:, 0].float().exp()
+    move_reward = 2 * hits.float().mean(-1) - 1
+    go = (move_reward * moves).sum(1) / moves.sum(1).clamp_min(1)
+    gap = (2 * stop_here.float() - 1 - go).masked_fill(~omitted, 0.).detach()
+    # Differentiate the expected signed return, without adding a constant to
+    # the logged policy loss. A tie or an already sampled STOP gives zero.
+    return -((p - p.detach()) * gap).mean(), gap
+
+
+def branch_outcomes(choice, active, hits, informative, trusted, stop_here, gap=None):
     """Count direct STOP credit and missed comparisons after sampling, without changing rewards."""
     failures = ~hits.any((1, 2))
     sampled = ((choice == 0) & active).any(1)
@@ -402,13 +427,22 @@ def branch_outcomes(choice, active, hits, informative, trusted, stop_here):
         missed_invalid_stop=(~sampled & ~stop_here & different).sum(),
         all_failed_at_valid_stop=(failures & stop_here).sum(),
     )
+    if gap is not None:
+        extra = gap != 0
+        metrics.update(stop_extra_positive=(gap > 0).sum(), stop_extra_negative=(gap < 0).sum(),
+                       stop_only_signal=(extra & ~informative).sum(),
+                       stop_only_win=(failures & extra).sum(),
+                       skipped=(failures & ~trusted & ~extra).sum(),
+                       gradient_batches=(informative | extra).any())
     # One device transfer for all counters. No extra navigation or policy calls.
     result = dict(zip(metrics, torch.stack(tuple(metrics.values())).tolist(), strict=True))
+    if gap is not None:
+        result["stop_checked"] = len(active)
     result["continuations"] = result["alternatives"] * CONTINUATIONS
     return result
 
 
-def branches(net, state, tasks, accepted, nearby, gen, counts, audit):
+def branches(net, state, tasks, accepted, nearby, gen, counts, audit, *, compare_stop=False):
     owner, prefix = pack(state, tasks)
     logp, here, left = local_policy(net, state, owner, prefix, nearby, gen, sample=True)
     choice, active = different_actions(logp, gen)
@@ -421,8 +455,12 @@ def branches(net, state, tasks, accepted, nearby, gen, counts, audit):
     loss, advantage, informative = group_loss(logp, choice, active, hits)
     trusted = owner.new_tensor([t.trusted for t in tasks]).bool()
     stop_here = allowed.gather(1, here[:, None]).flatten()
+    gap = None
+    if compare_stop:
+        stop_loss, gap = omitted_stop_credit(logp, choice, active, hits, stop_here)
+        loss = loss + stop_loss
     counts.update(branch_batches=1, forks=len(tasks), after_start=sum(bool(t.prefix) for t in tasks),
-                  **branch_outcomes(choice, active, hits, informative, trusted, stop_here))
+                  **branch_outcomes(choice, active, hits, informative, trusted, stop_here, gap))
     proof = {}
     if audit:
         failures = ~hits.any((1, 2))
@@ -434,11 +472,15 @@ def branches(net, state, tasks, accepted, nearby, gen, counts, audit):
                      here=here.tolist(), left=left.tolist(), action_columns=(choice-1).tolist(),
                      active=active.tolist(), terminal_columns=ends.tolist(), hits=hits.tolist(),
                      advantage=advantage.tolist(), suffix_grad=histories.requires_grad)
+        if compare_stop:
+            proof.update(stop_gap=gap.tolist(), stop_probability=logp[:, 0].detach().exp().tolist())
         # Re-execute each sampled plan on the host, independently of tensor
         # indexing, budget accounting, and the vectorized STOP reward.
         from keypoint_ranking import expand
         for i, task in enumerate(tasks):
             start = int(state.index.rows[int(state.here[task.owner])])
+            if proof["stop_here"][i] != (task.at in accepted[task.owner]):
+                raise ValueError("STOP reward does not match the actual arrival")
             for j in range(choice.size(1)):
                 if not proof["active"][i][j]:
                     continue
@@ -526,7 +568,7 @@ def learn(net, state, batch, groups, scores, seed, step, stats, audit, *, object
         selected = later[:FORKS//2]
         selected += [t for t in candidates if t not in selected][:FORKS-len(selected)]
         pg_loss, trace = branches(net, state, selected, accepted, state.geometry[1],
-                                  gen, counts, audit)
+                                  gen, counts, audit, compare_stop=objectives.compare_stop)
         result = result + GRPO_WEIGHT * pg_loss
         if audit:
             proof.update(branches=trace)

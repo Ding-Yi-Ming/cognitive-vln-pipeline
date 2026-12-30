@@ -93,6 +93,34 @@ def test_stop_credit_depends_on_sampled_actions_not_just_varying_outcomes():
     assert stop.grad[2:].abs().max() < 1.e-6
     assert moves.grad[2:4].abs().sum() > 0
     assert not adv[4:].any() and not moves.grad[4:].any()
+    extra, gap = d.omitted_stop_credit(logp.detach(), choices, active, hits, valid_stop)
+    assert extra == 0 and gap.tolist() == pytest.approx([0., 0., 1., -2./3, 2., 0.])
+    metrics = d.branch_outcomes(choices, active, hits, info, torch.zeros_like(trusted), valid_stop, gap)
+    assert metrics["stop_extra_positive"] == 2 and metrics["stop_extra_negative"] == 1
+    assert metrics["stop_only_signal"] == metrics["stop_only_win"] == 1
+    assert metrics["all_failed"] == 2 and metrics["skipped"] == 1
+
+
+def test_stop_probability_gradient_is_exact_for_fixed_movement_returns():
+    # Cases include a successful and an unsuccessful immediate stop, both
+    # ties, a sampled STOP, padding and a state with no available movement.
+    stop = torch.tensor([-2., .3, .1, -.5, .6, 1., 0.], requires_grad=True)
+    moves = torch.randn(7, 2, requires_grad=True)
+    logp = torch.cat((stop[:, None], moves.log_softmax(1)), 1).log_softmax(1)
+    choices = torch.tensor([[1, 2], [2, 1], [1, 2], [1, 2], [0, 2], [1, 0], [0, 1]])
+    active = torch.ones_like(choices).bool()
+    active[5:, 1] = False
+    here = torch.tensor([True, False, True, False, True, True, False])
+    hits = torch.zeros(7, 2, d.CONTINUATIONS).bool()
+    hits[0, 1, 0] = True
+    hits[1, 0] = hits[2] = hits[4, 0] = hits[5, 1] = True
+    loss, gap = d.omitted_stop_credit(logp, choices, active, hits, here)
+    assert gap.tolist() == [1.5, -1., 0., 0., 0., 2., 0.]
+    loss.backward()
+    p = stop.detach().sigmoid()
+    torch.testing.assert_close(stop.grad, -p * (1-p) * gap / len(p))
+    assert moves.grad.abs().max() < 1.e-7
+    assert loss == 0 and not gap.requires_grad
 
 
 def test_multitarget_action_mass_and_no_unsupported_gradient():
@@ -160,7 +188,7 @@ def test_end_to_end_synthetic_fork_and_real_reachable_terminal_only():
     assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
 
 
-@pytest.mark.parametrize("arm", ["grpo", "dagger"])
+@pytest.mark.parametrize("arm", ["grpo", "grpo-stop", "dagger"])
 def test_single_objective_never_uses_other_method(arm, monkeypatch):
     model, m, state = toy()
     model.eval()
@@ -181,7 +209,10 @@ def test_single_objective_never_uses_other_method(arm, monkeypatch):
     assert ("expert" in proof) == config.dagger
     if config.grpo:
         assert not any(q["stop"] or q["targets"] for q in proof["branches"]["decisions"])
-        assert stats["all_failed"] == stats["skipped"]
+        assert stats["all_failed"] == stats["skipped"] + stats["stop_only_win"]
+        assert ("stop_gap" in proof["branches"]) == config.compare_stop
+        if config.compare_stop:
+            assert stats["stop_checked"] == stats["forks"]
     loss.backward()
     assert any(p.grad is not None for p in model.parameters())
     with pytest.raises(ValueError, match="objectives"):
@@ -428,14 +459,15 @@ def test_partial_probe_traces_are_complete_and_match_score_inputs(tmp_path):
         assert [json.loads(row)["episode"] for row in stream] == [1, 2]
 
 
-def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_path, monkeypatch):
+@pytest.mark.parametrize("objective", ["grpo", "grpo-stop"])
+def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_path, monkeypatch, objective):
     import json
     import train_human_decisions as phase
 
     run = tmp_path/"human"
     parent = run/"B"
     folder = parent/"joint"
-    out = run/"decisions-grpo"
+    out = run/f"decisions-{objective}"
     (folder/"best-eval/r2r").mkdir(parents=True)
     (out/"B").mkdir(parents=True)
     (out/"B/baseline").symlink_to(tmp_path/"archive")
@@ -473,7 +505,7 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
         assert arms[0][1] is arm and arms[0][0] is ctx
         assert ctx.end_epoch is None and ctx.draw_offset == 8
         assert ctx.decision_phase and not ctx.supervised_only
-        assert ctx.objectives == d.Objectives(grpo=True)
+        assert ctx.objectives == d.Objectives(grpo=True, compare_stop=objective == "grpo-stop")
         assert torch.equal(model.reader.weight, target)
         assert opt.state[model.reader.weight]["step"].item() == 1
         called.append(True)
@@ -483,11 +515,12 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
             phase.run(tmp_path, parent, out, name, from_supervised=True)
     with pytest.raises(ValueError, match="Separate rosters"):
         phase.run(tmp_path, parent, out, "grpo", from_supervised=True, roster_run=tmp_path)
-    phase.run(tmp_path, parent, out, "grpo", from_supervised=True)
+    phase.run(tmp_path, parent, out, objective, from_supervised=True)
     assert called == [True]
     cfg = json.loads((out/"config.json").read_text())
     assert cfg["optimizer_from"] == str(folder/"best-state.pt") and cfg["draw_offset"] == 8
     assert cfg["grpo"] and cfg["supervision_retained"] and cfg["online_policy_weight"] > 0
+    assert cfg["compare_omitted_stop"] == (objective == "grpo-stop")
     assert not cfg["dagger"] and not cfg["hard_pairs"] and not cfg["critic_only"]
     assert cfg["dagger_weight"] == cfg["hard_pair_weight"] == 0
 
