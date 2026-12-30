@@ -118,3 +118,76 @@ def test_length_prior_recalibrates_only_stop_and_a_sink_cannot_move():
     assert not torch.equal(revised[:, 2], updated[:, 2])
     stopped, _ = net.distribution(state, owners, task, count, left, torch.full_like(here, 6))
     assert stopped.isfinite().sum(1).tolist() == [1, 1] and stopped.argmax(1).tolist() == [2, 2]
+
+
+def test_cached_grounding_and_one_slot_preserve_the_dense_pointer_and_gradients():
+    model, _, state = setup()
+    model.eval()
+    nav = model.navigation
+    with torch.no_grad():
+        nav.refine.delta[-1].weight.normal_(std=.02)
+        nav.refine.direction.weight.normal_(std=.02)
+    owner = torch.tensor([0, 0, 1, 1])
+    tokens = torch.tensor([[1, -1, 3, -1], [2, -1, -1, -1],
+                           [3, -1, 5, -1], [3, -1, -1, -1]])
+    length = torch.tensor([4, 3, 4, 2])
+    task, _, _ = model.progress(state, owner, tokens[:, :1], torch.ones_like(owner))
+    args = (state, tokens, length, owner)
+    options = dict(keys=state.keys, draws=2, conditioned_task=task)
+    full = nav(*args, **options)[:, 1:2]
+    kv = tuple(ground.attend.kv(task) for _, ground in nav.mix)
+    one = nav(*args, **options, projected_task=kv, output_slot=1)
+    torch.testing.assert_close(one, full)
+    for_logit = (task, state.keys, nav.mix[0][1].attend.kv.weight, nav.refine.direction.weight)
+    def grads(scores):
+        return torch.autograd.grad(scores.softmax(-1).square().sum(), for_logit, retain_graph=True)
+    for new, old in zip(grads(one), grads(full)):
+        torch.testing.assert_close(new, old)
+        assert torch.isfinite(new).all() and new.norm() > 0
+
+
+def test_activation_replay_reuses_discrete_draft_and_only_projects_language_once():
+    model, m, state = setup()
+    model.eval()
+    owners = torch.arange(2)
+    inputs = torch.full((2, 4), -1)
+    lengths = torch.tensor([4, 3])
+    geom = decision_geometry(m.index, state.here.device, model.radius)
+    args = (state, owners, 1, state.task, inputs, lengths, 0,
+            metric_depth(m)[state.here], state.remaining, geom[1], .9)
+    calls, casts = [], []
+    model.navigation.register_forward_pre_hook(lambda *_: calls.append(torch.is_grad_enabled()))
+    model.navigation.mix[0][1].attend.kv.register_forward_pre_hook(lambda *_: casts.append(1))
+    def evaluate(recompute):
+        scores = model.denoise(*args, recompute=recompute)
+        loss = scores.softmax(1).square().sum()
+        return scores, torch.autograd.grad(loss, (state.task, state.keys), retain_graph=True)
+    first, a = evaluate(False)
+    assert calls == [False, True] and len(casts) == 1
+    calls.clear()
+    second, b = evaluate(True)
+    assert calls == [False, True, True] and len(casts) == 2
+    torch.testing.assert_close(first, second)
+    for actual, expected in zip(a, b):
+        torch.testing.assert_close(actual, expected)
+
+
+def test_ordered_speed_update_preserves_stopping_window(tmp_path, monkeypatch):
+    import train_route_world as w
+    work = w.update_dir(tmp_path, 1)
+    (work / "B").mkdir(parents=True)
+    (tmp_path / "B").mkdir()
+    (work / "revision.txt").write_text("new")
+    for path in (work, tmp_path, tmp_path / "B"):
+        w.t.write(path / "config.json", dict(mode=w.ORDERED, early_stop_control=739))
+    w.t.write(tmp_path / "analysis-01.json", {"B": {"counts": {"success": 955}}})
+    ctx = SimpleNamespace()
+    row = dict(r2r=dict(counts=dict(success=955)), training=dict(revision="old"))
+    arm = SimpleNamespace(rows=[row], opt=SimpleNamespace(param_groups=[]))
+    calls = []
+    monkeypatch.setattr(w, "check_boundary", lambda *_: None)
+    monkeypatch.setattr(w.j, "restore_joint", lambda *a, **kw: calls.append(kw) or {})
+    w.resume_update(tmp_path, work, 1, ctx, arm)
+    assert calls == [dict(updated_objective=False)] and not hasattr(ctx, "objective_after")
+    cfg = w.t.read(tmp_path / "config.json")
+    assert cfg["early_stop_control"] == 739 and "objective_after" not in cfg

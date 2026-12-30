@@ -4,6 +4,7 @@ Only the next decision is committed. No proposed destination is fed into
 the initial read, a later map query, the route length or the comparator.
 """
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -190,26 +191,41 @@ class OrderedPolicy(LanguagePolicy):
                                     correct=int((count.argmax(1) == lengths).sum())))
         return loss, None, proof
 
-    def denoise(self, state, owners, draws, task, tokens, lengths, slot, depth, left, nearby, temp):
+    def denoise(self, state, owners, draws, task, tokens, lengths, slot, depth, left, nearby, temp,
+                *, recompute):
         """Refresh the provisional suffix. Only the next point can be committed."""
-        def scores(draft):
+        # The prefix, task and map are identical in the two denoising calls.
+        # No cache survives this decision or an update to the language weights.
+        kv = tuple(ground.attend.kv(task) for _, ground in self.navigation.mix)
+
+        def scores(draft, output_slot=None):
             return self.navigation(state, draft, lengths, owners, keys=state.keys,
-                                   draws=draws, conditioned_task=task)
+                                   draws=draws, conditioned_task=task, projected_task=kv,
+                                   output_slot=output_slot)
 
         # One discrete reverse step fills a provisional interior (never the final
         # point). The next reverse step denoises the pending action with that
         # lookahead. Discard the lookahead after moving, including on replans.
+        draft = tokens
         if tokens.size(1) > slot + 2:
-            with torch.no_grad(), torch.autocast(tokens.device.type, enabled=tokens.is_cuda,
-                                                 dtype=torch.bfloat16, cache_enabled=False):
+            # Never save a no-grad cast for a later gradient-bearing pass.
+            cast = (torch.autocast(tokens.device.type, enabled=tokens.is_cuda,
+                                   dtype=torch.bfloat16, cache_enabled=False)
+                    if torch.is_grad_enabled() else nullcontext())
+            with torch.no_grad(), cast:
                 rough = scores(tokens)
                 pending = torch.arange(tokens.size(1), device=tokens.device)
                 lookahead = (pending > slot) & (pending < lengths[:, None]-1)
                 draft = torch.where(lookahead, rough.argmax(-1), tokens)
-            refined = scores(draft)
+        # Only the differentiable pass needs activations at backward. Reuse
+        # the integer draft instead of re-running its discrete argmax pass.
+        if recompute:
+            with torch.autocast(tokens.device.type, enabled=tokens.is_cuda,
+                                dtype=torch.bfloat16, cache_enabled=False):
+                refined = checkpoint(scores, draft, slot, use_reentrant=False, preserve_rng_state=False)
         else:
-            refined = scores(tokens)
-        next_logits = refined[:, slot]
+            refined = scores(draft, slot)
+        next_logits = refined[:, 0]
         # A later draft is not a constraint on motion. Only the committed past
         # sets the current position, physical reachability and remaining budget.
         valid = (depth > 0) & (depth <= left[:, None])
@@ -231,6 +247,7 @@ class OrderedPolicy(LanguagePolicy):
         prefix = row.new_empty((len(row), 0))
         counts = torch.zeros_like(row)
         history, active = [], []
+        retained = 0
         temp = pg.EXPLORATION_TEMP if reinforce else pg.MASS_TEMP
 
         def decide(scores, valid):
@@ -247,8 +264,8 @@ class OrderedPolicy(LanguagePolicy):
                 choice = torch.multinomial(probs, 1, generator=gen).flatten()
             choice = torch.where(greedy, detached.argmax(1), choice)
             if reinforce:
-                history.append(scores.log_softmax(1)[row, choice][~greedy])
-                active.append(valid[~greedy])
+                history.append(scores.log_softmax(1)[row, choice].view(-1, draws)[:, 1:].reshape(-1))
+                active.append(valid.view(-1, draws)[:, 1:].reshape(-1))
             return choice
 
         for k in range(self.budget+1):
@@ -261,13 +278,21 @@ class OrderedPolicy(LanguagePolicy):
                 break
             tokens = F.pad(prefix, (0, width-k), value=-1)
             lengths = torch.where(live, length, counts.clamp_min(1))
-            args = (state, owners, draws, task, tokens, lengths, k, depths, left, geometry[1], temp)
-            if reinforce and width > 8:
-                with torch.autocast(device.type, enabled=state.here.is_cuda, dtype=torch.bfloat16,
-                                    cache_enabled=False):
-                    step = checkpoint(self.denoise, *args, use_reentrant=False, preserve_rng_state=False)
-            else:
-                step = self.denoise(*args)
+            # Bound saved activations by cumulative slot/node scores and
+            # hidden features. A single long proposal need not force the
+            # backward pass to re-run the entire batch.
+            cost = len(tokens) * width * (state.keys.size(1) + 8 * state.keys.size(2))
+            recompute = reinforce and retained + cost > 36_000_000
+            if not recompute:
+                retained += cost
+            # Preserve the original BF16 weight-gradient accumulation groups
+            # independently of which activations we now choose to retain.
+            cast = (torch.autocast(device.type, enabled=state.here.is_cuda,
+                                   dtype=torch.bfloat16, cache_enabled=False)
+                    if reinforce and width > 8 else nullcontext())
+            with cast:
+                step = self.denoise(state, owners, draws, task, tokens, lengths, k, depths,
+                                    left, geometry[1], temp, recompute=recompute)
             point = decide(step, live)
             prefix = torch.cat((prefix, point.masked_fill(~live, -1)[:, None]), 1)
             counts = counts + live.long()

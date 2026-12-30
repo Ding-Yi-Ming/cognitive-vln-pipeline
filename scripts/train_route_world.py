@@ -708,20 +708,25 @@ def prepare_update(root, parent, out, work):
 
 def resume_update(out, work, epoch, ctx, arm):
     check_boundary(out, epoch)
-    result = j.restore_joint(ctx, arm, epoch, updated_objective=True)
+    cfg = t.read(work / "config.json")
+    # A decoder speed update preserves the validated stopping window.
+    changed = cfg["mode"] != ORDERED
+    result = j.restore_joint(ctx, arm, epoch, updated_objective=changed)
     last = arm.rows[-1]
     if last["r2r"]["counts"]["success"] != t.read(out / f"analysis-{epoch:02d}.json")["B"]["counts"]["success"]:
         raise ValueError("Mismatched saved evaluation")
-    ctx.objective_after = epoch
-    cfg = t.read(work / "config.json")
+    if changed:
+        ctx.objective_after = epoch
     result.update(revision=(work / "revision.txt").read_text().strip(),
                   old_revision=last["training"]["revision"], first_epoch=epoch+1,
                   spatial=cfg.get("spatial"), learning_rates={g["name"]: g["lr"] for g in arm.opt.param_groups})
     for name in ("config.json", "B/config.json"):
         before = t.read(out / name)
         t.write(work / Path(name).parent / "prior-config.json", before)
-        before.update(spatial=cfg.get("spatial"), optimizer="continued AdamW, original moments and steps",
-                      objective_after=epoch, active_revision=result["revision"])
+        before.update(optimizer="continued AdamW, original moments and steps",
+                      active_revision=result["revision"])
+        if changed:
+            before.update(spatial=cfg.get("spatial"), objective_after=epoch)
         t.write(out / name, before)
     t.write(work / "resumed.json", result)
     print("Continued validated route epoch", result, flush=True)

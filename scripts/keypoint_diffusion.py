@@ -133,7 +133,7 @@ class NodeDiffusion(nn.Module):
         return counts.masked_fill(slots[None] >= state.remaining[:, None], -torch.inf)
 
     def forward(self, state, tokens, lengths, owner, *, keys=None, draws=1, conditioned_task=None,
-                teaching=None):
+                teaching=None, projected_task=None, output_slot=None):
         """Each row is one noisy route. Several routes may share one map read."""
         slots = torch.arange(tokens.size(1), device=tokens.device)
         left = lengths[:, None] - 1 - slots
@@ -141,9 +141,12 @@ class NodeDiffusion(nn.Module):
         x = torch.where((tokens >= 0)[..., None], known, self.mask)
         x = x + self.position(slots) + self.to_end(left.clamp_min(0))
         task = state.task[owner] if conditioned_task is None else conditioned_task
-        for attend, ground in self.mix:
-            x = attend(x, visible=(left >= 0)[:, None])
-            x = ground(x, task, state.valid[owner, None])
+        active = left >= 0
+        visible = state.valid[owner, None]
+        for i, (attend, ground) in enumerate(self.mix):
+            x = attend(x, visible=active[:, None])
+            kv = None if projected_task is None else projected_task[i]
+            x = ground(x, task, visible, projected=kv)
         # Keep map keys shared across proposals and denoising steps.
         if keys is None:
             keys = self.key(state.nodes[owner[::draws]])
@@ -157,7 +160,10 @@ class NodeDiffusion(nn.Module):
         too_far = depth + lengths[:, None] - 1 > state.remaining[owner, None]
         scores[:, 0].masked_fill_((depth == 0) | too_far, -torch.inf)
         if hasattr(self, "refine"):
-            scores = self.refine(state, x, scores, tokens, left >= 0, owner, keys, draws, task, teaching)
+            scores = self.refine(state, x, scores, tokens, active, owner, keys, draws, task, teaching,
+                                 output_slot=output_slot)
+        elif output_slot is not None:
+            scores = scores[:, output_slot:output_slot+1]
         return scores
 
     def loss(self, state, targets, stop_mask):

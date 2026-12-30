@@ -219,7 +219,7 @@ class AlongRoute(nn.Module):
         return self.predict(predicted)
 
     def forward(
-        self, state, x, scores, tokens, active, owner, keys, draws, task, teaching
+        self, state, x, scores, tokens, active, owner, keys, draws, task, teaching, *, output_slot=None
     ):
         # Re-open the draft before *each* reveal. The sampled action still uses
         # these exact corrected logits in both policy gradients and deployment.
@@ -254,20 +254,25 @@ class AlongRoute(nn.Module):
         adjustment = (
             torch.bmm(query, keys.transpose(1, 2)).float() / query.size(-1) ** 0.5
         )
+        # All slots interact above. Only the final pointwise displacement
+        # field may be restricted to the one slot consumed by the sampler.
+        # Keep the GEMM shapes unchanged so BF16 draws are reproducible.
+        adjustment = adjustment.reshape_as(scores)
+        keep = slice(None) if output_slot is None else slice(output_slot, output_slot+1)
         # Relative to this leg's predicted departure, including after a turn.
         # Learn the preference from language. Never hard-code a turn label.
-        forward = facts.headings[:, :, 0]
+        forward = facts.headings[:, keep, 0]
         right = torch.stack((-forward[..., 1], forward[..., 0]), -1)
-        along, across = self.direction(refined).float().unbind(-1)
+        along, across = self.direction(refined)[:, keep].float().unbind(-1)
         vector = along[..., None] * forward + across[..., None] * right
         xy = m.xyz[m.rows][:, (0, 2)]
-        origin = xy[facts.cols[..., 0]]
+        origin = xy[facts.cols[:, keep, 0]]
         dx = xy[:, 0] - origin[..., 0, None]
         dz = xy[:, 1] - origin[..., 1, None]
         directional = (
             dx * vector[..., 0, None] + dz * vector[..., 1, None]
         ) * torch.rsqrt(1 + dx.square() + dz.square())
-        return scores + adjustment.reshape_as(scores) + directional
+        return scores[:, keep] + adjustment[:, keep] + directional
 
     def supervision(self, generator, state, targets, choices, audit):
         """Use expert experiences only in B's auxiliary tasks, never for sampling."""

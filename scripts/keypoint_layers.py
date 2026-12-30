@@ -17,10 +17,10 @@ class Attention(nn.Module):
         self.kv = nn.Linear(d, 2*d)
         self.out = nn.Linear(d, d)
 
-    def forward(self, q, source, visible=None):
+    def forward(self, q, source, visible=None, *, projected=None):
         def split(z):
             return z.unflatten(-1, (self.heads, -1)).transpose(1, 2)
-        k, v = self.kv(source).chunk(2, -1)
+        k, v = (self.kv(source) if projected is None else projected).chunk(2, -1)
         mask = None if visible is None else visible[:, None]
         result = F.scaled_dot_product_attention(split(self.query(q)), split(k), split(v), mask)
         return self.out(result.transpose(1, 2).flatten(2))
@@ -34,9 +34,9 @@ class Block(nn.Module):
         self.drop = nn.Dropout(p)
         self.ff = nn.Sequential(nn.LayerNorm(d), mlp(d, 4*d, d, p))
 
-    def forward(self, x, other=None, visible=None):
+    def forward(self, x, other=None, visible=None, *, projected=None):
         q = self.norm(x)
-        x = x + self.drop(self.attend(q, q if other is None else other, visible))
+        x = x + self.drop(self.attend(q, q if other is None else other, visible, projected=projected))
         return x + self.drop(self.ff(x))
 
 
