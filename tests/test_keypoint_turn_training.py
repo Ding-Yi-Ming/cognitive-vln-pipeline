@@ -5,7 +5,7 @@ import pytest
 import torch
 from keypoint_model import KeypointMap
 from keypoint_spatial_audit import check_pair
-from keypoint_spatial_training import SpatialTraining, branch_loss, restricted_map, schedule
+from keypoint_spatial_training import SpatialTraining, branch_loss, pair_capacity, restricted_map, schedule
 from train_route_world import t, verified_parent
 
 
@@ -32,6 +32,24 @@ def test_spatial_schedule_covers_both_types_once_without_changing_step_count():
     assert len(a) == 4 and a == schedule(data, 4, 123) and a != schedule(data, 4, 456)
     assert sorted(x for jobs in a for _, _, pairs in jobs for x in pairs) == list(range(65))
     assert all((x < 47) == objects for jobs in a for _, objects, pairs in jobs for x in pairs)
+
+
+def test_spatial_capacity_and_packing_keep_tails_without_overloading_early_steps():
+    assert [pair_capacity(n) for n in (355, 2553, 8127)] == [80, 46, 14]
+    assert pair_capacity(120_001) == 1
+    with pytest.raises(ValueError, match="Empty spatial map"):
+        pair_capacity(0)
+    buckets = [("x", True, list(range(161)), 80), ("y", False, list(range(161, 192)), 14)]
+    jobs = schedule(buckets, 4, 91)
+    assert sorted(sum(len(p) for _, _, p in step) for step in jobs) == [15, 17, 80, 80]
+    assert sorted(k for step in jobs for _, _, p in step for k in p) == list(range(192))
+    for step in jobs:
+        for s, is_object, pairs in step:
+            assert (s == "x") == is_object
+            assert all((k < 161) == is_object for k in pairs)
+    trainer = SpatialTraining.__new__(SpatialTraining)
+    trainer.buckets = buckets
+    assert trainer.batches_per_epoch == 2 * sum(map(len, jobs)) == 12
 
 
 def test_two_map_views_share_labels_and_weight_without_dropping_a_task():
@@ -69,6 +87,11 @@ def test_two_map_views_share_labels_and_weight_without_dropping_a_task():
     result = trainer.finish()
     assert {k: v["examples"] for k, v in result.items()} == {
         "geometry": 4, "objects": 2, "full_geometry": 4, "full_objects": 2}
+    assert trainer.groups == trainer.batches_per_epoch == 6
+    trainer.groups -= 1
+    with pytest.raises(ValueError, match="Incomplete or duplicated"):
+        trainer.finish()
+    trainer.groups += 1
     trainer.seen["full_geometry"] -= 2
     with pytest.raises(ValueError, match="full_geometry"):
         trainer.finish()
@@ -169,3 +192,26 @@ def test_boundary_update_requires_completed_validation_and_consistent_selection(
     with pytest.raises(ValueError, match="Outdated"):
         w.apply_pending(tmp_path, parent, out, 2)
     assert len(calls) == 1
+
+
+def test_snapshot_path_advances_only_after_successful_restore(tmp_path, monkeypatch):
+    import train_route_world as w
+
+    active = tmp_path / "active-code.path"
+    active.write_text("old\n")
+    code = w.update_dir(tmp_path, 4) / "code"
+    monkeypatch.setattr(w, "__file__", str(code / "train_route_world.py"))
+    monkeypatch.setattr(w, "check_boundary", lambda *_: None)
+    monkeypatch.setattr(w, "prepare_update", lambda *_: (object(), object()))
+    monkeypatch.setattr(w, "train_and_evaluate", lambda *_: active.read_text())
+
+    def fail(*args):
+        raise ValueError("bad checkpoint")
+
+    monkeypatch.setattr(w, "resume_update", fail)
+    with pytest.raises(ValueError, match="bad checkpoint"):
+        w.run(tmp_path, tmp_path, tmp_path, after=4)
+    assert active.read_text() == "old\n"
+    monkeypatch.setattr(w, "resume_update", lambda *_: None)
+    assert w.run(tmp_path, tmp_path, tmp_path, after=4).strip() == str(code)
+    assert not active.with_suffix(".tmp").exists()

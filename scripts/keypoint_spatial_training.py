@@ -1,6 +1,7 @@
 """Extra supervision for the existing full-map read and diffusion policy."""
 
 import copy
+import heapq
 import json
 import random
 from collections import Counter
@@ -74,6 +75,14 @@ def branch_loss(logits, target):
     return (nll + pair) * .5, hit - opposite
 
 
+def pair_capacity(nodes):
+    """Limit activations by the full map, even for the paired reduced view."""
+    if nodes <= 0:
+        raise ValueError("Empty spatial map")
+    # Two adjacent chunks fit together on the 58 audited training maps.
+    return max(1, 2 * min(40, 60_000 // nodes))
+
+
 def schedule(buckets, steps, seed):
     """Assign every pair once. No truncation, double sampling or lost last batch."""
     rng = random.Random(seed)
@@ -86,7 +95,16 @@ def schedule(buckets, steps, seed):
     rng.shuffle(jobs)
     if steps < 1:
         raise ValueError("Empty human schedule")
-    return [jobs[i::steps] for i in range(steps)]
+    # Put small remainders into the lightest steps, then randomize which
+    # navigation batches they accompany. Never split a contrast or drop a tail.
+    slots = [[] for _ in range(steps)]
+    loads = [(0, i) for i in range(steps)]
+    for job in sorted(jobs, key=lambda item: len(item[2]), reverse=True):
+        count, i = loads[0]
+        slots[i].append(job)
+        heapq.heapreplace(loads, (count + len(job[2]), i))
+    rng.shuffle(slots)
+    return slots
 
 
 @torch.no_grad()
@@ -136,8 +154,7 @@ class SpatialTraining:
                             or len(p["via"]) > 1):
                         raise ValueError("Invalid pair")
                     texts.update(p["texts"])
-                # Bound the activation footprint on large maps, never the data volume.
-                width = max(4, min(40, 60000 // len(base.xyz)))
+                width = pair_capacity(len(base.xyz))
                 self.buckets.append((scene, objects, data, width))
         counts = Counter()
         for _, _, pairs, _ in self.buckets:
@@ -149,6 +166,11 @@ class SpatialTraining:
     @property
     def examples_per_epoch(self):
         return 2 * self.summary["all"]["examples"]
+
+    @property
+    def batches_per_epoch(self):
+        return 2 * sum((len(pairs) + width - 1) // width
+                       for _, _, pairs, width in self.buckets)
 
     def start(self, steps, seed):
         self.jobs = schedule(self.buckets, steps, seed)
@@ -195,6 +217,7 @@ class SpatialTraining:
             for full, base in zip((False, True), views, strict=True):
                 self.backward_view(net, base, full, starts, frozen, sites, via, pairs,
                                    objects, turns, checks if audit else None)
+                self.groups += 1
         return checks
 
     def backward_view(self, net, base, full, starts, frozen, sites, via, pairs,
@@ -246,7 +269,6 @@ class SpatialTraining:
         if full:
             group = "full_" + group
         self.seen[group] += n
-        self.groups += 1
         with torch.no_grad():
             stats = torch.stack((losses.sum(), direct.sum(), route.sum(), pivot.sum(),
                                  (preference > 0).sum(), (route_preference > 0).sum(),
@@ -266,7 +288,7 @@ class SpatialTraining:
             result[name] = dict(examples=n, mean_loss=values[0], direct=values[1], route=values[2],
                                 pivot=values[3], prefer=values[4], route_prefer=values[5],
                                 both_prefer=2*values[6], both_route_prefer=2*values[7])
-        if self.seen.total() != self.examples_per_epoch:
+        if self.seen.total() != self.examples_per_epoch or self.groups != self.batches_per_epoch:
             raise ValueError("Incomplete or duplicated spatial view")
         print("Spatial examples", self.groups, result, flush=True)
         return result

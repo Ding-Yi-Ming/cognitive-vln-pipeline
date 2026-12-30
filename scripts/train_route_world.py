@@ -200,6 +200,8 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
             scoring="endpoint calibration and negative log probability of any valid success",
             spatial=dict(summary=spatial, weight=WEIGHT, labels="paired departure and blank diffusion",
                          views=["reduced", "full"], unique_spatial_inputs=spatial["all"]["examples"],
+                         batches_per_epoch=ctx.spatial.batches_per_epoch,
+                         batching="same scene and task, balanced by pair count",
                          examples_per_epoch=sum(ctx.expected.values())+ctx.spatial.examples_per_epoch),
         )
     t.write(ctx.out / "config.json", cfg)
@@ -518,6 +520,8 @@ def validate_round(root, out, arms, results, epoch):
         with t.k.stage(ctx.out, f"r2r-{epoch:02}"):
             stats = results[arm.name]
             stats["revision"] = (getattr(ctx, "update_dir", out) / "revision.txt").read_text().strip()
+            if hasattr(ctx, "spatial"):
+                stats["spatial_batches"] = ctx.spatial.groups
             if hasattr(ctx, "objective_after"):
                 stats["objective_after"] = ctx.objective_after
             t.validate(t.evaluation_context(ctx, arm), arm, epoch, stats)
@@ -673,6 +677,11 @@ def run(root, parent, out, previous=None, after=0):
         work = update_dir(out, after)
         ctx, arm = prepare_update(root, parent, out, work)
         resume_update(out, work, after, ctx, arm)
+        # Diagnostics must use the snapshot that actually restored the checkpoint.
+        active = out / "active-code.path"
+        pending = active.with_suffix(".tmp")
+        pending.write_text(str(Path(__file__).resolve().parent) + "\n")
+        pending.replace(active)
         return train_and_evaluate(root, parent, out, [(ctx, arm)], after)
     cfg = t.read(parent / "config.json")
     base, snapshot = Path(cfg["source"]), Path(cfg["snapshot"])
