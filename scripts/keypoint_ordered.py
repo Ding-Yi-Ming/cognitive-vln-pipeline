@@ -51,8 +51,8 @@ def poses(memory, here, rotation, prefix, remaining):
     before = paths[sources, ends, 3].long()
     valid = (prefix >= 0) & (before >= 0)
     xyz = memory.xyz[memory.rows]
-    arrival = (xyz[ends] - xyz[before.clamp_min(0)])[..., (0, 2)].float()
-    headings = torch.cat((-rotation[:, None, (0, 2), 2], arrival), 1)
+    arrival = (xyz[ends] - xyz[before.clamp_min(0)])[..., :3:2].contiguous().float()
+    headings = torch.cat((-rotation[:, None, :3:2, 2].contiguous(), arrival), 1)
     seq = torch.arange(1, prefix.size(1)+1, device=prefix.device)
     moved = valid & (arrival.square().sum(-1) > 1.e-8)
     last = torch.where(moved, seq, 0).cummax(1).values
@@ -90,7 +90,7 @@ def arrival_motion(m, here, heading):
     xyz = m.xyz[m.rows].float()
     start = xyz[here, None]
     first = paths[here, :, 0].long()
-    edge = (xyz[first.clamp_min(0)] - start)[..., (0, 2)]
+    edge = (xyz[first.clamp_min(0)] - start)[..., :3:2].contiguous()
     turn = relative(F.normalize(edge, dim=-1), heading[:, None])
     turn = turn.masked_fill((first < 0)[..., None], 0.)
     member = m.members[m.rows].float()
@@ -268,7 +268,8 @@ class OrderedPolicy(LanguagePolicy):
         visible = torch.cat((visible, seen.flatten(1)), 1)
         # No inferred goal, future draft or reference waypoint enters this read.
         update = self.intent(torch.cat((query, task[:, 1:]), 1), evidence, visible[:, None])
-        heading = -frame[row, last][:, (2, 8)]
+        # X/Z of the final column of a flattened 3x3 rotation (offsets 2, 8).
+        heading = -frame[row, last][:, 2:9:6].contiguous()
         args = (state.map_memory, update, here, heading, left)
         # Supervision has two reads. During a rollout the prefix grows by one
         # per decision, so retain only a bounded total of map/query pairs.

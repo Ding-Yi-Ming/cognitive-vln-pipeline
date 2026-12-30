@@ -69,7 +69,9 @@ class Trace:
 
 
 def frame_vector(v, forward):
-    horizontal = relative(v[..., (0, 2)], forward)
+    # A basic slice gets X/Z without constructing a CPU index tensor and
+    # synchronizing the CUDA stream on every observation of every draft.
+    horizontal = relative(v[..., :3:2].contiguous(), forward)
     length = v.norm(dim=-1, keepdim=True)
     return torch.cat(
         (horizontal / (1 + length), v[..., 1:2] / (1 + length), length.log1p()), -1
@@ -89,9 +91,9 @@ def trace(m, here, rotation, draft, active):
     cols = torch.stack((source, mid, draft), -1)
     valid = torch.stack((live, live & (mid != draft), live), -1)
     xyz = m.xyz[m.rows]
-    xz = xyz[:, (0, 2)]
+    xz = xyz[:, :3:2].contiguous()
     last = xz[draft] - xz[prev]
-    initial = -rotation[:, (0, 2), 2]
+    initial = -rotation[:, :3:2, 2].contiguous()
     steps = torch.arange(1, draft.size(1) + 1, device=draft.device)
     moved = live & (last.square().sum(-1) > 1.0e-8)
     recent = torch.where(moved, steps, 0).cummax(1).values
@@ -265,7 +267,7 @@ class AlongRoute(nn.Module):
         right = torch.stack((-forward[..., 1], forward[..., 0]), -1)
         along, across = self.direction(refined)[:, keep].float().unbind(-1)
         vector = along[..., None] * forward + across[..., None] * right
-        xy = m.xyz[m.rows][:, (0, 2)]
+        xy = m.xyz[m.rows][:, :3:2].contiguous()
         origin = xy[facts.cols[:, keep, 0]]
         dx = xy[:, 0] - origin[..., 0, None]
         dz = xy[:, 1] - origin[..., 1, None]

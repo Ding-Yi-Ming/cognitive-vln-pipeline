@@ -14,7 +14,7 @@ def principal_axes(positions):
     """
     if positions.ndim != 2 or positions.shape[1] != 3 or not len(positions):
         raise ValueError("Expected nonempty 3-D site coordinates")
-    horizontal = positions[:, (0, 2)].double()
+    horizontal = positions[:, :3:2].contiguous().double()
     centered = horizontal - horizontal.mean(0)
     x, z = centered.unbind(-1)
     xx, xz, zz = x @ x, x @ z, z @ z

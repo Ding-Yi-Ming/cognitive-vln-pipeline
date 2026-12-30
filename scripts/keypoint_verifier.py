@@ -94,8 +94,8 @@ def evidence(m, rotation, cols, parent, ancestors):
     batch = torch.arange(len(cols), device=cols.device)[:, None]
     pos = m.xyz[m.rows[cols]].float()
     delta = pos - pos[batch, parent]
-    xz = delta[..., (0, 2)]
-    first = -rotation[:, (0, 2), 2].float()
+    xz = delta[..., :3:2].contiguous()
+    first = -rotation[:, :3:2, 2].contiguous().float()
     initial = F.normalize(first, dim=-1)
     # Use the latest horizontal movement on this branch. Vertical edges
     # and the zero-edge STOP at departure preserve the prior heading.
