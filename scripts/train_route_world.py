@@ -648,6 +648,25 @@ def feedback(out, epoch):
     subprocess.run(cmd, check=True)
 
 
+def measure_fit(ctx, arm, dest):
+    """Measure the fixed training panel after selection without changing rank."""
+    start = perf_counter()
+    with torch.inference_mode(), torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        panel = t.k.probes(ctx.c, arm.module.eval(), ctx.maps, ctx.pools.values(), dest / "train")
+    metrics = t.read(dest / "train/metrics.json")
+    if set(panel) != {"r2r", "rxr"} or set(panel) != set(metrics):
+        raise ValueError("Missing training probe split")
+    for src, row in panel.items():
+        if row["n"] != 1024 or len(metrics[src]) != row["n"] or not set(metrics[src]) <= ctx.train_ids:
+            raise ValueError("Training probes outside this training roster")
+        row["success_count"] = sum(z["success"] for z in metrics[src].values())
+        if abs(row["success_count"] / row["n"] - row["success"]) > 1e-8:
+            raise ValueError("Inconsistent training probe count")
+    t.check_frozen(ctx)
+    t.write(dest / "fit-probes.json", dict(results=panel, seconds=perf_counter()-start))
+    print("Fixed training probes", dest.name, panel, flush=True)
+
+
 def validate_round(root, out, arms, results, epoch):
     summaries = {}
     for ctx, arm in arms:
@@ -688,6 +707,9 @@ def validate_round(root, out, arms, results, epoch):
                 "seconds": stats["seconds"],
                 "eval_seconds": row["validation_seconds"],
             }
+            if getattr(ctx, "epoch_probes", False):
+                measure_fit(ctx, arm, dest)
+                summaries[arm.name]["training_panel"] = t.read(dest / "fit-probes.json")
     if len(arms) == 2:
         left, right = [arm.folder / arm.rows[-1]["tag"] / "r2r" for _, arm in arms]
         summaries["B_vs_A"] = t.compare(left, right)
@@ -720,7 +742,7 @@ def select(out, arms):
                 weights if improved else arms[0][0].full_reference / "joint/best.pt"
             ),
         )
-    if getattr(arms[0][0], "decision_phase", False):
+    if getattr(arms[0][0], "decision_phase", False) or getattr(arms[0][0], "supervised_extension", False):
         parent = arms[0][0].full_reference / "joint/best.pt"
         record.update(supervised_best=str(parent),
                       preferred_checkpoint=str(weights if record["beats_parent"] else parent))

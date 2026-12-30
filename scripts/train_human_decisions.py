@@ -19,7 +19,8 @@ from train_human_ordered import t, world
 RATES = dict(world.ORDERED_RATES, refine=1.e-5)
 ARCHIVE = "map_point_policy_joint_iteration_46_ordered"
 CONTROLS = ("dagger", "grpo", "critic")
-CONTINUATIONS = ("dagger", "grpo", "grpo-stop", "grpo-peer")
+CONTINUATIONS = ("supervised", "dagger", "grpo", "grpo-stop", "grpo-peer")
+EXTRA_SUPERVISED_EPOCHS = 4
 CONTROL_MEMORY_FRACTION = .175
 
 
@@ -311,8 +312,11 @@ def sources(root, parent, roster_run, *, trial):
 
 def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx, arm, prior=None,
                      *, from_supervised=False):
-    objectives = decisions.OBJECTIVES[objective]
+    supervised = objective == "supervised"
+    objectives = decisions.SUPERVISED if supervised else decisions.OBJECTIVES[objective]
     trial = not from_supervised
+    if supervised and trial:
+        raise ValueError("Additional supervision requires the selected supervised optimizer")
     if from_supervised and (roster_run != parent.parent or objectives.critic_only or prior is not None):
         raise ValueError("Continuation requires the selected policy's own data and optimizer")
     t.exit_if_paused(out)
@@ -330,18 +334,25 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
         ctx.train_ids = {s.eid for b in ctx.data for s in b.starts}
         if len(ctx.train_ids) != old["unique_instructions"]:
             raise ValueError("Repeated training ID")
-        ctx.supervised_only, ctx.decision_phase = False, True
+        ctx.supervised_only, ctx.decision_phase = supervised, not supervised
+        ctx.supervised_extension = supervised
         ctx.objectives = objectives
         # Restart validation history but keep draws aligned to the winning checkpoint.
         ctx.draw_offset = int(summary["training"].get("draw_epoch", summary["tag"].split("-")[1]))
         if trial:
             ctx.end_epoch = 1
+        if supervised:
+            ctx.end_epoch = EXTRA_SUPERVISED_EPOCHS
+            ctx.epoch_probes = True
+            ctx.graph_cache = GraphCache(limit=9 * 2**30)
+            ctx.prefix_cache = world.j.FrozenPrefixCache(limit=6 * 2**30)
         if objectives.critic_only:
             ctx.prefix_cache = world.j.FrozenPrefixCache(limit=0)
             t.write(ctx.out/"trainable.json", isolate_critic(ctx, arm))
         for folder in (out, ctx.out):
             cfg = t.read(folder/"config.json")
-            cfg.update(restored, mode="human-decision-continuation", objective=objective,
+            cfg.update(restored, mode=("human-supervised-extension" if supervised
+                                       else "human-decision-continuation"), objective=objective,
                        dagger=objectives.dagger, grpo=objectives.grpo, critic_only=objectives.critic_only,
                        compare_omitted_stop=objectives.compare_stop,
                        peer_weight=decisions.PEER_WEIGHT if objectives.peer else 0.,
@@ -360,12 +371,15 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
                        max_forks=decisions.FORKS if objectives.grpo else 0,
                        interval=decisions.INTERVAL if objectives.grpo else 0,
                        supervision_retained=not objectives.critic_only,
-                       decision_source="online, train only, supervised demonstration or verified continuation",
+                       decision_source=(None if supervised else
+                                        "online, train only, supervised demonstration or verified continuation"),
                        reward=("signed final success at fork plus the exact immediate STOP outcome "
                                "against mean movement return only when STOP was omitted"
                                if objectives.compare_stop else
                                "signed final success per independent continuation, credited only at fork"
                                if objectives.grpo else None))
+            if supervised:
+                cfg.update(patience=None, epoch_train_probes=True)
             if objectives.critic_only:
                 cfg.update(trainable_language="none", critic_feedback_weight=0., action_targets=0,
                            frozen_map=sum(p.numel() for p in arm.module.map_encoder.parameters()),
@@ -599,7 +613,10 @@ def run(root, parent, out, objective, roster_run=None, prior=None, from_supervis
         print("Control allocator limit GiB", round(limit / 2**30, 2), flush=True)
     if objective == "controls":
         return run_controls(root, parent, out, roster_run, old, summary, prior)
-    objectives = decisions.OBJECTIVES[objective]
+    if objective == "supervised" and torch.cuda.is_available():
+        # A separate GPU slot shares this device with the decision worker.
+        torch.cuda.set_per_process_memory_fraction(.42)
+    objectives = decisions.SUPERVISED if objective == "supervised" else decisions.OBJECTIVES[objective]
     source = Path(old["reference_metrics"]).parents[1]
     ctx, arm = human.make_training_arm(root, source, out, check_control=False)
     initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx, arm, prior,
@@ -617,7 +634,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("root", "parent", "out"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--objective", choices=(*CONTROLS, "controls", "grpo-stop", "grpo-peer"), required=True)
+    parser.add_argument("--objective", choices=(*CONTINUATIONS, "critic", "controls"), required=True)
     parser.add_argument("--from-supervised", action="store_true",
                         help="Restore the verified supervision winner and its AdamW state")
     parser.add_argument("--prior", type=Path)

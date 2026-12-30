@@ -530,7 +530,7 @@ def test_partial_probe_traces_are_complete_and_match_score_inputs(tmp_path):
         assert [json.loads(row)["episode"] for row in stream] == [1, 2]
 
 
-@pytest.mark.parametrize("objective", ["grpo", "grpo-stop", "grpo-peer"])
+@pytest.mark.parametrize("objective", ["grpo", "grpo-stop", "grpo-peer", "supervised"])
 def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_path, monkeypatch, objective):
     import json
     import train_human_decisions as phase
@@ -574,10 +574,15 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
     def check_fit(root, reference, path, arms, epoch):
         assert reference == parent and path == out and epoch == 0
         assert arms[0][1] is arm and arms[0][0] is ctx
-        assert ctx.end_epoch is None and ctx.draw_offset == 8
-        assert ctx.decision_phase and not ctx.supervised_only
-        assert ctx.objectives == d.Objectives(grpo=True, compare_stop=objective == "grpo-stop",
-                                             peer=objective == "grpo-peer")
+        assert ctx.draw_offset == 8
+        if objective == "supervised":
+            assert not ctx.decision_phase and ctx.supervised_only
+            assert ctx.epoch_probes and ctx.end_epoch == 4 and ctx.objectives == d.SUPERVISED
+        else:
+            assert ctx.end_epoch is None
+            assert ctx.decision_phase and not ctx.supervised_only
+            assert ctx.objectives == d.Objectives(grpo=True, compare_stop=objective == "grpo-stop",
+                                                 peer=objective == "grpo-peer")
         assert torch.equal(model.reader.weight, target)
         assert opt.state[model.reader.weight]["step"].item() == 1
         called.append(True)
@@ -591,11 +596,35 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
     assert called == [True]
     cfg = json.loads((out/"config.json").read_text())
     assert cfg["optimizer_from"] == str(folder/"best-state.pt") and cfg["draw_offset"] == 8
-    assert cfg["grpo"] and cfg["supervision_retained"] and cfg["online_policy_weight"] > 0
+    assert cfg["supervision_retained"]
+    assert cfg["grpo"] == (cfg["online_policy_weight"] > 0) == (objective != "supervised")
     assert cfg["compare_omitted_stop"] == (objective == "grpo-stop")
     assert cfg["peer_weight"] == (d.PEER_WEIGHT if objective == "grpo-peer" else 0.)
     assert not cfg["dagger"] and not cfg["hard_pairs"] and not cfg["critic_only"]
     assert cfg["dagger_weight"] == cfg["hard_pair_weight"] == 0
+
+
+def test_extension_panel_rejects_leaks_and_counts_closed_loop_outcomes(tmp_path, monkeypatch):
+    import train_route_world as world
+    ids = {src: {f"{src}/{i}": {"success": i % 2 == 0} for i in range(1024)}
+           for src in ("rxr", "r2r")}
+    ctx = N(c={}, maps=N(), pools=ids, train_ids=set(ids["r2r"]) | set(ids["rxr"]))
+    arm = N(module=torch.nn.Linear(2, 1))
+    def rollout(c, net, maps, pools, dest):
+        assert not net.training and not torch.is_grad_enabled()
+        dest.mkdir(exist_ok=True)
+        world.t.write(dest/"metrics.json", ids)
+        return {s: dict(n=1024, success=.5) for s in ids}
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_rng_state", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "set_rng_state", lambda state, device: None)
+    monkeypatch.setattr(world.t.k, "probes", rollout)
+    monkeypatch.setattr(world.t, "check_frozen", lambda ctx: None)
+    world.measure_fit(ctx, arm, tmp_path)
+    assert world.t.read(tmp_path/"fit-probes.json")["results"]["rxr"]["success_count"] == 512
+    ctx.train_ids.remove("rxr/13")
+    with pytest.raises(ValueError, match="outside"):
+        world.measure_fit(ctx, arm, tmp_path)
 
 
 def test_live_roster_never_needs_a_selected_policy_for_archived_controls(tmp_path, monkeypatch):
