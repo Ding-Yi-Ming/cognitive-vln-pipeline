@@ -120,6 +120,9 @@ class AddedRoutes:
             self.encoded[sc] = net.encode(m)
         encoded = (self.encoded if src in HM else ctx.encoded)[sc]
         m = encoded.memory
+        return encoded, *self.token_inputs(net, m, rows)
+
+    def token_inputs(self, net, m, rows):
         tok, lower = self.encoder
         text = tok([r["text"] for r in rows], padding=True, truncation=False,
                    return_tensors="pt", return_special_tokens_mask=True)
@@ -132,13 +135,32 @@ class AddedRoutes:
         starts, targets = collate(rows, lengths.tolist(), m.xyz.device)
         here, distance, depth, _, keep, rotation = departure(
             m.index, starts, m.xyz.device, net.budget, include_words=False)
-        hidden = lower(input_ids=text.input_ids.cuda(non_blocking=True),
-                       attention_mask=text.attention_mask.cuda(non_blocking=True)).last_hidden_state
-        return encoded, starts, targets, (here, distance, depth, hidden, keep, rotation)
+        tokens = text.input_ids.to(m.xyz.device, non_blocking=True)
+        if not hasattr(net, "lower"):
+            tokens = lower(input_ids=tokens, attention_mask=text.attention_mask.to(
+                m.xyz.device, non_blocking=True)).last_hidden_state
+        return starts, targets, (here, distance, depth, tokens, keep, rotation)
+
+    def live_inputs(self, ctx, net, item):
+        """Share only raw scene inputs. Every auxiliary batch trains the current map."""
+        src, sc, rows = item
+        if ctx.maps.model is not net.map_encoder or ctx.encoded is not None or self.encoded:
+            raise RuntimeError("A cached or frozen map cannot supervise the rolling policy")
+        if src in HM:
+            if sc not in self.extra.memories:
+                ExpandedMaps.add_building(self.extra, self.scale, sc)
+            self.extra.model = net.map_encoder
+            m = KeypointMaps.forward(self.extra, self.extra.memories[sc])
+        else:
+            m = ctx.maps(ctx.maps.memories[sc])
+        if not m.local.requires_grad:
+            raise RuntimeError("Missing auxiliary map gradients")
+        return net.encode(m), *self.token_inputs(net, m, rows)
 
     def backward(self, ctx, net, item, average, audit):
         src, sc, rows = item
-        encoded, starts, targets, frozen = self.inputs(ctx, net, item)
+        loader = self.live_inputs if getattr(net, "ordered", False) else self.inputs
+        encoded, starts, targets, frozen = loader(ctx, net, item)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             state = net(encoded, starts, frozen=frozen)
             loss, _, evidence = net.objective(state, *targets, audit=audit)
@@ -150,5 +172,6 @@ class AddedRoutes:
                     or not torch.isfinite(loss)):
                 raise ValueError("Incorrect auxiliary departure or loss")
             return dict(source=src, scene=sc, ids=[r["id"] for r in rows], loss=float(loss.detach()),
-                        weighted=float(weighted.detach()), targets=evidence["clean"])
+                        weighted=float(weighted.detach()), targets=evidence["clean"],
+                        decision=evidence.get("decision"))
         return None

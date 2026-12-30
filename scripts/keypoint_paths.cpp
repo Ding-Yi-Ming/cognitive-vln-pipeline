@@ -79,7 +79,10 @@ extern "C" int routes(Column n, Column begin, Column end, const Column* offsets,
                 for (Column target = 0; target < n; ++target) {
                     if (distance[target] == std::numeric_limits<double>::infinity()) {
                         std::fill_n(events, 4, -1);
+                        if (hops) hops[target] = 255;
                     } else {
+                        // Number of physical edges in the executor's metric tree.
+                        if (hops) hops[target] = std::min<Column>(depth[target], 255);
                         Column mid = target;
                         for (Column i = 0; i < depth[target] / 2; ++i) mid = parent[mid];
                         events[0] = first[target];
@@ -89,6 +92,8 @@ extern "C" int routes(Column n, Column begin, Column end, const Column* offsets,
                     }
                     events += 4;
                 }
+                if (hops) hops += n;
+                continue;
             }
             if (!hops) continue;
             // A shortest metric route need not use the fewest edges. Keep the

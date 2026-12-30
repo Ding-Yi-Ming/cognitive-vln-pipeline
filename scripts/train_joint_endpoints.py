@@ -312,12 +312,20 @@ def online(net, state, starts, stops, seed, audit, *, recover=None):
     """The four rollouts here always belong to their own instruction."""
     generator = torch.Generator(device=state.here.device).manual_seed(seed)
     reveals = [] if recover is not None else None
-    plans, logp, active, terminal = pg.sample(net, state, state.geometry, generator,
-                                            branch_endpoints=True, reveals=reveals)
-    anchors = net.plan(state)
-    own = [[ranking.expand(state.index, s.node, seq, net.budget)
-            for seq in (anchors[i], *plans[i*pg.DRAWS:(i+1)*pg.DRAWS])]
-           for i, s in enumerate(starts)]
+    ordered = getattr(net, "ordered", False)
+    if ordered:
+        if recover is not None:
+            raise ValueError("Terminal-only corrections cannot supervise rolling plans")
+        own, logp, active = net.generate(state, starts, state.geometry, seed, reinforce=True)
+        plans = [q.points for group in own for q in group[1:]]
+        credit = active
+    else:
+        plans, logp, active, credit = pg.sample(net, state, state.geometry, generator,
+                                               branch_endpoints=True, reveals=reveals)
+        anchors = net.plan(state)
+        own = [[ranking.expand(state.index, s.node, seq, net.budget)
+                for seq in (anchors[i], *plans[i*pg.DRAWS:(i+1)*pg.DRAWS])]
+               for i, s in enumerate(starts)]
     results = [executed_outcome(q, stops[s.eid])
                for s, g in zip(starts, own, strict=True) for q in g[1:]]
     hits = [h for h, _ in results]
@@ -327,7 +335,7 @@ def online(net, state, starts, stops, seed, audit, *, recover=None):
         if results != replay:
             raise ValueError("GRPO reward disagrees with shortest-path execution")
     rewards = logp.new_tensor(hits, dtype=torch.bool).view(len(starts), pg.DRAWS)
-    loss, advantage = pg.success_loss(logp, active, rewards, credit=terminal)
+    loss, advantage = pg.success_loss(logp, active, rewards, credit=credit)
     totals = [sum(hits[n:n+pg.DRAWS]) for n in range(0, len(hits), pg.DRAWS)]
     failed = [i for i, n in enumerate(totals) if not n]
     mixed = sum(0 < n < pg.DRAWS for n in totals)
@@ -337,14 +345,21 @@ def online(net, state, starts, stops, seed, audit, *, recover=None):
                     limited=sum(status == "MOVE_LIMIT" for _, status in results))
     evidence = {}
     if audit:
-        masks = terminal.view(len(starts), pg.DRAWS, -1)
+        masks = credit.view(len(starts), pg.DRAWS, -1)
         grad, = torch.autograd.grad(loss, logp, retain_graph=True)
-        if (terminal[:, 0].any() or (terminal.sum(1) > 1).any() or (terminal & ~active).any()
-                or not torch.equal(masks, masks[:, :1].expand_as(masks))
-                or grad[~terminal].any() or bool(grad.any()) != bool(mixed)):
+        if ordered:
+            # One horizon decision and one move per point, then exactly one STOP.
+            if credit.sum(1).tolist() != [2*len(p)+1 for p in plans]:
+                raise ValueError("An executed decision was skipped")
+        elif (credit[:, 0].any() or (credit.sum(1) > 1).any()
+              or not torch.equal(masks, masks[:, :1].expand_as(masks))):
             raise ValueError("Invalid terminal credit in online samples")
-        evidence = dict(advantages=advantage.tolist(), outcomes=results, terminal=terminal.tolist(),
-                        credit_norm=float(grad.norm()))
+        if (credit & ~active).any() or grad[~credit].any() or bool(grad.any()) != bool(mixed):
+            raise ValueError("Invalid credit on skipped or padded decisions")
+        evidence = dict(advantages=advantage.tolist(), outcomes=results, credit_norm=float(grad.norm()))
+        evidence["decisions" if ordered else "terminal"] = credit.tolist()
+        if ordered:
+            evidence["points"] = plans
     objective = loss if mixed else None
     if recover is not None and failed:
         correction, counts, examples = recovery.correct(
@@ -359,11 +374,11 @@ def online(net, state, starts, stops, seed, audit, *, recover=None):
     return own, objective, stats, evidence
 
 
-def critic_examples(state, starts, groups, stops, counts):
+def critic_examples(state, starts, groups, stops, counts, critic=ranking.EndpointCritic):
     truth, keep = ranking.targets(groups, starts, stops)
     counts.update(t.candidate_audit(truth, keep))
     device = state.here.device
-    features = ranking.EndpointCritic.inputs(state, groups, state.geometry[1], starts)
+    features = critic.inputs(state, groups, state.geometry[1], starts)
     return features, truth.to(device, non_blocking=True), keep.to(device, non_blocking=True)
 
 
@@ -379,6 +394,16 @@ def score_loss(critic, examples, detach, *, listwise=False):
 
 def supervision(net, encoded, b, audit, frozen, *, words=None, geometry=None):
     state = net(encoded, b.starts, frozen=frozen, words=words)
+    if getattr(net, "ordered", False):
+        if b.labels is None:
+            raise ValueError("No demonstrated actions for this instruction")
+        y, opts, sites = [x.cuda(non_blocking=True) for x in (b.labels, b.choices, b.sites)]
+        loss, _, proof = net.objective(state, y, opts, sites, audit=audit)
+        extra, proof["experience"] = net.navigation.refine.supervision(
+            net.navigation, state, y, opts, audit)
+        if audit and proof["here"] != [state.index.column[s.node] for s in b.starts]:
+            raise ValueError("Incorrect ordered start")
+        return loss + extra, proof
     if b.labels is None:
         # These additional human instructions have no verified action sequence.
         sites = pad_sequence([torch.tensor([state.index.column[u] for u in r["stops"]])
@@ -444,9 +469,11 @@ def audit_modules(net):
     if hasattr(net.navigation, "refine"):
         modules["refine"] = net.navigation.refine
         modules["generator"] = net.navigation.mix
-        if hasattr(net, "stop_comparison"):
+        if hasattr(net, "stop_comparison") or getattr(net, "ordered", False):
             modules["length"] = net.navigation.count
             modules["empty"] = net.empty
+            if getattr(net, "ordered", False):
+                modules["halt"] = net.halt
     return modules
 
 
@@ -499,6 +526,7 @@ def backward_online(loss, words, proxy):
 
 def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, average=None, turns=0, step=None):
     net, opt = arm.module, arm.opt
+    ordered = getattr(net, "ordered", False)
     retrain = hasattr(net.critic, "review")
     matched = getattr(arm, "matched_five", False)
     sources = None
@@ -532,6 +560,9 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             groups, reinforcement, counts, trace = online(
                 net, state, b.starts, stops, seed, audit, recover=b if getattr(arm, "recover", False) else None)
             stats["online"].update(counts)
+        elif ordered:
+            with torch.no_grad():
+                groups = net.generate(state, b.starts, geom, None if deploy else seed)
         else:
             groups = ranking.propose(net, state, b.starts, geom, None if deploy else seed)
         if matched:
@@ -539,8 +570,9 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
         else:
             augmented = ranking.alternatives(state, groups, geom[1], net.budget)
             shared = common_candidates(groups, augmented, b.spans, seed)
-        examples = [critic_examples(state, b.starts, groups, stops, stats["own"]),
-                    critic_examples(state, b.starts, shared, stops, stats["shared"])]
+        comparator = net.critic if ordered else ranking.EndpointCritic
+        examples = [critic_examples(state, b.starts, groups, stops, stats["own"], comparator),
+                    critic_examples(state, b.starts, shared, stops, stats["shared"], comparator)]
         # Detached activations allow an optimizer step exclusively on the critic.
         if retrain:
             items = replan.train_review(net, state, b, groups, examples, stops, geom, deploy, audit)
@@ -575,7 +607,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                 contrast, task_audit = replan.task_loss(state, b, groups, ctx.competitors, audit)
                 loss = loss + replan.AUX_WEIGHT * contrast
         if audit:
-            gradients = torch.autograd.grad(feedback, (state.destination, state.joint_words),
+            gradients = torch.autograd.grad(feedback, (state.nodes if ordered else state.destination,
+                                                        state.joint_words),
                                             retain_graph=True)
             link = [float(g.float().norm()) for g in gradients]
         backward_online(loss, words, proxy)
@@ -584,10 +617,14 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     net.train()
     if hasattr(net.navigation, "refine"):
         net.lower.eval()
-    encoded = training_map(ctx, net, b.scene, turns=turns)
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        supervised, evidence = supervision(net, encoded, b, audit, frozen, words=words, geometry=geom)
-    supervised.backward()
+    if ordered and b.labels is None:
+        # The endpoint-only population has real rewards and critic labels, no route labels.
+        supervised, evidence = feedback.new_zeros(()), {"decision": {"outcome_only": True}}
+    else:
+        encoded = training_map(ctx, net, b.scene, turns=turns)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            supervised, evidence = supervision(net, encoded, b, audit, frozen, words=words, geometry=geom)
+        supervised.backward()
     if audit and evidence.get("count"):
         for name, head in (("length", net.navigation.count), ("empty", net.empty)):
             grad = head.weight.grad
@@ -629,7 +666,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                     exempt.add("norm")
                 if b.labels is None:
                     # Endpoint-only supervision may have no mixed policy group.
-                    exempt.update(("refine", "generator", "length"))
+                    exempt.update(("refine", "generator", "length", "halt"))
             if not all(changes[k] > 0 for k in changes.keys() - exempt):
                 raise RuntimeError(f"Missing update in full training: {changes}")
         labels, mask = examples[1][1:]
@@ -639,7 +676,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                     or not torch.equal(mask, examples[0][2][donor])):
                 raise ValueError("Peer proposal supervision disagrees with its own outcomes")
         anchors = [group[0] for group in groups]
-        if matched and any(not p.complete or len(p.points) > 1 for p in anchors):
+        if matched and not ordered and any(not p.complete or len(p.points) > 1 for p in anchors):
             raise ValueError("The global alternative must reach its stop directly")
         for span in b.spans:
             ix = list(span)
@@ -659,6 +696,9 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             if teacher_view != online_view:
                 raise ValueError("Online and supervised map frames disagree")
             checks["map_view"] = teacher_view
+        if ordered:
+            checks["greedy_plans"] = [p.points for p in anchors]
+            checks["proposals"] = [[p.points for p in group] for group in groups]
     else:
         checks = None
     return values, checks

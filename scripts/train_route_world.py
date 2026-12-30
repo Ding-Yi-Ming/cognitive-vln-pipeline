@@ -11,13 +11,17 @@ from time import perf_counter
 from types import SimpleNamespace
 
 import torch
+import keypoint_added_routes as added
 import train_joint_endpoints as j
 import train_route_adaptation as t
+from keypoint_comparison import ArrivalCritic
 from keypoint_direct import direct_plan, direct_sites, prepare_direct, stop_comparison
 from keypoint_layers import FlatGraph
+from keypoint_ordered import OrderedPolicy
 from keypoint_spatial_training import SpatialTraining, WEIGHT
 from keypoint_world import AUX_WEIGHT, AlongRoute
 from keypoint_yaw import average_stops, map_view, pose_view
+from train_route_transfer import record_plan
 
 RATES = {
     "policy": 2.0e-6,
@@ -27,6 +31,8 @@ RATES = {
     "refine": 1.0e-4,
 }
 MODES = ("A", "B")
+ORDERED = "ordered-masked-diffusion"
+ORDERED_RATES = dict(RATES, policy=1.0e-5, critic=3.0e-5)
 
 
 class DeparturePolicy(j.JointPolicy):
@@ -108,6 +114,9 @@ def verified_parent(parent, old):
 def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
     old = t.read(parent / "config.json")
     continuing = verified_parent(parent, old)
+    ordered = policy is OrderedPolicy
+    if ordered and (not continuing or (ctx.out / "spatial.json").exists()):
+        raise ValueError("Expected the verified B checkpoint without spatial pairs")
     cfg = t.read(ctx.out / "config.json")
     same = (
         "source",
@@ -149,11 +158,19 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
     t.write(ctx.out / "text-checks.json", checks)
     net.lower.requires_grad_(False)
     net.map_encoder = FlatGraph(ctx.c).cuda()
-    net.critic = j.ranking.EndpointCritic(ctx.c["model"], t.WIDTHS["endpoint"]).cuda()
+    critic = ArrivalCritic if ordered else j.ranking.EndpointCritic
+    net.critic = critic(ctx.c["model"], t.WIDTHS["endpoint"]).cuda()
     if continuing:
         net.navigation.refine = AlongRoute(ctx.c, "B").cuda()
-        net.average_frames = net.record_coverage = True
-    net.load_state_dict(state["weights"], strict=True)
+        if not ordered:
+            net.average_frames = net.record_coverage = True
+    weights = state["weights"].copy()
+    if ordered:
+        # The initial goal read has exactly one dedicated tensor. Shared node
+        # pointers are still used in every reverse step, never for a direct plan.
+        weights.pop("condition.weight")
+        weights["halt.weight"] = net.halt.weight.detach()
+    net.load_state_dict(weights, strict=True)
     net.eval()
     if len(net.lower.transformer_encoder) != 26 or len(net.tail.blocks) != 2:
         raise ValueError("Unexpected language split")
@@ -185,7 +202,25 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
         updates="independent optimizers, all parameters outside the NeoBERT prefix",
         control=ctx.control,
     )
-    if continuing:
+    if ordered:
+        ctx.expansion = added.AddedRoutes(ctx.catalog, ctx.base, ctx.maps)
+        ctx.expansion.encoder = tok, net.lower
+        ctx.ev.decision = ctx.seen.decision = "rank_five_rolling_prefix_plans_then_execute"
+        cfg["policy"].update(credit="all executed horizon, move and STOP decisions")
+        cfg.update(
+            mode=ORDERED, arm="B", decision=ctx.ev.decision, rates=ORDERED_RATES,
+            original_action_targets=ctx.points, inherited_tensors=len(weights)-1,
+            removed=["condition.weight"], initialized=["halt.weight"],
+            optimizer="fresh AdamW after changing the decoder",
+            destination_objective=None, train_candidates="one greedy and four sampled rolling plans",
+            extra_train_peaks=0, contrasts=[], scoring="only completed candidates after generation",
+            reward="executed success on the instruction's own samples",
+            map_frames=dict(training="quarter turn map and pose jointly", execution="original frame"),
+            catalog=str(ctx.catalog), available=ctx.expansion.counts, cycles=added.CYCLE,
+            auxiliary_weight=added.WEIGHT, synthetic_spatial_pairs=0,
+            outcome_only="critic, comparison feedback and on-policy rewards without invented actions",
+        )
+    elif continuing:
         ctx.ev.decision = ctx.seen.decision = old["decision"]
         ctx.spatial = SpatialTraining(ctx.out / "spatial.json", ctx.maps, net, tok)
         spatial = ctx.spatial.summary
@@ -210,7 +245,7 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
         best,
         ctx.tag,
         checkpoint_info,
-        cfg["original_tensors"],
+        len(weights)-int(ordered),
         "tensors",
         flush=True,
     )
@@ -312,6 +347,8 @@ def make_arm(shared, net, mode, *, previous=None):
         "refine": list(refine.parameters()),
     }
     excluded = set(net.lower.parameters())
+    if getattr(net, "ordered", False):
+        groups["refine"].extend(net.halt.parameters())
     other = excluded.union(*(set(v) for v in groups.values()))
     groups["policy"] = [p for p in net.parameters() if p not in other]
     params = [p for group in groups.values() for p in group]
@@ -321,8 +358,9 @@ def make_arm(shared, net, mode, *, previous=None):
         or excluded != {p for p in net.parameters() if not p.requires_grad}
     ):
         raise RuntimeError("Missing, duplicated or frozen parameters")
+    rates = ORDERED_RATES if getattr(net, "ordered", False) else RATES
     opt = torch.optim.AdamW(
-        [{"params": v, "name": k, "lr": RATES[k]} for k, v in groups.items()],
+        [{"params": v, "name": k, "lr": rates[k]} for k, v in groups.items()],
         weight_decay=0.01,
         fused=True,
     )
@@ -333,7 +371,7 @@ def make_arm(shared, net, mode, *, previous=None):
     t.write(ctx.out / "config.json", cfg)
     folder = ctx.out / "joint"
     folder.mkdir()
-    print("Trainable", mode, sizes, "rates", RATES, flush=True)
+    print("Trainable", mode, sizes, "rates", rates, flush=True)
     return ctx, SimpleNamespace(
         name=mode,
         module=net.eval(),
@@ -420,6 +458,8 @@ def start(ctx, parent, novel, root, previous=None):
     if continuing and previous is not None:
         raise ValueError("A full route checkpoint cannot be mixed with another experience arm")
     policy = DeparturePolicy if continuing or previous is not None else j.JointPolicy
+    if hasattr(ctx, "catalog"):
+        policy = OrderedPolicy
     first = parent_policy(ctx, parent, novel, policy)
     if continuing:
         arms = [make_arm(ctx, first, "B")]
@@ -453,17 +493,32 @@ def start(ctx, parent, novel, root, previous=None):
             initial = current.ev.run(
                 arm.module, current.maps, 0, current.out / "untrained"
             )
-            if t.k.validation_rank(initial) != t.k.validation_rank(
+            if policy is not OrderedPolicy and (t.k.validation_rank(initial) != t.k.validation_rank(
                 ctx.ref["r2r"]
             ) or t.plan_outcomes(baseline / "r2r") != t.plan_outcomes(
                 current.out / "untrained"
-            ):
+            )):
                 raise ValueError(f"{arm.name} did not start at the parent routes")
             t.write(current.out / "untrained.json", initial)
             print(
                 "Verified zero-update replay", arm.name, initial["counts"], flush=True
             )
-        if continuing or previous is not None:
+        if policy is OrderedPolicy:
+            # Compare the new decoder before training, not a replay of the old direct proposal.
+            folder = current.out / "departure"
+            folder.mkdir()
+            (folder / "r2r").symlink_to("../untrained")
+            report = audit(root, current, folder, folder / "analysis.json", ctx.out / "control.json")
+            if report["success"] != initial["counts"]["success"]:
+                raise ValueError("Incorrect rolling plan replay")
+            t.write(folder / "summary.json", initial)
+            current.control = report["success"]
+            for side in (ctx.out, current.out):
+                cfg = t.read(side / "config.json")
+                cfg.update(departure_success=current.control, early_stop_control=current.control)
+                t.write(side / "config.json", cfg)
+            print("Ordered baseline vs parent", report, flush=True)
+        elif continuing or previous is not None:
             prepare_departures(root, current, arm)
         t.check_frozen(current)
     return arms
@@ -471,7 +526,16 @@ def start(ctx, parent, novel, root, previous=None):
 
 def paired_epoch(arms, epoch):
     start_time = perf_counter()
-    steps = [j.train_steps(ctx, arm, epoch) for ctx, arm in arms]
+    steps, totals = [], {}
+    for ctx, arm in arms:
+        schedule = None
+        if hasattr(ctx, "expansion"):
+            schedule = ctx.expansion.plan(epoch, len(ctx.data))
+            totals[arm.name] = record_plan(ctx, epoch, schedule)
+            reference = t.read(ctx.catalog / "coverage" / f"added-{epoch:02d}.json") if epoch <= 6 else None
+            if reference is not None and t.read(ctx.out / f"added-{epoch:02d}.json") != reference:
+                raise ValueError("Expansion changed relative to the verified training schedule")
+        steps.append(j.train_steps(ctx, arm, epoch, added=schedule))
     results = {}
     for _ in range(len(arms[0][0].data) + 1):
         for (ctx, arm), iterator in zip(arms, steps, strict=True):
@@ -482,6 +546,9 @@ def paired_epoch(arms, epoch):
     elapsed = perf_counter() - start_time
     if len(results) != len(arms):
         raise RuntimeError("Inconsistent paired epoch")
+    for name, expected in totals.items():
+        if results[name]["added"] != expected:
+            raise RuntimeError("Incomplete auxiliary data")
     for stats in results.values():
         stats["paired_wall_seconds"] = elapsed
         stats["seconds"] = sum(stats["times"].values())
@@ -597,9 +664,11 @@ def check_boundary(out, epoch):
 def prepare_update(root, parent, out, work):
     """Rebuild immutable inputs separately. Never replay old training steps."""
     old = t.read(out / "config.json")
-    if (old["arm"] != "B" or old["mode"] != "rotated-direct-and-diffusion"
+    ordered = old["mode"] == ORDERED
+    marker = "ordered" if ordered else "spatial.json"
+    if (old["arm"] != "B" or old["mode"] not in (ORDERED, "rotated-direct-and-diffusion")
             or Path(old["initialized_from"]) != parent / "joint/best.pt"
-            or not (work / "spatial.json").samefile(out / "spatial.json")):
+            or not (work / marker).samefile(out / marker)):
         raise ValueError("Expected the original input corpus and model lineage")
     base, snapshot = Path(old["source"]), Path(old["snapshot"])
     prepared = snapshot.parent / "preflight"
@@ -607,15 +676,18 @@ def prepare_update(root, parent, out, work):
         common = t.setup(base, snapshot, prepared, work, "joint")
         extra = j.prepare(common, prepared)
     with t.k.stage(work, "features"):
-        net = parent_policy(common, parent, extra, DeparturePolicy)
+        if ordered:
+            common.catalog = Path(old["catalog"])
+        net = parent_policy(common, parent, extra, OrderedPolicy if ordered else DeparturePolicy)
         ctx, arm = make_arm(common, net, "B")
         bind(ctx, arm)
         net.verify_parent = False
         net.record_coverage = True
         if ctx.ev.decision != old["decision"] or ctx.seen.decision != old["decision"]:
             raise ValueError("Changed execution or validation rule")
-        prepare_direct(ctx, t.k.rxr_fit_pool.jobs, t.write, t.exit_if_paused)
-        for file in ("B/trainable.json", "B/direct-targets.json"):
+        if not ordered:
+            prepare_direct(ctx, t.k.rxr_fit_pool.jobs, t.write, t.exit_if_paused)
+        for file in ("B/trainable.json", "text-checks.json" if ordered else "B/direct-targets.json"):
             if t.read(work / file) != t.read(out / file):
                 raise ValueError(f"Continuation changed {file}")
         cfg = t.read(work / "config.json")
@@ -623,8 +695,11 @@ def prepare_update(root, parent, out, work):
                     "frozen_map", "map_frames", "grpo_interval", "candidates", "batches"):
             if old[key] != cfg[key]:
                 raise ValueError(f"Continuation changed {key}")
-        if old["action_targets"] != ctx.points or cfg["spatial"]["summary"] != old["spatial"]["summary"]:
+        if old["action_targets"] != ctx.points or (not ordered and
+                cfg["spatial"]["summary"] != old["spatial"]["summary"]):
             raise ValueError("Training targets changed across the boundary")
+        if ordered and any(old[k] != cfg[k] for k in ("catalog", "available", "cycles", "removed")):
+            raise ValueError("Changed ordered data or weight migration")
         t.check_frozen(ctx)
         ctx.out, arm.folder = out / "B", out / "B/joint"
         ctx.update_dir = work
@@ -641,11 +716,11 @@ def resume_update(out, work, epoch, ctx, arm):
     cfg = t.read(work / "config.json")
     result.update(revision=(work / "revision.txt").read_text().strip(),
                   old_revision=last["training"]["revision"], first_epoch=epoch+1,
-                  spatial=cfg["spatial"], learning_rates={g["name"]: g["lr"] for g in arm.opt.param_groups})
+                  spatial=cfg.get("spatial"), learning_rates={g["name"]: g["lr"] for g in arm.opt.param_groups})
     for name in ("config.json", "B/config.json"):
         before = t.read(out / name)
         t.write(work / Path(name).parent / "prior-config.json", before)
-        before.update(spatial=cfg["spatial"], optimizer="continued AdamW, original moments and steps",
+        before.update(spatial=cfg.get("spatial"), optimizer="continued AdamW, original moments and steps",
                       objective_after=epoch, active_revision=result["revision"])
         t.write(out / name, before)
     t.write(work / "resumed.json", result)
@@ -669,7 +744,7 @@ def apply_pending(root, parent, out, epoch):
               str(root), str(parent), str(out), "--after", str(epoch)], env)
 
 
-def run(root, parent, out, previous=None, after=0):
+def run(root, parent, out, previous=None, after=0, ordered=False):
     if after:
         if after < 0 or previous is not None:
             raise ValueError("Expected a validated joint epoch")
@@ -689,6 +764,8 @@ def run(root, parent, out, previous=None, after=0):
     with t.k.stage(out, "preflight"):
         common = t.setup(base, snapshot, prepared, out, "joint")
         extra = j.prepare(common, prepared)
+        if ordered:
+            common.catalog = root / "runs/v3_research/transfer33"
     with t.k.stage(out, "features"):
         arms = start(common, parent, extra, root, previous)
     train_and_evaluate(root, parent, out, arms, 0)
@@ -728,4 +805,5 @@ if __name__ == "__main__":
         parser.add_argument(name, type=Path)
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--after", type=int, default=0)
+    parser.add_argument("--ordered", action="store_true")
     run(**vars(parser.parse_args()))

@@ -190,7 +190,7 @@ class EndpointCritic(nn.Module):
         nn.init.zeros_(self.predict[-1][-1].bias)
 
     @staticmethod
-    def inputs(state, groups, nearby, starts):
+    def inputs(state, groups, nearby, starts, *, arrived=False):
         from keypoint_ranking import endpoint_ids
 
         ids = endpoint_ids(state, groups)
@@ -202,7 +202,12 @@ class EndpointCritic(nn.Module):
             words = pad_sequence([s.words for s in starts], batch_first=True).to(ids.device, non_blocking=True)
         sizes = to_device([len(s.words) for s in starts])
         visible = torch.arange(words.size(1), device=ids.device)[None] < sizes[:, None]
-        mass = (state.destination.float().softmax(-1)[:, None] * nearby[ids]).sum(-1)
+        if arrived:
+            # Only gather endpoints of already completed proposals. No global goal read.
+            owner = torch.arange(len(ids), device=ids.device)[:, None]
+            mass = state.nodes[owner, ids] + state.task[:, :1]
+        else:
+            mass = (state.destination.float().softmax(-1)[:, None] * nearby[ids]).sum(-1)
         return (ids, words, visible, sites.descriptions, to_device(split),
                 to_device(motion), to_device(unique), mass)
 
@@ -225,7 +230,7 @@ class EndpointCritic(nn.Module):
         different = ids[:, :, None] != ids[:, None, :]
         valid = unique[:, None, :] & different
         # Only a relative preference can change the untrained coverage order.
-        base = self.coverage_logits(mass)
+        base = self.base_logits(mass, ends)
 
         def scores(k):
             keep = valid[:, :k, :k]
@@ -238,3 +243,17 @@ class EndpointCritic(nn.Module):
                 raise ValueError("Review one unaugmented set at a time")
             return full, ends
         return full if natural is None else (full, scores(natural))
+
+    def base_logits(self, mass, ends):
+        return self.coverage_logits(mass)
+
+
+class ArrivalCritic(EndpointCritic):
+    """Use the inherited comparator to score each arrival and compare rivals."""
+
+    @staticmethod
+    def inputs(state, groups, nearby, starts):
+        return EndpointCritic.inputs(state, groups, nearby, starts, arrived=True)
+
+    def base_logits(self, arrival, ends):
+        return self.predict(ends + arrival).squeeze(-1).float()

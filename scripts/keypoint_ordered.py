@@ -1,0 +1,301 @@
+"""Plan at departure by rolling a masked route forward on the directed map.
+
+Only the next decision is committed. No proposed destination is fed into
+the initial read, a later map query, the route length or the comparator.
+"""
+
+from dataclasses import dataclass
+
+import torch
+from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
+
+import keypoint_grpo as pg
+import keypoint_ranking as ranking
+from keypoint_diffusion import RouteContext
+from keypoint_language import LanguagePolicy
+from keypoint_plan import decision_geometry, plan_losses
+from keypoint_world import prepare_scene
+
+
+@dataclass
+class OrderedContext(RouteContext):
+    keys: torch.Tensor
+    map_memory: object
+    joint_words: torch.Tensor
+    rotation: torch.Tensor
+
+
+@torch.inference_mode(False)
+@torch.no_grad()
+def metric_depth(memory):
+    """Pair costs use the same weighted predecessor trees as the executor."""
+    index = memory.index
+    if not hasattr(index, "_route_observations"):
+        index._route_observations = prepare_scene(memory)
+    if not hasattr(index, "_metric_edges"):
+        index._metric_edges = torch.as_tensor(index.metric_depth, device=memory.rows.device)
+    return index._metric_edges
+
+
+def poses(memory, here, rotation, prefix, remaining):
+    """Pose after each confirmed leg. Use the *last edge*, never the chord."""
+    paths = memory.index._route_observations[0]
+    ends = prefix.clamp_min(0)
+    sources = torch.cat((here[:, None], ends[:, :-1]), 1)
+    before = paths[sources, ends, 3].long()
+    valid = (prefix >= 0) & (before >= 0)
+    xyz = memory.xyz[memory.rows]
+    arrival = (xyz[ends] - xyz[before.clamp_min(0)])[..., (0, 2)].float()
+    headings = torch.cat((-rotation[:, None, (0, 2), 2], arrival), 1)
+    seq = torch.arange(1, prefix.size(1)+1, device=prefix.device)
+    moved = valid & (arrival.square().sum(-1) > 1.e-8)
+    last = torch.where(moved, seq, 0).cummax(1).values
+    dx, dz = F.normalize(headings.gather(1, last[..., None].expand(-1, -1, 2)), dim=-1).unbind(-1)
+    zero = torch.zeros_like(dx)
+    frame = torch.stack((-dz, zero, -dx, zero, zero+1, zero, dx, zero, -dz), -1)
+    spent = metric_depth(memory)[sources, ends].long().masked_fill(~valid, 0).cumsum(1)
+    return frame, remaining[:, None] - spent
+
+
+def corrupt_suffix(targets, lengths):
+    """Clean past, unknown immediate action and last point, noisy intermediate draft."""
+    slots = torch.arange(targets.size(1), device=targets.device)
+    prefix = (torch.rand_like(lengths, dtype=torch.float) * lengths).long()
+    future = slots >= prefix[:, None]
+    rate = torch.rand((len(prefix), 1), device=targets.device)
+    hidden = (torch.rand(targets.shape, device=targets.device) < rate)
+    hidden |= (slots == prefix[:, None]) | (slots == lengths[:, None]-1)
+    hidden &= future & (targets >= 0)
+    return prefix, targets.masked_fill(hidden, -1), hidden
+
+
+def conditional_counts(logits, adjustment, done, left):
+    """Reconsider STOP at this arrival versus still feasible longer drafts."""
+    slots = torch.arange(logits.size(1), device=logits.device)
+    stopping = slots == done[:, None]
+    logits = logits + torch.where(stopping, adjustment[:, None], 0.)
+    valid = (slots >= done[:, None]) & (slots <= (done+left)[:, None])
+    return logits.masked_fill(~valid, -torch.inf)
+
+
+class OrderedPolicy(LanguagePolicy):
+    ordered = True
+
+    def __init__(self, config):
+        super().__init__(config)
+        # No projection from a predicted goal into the plan.
+        del self.condition
+        # The inherited empty-plan logit was only ever trained at departure.
+        # Begin at the inherited length hazard and learn its arrival correction.
+        self.halt = torch.nn.Linear(config["model"]["hidden_dim"], 1, bias=False)
+        torch.nn.init.zeros_(self.halt.weight)
+
+    def groups(self):
+        return {name: (module,) for name, module in self.named_children()}
+
+    def read_departure(self, m, inputs):
+        here, distance, depth, text, mask, rotation = inputs
+        words, _ = self.reader.language(text, mask)
+        visits = torch.zeros_like(distance).scatter_(1, here[:, None], 1.)
+        current = m.rows[here]
+        remaining = torch.full_like(here, self.budget)
+        task, valid, nodes = self.reader(
+            m, words, mask, words[:, :0], mask[:, :0], current, m.xyz[current],
+            rotation, distance, visits, remaining)
+        intent = self.intent(task[:, :1], task, valid[:, None])
+        return OrderedContext(
+            m.index, torch.cat((intent, task[:, 1:]), 1), valid, nodes, here, depth,
+            distance.isfinite(), remaining, self.empty(intent[:, 0]).flatten().float(),
+            self.navigation.key(nodes), m, text, rotation)
+
+    def progress(self, state, owner, prefix, count):
+        """Read language against the ordered arrival history, excluding every draft."""
+        task = state.task[owner]
+        if not prefix.size(1):
+            return task, state.remaining[owner], state.here[owner]
+        pos = torch.arange(prefix.size(1), device=prefix.device)
+        past = pos < count[:, None]
+        prefix = prefix.masked_fill(~past, -1)
+        frame, budget = poses(state.map_memory, state.here[owner], state.rotation[owner],
+                              prefix, state.remaining[owner])
+        pose = self.reader.pose(torch.cat((frame, budget.clamp_min(0).float().log1p()[..., None]), -1))
+        history = state.nodes[owner[:, None], prefix.clamp_min(0)] + pose + self.navigation.position(pos)
+        # Last confirmed arrival queries both the language and the preceding arrivals.
+        row = torch.arange(len(count), device=pos.device)
+        last = (count-1).clamp_min(0)
+        query = task[:, :1] + self.reader.norm(history[row, last])[:, None]
+        visible = torch.cat((state.valid[owner], past), 1)
+        update = self.intent(query, torch.cat((task, history), 1), visible[:, None])
+        head = torch.where((count > 0)[:, None, None], update, task[:, :1])
+        left = torch.where(count > 0, budget[row, last], state.remaining[owner])
+        here = torch.where(count > 0, prefix[row, last], state.here[owner])
+        return torch.cat((head, task[:, 1:]), 1), left, here
+
+    def distribution(self, state, owner, task, count, left, here):
+        # The length head supplies a prior over total lengths. A learned STOP
+        # residual is evaluated at every arrival, including those off the demo.
+        logits = self.count_logits(state)[owner]
+        change = self.reader.norm(task[:, 0]) - self.reader.norm(state.task[owner, 0])
+        residual = self.halt(change).flatten().float()
+        depth = metric_depth(state.map_memory)[here]
+        mobile = ((depth > 0) & (depth <= left[:, None])).any(1)
+        return conditional_counts(logits, residual, count, left * mobile), depth
+
+    def objective(self, state, targets, choices, sites, *, audit=False):
+        device = targets.device
+        valid = targets >= 0
+        lengths = valid.sum(1)
+        owner = torch.arange(len(lengths), device=device)
+        metric_depth(state.map_memory)
+        size, noisy, hidden = corrupt_suffix(targets, lengths)
+        progress, left, here = self.progress(state, owner, noisy, size)
+        partial, _ = self.distribution(state, owner, progress, size, left, here)
+        final, budget, end = self.progress(state, owner, targets, lengths)
+        stop, _ = self.distribution(state, owner, final, lengths, budget, end)
+        # At the final pose all demonstrated points are past observations.
+        # This forward supervises STOP only. It never conditions a waypoint.
+        count = self.count_logits(state)
+        count_loss = (F.cross_entropy(count, lengths) + F.cross_entropy(partial, lengths)
+                      + F.cross_entropy(stop, lengths)) / 3
+        tokens = torch.stack((torch.full_like(targets, -1), noisy), 1)
+        contexts = torch.stack((state.task, progress), 1).flatten(0, 1)
+        owners = owner.repeat_interleave(2)
+        scores = self.navigation(state, tokens.flatten(0, 1), lengths[owners], owners,
+                                 keys=state.keys, draws=2, conditioned_task=contexts)
+        masks = torch.stack((valid, hidden), 1)
+        exact, acceptable, _ = plan_losses(scores, targets, choices, masks)
+        denoise = .5 * (exact + acceptable).mean()
+        # The immediate action is the only irreversible part of a draft.
+        next_scores = scores[1::2][owner, size]
+        next_choice = choices[owner, size]
+        logp = next_scores.float().log_softmax(-1)
+        selected = logp.gather(1, next_choice.clamp_min(0)).masked_fill(next_choice < 0, -torch.inf)
+        action = -.5 * (logp[owner, targets[owner, size]] + selected.logsumexp(1)).mean()
+        loss = count_loss + .5 * (denoise + action)
+        proof = {}
+        if audit:
+            if (not torch.equal(((choices == targets[..., None]) & (choices >= 0)).any(-1), valid)
+                    or not (sites == end[:, None]).any(1).all()
+                    or not (hidden[owner, size] & hidden[owner, lengths-1]).all()
+                    or (budget < 0).any() or not torch.isfinite(loss)):
+                raise ValueError("Invalid prefix, action, budget or terminal supervision")
+            proof = dict(clean=targets.tolist(), here=state.here.tolist(),
+                         decision=dict(prefix=size.tolist(), noisy=noisy.tolist(),
+                                       current=here.tolist(), remaining=left.tolist(),
+                                       next=targets[owner, size].tolist(), stop_at=end.tolist(),
+                                       stop_correct=int((stop.argmax(1) == lengths).sum())),
+                         count=dict(loss=float(count_loss.detach()), target=lengths.tolist(),
+                                    predicted=count.argmax(1).tolist(),
+                                    correct=int((count.argmax(1) == lengths).sum())))
+        return loss, None, proof
+
+    def denoise(self, state, owners, draws, task, tokens, lengths, slot, depth, left, nearby, temp):
+        """Refresh the provisional suffix. Only the next point can be committed."""
+        def scores(draft):
+            return self.navigation(state, draft, lengths, owners, keys=state.keys,
+                                   draws=draws, conditioned_task=task)
+
+        # One discrete reverse step fills a provisional interior (never the final
+        # point). The next reverse step denoises the pending action with that
+        # lookahead. Discard the lookahead after moving, including on replans.
+        if tokens.size(1) > slot + 2:
+            with torch.no_grad(), torch.autocast(tokens.device.type, enabled=tokens.is_cuda,
+                                                 dtype=torch.bfloat16, cache_enabled=False):
+                rough = scores(tokens)
+                pending = torch.arange(tokens.size(1), device=tokens.device)
+                lookahead = (pending > slot) & (pending < lengths[:, None]-1)
+                draft = torch.where(lookahead, rough.argmax(-1), tokens)
+            refined = scores(draft)
+        else:
+            refined = scores(tokens)
+        next_logits = refined[:, slot]
+        # A later draft is not a constraint on motion. Only the committed past
+        # sets the current position, physical reachability and remaining budget.
+        valid = (depth > 0) & (depth <= left[:, None])
+        next_logits = next_logits.masked_fill(~valid, -torch.inf)
+        safe = next_logits.masked_fill(~next_logits.isfinite().any(1, keepdim=True), 0.)
+        return pg.point_logits(safe, lengths == slot+1, nearby, temp)
+
+    def generate(self, state, starts, geometry, seed, *, reinforce=False):
+        """One greedy and four independent routes. No label or goal as input."""
+        if self.training or len(starts) != len(state.here):
+            raise ValueError("Generation needs one start per instruction and dropout off")
+        device = state.here.device
+        gen = torch.Generator(device=device).manual_seed(ranking.EVAL_SEED if seed is None else seed)
+        draws = ranking.DRAWS + 1
+        owners = torch.arange(len(starts), device=device).repeat_interleave(draws)
+        row = torch.arange(len(owners), device=device)
+        greedy = row % draws == 0
+        live = torch.ones_like(row, dtype=torch.bool)
+        prefix = row.new_empty((len(row), 0))
+        counts = torch.zeros_like(row)
+        history, active = [], []
+        temp = pg.EXPLORATION_TEMP if reinforce else pg.MASS_TEMP
+
+        def decide(scores, valid):
+            detached = scores.detach()
+            probs = detached.softmax(1)
+            if seed is None:
+                # Fixed quantiles per draw, independent of the other instructions.
+                u = torch.rand(draws, device=device, generator=gen).repeat(len(starts))
+                cumulative = probs.cumsum(1)
+                ceiling = cumulative[:, -1:]
+                scaled = torch.minimum(u[:, None]*ceiling, torch.nextafter(ceiling, torch.zeros_like(ceiling)))
+                choice = torch.searchsorted(cumulative, scaled, right=True).flatten()
+            else:
+                choice = torch.multinomial(probs, 1, generator=gen).flatten()
+            choice = torch.where(greedy, detached.argmax(1), choice)
+            if reinforce:
+                history.append(scores.log_softmax(1)[row, choice][~greedy])
+                active.append(valid[~greedy])
+            return choice
+
+        for k in range(self.budget+1):
+            task, left, here = self.progress(state, owners, prefix, counts)
+            logits, depths = self.distribution(state, owners, task, counts, left, here)
+            length = decide(logits, live)
+            live = live & (length > k)
+            width = int(length.masked_fill(~live, 0).max())
+            if not width:
+                break
+            tokens = F.pad(prefix, (0, width-k), value=-1)
+            lengths = torch.where(live, length, counts.clamp_min(1))
+            args = (state, owners, draws, task, tokens, lengths, k, depths, left, geometry[1], temp)
+            if reinforce and width > 8:
+                with torch.autocast(device.type, enabled=state.here.is_cuda, dtype=torch.bfloat16,
+                                    cache_enabled=False):
+                    step = checkpoint(self.denoise, *args, use_reentrant=False, preserve_rng_state=False)
+            else:
+                step = self.denoise(*args)
+            point = decide(step, live)
+            prefix = torch.cat((prefix, point.masked_fill(~live, -1)[:, None]), 1)
+            counts = counts + live.long()
+        plans = [tuple(int(state.index.rows[p]) for p in seq if p >= 0) for seq in prefix.tolist()]
+        groups = [[ranking.expand(state.index, s.node, seq, self.budget)
+                   for seq in plans[i*draws:(i+1)*draws]] for i, s in enumerate(starts)]
+        if any(not p.complete or any(a == b for a, b in zip(p.points, p.points[1:]))
+               for group in groups for p in group):
+            raise RuntimeError("An accepted leg exceeded the physical edge budget")
+        if not reinforce:
+            return groups
+        return groups, torch.stack(history, 1), torch.stack(active, 1)
+
+    @torch.no_grad()
+    def plan(self, state):
+        """Use the identical rolling decoder for legacy single-proposal probes."""
+        from types import SimpleNamespace
+
+        starts = [SimpleNamespace(node=int(state.index.rows[col])) for col in state.here.tolist()]
+        geometry = decision_geometry(state.index, state.here.device, self.radius)
+        return [group[0].points for group in self.generate(state, starts, geometry, None)]
+
+    @torch.no_grad()
+    def select(self, state, starts):
+        geom = decision_geometry(state.index, state.here.device, self.radius)
+        groups = self.generate(state, starts, geom, None)
+        values = self.critic(*self.critic.inputs(state, groups, geom[1], starts)).sigmoid()
+        selected = ranking.winners(values, groups).tolist()
+        return [(grp[i].points, dict(chosen=i, scores=row, complete=[q.complete for q in grp],
+                                     options=[[state.index.graph.ids[u] for u in q.points] for q in grp]))
+                for grp, i, row in zip(groups, selected, values.tolist(), strict=True)]

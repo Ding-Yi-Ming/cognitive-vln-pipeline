@@ -171,14 +171,14 @@ class PointIndex:
 
         n = len(self.rows)
         meters = np.empty((n, n), np.float32)
-        hops = None if events else np.empty((n, n), np.uint8)
+        hops = np.empty((n, n), np.uint8)
         paths = np.empty((n, n, 4), np.int16) if events else None
         run = _routes()
         block = max(512, (n + 3) // 4)
 
         def fill(start):
             if run(n, start, min(n, start + block), *self._csr, meters[start].ctypes.data,
-                   None, None, None if events else hops[start].ctypes.data,
+                   None, None, hops[start].ctypes.data,
                    paths[start].ctypes.data if events else None):
                 raise MemoryError("Could not build navigation distances")
 
@@ -187,6 +187,9 @@ class PointIndex:
         else:
             with ThreadPoolExecutor(max_workers=4) as workers:
                 list(workers.map(fill, range(0, n, block)))
+        if events:
+            # The non-event API still returns minimum hops, a different quantity.
+            self.metric_depth = hops
         return meters, paths if events else hops
 
     def path(self, source, target):

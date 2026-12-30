@@ -15,14 +15,18 @@ case "$1" in
     git diff --exit-code HEAD -- scripts
     test ! -e "$out/user-paused.json"
     test ! -e "$out/runner.exit"
-    test -s "$out/spatial.json"
+    test -s "$out/spatial.json" || test -s "$out/ordered"
     kill -0 "$(cat "$out/trainer.pid")"
     epoch=$(printf '%02d' "$3")
     test ! -e "$out/evaluation-$epoch.exit"
     work="$out/epoch-updates/joint-$epoch"
     mkdir -p "$out/epoch-updates"
     mkdir "$work" "$work/code"
-    ln -s "$out/spatial.json" "$work/spatial.json"
+    if [[ -s "$out/ordered" ]]; then
+      ln -s "$out/ordered" "$work/ordered"
+    else
+      ln -s "$out/spatial.json" "$work/spatial.json"
+    fi
     ln -s "$out/user-paused.json" "$work/user-paused.json"
     cp scripts/*.py scripts/keypoint_paths.cpp scripts/train_route_world.sh "$work/code/"
     git rev-parse HEAD >"$work/revision.txt"
@@ -33,7 +37,7 @@ import sys
 out, n, path = sys.argv[1:]
 work = Path(path)
 cfg = json.loads((Path(out) / "config.json").read_text())
-if cfg["arm"] != "B" or cfg["mode"] != "rotated-direct-and-diffusion":
+if cfg["arm"] != "B" or cfg["mode"] not in ("rotated-direct-and-diffusion", "ordered-masked-diffusion"):
     raise ValueError("Expected a single continuation arm")
 if (Path(out) / f"evaluation-{int(n):02d}.exit").exists():
     raise ValueError("Missed update window")
@@ -51,6 +55,9 @@ PY
       --stage analysis.exit --progress-interval 0 --description "本轮评测完成，主任务仍有独立回执。$msg" >>wake.log 2>&1 ;;
   --watch)
     cd "$2"
+    if test -s ordered; then
+      msg="顺序扩散从第 42 组迁移，五条路线均按序生成，禁止恢复起点终点先验和第 45 组空间合成数据。核对第 33 组完整混训清单和真实更新。$msg"
+    fi
     echo "$$" > wake.pid
     exec "$wake" --thread "$(cat codex-thread.txt)" --directory "$PWD" \
       --stage "runner.exit:$(cat runner.pid)" --stage preflight.exit --stage features.exit \
@@ -78,6 +85,9 @@ PY
     cd "$src"
     date -u
     args=()
+    if test -s "$out/ordered"; then
+      args+=(--ordered)
+    fi
     if [[ $# == 5 ]]; then
       [[ $5 =~ ^[1-9][0-9]*$ ]]
       test "$code" = "$out/epoch-updates/joint-$(printf '%02d' "$5")/code"
@@ -95,7 +105,10 @@ PY
   *)
     [[ $# == 2 || $# == 3 ]]
     tag=world
-    if [[ -s "$1/../winner.json" && "$(basename "$1")" == B ]]; then
+    if [[ ${3:-} == --ordered ]]; then
+      test -s "$1/../winner.json"
+      tag=world-ordered
+    elif [[ -s "$1/../winner.json" && "$(basename "$1")" == B ]]; then
       tag=world-spatial
       spatial=$(realpath -e "${3:?Pass the audited training pairs}")
       test -s "$spatial"
@@ -120,7 +133,10 @@ PY
     fi
     mkdir "$out"
     mkdir "$out/code"
-    if [[ $tag == world-spatial ]]; then
+    if [[ $tag == world-ordered ]]; then
+      echo "ordered-masked-diffusion" >"$out/ordered"
+      printf '%s\n' "$out/code" >"$out/active-code.path"
+    elif [[ $tag == world-spatial ]]; then
       cp "$spatial" "$out/spatial.json"
     elif [[ $# == 3 ]]; then
       printf '%s\n' "$previous" > "$out/previous.path"
