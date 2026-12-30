@@ -346,6 +346,7 @@ def test_replay_skips_completed_controls_without_training(tmp_path, monkeypatch)
         path.mkdir(parents=True)
         if name == "grpo":
             (path/"best-eval").mkdir()
+        (out/name/"inherited.json").write_text('{"tag":"joint-07"}')
         for key in ("text-checks", "roster"):
             (out/name/f"{key}.json").write_text("[]")
             (tmp_path/f"{key}.json").write_text("[]")
@@ -355,13 +356,19 @@ def test_replay_skips_completed_controls_without_training(tmp_path, monkeypatch)
     ctx = N()
     arm = N(module=torch.nn.Linear(2, 2), opt=N(state={}))
     monkeypatch.setattr(phase, "verified_training", lambda *a: None)
-    monkeypatch.setattr(phase, "sources", lambda *a, **kw: None)
+    monkeypatch.setattr(phase, "sources", lambda *a, **kw: ({}, {"tag":"joint-07"}, tmp_path))
+    def restore(context, trial, path, summary, *, fresh):
+        assert path == parent and fresh
+        context.archive = summary["tag"]
+        return summary
+    monkeypatch.setattr(phase, "restore_selected", restore)
     monkeypatch.setattr(phase.human, "make_training_arm", lambda *a, **kw: (ctx, arm))
     monkeypatch.setattr(phase.human, "verify_inputs", lambda *a: None)
     for key in ("set_per_process_memory_fraction", "empty_cache", "reset_peak_memory_stats", "max_memory_allocated"):
         monkeypatch.setattr(torch.cuda, key, lambda *a: 0)
     seen = []
     def verify(root, ref, folder, name, context, trial):
+        assert context.archive == "joint-07"
         assert trial.folder == folder/name/"B/joint"
         assert context.objectives == d.OBJECTIVES[name]
         seen.append((name, context.resume_train_probes))

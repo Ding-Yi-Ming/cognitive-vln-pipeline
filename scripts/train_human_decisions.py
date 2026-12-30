@@ -547,12 +547,17 @@ def verified_training(out):
 def finish_controls(root, parent, out, roster_run, work):
     """Evaluate saved selections sequentially with one model and no training loop."""
     verified_training(out)
-    sources(root, parent, roster_run, trial=True)
+    _, summary, _ = sources(root, parent, roster_run, trial=True)
     if out != roster_run/"controls" or parent != Path((out/"archive.path").read_text().strip()):
         raise ValueError("Different control inputs")
     torch.cuda.set_per_process_memory_fraction(CONTROL_MEMORY_FRACTION)
     ctx, arm = human.make_training_arm(root, parent, work, check_control=False)
     human.verify_inputs(roster_run, work)
+    # The archive's frozen language prefix had already been tuned in group 42.
+    # Load that reference before finish() compares it with each trained policy.
+    inherited = restore_selected(ctx, arm, parent, summary, fresh=True)
+    if any(inherited != t.read(out/name/"inherited.json") for name in CONTROLS):
+        raise ValueError("Different frozen archive for the saved controls")
     ctx.supervised_only, ctx.decision_phase = False, True
     for name in CONTROLS:
         done = out/f"trial-{name}.exit"
