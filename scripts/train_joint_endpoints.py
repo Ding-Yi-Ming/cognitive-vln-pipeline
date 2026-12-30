@@ -17,6 +17,7 @@ import keypoint_grpo as pg
 import keypoint_plan_recovery as recovery
 import keypoint_ranking as ranking
 import keypoint_replan as replan
+import keypoint_verifier as verifier
 import train_route_adaptation as t
 from keypoint_plan import destination_loss
 from keypoint_yaw import check_view, pose_view
@@ -527,6 +528,7 @@ def backward_online(loss, words, proxy):
 def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, average=None, turns=0, step=None):
     net, opt = arm.module, arm.opt
     ordered = getattr(net, "ordered", False)
+    walking = getattr(net.critic, "route_verifier", False)
     retrain = hasattr(net.critic, "review")
     matched = getattr(arm, "matched_five", False)
     sources = None
@@ -574,7 +576,14 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
         examples = [critic_examples(state, b.starts, groups, stops, stats["own"], comparator),
                     critic_examples(state, b.starts, shared, stops, stats["shared"], comparator)]
         # Detached activations allow an optimizer step exclusively on the critic.
-        if retrain:
+        if walking:
+            verification, walk_audit = verifier.train_evidence(
+                net.critic, state, b, groups, stops, examples, ctx.walk_pairs, audit)
+            hits, valid, pairs = verification
+            stats["own"].update(prefixes=valid.sum(), prefix_hits=(valid & hits).sum(),
+                                paired=0 if pairs is None else len(pairs[1]))
+            critic = verifier.verification_loss(net.critic.train(), examples, verification, True)
+        elif retrain:
             items = replan.train_review(net, state, b, groups, examples, stops, geom, deploy, audit)
             reviewed, review_audit = replan.review_loss(net.critic.train(), items, audit)
             critic = .5 * (reviewed + score_loss(net.critic, examples[1:], True))
@@ -594,12 +603,13 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     opt.step()
     opt.zero_grad(set_to_none=True)
 
-    # Differentiate endpoint labels through the updated, fixed comparator into
-    # the policy's coverage and language tokens. The comparator is never a reward.
+    # The verifier reads the shared map and language directly. It does not
+    # backpropagate through the generator's choices or supply a policy reward.
     net.critic.eval().requires_grad_(False)
     try:
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            feedback = score_loss(net.critic, examples, False, listwise=matched)
+            feedback = (verifier.verification_loss(net.critic, examples, verification, False)
+                        if walking else score_loss(net.critic, examples, False, listwise=matched))
             loss = JOINT_WEIGHT * feedback
             if reinforcement is not None:
                 loss = loss + pg.WEIGHT * reinforcement
@@ -607,8 +617,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                 contrast, task_audit = replan.task_loss(state, b, groups, ctx.competitors, audit)
                 loss = loss + replan.AUX_WEIGHT * contrast
         if audit:
-            gradients = torch.autograd.grad(feedback, (state.nodes if ordered else state.destination,
-                                                        state.joint_words),
+            observation = state.map_memory.local if walking else (state.nodes if ordered else state.destination)
+            gradients = torch.autograd.grad(feedback, (observation, state.joint_words),
                                             retain_graph=True)
             link = [float(g.float().norm()) for g in gradients]
         backward_online(loss, words, proxy)
@@ -699,6 +709,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
         if ordered:
             checks["greedy_plans"] = [p.points for p in anchors]
             checks["proposals"] = [[p.points for p in group] for group in groups]
+            if walking:
+                checks["walk_verifier"] = walk_audit
     else:
         checks = None
     return values, checks
@@ -801,6 +813,12 @@ def train_steps(ctx, arm, epoch, *, added=None):
                     sum(online_counts[k] for k in ("terminal", "turn", "destination_only")))
                 or stats[src]["own"]["groups"] != seen[src] or stats[src]["shared"]["groups"] != seen[src]):
             raise ValueError("Incomplete joint updates")
+    if getattr(arm.module.critic, "route_verifier", False):
+        for source in stats.values():
+            for key in ("prefixes", "prefix_hits"):
+                source["own"][key] = int(source["own"][key])
+        if sum(s["own"]["paired"] for s in stats.values()) != len(ctx.walk_pairs):
+            raise ValueError("Missing reciprocal instruction contrasts")
     t.check_frozen(ctx)
     print("Online policy rollouts", epoch, {src: s["online"] for src, s in stats.items()}, flush=True)
     yield dict(batches=len(ctx.data), examples=seen, points=points, seconds=elapsed, times=seconds,

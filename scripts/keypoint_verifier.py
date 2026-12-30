@@ -1,0 +1,241 @@
+"""Verify a rolling plan by walking its executed edges, with no goal input."""
+
+from collections import defaultdict
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+from keypoint_comparison import EndpointCritic, site_table
+from keypoint_ranking import Proposal, ranking_loss, targets
+from keypoint_world import frame_vector, prepare_scene
+
+
+def prefix_tree(index, groups, starts, device):
+    """Share a state up to the last common edge, never after reconvergence.
+
+    'parent' is local to a task's tree. Each query can see just its own
+    ancestors and itself, irrespective of candidate order or the other walks.
+    """
+    trees = []
+    for group, start in zip(groups, starts, strict=True):
+        children = {}
+        nodes, parents, ends = [index.column[start.node]], [0], []
+        for plan in group:
+            if not plan.route or plan.route[0] != start.node:
+                raise ValueError("Candidate belongs to a different departure")
+            parent = 0
+            for row in plan.route[1:]:
+                key = parent, row
+                if key not in children:
+                    children[key] = len(nodes)
+                    nodes.append(index.column[row])
+                    parents.append(parent)
+                parent = children[key]
+            ends.append(parent)
+        trees.append((nodes, parents, ends))
+
+    size = max(len(t[0]) for t in trees)
+    columns = np.zeros((len(trees), size), dtype=np.int64)
+    previous = np.zeros_like(columns)
+    ancestors = np.zeros((*columns.shape, size), dtype=bool)
+    for i, (nodes, parents, _) in enumerate(trees):
+        columns[i, :len(nodes)] = nodes
+        previous[i, :len(nodes)] = parents
+        for j, p in enumerate(parents):
+            ancestors[i, j] = ancestors[i, p]
+            ancestors[i, j, j] = True
+    last = np.asarray([t[2] for t in trees], dtype=np.int64)
+    return tuple(torch.from_numpy(x).to(device, non_blocking=True)
+                 for x in (columns, previous, ancestors, last))
+
+
+@torch.no_grad()
+def evidence(m, rotation, cols, parent, ancestors):
+    """Arrive in the previous egocentric frame, then look around in the new one."""
+    if not hasattr(m.index, "_route_observations"):
+        m.index._route_observations = prepare_scene(m)
+    batch = torch.arange(len(cols), device=cols.device)[:, None]
+    pos = m.xyz[m.rows[cols]].float()
+    delta = pos - pos[batch, parent]
+    xz = delta[..., (0, 2)]
+    first = -rotation[:, (0, 2), 2].float()
+    initial = F.normalize(first, dim=-1)
+    # Use the latest horizontal movement on this branch. Vertical edges
+    # and the zero-edge STOP at departure preserve the prior heading.
+    moved = xz.square().sum(-1) > 1.e-8
+    ids = torch.arange(cols.size(1), device=cols.device)
+    recent = (ancestors & moved[:, None]).long().mul_(ids).amax(-1)
+    heading = torch.cat((initial[:, None], F.normalize(xz[:, 1:], dim=-1)), 1)[batch, recent]
+    incoming = heading[batch, parent]
+    motion = torch.cat((frame_vector(delta, incoming),
+                        frame_vector(pos - pos[:, :1], initial[:, None])), -1)
+    landmarks = m.index._route_observations[1][cols]
+    relative = m.xyz[landmarks.clamp_min(0)].float() - pos[:, :, None]
+    offsets = torch.cat((frame_vector(relative, heading[:, :, None]),
+                         frame_vector(relative + delta[:, :, None], incoming[:, :, None])), -1)
+    return motion, landmarks, offsets.masked_fill((landmarks < 0)[..., None], 0.)
+
+
+class RouteCritic(EndpointCritic):
+    """Reuse the two trained blocks for grounding and causal history.
+
+    Use what was already known at the preceding location and what the
+    current edge reveals. No direct endpoint hidden state, proposed length,
+    future path, teacher or outcome is an input. Score STOP at the last prefix.
+    """
+
+    route_verifier = True
+
+    @staticmethod
+    def inputs(state, groups, nearby, starts, *, owners=None):
+        m = state.map_memory
+        rows = slice(None) if owners is None else owners
+        tree = prefix_tree(m.index, groups, starts, m.rows.device)
+        cols, parent, ancestors, last = tree
+        motion, landmarks, offsets = evidence(m, state.rotation[rows], cols, parent, ancestors)
+        sites = site_table(m, nearby).descriptions
+        objects = m.native[landmarks.clamp_min(0)].masked_fill((landmarks < 0)[..., None], 0.)
+        # These map features predate sampling. The child sees the contextual
+        # memory of the parent only. Siblings have identical prior knowledge.
+        owner = torch.arange(len(state.here), device=cols.device)[rows]
+        past = state.nodes[owner[:, None], cols.gather(1, parent)]
+        return (cols, ancestors, last, state.joint_words[rows], state.valid[rows, 1:],
+                sites, m.local[m.rows[cols]], motion, objects, offsets, landmarks >= 0,
+                state.task[rows, 1:], past)
+
+    def forward(self, cols, ancestors, last, words, visible, sites, local, motion,
+                objects, offsets, seen, aligned_words, past, *, return_steps=False):
+        task = self.words(words.float()) + aligned_words
+        place = self.site(sites.float())[cols] + local + self.turn(motion) + past
+        # Depth is measured on the physical path, never by the order of
+        # proposals in the trie or the fraction of the route remaining.
+        depth = ancestors.sum(-1) - 1
+        freq = torch.arange(0, place.size(-1), 2, device=place.device) / place.size(-1)
+        phase = depth[..., None] * (10000. ** -freq)
+        pos = torch.stack((phase.sin(), phase.cos()), -1).flatten(-2).to(place.dtype)
+        x = self.ground(place + pos, task, visible[:, None])
+
+        # Select among individual, oriented instances and the site itself.
+        # The site is always available, also on geometry-only maps.
+        items = torch.cat((local[:, :, None], objects + self.turn(offsets)), 2)
+        valid = F.pad(seen, (1, 0), value=True)
+        attended = F.scaled_dot_product_attention(
+            self.compare.norm(x)[:, :, None], items, items, valid[:, :, None]).squeeze(2)
+        history = self.compare(x + attended, visible=ancestors)
+        # A second read lets previously seen events change the word being checked.
+        aligned = self.ground(history, task, visible[:, None])
+        steps = self.predict(aligned).squeeze(-1).float()
+        terminal = steps.gather(1, last)
+        return (terminal, steps) if return_steps else terminal
+
+
+def matched_walks(batches, memories, budget):
+    """Pair training commands with the same pose and disjoint success sets.
+
+    Both commands see the very same two walks, with opposite answers. Only
+    genuine verified training walks are used. They never enter policy sampling.
+    """
+    poses = defaultdict(list)
+    for b in batches:
+        if b.labels is None:
+            continue
+        for start, row in zip(b.starts, b.rows, strict=True):
+            poses[b.scene, start.node, tuple(start.rotation)].append(
+                (start.eid, frozenset(row["stops"]), tuple(row["route"])))
+    pairs = {}
+    for (scene, node, _), tasks in poses.items():
+        # Each instruction occurs at most once. Keep the two directions
+        # equally represented even if paraphrase counts differ.
+        pending = sorted(tasks)
+        while pending:
+            left = pending.pop()
+            j = next((i for i, t in enumerate(pending) if left[1].isdisjoint(t[1])), None)
+            if j is None:
+                continue
+            right = pending.pop(j)
+            links = memories[scene].index.graph.links
+            for _, accepted, route in (left, right):
+                if (route[0] != node or route[-1] not in accepted or len(route) > budget + 1
+                        or any(v not in links[u] for u, v in zip(route, route[1:]))):
+                    raise ValueError("Unverified training walk in paired comparison")
+            group = [Proposal(t[2][1:], t[2], True) for t in (left, right)]
+            pairs[left[0]] = pairs[right[0]] = group
+    return pairs
+
+
+def prefix_labels(index, features, groups, starts, stops, keep):
+    """Would STOP here succeed? A negative label says nothing about continuing."""
+    cols, ancestors, last = features[:3]
+    accepted = np.zeros((len(groups), len(index.rows)), dtype=bool)
+    for i, start in enumerate(starts):
+        accepted[i, [index.column[u] for u in stops[start.eid]]] = True
+    success = torch.from_numpy(accepted).to(cols.device, non_blocking=True).gather(1, cols)
+    complete = torch.tensor([[q.complete for q in g] for g in groups], device=cols.device)
+    batch = torch.arange(len(cols), device=cols.device)[:, None]
+    # The listwise objective has one vote per distinct endpoint. A different
+    # walk to that same endpoint still has to learn the same STOP outcome.
+    valid = (ancestors[batch, last] & complete[:, :, None]).any(1)
+    covered = torch.zeros_like(cols).scatter_add_(1, last, keep.long())
+    valid &= covered == 0
+    return success, valid
+
+
+def train_evidence(critic, state, batch, groups, stops, examples, pairs, audit):
+    """Construct all labels after extracting the unlabelled observations."""
+    features, truth, keep = examples[0]
+    hit, valid = prefix_labels(state.index, features, groups, batch.starts, stops, keep)
+    owners = [i for i, s in enumerate(batch.starts) if s.eid in pairs]
+    extra = None
+    if owners:
+        starts = [batch.starts[i] for i in owners]
+        alternatives = [pairs[s.eid] for s in starts]
+        positive, both = targets(alternatives, starts, stops)
+        if not both.all() or not (positive.sum(-1) == 1).all():
+            raise ValueError("Pair is not an unambiguous instruction contrast")
+        inputs = critic.inputs(state, alternatives, state.geometry[1], starts, owners=owners)
+        extra = inputs, positive.to(hit.device), both.to(hit.device)
+    proof = None
+    if audit:
+        cols, ancestors, last = features[:3]
+        terminal = hit.gather(1, last)
+        if not torch.equal(terminal[keep], truth.bool()[keep]):
+            raise ValueError("Inconsistent physical STOP labels")
+        # Reconstruct paths from exactly the ancestor mask the network saw.
+        # This also catches row/column confusion and accidental sibling access.
+        nodes = state.index.rows[cols[0].tolist()]
+        histories = ancestors[0, last[0]].cpu().numpy()
+        labels = hit[0].cpu().numpy()
+        first = []
+        for q, mask in zip(groups[0], histories, strict=True):
+            route, success = nodes[mask].tolist(), labels[mask].tolist()
+            if (tuple(route) != q.route
+                    or success != [u in stops[batch.starts[0].eid] for u in q.route]):
+                raise ValueError("Incorrect route history or intermediate STOP label")
+            first.append(dict(route=route, success=success))
+        proof = dict(prefixes=int(valid.sum()), successes=int((valid & hit).sum()),
+                     paired=len(owners), words=list(features[3].shape), first=first)
+    return (hit, valid, extra), proof
+
+
+def verification_loss(critic, examples, supervision, detach):
+    """Keep five-way endpoint selection primary and calibrate earlier stops."""
+    hit, valid, extra = supervision
+
+    def score(example):
+        features, truth, keep = example
+        if detach:
+            features = tuple(x.detach() for x in features)
+        final, steps = critic(*features, return_steps=True)
+        return ranking_loss(final, truth, keep, listwise=True), steps
+
+    own, steps = score(examples[0])
+    shared, _ = score(examples[1])
+    losses = F.binary_cross_entropy_with_logits(steps, hit.float(), reduction="none")
+    # Normalize per instruction, so a long walk does not outweigh a short one.
+    per_task = (losses * valid).sum(1) / valid.sum(1).clamp_min(1)
+    loss = .5 * (own + shared) + .25 * per_task.mean()
+    if extra is not None:
+        contrast, _ = score(extra)
+        loss = loss + contrast * (len(extra[1]) / len(hit))
+    return loss

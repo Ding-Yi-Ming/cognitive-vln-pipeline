@@ -15,7 +15,7 @@ import torch
 import keypoint_added_routes as added
 import train_joint_endpoints as j
 import train_route_adaptation as t
-from keypoint_comparison import ArrivalCritic
+from keypoint_verifier import RouteCritic, matched_walks
 from keypoint_direct import direct_plan, direct_sites, prepare_direct, stop_comparison
 from keypoint_layers import FlatGraph
 from keypoint_ordered import OrderedPolicy, demonstrated_exits
@@ -34,6 +34,7 @@ RATES = {
 MODES = ("A", "B")
 ORDERED = "ordered-masked-diffusion"
 ARRIVAL_READ = "confirmed-history-per-word-and-egocentric-map"
+ORDERED_CRITIC = "causal-physical-walk-stop"
 ORDERED_RATES = dict(RATES, policy=1.0e-5, critic=3.0e-5)
 
 
@@ -160,7 +161,7 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
     t.write(ctx.out / "text-checks.json", checks)
     net.lower.requires_grad_(False)
     net.map_encoder = FlatGraph(ctx.c).cuda()
-    critic = ArrivalCritic if ordered else j.ranking.EndpointCritic
+    critic = RouteCritic if ordered else j.ranking.EndpointCritic
     net.critic = critic(ctx.c["model"], t.WIDTHS["endpoint"]).cuda()
     if continuing:
         net.navigation.refine = AlongRoute(ctx.c, "B").cuda()
@@ -206,19 +207,23 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
     )
     if ordered:
         net.training_exits = demonstrated_exits(ctx.data, ctx.maps.memories)
+        ctx.walk_pairs = matched_walks(ctx.data, ctx.maps.memories, net.budget)
+        print("Verified reciprocal instruction contrasts", len(ctx.walk_pairs), flush=True)
         ctx.expansion = added.AddedRoutes(ctx.catalog, ctx.base, ctx.maps)
         ctx.expansion.encoder = tok, net.lower
         ctx.ev.decision = ctx.seen.decision = "rank_five_rolling_prefix_plans_then_execute"
         cfg["policy"].update(credit="all executed horizon, move and STOP decisions")
         cfg.update(
             mode=ORDERED, arm="B", decision=ctx.ev.decision, rates=ORDERED_RATES,
-            ordered_read=ARRIVAL_READ,
+            ordered_read=ARRIVAL_READ, ordered_critic=ORDERED_CRITIC,
+            paired_commands=len(ctx.walk_pairs),
             branch_loss="same-origin demonstrated exits on human maps, feasible exits on other maps",
             original_action_targets=ctx.points, inherited_tensors=len(weights)-1,
             removed=["condition.weight"], initialized=["halt.weight"],
             optimizer="fresh AdamW after changing the decoder",
             destination_objective=None, train_candidates="one greedy and four sampled rolling plans",
-            extra_train_peaks=0, contrasts=[], scoring="only completed candidates after generation",
+            extra_train_peaks=0, contrasts=[],
+            scoring="rank completed walks by causal STOP evidence, train on prefixes and paired commands",
             reward="executed success on the instruction's own samples",
             map_frames=dict(training="quarter turn map and pose jointly", execution="original frame"),
             catalog=str(ctx.catalog), available=ctx.expansion.counts, cycles=added.CYCLE,
@@ -594,6 +599,8 @@ def validate_round(root, out, arms, results, epoch):
             stats["revision"] = (getattr(ctx, "update_dir", out) / "revision.txt").read_text().strip()
             if getattr(arm.module, "ordered", False):
                 stats["ordered_read"] = ARRIVAL_READ
+                stats["ordered_critic"] = ORDERED_CRITIC
+                stats["paired_commands"] = len(ctx.walk_pairs)
             if hasattr(ctx, "spatial"):
                 stats["spatial_batches"] = ctx.spatial.groups
             if hasattr(ctx, "objective_after"):
@@ -718,7 +725,8 @@ def resume_update(out, work, epoch, ctx, arm):
     cfg = t.read(work / "config.json")
     # A decoder speed update preserves the validated stopping window.
     old = t.read(out / "config.json")
-    changed = cfg["mode"] != ORDERED or cfg.get("ordered_read") != old.get("ordered_read")
+    changed = cfg["mode"] != ORDERED or any(
+        cfg.get(k) != old.get(k) for k in ("ordered_read", "ordered_critic"))
     result = j.restore_joint(ctx, arm, epoch, updated_objective=changed)
     last = arm.rows[-1]
     if last["r2r"]["counts"]["success"] != t.read(out / f"analysis-{epoch:02d}.json")["B"]["counts"]["success"]:
@@ -740,6 +748,9 @@ def resume_update(out, work, epoch, ctx, arm):
         if cfg["mode"] == ORDERED and changed:
             before.update(ordered_read=cfg["ordered_read"], branch_loss=cfg["branch_loss"],
                           objective_after=epoch, early_stop_control=ctx.control)
+            for key in ("ordered_critic", "scoring", "paired_commands"):
+                if key in cfg:
+                    before[key] = cfg[key]
         elif changed:
             before.update(spatial=cfg.get("spatial"), objective_after=epoch)
         t.write(out / name, before)
@@ -796,7 +807,8 @@ def replay_arm(out, arm):
     if not getattr(arm.module, "ordered", False):
         return arm
     training = t.read(arm.folder / "best.json")["training"]
-    if training.get("ordered_read") == ARRIVAL_READ:
+    if (training.get("ordered_read") == ARRIVAL_READ
+            and training.get("ordered_critic") == ORDERED_CRITIC):
         return arm
     for snapshot in (out, *sorted((out / "epoch-updates").glob("joint-*"))):
         rev = snapshot / "revision.txt"
@@ -805,6 +817,16 @@ def replay_arm(out, arm):
             replay = copy.copy(arm)
             replay.module = cls.__new__(cls)
             replay.module.__setstate__(arm.module.__getstate__())
+            if hasattr(arm.module, "critic"):
+                # The same weights have different meanings in the old scorer.
+                # Do not mutate the active model's shared module dictionary.
+                path, name = (("keypoint_verifier.py", "RouteCritic") if training.get("ordered_critic")
+                              else ("keypoint_comparison.py", "ArrivalCritic"))
+                critic = runpy.run_path(str(snapshot / "code" / path))[name]
+                archived = critic.__new__(critic)
+                archived.__setstate__(arm.module.critic.__getstate__())
+                replay.module._modules = arm.module._modules.copy()
+                replay.module.critic = archived
             return replay
     raise ValueError("Missing selected decoder snapshot")
 
