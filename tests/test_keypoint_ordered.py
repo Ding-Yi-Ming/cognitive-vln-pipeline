@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import torch
 from keypoint_comparison import ArrivalCritic
 from keypoint_ordered import OrderedPolicy, conditional_counts, corrupt_suffix, metric_depth, poses
+from keypoint_ordered import arrival_motion, branch_contrast, demonstrated_exits
 from keypoint_paths import PointIndex
 from keypoint_plan import decision_geometry
 from keypoint_world import AlongRoute
@@ -51,6 +52,75 @@ def test_pose_is_last_edge_and_future_is_not_observed():
     assert all(torch.equal(x, y) for x, y in zip(a, b))
     assert not torch.equal(a[0], s.task)
     assert not hasattr(s, "destination") and "condition.weight" not in net.state_dict()
+
+
+def test_refresh_updates_each_word_only_after_moving_and_preserves_old_replay(tmp_path):
+    import train_route_world as w
+    model, m, s = setup()
+    model.eval()
+    owner = torch.arange(2)
+    p = torch.tensor([[1, 2, 4], [3, 4, -1]])
+    n = torch.tensor([2, 0])
+    fresh, left, here = model.progress(s, owner, p, n)
+    assert torch.equal(fresh[1], s.task[1])
+    assert (fresh[0, 1:] != s.task[0, 1:]).any(-1).all()
+    # Changing an uncommitted label cannot affect the query or current frame.
+    p[:, 2] = 3
+    assert torch.equal(fresh, model.progress(s, owner, p, n)[0])
+    (tmp_path / "code").mkdir()
+    (tmp_path / "code/keypoint_ordered.py").write_text(
+        "from keypoint_ordered import OrderedPolicy as Base\nclass OrderedPolicy(Base):\n    archived = True\n")
+    (tmp_path / "revision.txt").write_text("old")
+    w.t.write(tmp_path / "best.json", {"training": {"revision": "old"}})
+    arm = SimpleNamespace(folder=tmp_path, module=model)
+    archived = w.replay_arm(tmp_path, arm)
+    assert archived.module.archived and not hasattr(model, "archived")
+    prior, a, b = archived.module.progress(s, owner, p, n)
+    assert torch.equal(prior, fresh)
+    assert torch.equal(a, left) and torch.equal(b, here)
+    assert torch.equal(here, torch.tensor([2, 1]))
+
+
+def test_branch_geometry_and_gradients_use_current_heading_and_individual_objects():
+    model, m, s = setup()
+    model.eval()
+    with torch.no_grad():
+        model.navigation.refine.delta[-1].weight.normal_(std=.01)
+    here = torch.tensor([1, 1])
+    heading = torch.tensor([[0., -1.], [0., 1.]])
+    motion = arrival_motion(m, here, heading)
+    assert motion[:, 2, 1].tolist() == [1., -1.]
+    assert motion[:, 3, 1].tolist() == [-1., 1.]
+    q = s.task.detach()
+    m.index._route_observations[1][1, 0] = 1
+    y = model.reread(m, q, here, heading, s.remaining)
+    for grad in torch.autograd.grad(y.square().mean(), (m.native, m.local,
+                                   model.navigation.refine.motion[0].weight)):
+        assert torch.isfinite(grad).all() and grad.norm() > 0
+
+
+def test_contrast_requires_a_different_legal_exit_and_excludes_all_success_sites():
+    _, m, _ = setup()
+    starts = [SimpleNamespace(node=2), SimpleNamespace(node=0)]
+    data = [SimpleNamespace(scene="s", starts=starts, labels=torch.tensor([[2, 4], [1, 3]])),
+            SimpleNamespace(scene="s", labels=None)]
+    exits = demonstrated_exits(data, {"s": m})[id(m.index)]
+    assert exits[1].tolist() == [2, 3]
+    scores = torch.zeros(3, 7, requires_grad=True)
+    h = torch.tensor([1, 1, 1])
+    choices = torch.tensor([[2, -1], [2, 3], [2, -1]])
+    stops = torch.tensor([[3], [3], [3]])
+    loss, rival = branch_contrast(m, scores, h, h*4, choices, choices[:, 0], stops,
+                                  torch.tensor([False, False, True]), exits)
+    assert rival.tolist() == [3, -1, -1]
+    loss.backward()
+    assert scores.grad[0, 2] < 0 < scores.grad[0, 3]
+    assert not scores.grad[1:].any()
+    # Even a highly ranked non-demonstrated point on the correct branch is safe.
+    single = torch.tensor([0])
+    _, no_exit = branch_contrast(m, scores[:1], single, h[:1]*4, choices[:1],
+                                  h[:1]*2, stops[:1], h[:1].bool())
+    assert no_exit.item() == -1
 
 
 def test_training_masks_and_stop_have_gradients():
@@ -191,3 +261,10 @@ def test_ordered_speed_update_preserves_stopping_window(tmp_path, monkeypatch):
     assert calls == [dict(updated_objective=False)] and not hasattr(ctx, "objective_after")
     cfg = w.t.read(tmp_path / "config.json")
     assert cfg["early_stop_control"] == 739 and "objective_after" not in cfg
+    w.t.write(work / "config.json", dict(mode=w.ORDERED, ordered_read=w.ARRIVAL_READ,
+                                          branch_loss="training only"))
+    w.resume_update(tmp_path, work, 1, ctx, arm)
+    assert calls[-1] == dict(updated_objective=True)
+    assert ctx.objective_after == 1 and ctx.control == 955
+    cfg = w.t.read(tmp_path / "config.json")
+    assert cfg["ordered_read"] == w.ARRIVAL_READ and cfg["early_stop_control"] == 955

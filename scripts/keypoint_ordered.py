@@ -4,6 +4,7 @@ Only the next decision is committed. No proposed destination is fed into
 the initial read, a later map query, the route length or the comparator.
 """
 
+from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
 
@@ -16,7 +17,8 @@ import keypoint_ranking as ranking
 from keypoint_diffusion import RouteContext
 from keypoint_language import LanguagePolicy
 from keypoint_plan import decision_geometry, plan_losses
-from keypoint_world import prepare_scene
+from keypoint_policy import relative
+from keypoint_world import frame_vector, prepare_scene
 
 
 @dataclass
@@ -80,6 +82,86 @@ def conditional_counts(logits, adjustment, done, left):
     return logits.masked_fill(~valid, -torch.inf)
 
 
+def arrival_motion(m, here, heading):
+    """For each candidate distinguish its bearing from the first physical turn."""
+    paths = m.index._route_observations[0]
+    xyz = m.xyz[m.rows].float()
+    start = xyz[here, None]
+    first = paths[here, :, 0].long()
+    edge = (xyz[first.clamp_min(0)] - start)[..., (0, 2)]
+    turn = relative(F.normalize(edge, dim=-1), heading[:, None])
+    turn = turn.masked_fill((first < 0)[..., None], 0.)
+    member = m.members[m.rows].float()
+    known = member.bool().any(-1)
+    both = known[here, None] & known[None]
+    crossing = both & ((member[here] @ member.T) == 0)
+    return torch.cat((turn, frame_vector(xyz[None] - start, heading[:, None]),
+                      both[..., None], crossing[..., None]), -1)
+
+
+def demonstrated_exits(batches, memories):
+    """Index observed next points from the same physical origin, for training only."""
+    outgoing = defaultdict(lambda: defaultdict(set))
+    for b in batches:
+        if b.labels is None:
+            continue
+        index = memories[b.scene].index
+        for start, route in zip(b.starts, b.labels.tolist(), strict=True):
+            prev = index.column[start.node]
+            for dest in route:
+                if dest < 0:
+                    break
+                outgoing[b.scene][prev].add(dest)
+                prev = dest
+    result = {}
+    for scene, exits in outgoing.items():
+        m = memories[scene]
+        width = max(map(len, exits.values()))
+        table = torch.full((len(m.rows), width), -1, dtype=torch.long)
+        for start, ends in exits.items():
+            table[start, :len(ends)] = torch.tensor(sorted(ends))
+        result[id(m.index)] = table.to(m.rows.device)
+    return result
+
+
+def branch_contrast(m, logits, here, left, choices, target, sites, terminal, exits=None):
+    """Mine plausible wrong exits. Never oppose another acceptable first edge."""
+    row = torch.arange(len(here), device=here.device)
+    paths = m.index._route_observations[0]
+    first = paths[here, :, 0].long()
+    depth = metric_depth(m)[here]
+    with torch.no_grad():
+        good = torch.zeros_like(first)
+        edge = first.gather(1, choices.clamp_min(0))
+        good.scatter_add_(1, edge.clamp_min(0), ((choices >= 0) & (edge >= 0)).long())
+        wrong = (first >= 0) & (depth > 0) & (depth <= left[:, None])
+        wrong &= good.gather(1, first.clamp_min(0)) == 0
+        stops = torch.zeros_like(first)
+        stops.scatter_add_(1, sites.clamp_min(0), (sites >= 0).long())
+        wrong &= ~terminal[:, None] | (stops == 0)
+        if exits is not None:
+            observed = exits[here]
+            allowed = torch.zeros_like(first)
+            allowed.scatter_add_(1, observed.clamp_min(0), (observed >= 0).long())
+            wrong &= allowed > 0
+        # Use detached scene features only for mining. Gradients come from
+        # the same action logits used by the sampler, never a second classifier.
+        local = F.normalize(m.local[m.rows].float(), dim=-1)
+        similarity = local[target] @ local.T
+        # A duplicate object name alone does not imply that this is the right exit.
+        ids = m.index._route_observations[1]
+        desc = m.descriptions[ids.clamp_min(0)].float().masked_fill((ids < 0)[..., None], 0.)
+        cue = F.normalize(desc.sum(1), dim=-1)
+        similarity = similarity + cue[target] @ cue.T
+        priority = (logits.detach() + similarity).masked_fill(~wrong, -torch.inf)
+        value, rival = priority.max(1)
+        valid = value.isfinite()
+    positive = logits.gather(1, choices.clamp_min(0)).masked_fill(choices < 0, -torch.inf)
+    margin = logits[row, rival] - positive.logsumexp(1)
+    loss = F.softplus(margin.masked_fill(~valid, -torch.inf))
+    return loss.mean(), rival.masked_fill(~valid, -1)
+
+
 class OrderedPolicy(LanguagePolicy):
     ordered = True
 
@@ -110,6 +192,23 @@ class OrderedPolicy(LanguagePolicy):
             distance.isfinite(), remaining, self.empty(intent[:, 0]).flatten().float(),
             self.navigation.key(nodes), m, text, rotation)
 
+    def reread(self, m, task, here, heading, left):
+        """Use the existing route reader in the actual arrival frame for every word."""
+        layer = self.navigation.refine
+        motion = arrival_motion(m, here, heading)
+        places = layer.place(m.local[m.rows])[None] + layer.motion(motion)
+        # Do not pool distinct local objects or invent objects on geometric maps.
+        ids = m.index._route_observations[1][here]
+        delta = m.xyz[ids.clamp_min(0)] - m.xyz[m.rows[here], None]
+        objects = layer.object(m.native[ids.clamp_min(0)]) + layer.side(
+            frame_vector(delta.float(), heading[:, None]))
+        memory = torch.cat((places, objects), 1)
+        reachable = metric_depth(m)[here] <= left[:, None]
+        visible = torch.cat((reachable, ids >= 0), 1)
+        words = layer.text(task)
+        read = layer.read.attend(layer.read.norm(words), memory, visible[:, None])
+        return layer.delta(read)
+
     def progress(self, state, owner, prefix, count):
         """Read language against the ordered arrival history, excluding every draft."""
         task = state.task[owner]
@@ -127,11 +226,32 @@ class OrderedPolicy(LanguagePolicy):
         last = (count-1).clamp_min(0)
         query = task[:, :1] + self.reader.norm(history[row, last])[:, None]
         visible = torch.cat((state.valid[owner], past), 1)
-        update = self.intent(query, torch.cat((task, history), 1), visible[:, None])
-        head = torch.where((count > 0)[:, None, None], update, task[:, :1])
         left = torch.where(count > 0, budget[row, last], state.remaining[owner])
         here = torch.where(count > 0, prefix[row, last], state.here[owner])
-        return torch.cat((head, task[:, 1:]), 1), left, here
+        evidence = torch.cat((task, history), 1)
+        # Each observed landmark keeps the arrival's own frame and order. The
+        # current view below supplies the local objects of the latest arrival.
+        m = state.map_memory
+        ids = m.index._route_observations[1][prefix.clamp_min(0)]
+        seen = (ids >= 0) & (pos < count[:, None]-1)[..., None]
+        delta = m.xyz[ids.clamp_min(0)] - m.xyz[m.rows[prefix.clamp_min(0)], None]
+        delta = (delta @ frame.unflatten(-1, (3, 3))).float().masked_fill(~seen[..., None], 0.)
+        r = delta.norm(dim=-1, keepdim=True)
+        loc = F.pad(torch.cat((delta / (1+r), r.log1p(), delta / r.clamp_min(1.e-5)), -1), (0, 3))
+        objects = m.native[ids.clamp_min(0)] + self.reader.spatial(loc)
+        objects = objects + self.navigation.position(pos)[None, :, None]
+        evidence = torch.cat((evidence, objects.flatten(1, 2)), 1)
+        visible = torch.cat((visible, seen.flatten(1)), 1)
+        # No inferred goal, future draft or reference waypoint enters this read.
+        update = self.intent(torch.cat((query, task[:, 1:]), 1), evidence, visible[:, None])
+        heading = -frame[row, last][:, (2, 8)]
+        args = (state.map_memory, update, here, heading, left)
+        if torch.is_grad_enabled():
+            spatial = checkpoint(self.reread, *args, use_reentrant=False, preserve_rng_state=False)
+        else:
+            spatial = self.reread(*args)
+        changed = (count > 0)[:, None] & state.valid[owner]
+        return torch.where(changed[..., None], update + spatial, task), left, here
 
     def distribution(self, state, owner, task, count, left, here):
         # The length head supplies a prior over total lengths. A learned STOP
@@ -173,7 +293,10 @@ class OrderedPolicy(LanguagePolicy):
         logp = next_scores.float().log_softmax(-1)
         selected = logp.gather(1, next_choice.clamp_min(0)).masked_fill(next_choice < 0, -torch.inf)
         action = -.5 * (logp[owner, targets[owner, size]] + selected.logsumexp(1)).mean()
-        loss = count_loss + .5 * (denoise + action)
+        exits = getattr(self, "training_exits", {}).get(id(state.index))
+        contrast, rival = branch_contrast(state.map_memory, next_scores.float(), here, left,
+                                          next_choice, targets[owner, size], sites, size+1 == lengths, exits)
+        loss = count_loss + .5 * (denoise + action + contrast)
         proof = {}
         if audit:
             if (not torch.equal(((choices == targets[..., None]) & (choices >= 0)).any(-1), valid)
@@ -185,6 +308,8 @@ class OrderedPolicy(LanguagePolicy):
                          decision=dict(prefix=size.tolist(), noisy=noisy.tolist(),
                                        current=here.tolist(), remaining=left.tolist(),
                                        next=targets[owner, size].tolist(), stop_at=end.tolist(),
+                                       rival=rival.tolist(), contrast=float(contrast.detach()),
+                                       demonstrated_exits=exits is not None,
                                        stop_correct=int((stop.argmax(1) == lengths).sum())),
                          count=dict(loss=float(count_loss.detach()), target=lengths.tolist(),
                                     predicted=count.argmax(1).tolist(),

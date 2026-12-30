@@ -3,6 +3,7 @@
 import argparse
 import copy
 import os
+import runpy
 import subprocess
 import sys
 from dataclasses import replace
@@ -17,7 +18,7 @@ import train_route_adaptation as t
 from keypoint_comparison import ArrivalCritic
 from keypoint_direct import direct_plan, direct_sites, prepare_direct, stop_comparison
 from keypoint_layers import FlatGraph
-from keypoint_ordered import OrderedPolicy
+from keypoint_ordered import OrderedPolicy, demonstrated_exits
 from keypoint_spatial_training import SpatialTraining, WEIGHT
 from keypoint_world import AUX_WEIGHT, AlongRoute
 from keypoint_yaw import average_stops, map_view, pose_view
@@ -32,6 +33,7 @@ RATES = {
 }
 MODES = ("A", "B")
 ORDERED = "ordered-masked-diffusion"
+ARRIVAL_READ = "confirmed-history-per-word-and-egocentric-map"
 ORDERED_RATES = dict(RATES, policy=1.0e-5, critic=3.0e-5)
 
 
@@ -203,12 +205,15 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
         control=ctx.control,
     )
     if ordered:
+        net.training_exits = demonstrated_exits(ctx.data, ctx.maps.memories)
         ctx.expansion = added.AddedRoutes(ctx.catalog, ctx.base, ctx.maps)
         ctx.expansion.encoder = tok, net.lower
         ctx.ev.decision = ctx.seen.decision = "rank_five_rolling_prefix_plans_then_execute"
         cfg["policy"].update(credit="all executed horizon, move and STOP decisions")
         cfg.update(
             mode=ORDERED, arm="B", decision=ctx.ev.decision, rates=ORDERED_RATES,
+            ordered_read=ARRIVAL_READ,
+            branch_loss="same-origin demonstrated exits on human maps, feasible exits on other maps",
             original_action_targets=ctx.points, inherited_tensors=len(weights)-1,
             removed=["condition.weight"], initialized=["halt.weight"],
             optimizer="fresh AdamW after changing the decoder",
@@ -587,6 +592,8 @@ def validate_round(root, out, arms, results, epoch):
         with t.k.stage(ctx.out, f"r2r-{epoch:02}"):
             stats = results[arm.name]
             stats["revision"] = (getattr(ctx, "update_dir", out) / "revision.txt").read_text().strip()
+            if getattr(arm.module, "ordered", False):
+                stats["ordered_read"] = ARRIVAL_READ
             if hasattr(ctx, "spatial"):
                 stats["spatial_batches"] = ctx.spatial.groups
             if hasattr(ctx, "objective_after"):
@@ -710,13 +717,18 @@ def resume_update(out, work, epoch, ctx, arm):
     check_boundary(out, epoch)
     cfg = t.read(work / "config.json")
     # A decoder speed update preserves the validated stopping window.
-    changed = cfg["mode"] != ORDERED
+    old = t.read(out / "config.json")
+    changed = cfg["mode"] != ORDERED or cfg.get("ordered_read") != old.get("ordered_read")
     result = j.restore_joint(ctx, arm, epoch, updated_objective=changed)
     last = arm.rows[-1]
     if last["r2r"]["counts"]["success"] != t.read(out / f"analysis-{epoch:02d}.json")["B"]["counts"]["success"]:
         raise ValueError("Mismatched saved evaluation")
     if changed:
         ctx.objective_after = epoch
+        if cfg["mode"] == ORDERED:
+            ctx.control = max(r["r2r"]["counts"]["success"] for r in arm.rows)
+    elif "objective_after" in old:
+        ctx.objective_after = old["objective_after"]
     result.update(revision=(work / "revision.txt").read_text().strip(),
                   old_revision=last["training"]["revision"], first_epoch=epoch+1,
                   spatial=cfg.get("spatial"), learning_rates={g["name"]: g["lr"] for g in arm.opt.param_groups})
@@ -725,7 +737,10 @@ def resume_update(out, work, epoch, ctx, arm):
         t.write(work / Path(name).parent / "prior-config.json", before)
         before.update(optimizer="continued AdamW, original moments and steps",
                       active_revision=result["revision"])
-        if changed:
+        if cfg["mode"] == ORDERED and changed:
+            before.update(ordered_read=cfg["ordered_read"], branch_loss=cfg["branch_loss"],
+                          objective_after=epoch, early_stop_control=ctx.control)
+        elif changed:
             before.update(spatial=cfg.get("spatial"), objective_after=epoch)
         t.write(out / name, before)
     t.write(work / "resumed.json", result)
@@ -776,6 +791,24 @@ def run(root, parent, out, previous=None, after=0, ordered=False):
     train_and_evaluate(root, parent, out, arms, 0)
 
 
+def replay_arm(out, arm):
+    """Use the winning epoch's archived decoder for independent final evaluation."""
+    if not getattr(arm.module, "ordered", False):
+        return arm
+    training = t.read(arm.folder / "best.json")["training"]
+    if training.get("ordered_read") == ARRIVAL_READ:
+        return arm
+    for snapshot in (out, *sorted((out / "epoch-updates").glob("joint-*"))):
+        rev = snapshot / "revision.txt"
+        if rev.is_file() and rev.read_text().strip() == training["revision"]:
+            cls = runpy.run_path(str(snapshot / "code/keypoint_ordered.py"))["OrderedPolicy"]
+            replay = copy.copy(arm)
+            replay.module = cls.__new__(cls)
+            replay.module.__setstate__(arm.module.__getstate__())
+            return replay
+    raise ValueError("Missing selected decoder snapshot")
+
+
 def train_and_evaluate(root, parent, out, arms, epoch):
     with t.k.stage(out, "fit"):
         active = arms
@@ -794,7 +827,8 @@ def train_and_evaluate(root, parent, out, arms, epoch):
             t.exit_if_paused(out)
             bind(ctx, arm)
             with t.k.stage(ctx.out, "verify"):
-                t.finish(t.evaluation_context(ctx, arm), arm)
+                replay = replay_arm(out, arm)
+                t.finish(t.evaluation_context(ctx, replay), replay)
                 dest = arm.folder / "best-eval"
                 for split in ("rxr-en", "val_seen"):
                     ref = dest / f"parent-{split}.json"
