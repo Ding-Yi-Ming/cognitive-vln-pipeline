@@ -28,6 +28,26 @@ def setup():
     return model, m, state
 
 
+def test_relative_arrivals_distinguish_opposite_turns_under_world_yaw():
+    from keypoint_yaw import pose_view, relative_frames
+
+    base = torch.eye(3)[None]
+    frames = torch.stack([pose_view(base, k) for k in (1, 3, 2, 0)], 1)
+    ref = relative_frames(base, frames.flatten(-2))
+    assert ref[0, :, 2].tolist() == [1., -1., 0., 0.]
+    assert ref[0, :, 8].tolist() == [0., 0., -1., 1.]
+    for degrees in (17., 37., 90., 181., 275.):
+        theta = torch.deg2rad(torch.tensor(degrees))
+        c, s = theta.cos(), theta.sin()
+        q = torch.tensor([[c, 0., s], [0., 1., 0.], [-s, 0., c]])
+        rotated_frames = (q @ frames).flatten(-2)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            observed = relative_frames(q[None], rotated_frames)
+        torch.testing.assert_close(observed, ref)
+        # A real in-place turn changes relative orientation on the same route.
+        assert not torch.allclose(relative_frames(q[None], frames.flatten(-2)), ref)
+
+
 def test_weighted_physical_cost_is_not_minimum_hops():
     graph = SimpleNamespace(links={0: {1: SimpleNamespace(length=4.), 2: SimpleNamespace(length=1.)},
                                    1: {}, 2: {1: SimpleNamespace(length=1.)}})

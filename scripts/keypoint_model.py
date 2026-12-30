@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Optional
 
 import torch
 from c8_actions import C8, NAV2
@@ -69,6 +70,7 @@ class KeypointMap:
     rows: torch.Tensor
     approach: torch.Tensor
     passages: torch.Tensor
+    axes: Optional[torch.Tensor] = None
 
 
 class GraphInputs(MemoryAdapter):
@@ -182,6 +184,10 @@ class KeypointMaps(torch.nn.Module):
         ):
             raise ValueError("Unverified or training-time validation building")
         base = map_view(base, turns)
+        prepare = getattr(self, "prepare_frame", None)
+        if prepare is not None:
+            base, axes = prepare(base)
+            base = replace(base, axes=axes)
         with torch.autocast(self.device.type, enabled=self.device.type == "cuda", dtype=torch.bfloat16):
             native, local = self.model(base)
         return replace(base, native=native, local=local)

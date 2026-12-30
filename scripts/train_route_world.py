@@ -33,7 +33,7 @@ RATES = {
 }
 MODES = ("A", "B")
 ORDERED = "ordered-masked-diffusion"
-ARRIVAL_READ = "ordered-quarter-pooled-map-and-pose"
+ARRIVAL_READ = "ordered-building-axes-relative-arrivals"
 ORDERED_CRITIC = "causal-walk-separate-instances"
 ORDERED_RATES = dict(RATES, policy=1.0e-5, critic=3.0e-5)
 
@@ -224,8 +224,10 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
             destination_objective=None, train_candidates="one greedy and four sampled rolling plans",
             extra_train_peaks=0, contrasts=[],
             scoring="causal STOP with separate instances and train-only pairwise policy calibration",
-            frame_pool="four static encodings per map, four absolute pose embeddings, one rolling policy",
+            frame_pool="align building axes before four static encodings, pool departure, encode arrival relative to departure",
             reward="executed success on the instruction's own samples",
+            # Physical input and executor frames stay fixed across revisions.
+            # The internal change of basis belongs to the trained reader above.
             map_frames=dict(training="quarter turn map and pose jointly", execution="original frame"),
             catalog=str(ctx.catalog), available=ctx.expansion.counts, cycles=added.CYCLE,
             auxiliary_weight=added.WEIGHT, synthetic_spatial_pairs=0,
@@ -400,6 +402,7 @@ def bind(ctx, arm):
     # A single worker owns the immutable scene tensors. Swap only at an optimizer
     # boundary, never within a gradient, checkpoint recomputation or validation.
     ctx.maps.model = arm.module.map_encoder
+    ctx.maps.prepare_frame = getattr(arm.module, "prepare_frame", None)
 
 
 def audit(root, ctx, folder, dest, reference=None, split="r2r"):
@@ -897,9 +900,9 @@ def train_and_evaluate(root, parent, out, arms, epoch):
     with t.k.stage(out, "verify"):
         for ctx, arm in arms:
             t.exit_if_paused(out)
-            bind(ctx, arm)
             with t.k.stage(ctx.out, "verify"):
                 replay = replay_arm(out, arm)
+                bind(ctx, replay)
                 t.finish(t.evaluation_context(ctx, replay), replay)
                 dest = arm.folder / "best-eval"
                 for split in ("rxr-en", "val_seen"):

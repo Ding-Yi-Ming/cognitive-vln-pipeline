@@ -150,6 +150,7 @@ class AddedRoutes:
             if sc not in self.extra.memories:
                 ExpandedMaps.add_building(self.extra, self.scale, sc)
             self.extra.model = net.map_encoder
+            self.extra.prepare_frame = getattr(ctx.maps, "prepare_frame", None)
             m = KeypointMaps.forward(self.extra, self.extra.memories[sc])
         else:
             m = ctx.maps(ctx.maps.memories[sc])

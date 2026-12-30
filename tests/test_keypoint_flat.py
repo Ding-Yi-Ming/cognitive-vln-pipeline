@@ -57,10 +57,12 @@ def case():
     return net,maps,m
 
 
-def test_four_way_ordered_features_keep_physical_directions_and_gradients(case):
+@pytest.mark.parametrize("align", [False, True])
+def test_four_way_ordered_features_keep_physical_directions_and_gradients(case, align):
+    from train_route_world import bind
     from keypoint_ordered import OrderedPolicy
     from keypoint_world import AlongRoute
-    from keypoint_yaw import pose_view
+    from keypoint_yaw import check_view, pose_view
 
     _, maps, m = case
     m.link_features[:, :3] = m.xyz[m.links[1]] - m.xyz[m.links[0]]
@@ -69,6 +71,8 @@ def test_four_way_ordered_features_keep_physical_directions_and_gradients(case):
                policy=dict(edge_budget=7), navigation=dict(success_m=3.))
     net = OrderedPolicy(cfg)
     net.map_encoder = maps.model
+    if align:
+        bind(SimpleNamespace(maps=maps), SimpleNamespace(module=net))
     net.navigation.refine = AlongRoute(cfg, "B")
     net.eval()
     here = torch.tensor([0, 1])
@@ -81,7 +85,10 @@ def test_four_way_ordered_features_keep_physical_directions_and_gradients(case):
     def read(turn, heading):
         memory = net.encode(maps(m, turns=turn)).memory
         assert memory.index is m.index and memory.rows is m.rows
+        assert (memory.axes is not None) == align
         inputs = here, depth.float(), depth, words, mask, pose_view(rotation, heading)
+        if turn == heading:
+            check_view(m, memory, here, rotation, inputs[-1], turn)
         state = net.read_departure(memory, inputs)
         task, left, node = net.progress(state, torch.arange(2), prefix, count)
         return memory.native, memory.local, state.task, state.nodes, task, left, node
@@ -107,6 +114,54 @@ def test_four_way_ordered_features_keep_physical_directions_and_gradients(case):
     net.encode(maps(m, turns=1))
     cached = net.map_encoder._structure[m.scene][0]
     assert cached.native is None and cached.local is None
+    if align:
+        # Replaying an archived policy must restore its original map coordinates.
+        bind(SimpleNamespace(maps=maps), SimpleNamespace(module=SimpleNamespace(map_encoder=maps.model)))
+        assert maps(m).axes is None
+
+
+@pytest.mark.parametrize("degrees", [37, 90, 143, -77])
+def test_building_axes_preserve_graph_and_body_coordinates(case, degrees):
+    from keypoint_yaw import align_building, body_in_map, principal_axes
+
+    _, _, m = case
+    theta = torch.deg2rad(torch.tensor(float(degrees), dtype=torch.float64))
+    c, s = theta.cos(), theta.sin()
+    q = torch.tensor([[c, 0., -s], [0., 1., 0.], [s, 0., c]], dtype=torch.float64)
+    xyz = m.xyz.double()
+    links = m.link_features.double()
+    links[:, :3] = xyz[m.links[1]] - xyz[m.links[0]]
+    raw = replace(m, xyz=xyz, link_features=links)
+    spun = replace(raw, xyz=xyz @ q,
+                   link_features=torch.cat((links[:, :3] @ q, links[:, 3:]), -1))
+    a, basis = align_building(raw)
+    b, rotated = align_building(spun)
+    assert a.index is b.index is m.index and b.rows is m.rows
+    assert a.native is None and b.local is None
+    assert torch.equal(a.link_features[:, 3:], b.link_features[:, 3:])
+    torch.testing.assert_close(basis.det(), basis.new_tensor(1.))
+    torch.testing.assert_close(a.xyz, b.xyz)
+    torch.testing.assert_close(a.link_features[:, :3], b.link_features[:, :3])
+    heading = torch.eye(3, dtype=torch.float64)
+    r0 = body_in_map(replace(a, axes=basis), heading)
+    r1 = body_in_map(replace(b, axes=rotated), q.T @ heading)
+    assert r0.dtype == r1.dtype == a.xyz.dtype
+    torch.testing.assert_close(r0, r1)
+    torch.testing.assert_close((a.xyz - a.xyz[0]) @ r0, (b.xyz - b.xyz[0]) @ r1)
+    expected = xyz - xyz[0]
+    torch.testing.assert_close((b.xyz - b.xyz[0]).double() @ rotated.T @ q.T, expected,
+                               atol=1e-6, rtol=1e-6)
+    # Square room with repeated eigenvalues. Its anchor must rotate with the sites.
+    square = xyz.new_tensor([[1,0,0], [0,0,1], [-1,0,0], [0,0,-1]])
+    centered = square @ principal_axes(square)
+    other = square @ q @ principal_axes(square @ q)
+    torch.testing.assert_close(centered, other, atol=1e-9, rtol=0)
+    # The first site is perpendicular to the long axis. Use a site that
+    # actually distinguishes its two ends, even after a half-turn.
+    hall = xyz.new_tensor([[0,0,1], [-8,0,0], [8,0,0], [0,0,-1]])
+    canonical = hall @ principal_axes(hall)
+    assert canonical[1, 0] > 0
+    torch.testing.assert_close(hall @ q @ principal_axes(hall @ q), canonical, atol=1e-9, rtol=0)
 
 
 def test_world_rotation_preserves_robot_and_landmark_frames(case):

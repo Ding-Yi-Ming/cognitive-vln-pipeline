@@ -5,6 +5,57 @@ from dataclasses import replace
 import torch
 
 
+def principal_axes(positions):
+    """A proper horizontal basis for a whole building.
+
+    Use only walkable coordinates. For nearly isotropic layouts use the
+    first noncentral site in fixed graph order as a directed anchor.
+    A single vertical column has no measurable yaw.
+    """
+    if positions.ndim != 2 or positions.shape[1] != 3 or not len(positions):
+        raise ValueError("Expected nonempty 3-D site coordinates")
+    horizontal = positions[:, (0, 2)].double()
+    centered = horizontal - horizontal.mean(0)
+    x, z = centered.unbind(-1)
+    xx, xz, zz = x @ x, x @ z, z @ z
+    gap = torch.hypot(xx - zz, 2 * xz)
+    axis = torch.atan2(2 * xz, xx - zz) * .5
+    radius2 = x.square() + z.square()
+    usable = (radius2 > radius2.amax() * 1e-6).long()
+    ref = usable.argmax().reshape(1)
+    anchor = torch.atan2(z.index_select(0, ref), x.index_select(0, ref)).squeeze(0)
+    angle = torch.where(gap > 1e-6 * (xx + zz), axis, anchor)
+    c, s = angle.cos(), angle.sin()
+    # Resolve the eigenvector sign with a physical site, not the nearest
+    # world axis. Both maps then present the same ordered scalar inputs
+    # even to operations outside of the quarter-turn pool.
+    projection = x * c + z * s
+    stable = projection.abs() > projection.abs().amax() * 1e-3
+    first = projection.index_select(0, stable.long().argmax().reshape(1)).squeeze(0)
+    sign = torch.where(first < 0, -1., 1.)
+    c, s = c * sign, s * sign
+    zero = torch.zeros_like(c)
+    return torch.stack((c, zero, -s, zero, zero + 1, zero, s, zero, c)).view(3, 3)
+
+
+def align_building(memory):
+    """Transform points and displacement vectors, preserving the executor's IDs."""
+    axes = principal_axes(memory.xyz[memory.rows])
+    links = memory.link_features
+    points = (memory.xyz.double() @ axes).float()
+    vectors = (links[:, :3].double() @ axes).to(links.dtype)
+    return replace(memory, xyz=points, link_features=torch.cat((vectors, links[:, 3:]), -1),
+                   native=None, local=None), axes
+
+
+def body_in_map(memory, rotation):
+    """Map body axes into exactly the frame used by the point and edge tables."""
+    axes = getattr(memory, "axes", None)
+    if axes is None:
+        return rotation
+    return (axes.T @ rotation.double()).to(memory.xyz.dtype).contiguous()
+
+
 def turn(x, quarter):
     """Rotate vectors about world Y using only exact permutations and signs."""
     if quarter == 0:
@@ -74,16 +125,45 @@ def pooled_pose(project, inputs):
                                            inputs[..., 9:]), -1)) for k in range(4))
 
 
+def relative_frames(start, arrivals):
+    """Express body-to-world arrival frames in the departure frame.
+
+    A common change of world axes Q cancels in (Q R0)^T (Q Rt).
+    Never average over independent rotations of a physical turn. The
+    original arrival frame still locates observed objects in body axes.
+    """
+    with torch.autocast(arrivals.device.type, enabled=False):
+        origin = start.float().transpose(-1, -2)[:, None]
+        current = arrivals.float().unflatten(-1, (3, 3))
+        return (origin @ current).flatten(-2)
+
+
 def check_view(base, view, here, rotation, rotated, quarter):
     """Check the actual inputs, including object rows, on audited minibatches."""
     if view.index is not base.index or view.rows is not base.rows:
         raise ValueError("Changing coordinates must preserve the physical graph")
     inv = (-quarter) % 4
+    axes = getattr(view, "axes", None)
+    xyz, vectors = view.xyz, view.link_features[:, :3]
+    if axes is not None:
+        # Inspect the actual inputs, including both signed link directions
+        # and the rotation used by the reader. A reflection swaps left/right.
+        if not torch.isclose(axes.det(), axes.new_tensor(1.), atol=1e-8, rtol=0):
+            raise ValueError("Improper map rotation")
+        xyz = (xyz.double() @ axes.T).to(base.xyz.dtype)
+        vectors = (vectors.double() @ axes.T).to(base.link_features.dtype)
+        rotated = body_in_map(view, rotated)
+    plain = rotated if axes is None else (axes @ rotated.double()).to(rotation.dtype)
+    def same(actual, expected, tolerance):
+        if axes is None:
+            return torch.equal(actual, expected)
+        return torch.allclose(actual, expected, atol=tolerance, rtol=0)
+
     if not (
-        torch.equal(turn(view.xyz, inv), base.xyz)
-        and torch.equal(turn(view.link_features[:, :3], inv), base.link_features[:, :3])
+        same(turn(xyz, inv), base.xyz, 2e-5)
+        and same(turn(vectors, inv), base.link_features[:, :3], 2e-5)
         and torch.equal(view.link_features[:, 3:], base.link_features[:, 3:])
-        and torch.equal(pose_view(rotated, inv), rotation)
+        and same(pose_view(plain, inv), rotation, 1e-6)
     ):
         raise ValueError("Inconsistent map or body rotation")
     with torch.autocast(base.xyz.device.type, enabled=False):
