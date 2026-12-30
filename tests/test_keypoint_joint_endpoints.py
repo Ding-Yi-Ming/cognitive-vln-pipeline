@@ -57,6 +57,50 @@ def test_long_instruction_recomputation_matches_every_layer_gradient(width):
     torch.testing.assert_close(torch.autograd.grad(x.mean(), params), torch.autograd.grad(y.mean(), params))
 
 
+def test_frozen_prefix_cache_requires_same_tokens_masks_and_weights():
+    from keypoint_language import FrozenPrefixCache, LanguagePolicy, instruction_prefix
+
+    class Lower(torch.nn.Module):
+        def forward(self, input_ids, attention_mask):
+            assert attention_mask.shape == (2, 4) and attention_mask.dtype == torch.bool
+            return N(last_hidden_state=self.encoder(input_ids) + attention_mask[..., None].float())
+
+    class Tail(torch.nn.Linear):
+        def forward(self, hidden, lengths):
+            return super().forward(hidden)
+
+    lower = Lower()
+    lower.encoder = torch.nn.Embedding(11, 4)
+    lower.eval().requires_grad_(False)
+    ids = torch.tensor([[3, 5, 8, 6], [5, 8, 6, 0]])
+    lengths = torch.tensor([4, 3])
+    cache = FrozenPrefixCache(limit=128)
+    with torch.no_grad():
+        first = cache(lower, ids, lengths)
+        assert cache(lower, ids.clone(), lengths.clone()) is first
+        for words, mask in [(ids.flip(0), lengths.flip(0)), (ids, lengths+1)]:
+            assert torch.equal(cache(lower, words, mask), instruction_prefix(lower, words, mask))
+        assert cache.used == 128 and cache.hits == 1 and cache.misses == 3
+        lower.encoder.weight.add_(2)
+        fresh = cache(lower, ids, lengths)
+        torch.testing.assert_close(fresh, first+2)
+        assert cache.used == 128
+
+    # Both passes must still train the tail. A cache cannot include its output.
+    net = N(lower=lower, tail=Tail(4, 3))
+    inputs = (None, None, None, ids, torch.tensor([[1, 1], [1, 0]]), None)
+    for _ in range(2):
+        net.tail.zero_grad(set_to_none=True)
+        out = LanguagePolicy.instruction_words(net, inputs, prefix_cache=cache)
+        out.sum().backward()
+        assert net.tail.weight.grad.norm() > 0 and lower.encoder.weight.grad is None
+    assert cache.hits == 3
+    with pytest.raises(ValueError, match="frozen"), torch.no_grad():
+        cache(lower.train(), ids, lengths)
+    with pytest.raises(ValueError, match="frozen"), torch.no_grad():
+        cache(lower.eval().requires_grad_(True), ids, lengths)
+
+
 def test_shared_instruction_preserves_separate_bf16_gradients():
     import copy
 

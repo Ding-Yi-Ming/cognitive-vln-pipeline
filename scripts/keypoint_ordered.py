@@ -271,7 +271,11 @@ class OrderedPolicy(LanguagePolicy):
         update = self.intent(torch.cat((query, task[:, 1:]), 1), evidence, visible[:, None])
         heading = -frame[row, last][:, (2, 8)]
         args = (state.map_memory, update, here, heading, left)
-        if torch.is_grad_enabled():
+        # Supervision has two reads. During a rollout the prefix grows by one
+        # per decision, so retain only a bounded total of map/query pairs.
+        # Neither the active rows nor the BF16 matrix shapes change.
+        reads = 2 if self.training else prefix.size(1)
+        if torch.is_grad_enabled() and reads * len(owner) * len(m.rows) > 1_500_000:
             spatial = checkpoint(self.reread, *args, use_reentrant=False, preserve_rng_state=False)
         else:
             spatial = self.reread(*args)
@@ -432,7 +436,7 @@ class OrderedPolicy(LanguagePolicy):
             # hidden features. A single long proposal need not force the
             # backward pass to re-run the entire batch.
             cost = len(tokens) * width * (state.keys.size(1) + 8 * state.keys.size(2))
-            recompute = reinforce and retained + cost > 36_000_000
+            recompute = reinforce and retained + cost > 72_000_000
             if not recompute:
                 retained += cost
             # Preserve the original BF16 weight-gradient accumulation groups

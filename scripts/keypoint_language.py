@@ -109,7 +109,9 @@ def instruction_prefix(lower, ids, lengths):
     """Run all prefix layers, bounding backward memory for long RxR instructions."""
     attention = torch.arange(ids.size(1), device=ids.device) < lengths[:, None]
     if not torch.is_grad_enabled() or ids.numel() <= 1024:
-        return lower(input_ids=ids, attention_mask=attention.long()).last_hidden_state
+        # The backbone expands this mask over heads and query tokens. Keep
+        # its original layout but avoid each layer converting int64 to bool.
+        return lower(input_ids=ids, attention_mask=attention).last_hidden_state
     # Same single sequence mask and rotary input as InstructionTop.
     freq = lower.freqs_cis[:ids.size(1)].unsqueeze(0)
     hidden = lower.encoder(ids)
@@ -130,6 +132,39 @@ def instruction_prefix(lower, ids, lengths):
     return hidden
 
 
+class FrozenPrefixCache:
+    """Keep exact FP32 prefix outputs for repeated primary training batches."""
+
+    def __init__(self, limit=10 * 2**30):
+        self.limit = limit
+        self.used = self.hits = self.misses = 0
+        self.values = {}
+        self.version = None
+
+    def __call__(self, lower, ids, lengths):
+        if torch.is_grad_enabled() or lower.training or any(p.requires_grad for p in lower.parameters()):
+            raise ValueError("Only a frozen evaluation-mode text prefix can be cached")
+        # Invalidate on load_state_dict, parameter replacement or buffer edits.
+        version = tuple((id(x), x._version) for x in (*lower.parameters(), *lower.buffers()))
+        if self.version != version:
+            self.values.clear()
+            self.used = 0
+            self.version = version
+        # Preserve padding and batch order as well as the words. The same ID
+        # may have several texts and the exact GEMM shape matters for replay.
+        key = (ids.device, ids.shape, torch.cat((ids, lengths[:, None]), 1).cpu().numpy().tobytes())
+        if key in self.values:
+            self.hits += 1
+            return self.values[key]
+        self.misses += 1
+        value = instruction_prefix(lower, ids, lengths)
+        size = value.untyped_storage().nbytes()
+        if self.used + size <= self.limit:
+            self.values[key] = value
+            self.used += size
+        return value
+
+
 class LanguagePolicy(RoutePolicy):
     def frozen_inputs(self, encoded, starts):
         """Construct the immutable inputs for this batch."""
@@ -140,7 +175,7 @@ class LanguagePolicy(RoutePolicy):
         hidden = pad_sequence(prefix, batch_first=True).to(m.xyz.device, non_blocking=True)
         return here, distance, depth, hidden, mask, rotation
 
-    def instruction_words(self, frozen):
+    def instruction_words(self, frozen, *, prefix_cache=None):
         _, _, _, hidden, mask, _ = frozen
         lengths = mask.sum(1)+2
         if hasattr(self, "lower"):
@@ -149,7 +184,8 @@ class LanguagePolicy(RoutePolicy):
             with torch.autocast(hidden.device.type, enabled=False):
                 with torch.set_grad_enabled(torch.is_grad_enabled() and any(
                         p.requires_grad for p in self.lower.parameters())):
-                    hidden = instruction_prefix(self.lower, hidden, lengths)
+                    encode = instruction_prefix if prefix_cache is None else prefix_cache
+                    hidden = encode(self.lower, hidden, lengths)
         return self.tail(hidden, lengths)
 
     def forward(self, encoded, starts, *, frozen=None, words=None):

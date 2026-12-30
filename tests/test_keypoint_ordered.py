@@ -236,6 +236,34 @@ def test_cached_grounding_and_one_slot_preserve_the_dense_pointer_and_gradients(
         assert torch.isfinite(new).all() and new.norm() > 0
 
 
+def test_retained_arrival_read_matches_recomputed_output_and_gradients(monkeypatch):
+    from torch.utils.checkpoint import checkpoint
+
+    model, m, state = setup()
+    model.eval()
+    # The fresh residual is zero by design. Exercise a trained, nonzero read.
+    with torch.no_grad():
+        model.navigation.refine.delta[-1].weight.normal_(std=.01)
+    owner = torch.arange(2)
+    prefix = torch.tensor([[1, 2], [3, 4]])
+    count = torch.tensor([2, 1])
+    read = model.reread
+    args = (state.task, m.local, model.navigation.refine.place.weight)
+
+    def evaluate():
+        task, _, _ = model.progress(state, owner, prefix, count)
+        return task, torch.autograd.grad(task.square().mean(), args, retain_graph=True)
+
+    direct, grads = evaluate()
+    monkeypatch.setattr(model, "reread", lambda *inputs: checkpoint(
+        read, *inputs, use_reentrant=False, preserve_rng_state=False))
+    replayed, reference = evaluate()
+    torch.testing.assert_close(direct, replayed)
+    for a, b in zip(grads, reference, strict=True):
+        assert a.isfinite().all() and a.norm() > 0
+        torch.testing.assert_close(a, b)
+
+
 def test_activation_replay_reuses_discrete_draft_and_only_projects_language_once():
     model, m, state = setup()
     model.eval()

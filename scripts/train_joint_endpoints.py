@@ -19,6 +19,7 @@ import keypoint_ranking as ranking
 import keypoint_replan as replan
 import keypoint_verifier as verifier
 import train_route_adaptation as t
+from keypoint_language import FrozenPrefixCache
 from keypoint_plan import destination_loss
 from keypoint_yaw import check_view, pose_view
 
@@ -554,7 +555,10 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
         # state. The critic-only step never updates it. Use one text forward
         # for this batch, but keep both backward passes in their original
         # order so the two gradients are not summed in BF16 at the boundary.
-        words = net.instruction_words(frozen) if hasattr(net, "lower") else None
+        if ordered:
+            words = net.instruction_words(frozen, prefix_cache=getattr(ctx, "prefix_cache", None))
+        else:
+            words = net.instruction_words(frozen) if hasattr(net, "lower") else None
         proxy = words.detach().requires_grad_(True) if words is not None else None
         state = net(encoded, b.starts, frozen=frozen, words=proxy)
         state.geometry = geom
@@ -742,6 +746,11 @@ def train_epoch(ctx, arm, epoch, *, added=None):
 
 def train_steps(ctx, arm, epoch, *, added=None):
     """Yield at optimizer boundaries so matched arms can share immutable inputs."""
+    if getattr(arm.module, "ordered", False) and not hasattr(ctx, "prefix_cache"):
+        ctx.prefix_cache = FrozenPrefixCache()
+    cache = getattr(ctx, "prefix_cache", None)
+    if cache is not None:
+        prior_hits, prior_misses = cache.hits, cache.misses
     spatial = getattr(ctx, "spatial", None)
     if spatial is not None:
         spatial.start(len(ctx.data), t.k.SEED+epoch)
@@ -821,7 +830,13 @@ def train_steps(ctx, arm, epoch, *, added=None):
             raise ValueError("Missing reciprocal instruction contrasts")
     t.check_frozen(ctx)
     print("Online policy rollouts", epoch, {src: s["online"] for src, s in stats.items()}, flush=True)
+    caching = None
+    if cache is not None:
+        caching = dict(hits=cache.hits-prior_hits, misses=cache.misses-prior_misses,
+                       bytes=cache.used, limit=cache.limit)
+        print("Frozen text prefix", epoch, caching, flush=True)
     yield dict(batches=len(ctx.data), examples=seen, points=points, seconds=elapsed, times=seconds,
+                prefix_cache=caching,
                 batches_by_quarter_turn=view_counts, spatial=spatial.finish() if spatial else None,
                 added=added_counts, added_points=added_points,
                 loss=avg[0], critic=avg[1], feedback=avg[2], proposals=stats)
