@@ -26,7 +26,7 @@ case "$1" in
       test -s "$archive/joint/best.pt"
       test "$(cat "$archive/verify.exit")" = 0
     else
-      [[ $# == 3 && ( $3 == grpo || $3 == dagger || $3 == grpo-stop ) ]]
+      [[ $# == 3 && ( $3 == grpo || $3 == dagger || $3 == grpo-stop || $3 == grpo-peer ) ]]
       objective=$3
     fi
     root=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -48,14 +48,16 @@ case "$1" in
     else
       # Launch only after both evaluations have finished. No pre-queued
       # joint worker may race the single objective selected from controls.
-      control=${objective%-stop}
+      control=${objective%%-*}
       for stage in runner fit verify B/verify select controls/runner "controls/trial-$control"; do
         test "$(cat "$run/$stage.exit")" = 0
       done
       test -s "$run/controls/$control/comparison.json"
-      if [[ $objective == grpo-stop ]]; then
+      if [[ $objective == grpo-* ]]; then
+        previous=decisions-grpo
+        if [[ $objective == grpo-peer ]]; then previous=decisions-grpo-stop; fi
         for stage in runner fit verify B/verify select; do
-          test "$(cat "$run/decisions-grpo/$stage.exit")" = 0
+          test "$(cat "$run/$previous/$stage.exit")" = 0
         done
       fi
       test -s "$run/winner.json"
@@ -213,7 +215,7 @@ PY
     fi
     if test -s "$out/decision-phase"; then
       objective=$(cat "$out/decision-phase")
-      [[ $objective == grpo || $objective == dagger || $objective == grpo-stop ]]
+      [[ $objective == grpo || $objective == dagger || $objective == grpo-stop || $objective == grpo-peer ]]
       test "$(cat "$parent/../runner.exit")" = 0
       echo 0 >"$out/supervised.exit"
       tmux rename-window -t "$TMUX_PANE" "human-$(basename "$out")-fit"

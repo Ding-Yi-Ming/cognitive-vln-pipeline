@@ -19,6 +19,7 @@ FORKS = 4
 INTERVAL = 3
 DAGGER_WEIGHT = .2
 GRPO_WEIGHT = .1
+PEER_WEIGHT = .1
 HARD_WEIGHT = .5
 
 
@@ -29,6 +30,7 @@ class Objectives:
     hard_pairs: bool = False
     critic_only: bool = False
     compare_stop: bool = False
+    peer: bool = False
 
     def verify(self, counts):
         """Check what was actually trained rather than just reporting flags."""
@@ -43,6 +45,10 @@ class Objectives:
                 or (self.compare_stop and (not self.grpo or self.dagger or self.critic_only
                                            or counts["stop_checked"] != counts["forks"]))
                 or (not self.compare_stop and counts["stop_checked"])
+                or self.peer != bool(counts["peer_used"])
+                or counts["peer_misses"] != counts["peer_no_donor"] + counts["peer_with_donor"]
+                or counts["peer_with_donor"] != (counts["peer_skipped"] + counts["peer_used"]
+                                                 + counts["peer_masked"])
                 or counts["all_failed"] != counts["fallback"] + counts["skipped"] + counts["stop_only_win"]):
             raise ValueError("Decision updates disagreed with the selected objectives")
 
@@ -53,6 +59,7 @@ OBJECTIVES = {
     "dagger": Objectives(dagger=True),
     "grpo": Objectives(grpo=True),
     "grpo-stop": Objectives(grpo=True, compare_stop=True),
+    "grpo-peer": Objectives(grpo=True, peer=True),
     "critic": Objectives(hard_pairs=True, critic_only=True),
 }
 
@@ -184,6 +191,79 @@ def corrections(index, owner, bad, good, demo, stops, budget):
         result.append(Decision(owner, bad.points[:k+1], here, arrival, split,
                                tuple(sorted(back)), here in stops, True))
     return result
+
+
+@dataclass(frozen=True)
+class PeerFork:
+    decision: Decision
+    rejected: int | None  # None means the failed greedy plan stopped here.
+    donors: tuple  # (instruction row, proposal slot), for audit only
+
+
+def peer_forks(index, batch, groups, budget, stats):
+    """A successful wording can supply a counterexample for a five-way miss.
+
+    Spans were built on the same source, scene, human trajectory, pose, goal
+    and anchors. Different phrasings can still have different keypoints.
+    Locate the latest physical fork, then return to the student's dispatch
+    point. Never copy a donor's prefix, language, length or policy gradient.
+    """
+    if batch.labels is None or len(groups) != len(batch.starts):
+        raise ValueError("Peer comparison requires a matched demonstration batch")
+    forks = []
+    for span in batch.spans:
+        stops = set(batch.rows[span[0]]["stops"])
+        first = batch.starts[span[0]]
+        good = []
+        for i in span:
+            s, row = batch.starts[i], batch.rows[i]
+            if (s.eid != row["eid"] or s.node != first.node or tuple(s.rotation) != tuple(first.rotation)
+                    or set(row["stops"]) != stops or row["route"][0] != s.node or row["route"][-1] not in stops
+                    or any(not p.complete or p.route[0] != s.node or len(p.route)-1 > budget for p in groups[i])):
+                raise ValueError("Invalid peer start, success set or route")
+            good.extend((i, j, q) for j, q in enumerate(groups[i]) if q.route[-1] in stops)
+        covered = {i for i, _, _ in good}
+        stats.update(peer_seen=len(span), peer_misses=len(span)-len(covered))
+        for i in span:
+            if i in covered:
+                continue
+            if not good:
+                stats["peer_no_donor"] += 1
+                continue
+            stats["peer_with_donor"] += 1
+            bad, demo = groups[i][0], batch.rows[i]["route"]
+            split = max(shared_end(bad.route, q.route) for _, _, q in good)
+            ends = boundaries(index, bad)
+            k = max(j for j, edge in enumerate(ends) if edge <= split)
+            spent = ends[k]
+            at = bad.route[spent]
+            rejected = bad.points[k] if k < len(bad.points) else None
+            # Do not penalize an action that still follows the demonstration
+            # through this fork, or a forced STOP with no remaining budget.
+            if spent >= budget or (rejected is not None and shared_end(bad.route, demo) > split):
+                stats["peer_skipped"] += 1
+                continue
+            donors, targets = [], set()
+            for row, slot, q in good:
+                if shared_end(bad.route, q.route) != split:
+                    continue
+                # A dispatch may have been in the middle of a donor's leg.
+                # Recheck the exact suffix under the directed executor.
+                if len(q.route) > spent+1:
+                    if at in stops or len(set(q.route[spent:])) != len(q.route)-spent:
+                        continue
+                    to = next(x for x in boundaries(index, q) if x > spent)
+                    dest = q.route[to]
+                    if dest == rejected or tuple(index.path(at, dest)) != q.route[spent+1:to+1]:
+                        continue
+                    targets.add(dest)
+                donors.append((row, slot))
+            if not donors:
+                stats["peer_skipped"] += 1
+                continue
+            decision = Decision(i, bad.points[:k], at, spent, split, tuple(sorted(targets)), at in stops)
+            forks.append(PeerFork(decision, rejected, tuple(donors)))
+    return forks
 
 
 def ordered_objects(route, observations):
@@ -333,6 +413,56 @@ def expert_loss(logp, tasks, index):
     # Do not backpropagate through a logsumexp row of all -inf.
     loss = -selected.masked_fill(~valid[:, None], 0.).logsumexp(1)
     return loss.masked_fill(~valid, 0.).sum()/valid.sum().clamp_min(1), valid
+
+
+def peer_contrast(logp, forks, index):
+    """Compare only the failed dispatch to the set of successful alternatives."""
+    def action(point):
+        return 0 if point is None else 1+index.column[point]
+
+    targets = [[0] if f.decision.stop else list(map(action, f.decision.targets)) for f in forks]
+    rejected = [action(f.rejected) for f in forks]
+    if any(not t or r in t for t, r in zip(targets, rejected, strict=True)):
+        raise ValueError("Contradictory peer alternatives")
+    width = max(map(len, targets))
+    cols = torch.tensor([t+[-1]*(width-len(t)) for t in targets], device=logp.device)
+    positive = logp.gather(1, cols.clamp_min(0)).masked_fill(cols < 0, -torch.inf)
+    negative = logp.gather(1, torch.tensor(rejected, device=logp.device)[:, None]).flatten()
+    valid = positive.isfinite().any(1) & negative.isfinite()
+    # No gradient through unsupported actions, including an all-masked set.
+    winner = positive.masked_fill(~valid[:, None], 0.).logsumexp(1)
+    margin = negative.masked_fill(~valid, 0.) - winner
+    loss = F.softplus(margin).masked_fill(~valid, 0.).sum()/valid.sum().clamp_min(1)
+    return loss, valid
+
+
+def learn_from_peers(net, state, batch, groups, stats, audit):
+    forks = peer_forks(state.index, batch, groups, net.budget, stats)
+    if not forks:
+        return state.joint_words.new_zeros(()), None
+    tasks = [f.decision for f in forks]
+    owners, prefix = pack(state, tasks)
+    policy, here, left = local_policy(net, state, owners, prefix, state.geometry[1], None, sample=False)
+    loss, used = peer_contrast(policy.float(), forks, state.index)
+    valid = used.tolist()
+    kept = [f for f, ok in zip(forks, valid, strict=True) if ok]
+    stats.update(peer_used=len(kept), peer_masked=len(tasks)-len(kept),
+                 peer_after_start=sum(bool(f.decision.prefix) for f in kept),
+                 peer_interior=sum(f.decision.split > f.decision.spent for f in kept),
+                 peer_stop=sum(f.decision.stop for f in kept),
+                 peer_go=sum(f.rejected is None for f in kept))
+    proof = None
+    if audit:
+        if (not torch.isfinite(loss) or here.tolist() != [state.index.column[t.at] for t in tasks]
+                or left.tolist() != [net.budget-t.spent for t in tasks]):
+            raise ValueError("Invalid peer decision, pose or budget")
+        grad, = torch.autograd.grad(loss, state.joint_words, retain_graph=True)
+        norm = float(grad.float().norm())
+        if not math.isfinite(norm) or (kept and not norm):
+            raise ValueError("Missing peer gradient")
+        proof = dict(forks=[asdict(f) for f in forks], used=valid, loss=float(loss.detach()),
+                     grad_norm=norm)
+    return PEER_WEIGHT * loss, proof
 
 
 def different_actions(logp, gen):

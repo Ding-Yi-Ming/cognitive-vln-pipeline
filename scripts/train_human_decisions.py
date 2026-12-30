@@ -19,7 +19,7 @@ from train_human_ordered import t, world
 RATES = dict(world.ORDERED_RATES, refine=1.e-5)
 ARCHIVE = "map_point_policy_joint_iteration_46_ordered"
 CONTROLS = ("dagger", "grpo", "critic")
-CONTINUATIONS = ("dagger", "grpo", "grpo-stop")
+CONTINUATIONS = ("dagger", "grpo", "grpo-stop", "grpo-peer")
 CONTROL_MEMORY_FRACTION = .175
 
 
@@ -344,6 +344,7 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
             cfg.update(restored, mode="human-decision-continuation", objective=objective,
                        dagger=objectives.dagger, grpo=objectives.grpo, critic_only=objectives.critic_only,
                        compare_omitted_stop=objectives.compare_stop,
+                       peer_weight=decisions.PEER_WEIGHT if objectives.peer else 0.,
                        hard_pairs=objectives.hard_pairs, end_epoch=ctx.end_epoch,
                        draw_offset=getattr(ctx, "draw_offset", 0),
                        reference_metrics=str(parent/"joint/summary.json"),
@@ -616,7 +617,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("root", "parent", "out"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--objective", choices=(*CONTROLS, "controls", "grpo-stop"), required=True)
+    parser.add_argument("--objective", choices=(*CONTROLS, "controls", "grpo-stop", "grpo-peer"), required=True)
     parser.add_argument("--from-supervised", action="store_true",
                         help="Restore the verified supervision winner and its AdamW state")
     parser.add_argument("--prior", type=Path)

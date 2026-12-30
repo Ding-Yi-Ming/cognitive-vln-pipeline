@@ -21,6 +21,77 @@ def fork(reverse=True):
     return PointIndex(N(links=links))
 
 
+def peer_batch(start=10, target=70, demo=(10, 30, 50, 60, 70)):
+    return N(labels=True, starts=[N(eid=i, node=start, rotation=(1., 0.)) for i in range(2)],
+             rows=[dict(eid=i, stops=[target], route=list(demo)) for i in range(2)],
+             spans=[range(2)])
+
+
+def test_peer_fork_uses_student_history_and_actual_distinct_donor_actions():
+    index = fork()
+    plans = lambda *seqs: [expand(index, 10, seq, 12) for seq in seqs]
+    bad = plans((30, 90), (), (80,), (50,), (30,))
+    peers = plans((70,), (30, 60, 70), (30, 70), (50,), (30,))
+    stats = Counter()
+    f, = d.peer_forks(index, peer_batch(), [bad, peers], 12, stats)
+    assert f == d.PeerFork(d.Decision(0, (30,), 30, 1, 2, (60, 70)), 90, ((1, 0), (1, 1), (1, 2)))
+    assert stats["peer_seen"] == 2 and stats["peer_with_donor"] == 1
+    # The demonstration still supports the student's action at that fork.
+    via_other_branch = peer_batch(demo=(10, 30, 50, 80, 90, 80, 50, 60, 70))
+    assert not d.peer_forks(index, via_other_branch, [bad, peers], 12, Counter())
+    assert not d.peer_forks(index, peer_batch(), [peers, peers], 12, Counter())
+    assert not d.peer_forks(index, peer_batch(), [bad, bad], 12, Counter())
+    batch = peer_batch()
+    batch.spans = [[0], [1]]
+    assert not d.peer_forks(index, batch, [bad, peers], 12, Counter())
+    batch = peer_batch()
+    batch.starts[1].rotation = (0., 1.)
+    with pytest.raises(ValueError, match="Invalid peer"):
+        d.peer_forks(index, batch, [bad, peers], 12, Counter())
+    with pytest.raises(ValueError, match="demonstration"):
+        d.peer_forks(index, N(labels=None), [], 12, Counter())
+
+
+def test_peer_stop_and_continue_gradients_and_unsupported_actions():
+    index = fork()
+    def compare(seq):
+        pair = [[expand(index, 10, p, 12)]*5 for p in (seq, (70,))]
+        item, = d.peer_forks(index, peer_batch(), pair, 12, Counter())
+        return item
+    early, late, wrong = compare((30,)), compare((70, 60)), compare((30, 90))
+    assert early.rejected is None and early.decision.targets == (70,)
+    assert late.decision.stop and late.rejected == 60
+    logits = torch.zeros(4, 1+len(index.column), requires_grad=True)
+    mask = torch.zeros_like(logits, dtype=torch.bool)
+    mask[3, 1+index.column[70]] = True
+    loss, valid = d.peer_contrast(logits.masked_fill(mask, -torch.inf).log_softmax(1),
+                                  [early, late, wrong, wrong], index)
+    assert valid.tolist() == [True, True, True, False]
+    loss.backward()
+    assert torch.isfinite(logits.grad).all() and logits.grad[3].abs().sum() == 0
+    assert logits.grad[0, 0] > 0 > logits.grad[1, 0]
+    assert logits.grad[2, 1+index.column[90]] > 0 > logits.grad[2, 1+index.column[70]]
+    assert abs(float(logits.grad[2, 0])) < 1.e-7
+
+
+def test_peer_only_updates_failed_wording_and_never_uses_the_donor_text():
+    net, m, _ = toy()
+    net.eval()
+    here = torch.tensor([0, 0])
+    depth = torch.as_tensor(m.index.metric_depth)[here].long()
+    text = torch.randn(2, 3, 16, requires_grad=True)
+    state = net.read_departure(m, (here, depth.float().masked_fill(depth == 255, torch.inf),
+                                   depth, text, torch.ones(2, 3).bool(), torch.eye(3).repeat(2, 1, 1)))
+    state.geometry = decision_geometry(m.index, "cpu", 3.)
+    groups = [[expand(m.index, 0, seq, 7)]*5 for seq in ((2, 4), (3,))]
+    batch = peer_batch(0, 3, (0, 2, 3))
+    stats = Counter()
+    loss, proof = d.learn_from_peers(net, state, batch, groups, stats, True)
+    loss.backward()
+    assert stats["peer_after_start"] == stats["peer_used"] == 1
+    assert proof["grad_norm"] > 0 and text.grad[0].norm() > 0 and text.grad[1].norm() == 0
+
+
 def test_credit_preceding_keypoint_and_recover_at_actual_wrong_arrival():
     index = fork()
     bad = expand(index, 10, (30, 90), 12)
@@ -459,7 +530,7 @@ def test_partial_probe_traces_are_complete_and_match_score_inputs(tmp_path):
         assert [json.loads(row)["episode"] for row in stream] == [1, 2]
 
 
-@pytest.mark.parametrize("objective", ["grpo", "grpo-stop"])
+@pytest.mark.parametrize("objective", ["grpo", "grpo-stop", "grpo-peer"])
 def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_path, monkeypatch, objective):
     import json
     import train_human_decisions as phase
@@ -505,7 +576,8 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
         assert arms[0][1] is arm and arms[0][0] is ctx
         assert ctx.end_epoch is None and ctx.draw_offset == 8
         assert ctx.decision_phase and not ctx.supervised_only
-        assert ctx.objectives == d.Objectives(grpo=True, compare_stop=objective == "grpo-stop")
+        assert ctx.objectives == d.Objectives(grpo=True, compare_stop=objective == "grpo-stop",
+                                             peer=objective == "grpo-peer")
         assert torch.equal(model.reader.weight, target)
         assert opt.state[model.reader.weight]["step"].item() == 1
         called.append(True)
@@ -521,6 +593,7 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
     assert cfg["optimizer_from"] == str(folder/"best-state.pt") and cfg["draw_offset"] == 8
     assert cfg["grpo"] and cfg["supervision_retained"] and cfg["online_policy_weight"] > 0
     assert cfg["compare_omitted_stop"] == (objective == "grpo-stop")
+    assert cfg["peer_weight"] == (d.PEER_WEIGHT if objective == "grpo-peer" else 0.)
     assert not cfg["dagger"] and not cfg["hard_pairs"] and not cfg["critic_only"]
     assert cfg["dagger_weight"] == cfg["hard_pair_weight"] == 0
 

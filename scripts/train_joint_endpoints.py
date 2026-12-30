@@ -552,7 +552,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     retrain = hasattr(net.critic, "review")
     matched = getattr(arm, "matched_five", False)
     sources = None
-    fork_pairs, captured, decision_audit = None, None, None
+    fork_pairs, captured, decision_audit, peer_audit = None, None, None, None
     if critical:
         if (not ordered or not matched or not walking or b.scene not in ctx.maps.allowed
                 or b.scene in ctx.maps.unseen or step is None
@@ -696,6 +696,12 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                     decision_audit["decision_grad_norm"] = float(grad.float().norm())
                     if not 0 < decision_audit["decision_grad_norm"] < float("inf"):
                         raise ValueError("Missing decision gradient")
+        if objectives.peer and b.labels is not None:
+            # The donor walk is training evidence only, never a GRPO sample.
+            with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                peer_loss, peer_audit = decisions.learn_from_peers(
+                    net, state, b, groups, stats["decisions"], audit)
+                loss = loss + peer_loss
         if audit:
             observation = state.map_memory.local if walking else (state.nodes if ordered else state.destination)
             gradients = torch.autograd.grad(feedback, (observation, state.joint_words),
@@ -796,6 +802,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             checks["endpoint_only"] = b.labels is None
             checks["map_view_source"] = ctx.maps.config["data"]["memory_root"]
             checks["greedy_plans"] = [p.points for p in anchors]
+            if objectives.peer:
+                checks["peer"] = peer_audit
             checks["proposals"] = [[p.points for p in group] for group in groups]
             if walking:
                 checks["walk_verifier"] = walk_audit
@@ -946,6 +954,9 @@ def train_steps(ctx, arm, epoch, *, added=None):
     if critical:
         counts = sum((s["decisions"] for s in stats.values()), Counter())
         objectives.verify(counts)
+        if objectives.peer and counts["peer_seen"] != sum(n for src, n in seen.items()
+                                                        if not src.endswith("_endpoint")):
+            raise ValueError("Incomplete peer supervision")
         print("Critical decisions", epoch, counts, flush=True)
     else:
         print("Online policy rollouts", epoch, {src: s["online"] for src, s in stats.items()}, flush=True)
