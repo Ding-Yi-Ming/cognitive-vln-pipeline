@@ -33,8 +33,8 @@ RATES = {
 }
 MODES = ("A", "B")
 ORDERED = "ordered-masked-diffusion"
-ARRIVAL_READ = "ordered-building-axes-relative-arrivals"
-ORDERED_CRITIC = "causal-walk-separate-instances"
+ARRIVAL_READ = "ordered-quarter-pooled-map-and-pose"
+ORDERED_CRITIC = "causal-walk-independent-contrasts"
 ORDERED_RATES = dict(RATES, policy=1.0e-5, critic=3.0e-5)
 
 
@@ -223,11 +223,9 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
             optimizer="fresh AdamW after changing the decoder",
             destination_objective=None, train_candidates="one greedy and four sampled rolling plans",
             extra_train_peaks=0, contrasts=[],
-            scoring="causal STOP with separate instances and train-only pairwise policy calibration",
-            frame_pool="align building axes before four static encodings, pool departure, encode arrival relative to departure",
+            scoring="full causal STOP on own walks, no parent context on shared walks and reciprocal pairs",
+            frame_pool="four static encodings per map, four absolute pose embeddings, one rolling policy",
             reward="executed success on the instruction's own samples",
-            # Physical input and executor frames stay fixed across revisions.
-            # The internal change of basis belongs to the trained reader above.
             map_frames=dict(training="quarter turn map and pose jointly", execution="original frame"),
             catalog=str(ctx.catalog), available=ctx.expansion.counts, cycles=added.CYCLE,
             auxiliary_weight=added.WEIGHT, synthetic_spatial_pairs=0,
@@ -777,7 +775,14 @@ def resume_update(out, work, epoch, ctx, arm):
     old = t.read(out / "config.json")
     changed = cfg["mode"] != ORDERED or any(
         cfg.get(k) != old.get(k) for k in ("ordered_read", "ordered_critic"))
-    result = j.restore_joint(ctx, arm, epoch, updated_objective=changed)
+    options = dict(updated_objective=changed)
+    if (work / "from-best.json").is_file():
+        restart = t.read(work / "from-best.json")
+        if (cfg["mode"] != ORDERED or not changed
+                or restart["tag"] != t.read(arm.folder / "best.json")["tag"]):
+            raise ValueError("Invalid winner for this training update")
+        options["restart"] = restart
+    result = j.restore_joint(ctx, arm, epoch, **options)
     last = arm.rows[-1]
     if last["r2r"]["counts"]["success"] != t.read(out / f"analysis-{epoch:02d}.json")["B"]["counts"]["success"]:
         raise ValueError("Mismatched saved evaluation")
@@ -793,8 +798,10 @@ def resume_update(out, work, epoch, ctx, arm):
     for name in ("config.json", "B/config.json"):
         before = t.read(out / name)
         t.write(work / Path(name).parent / "prior-config.json", before)
-        before.update(optimizer="continued AdamW, original moments and steps",
+        before.update(optimizer=result.get("optimizer", "continued AdamW, original moments and steps"),
                       active_revision=result["revision"])
+        if "restart" in options:
+            before["restart"] = options["restart"]
         if cfg["mode"] == ORDERED and changed:
             before.update(ordered_read=cfg["ordered_read"], branch_loss=cfg["branch_loss"],
                           objective_after=epoch, early_stop_control=ctx.control)

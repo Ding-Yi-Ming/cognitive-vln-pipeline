@@ -842,7 +842,7 @@ def train_steps(ctx, arm, epoch, *, added=None):
                 loss=avg[0], critic=avg[1], feedback=avg[2], proposals=stats)
 
 
-def restore_joint(ctx, arm, through, *, updated_objective=False):
+def restore_joint(ctx, arm, through, *, updated_objective=False, restart=None):
     """Resume a validated epoch, preserving each optimizer group's own counters."""
     folder = arm.folder
     rows = [json.loads(line) for line in (folder/"epochs.jsonl").read_text().splitlines()]
@@ -859,7 +859,28 @@ def restore_joint(ctx, arm, through, *, updated_objective=False):
                    or r["training"]["examples"] != ctx.expected
                    or r["training"]["points"] != ctx.points for r in rows)):
         raise ValueError("Missing joint epoch or changed training data")
-    opt = last["optimizer"]
+    checkpoint = last
+    if restart is not None:
+        # A completed search can change the training objective and start
+        # from the winner. Never attach the last epoch's moments to it.
+        if (not updated_objective or not selection["stop"] or ctx.end_epoch is not None
+                or restart["tag"] != best["tag"] or restart["through"] != through
+                or restart["optimizer"] not in ("fresh", "winner")):
+            raise ValueError("Expected a new objective and the verified winner")
+        source = "best-state.pt" if restart["optimizer"] == "winner" else "best.pt"
+        checkpoint = torch.load(folder/source, map_location="cpu", mmap=True, weights_only=True)
+        if checkpoint["tag"] != best["tag"]:
+            raise ValueError("Best checkpoint does not match its metrics")
+        if restart["optimizer"] == "fresh":
+            if arm.opt.state or "optimizer" in checkpoint:
+                raise ValueError("Expected fresh AdamW and a weights-only winner")
+            arm.module.load_state_dict(checkpoint["weights"], strict=True)
+            arm.rows.extend(rows)
+            ctx.control = selection["control"]
+            return dict(through=last["tag"], restored=checkpoint["tag"], steps={},
+                        optimizer="fresh AdamW from the weights-only winner", best=best["tag"],
+                        next_seed=t.k.SEED+(through+1)*len(ctx.data)+1)
+    opt = checkpoint["optimizer"]
     if opt["param_groups"] != arm.opt.state_dict()["param_groups"]:
         raise ValueError("Changed joint optimizer")
     # Endpoint-only batches have no length or intermediate point labels, so
@@ -876,13 +897,13 @@ def restore_joint(ctx, arm, through, *, updated_objective=False):
                 raise ValueError("Incomplete joint AdamW moments")
             counts[n] += 1
         steps[name] = dict(counts)
-    arm.module.load_state_dict(last["weights"], strict=True)
+    arm.module.load_state_dict(checkpoint["weights"], strict=True)
     arm.opt.load_state_dict(opt)
     arm.rows.extend(rows)
     ctx.control = selection["control"]
     # schedule() has its own per-epoch RNG. update() reseeds CUDA for each
     # minibatch and passes an independent seeded generator to every sampler.
-    return dict(through=last["tag"], steps=steps, best=best["tag"],
+    return dict(through=last["tag"], restored=checkpoint["tag"], steps=steps, best=best["tag"],
                 next_seed=t.k.SEED+(through+1)*len(ctx.data)+1)
 
 

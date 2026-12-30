@@ -494,6 +494,14 @@ def save_atomic(path, state):
     tmp.replace(path)
 
 
+def retain_best_state(folder):
+    """Keep the winner's AdamW state when the next epoch replaces latest.pt."""
+    tmp = folder / "best-state.tmp"
+    tmp.unlink(missing_ok=True)
+    tmp.hardlink_to(folder / "latest.pt")
+    tmp.replace(folder / "best-state.pt")
+
+
 def restore_arm(arm, source, batches):
     """Continue the last update, keeping the possibly earlier best for final replay."""
     src = source / arm.name
@@ -587,6 +595,8 @@ def validate(ctx, arm, epoch, training):
         write(arm.folder/"best.json", row)
     save_atomic(arm.folder/"latest.pt", dict(tag=tag, weights=arm.module.state_dict(),
                                             optimizer=arm.opt.state_dict()))
+    if state["best"] == tag and getattr(arm.module, "ordered", False):
+        retain_best_state(arm.folder)
     k.record(arm.folder, "epochs.jsonl", row)
     write(arm.folder/"selection.json", state)
     print("validation", arm.name, tag, result["counts"], changes, state, flush=True)

@@ -298,6 +298,49 @@ def test_restore_joint_preserves_each_groups_adam_steps_and_epoch(tmp_path, monk
         assert resumed.opt.state[q]["step"].item() + 1 == original.opt.state[p]["step"].item()
 
 
+@pytest.mark.parametrize("use_state", [True, False])
+def test_winner_restart_keeps_history_without_reusing_later_moments(tmp_path, monkeypatch, use_state):
+    import json
+    import train_route_adaptation as adaptation
+
+    def arm():
+        net = torch.nn.Linear(2, 1)
+        parts = {"policy": list(net.parameters())}
+        opt = torch.optim.AdamW([dict(name="policy", params=parts["policy"])])
+        return N(module=net, parts=parts, opt=opt, folder=tmp_path, rows=[])
+
+    old, fresh = arm(), arm()
+    ctx = N(data=[1], expected={"r2r": 1}, end_epoch=None, points=3)
+    rows = [dict(tag=f"joint-{i:02}", training=dict(batches=1, examples=ctx.expected, points=3))
+            for i in (1, 2)]
+    monkeypatch.setattr(joint.t.k, "phase_status", lambda *_: {"best": "joint-01"})
+    (tmp_path/"epochs.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
+    (tmp_path/"best.json").write_text(json.dumps(rows[0]))
+    (tmp_path/"selection.json").write_text(json.dumps(dict(epochs=2, stop=True, control=12)))
+    for i, row in enumerate(rows):
+        old.opt.zero_grad(set_to_none=True)
+        old.module(torch.ones(1, 2)).sum().backward()
+        old.opt.step()
+        saved = dict(tag=row["tag"], weights=old.module.state_dict())
+        adaptation.save_atomic(tmp_path/"latest.pt", dict(saved, optimizer=old.opt.state_dict()))
+        if not i:
+            adaptation.save_atomic(tmp_path/"best.pt", saved)
+            expected = old.module.weight.detach().clone()
+            if use_state:
+                adaptation.retain_best_state(tmp_path)
+    restart = dict(through=2, tag="joint-01", optimizer="winner" if use_state else "fresh")
+    with pytest.raises(ValueError, match="verified winner"):
+        joint.restore_joint(ctx, fresh, 2, updated_objective=True, restart=dict(restart, tag="joint-02"))
+    proof = joint.restore_joint(ctx, fresh, 2, updated_objective=True, restart=restart)
+    assert proof["restored"] == "joint-01" and proof["through"] == "joint-02"
+    assert fresh.rows == rows and torch.equal(expected, fresh.module.weight)
+    assert not torch.equal(expected, old.module.weight)
+    if use_state:
+        assert proof["steps"]["policy"] == {1: 2}
+    else:
+        assert not fresh.opt.state and proof["steps"] == {}
+
+
 def test_fork_reuse_respects_initial_heading_and_mask_for_identical_groups():
     import numpy as np
     from keypoint_comparison import forks

@@ -262,28 +262,40 @@ def train_evidence(critic, state, batch, groups, stops, examples, pairs, audit):
                 raise ValueError("Incorrect route history or intermediate STOP label")
             first.append(dict(route=route, success=success))
         proof = dict(prefixes=int(valid.sum()), successes=int((valid & hit).sum()),
-                     paired=len(owners), words=list(features[3].shape), first=first)
+                     paired=len(owners), words=list(features[3].shape), first=first,
+                     own_with_parent=len(groups), shared_without_parent=len(examples[1][1]),
+                     pairs_without_parent=len(owners))
     return (hit, valid, extra), proof
 
 
 def verification_loss(critic, examples, supervision, detach):
-    """Keep five-way endpoint selection primary and calibrate earlier stops."""
+    """Verify the deployed walk and learn a second reading of the same map.
+
+    The real proposals and all their prefix STOP labels use the full input.
+    On shared proposals and reciprocal tasks the common scorer must instead
+    follow the words, motions, local map and objects without the policy's
+    instruction-conditioned parent state. Keep those gradients in feedback.
+    """
     hit, valid, extra = supervision
 
-    def score(example):
+    def score(example, *, use_parent):
         features, truth, keep = example
+        if not use_parent:
+            # Replace only the last input. Keep the causal history inside
+            # RouteCritic, including the start pose and every actual turn.
+            features = (*features[:-1], torch.zeros_like(features[-1]))
         if detach:
             features = tuple(x.detach() for x in features)
         final, steps = critic(*features, return_steps=True)
         return ranking_loss(final, truth, keep, listwise=True), steps
 
-    own, steps = score(examples[0])
-    shared, _ = score(examples[1])
+    own, steps = score(examples[0], use_parent=True)
+    shared, _ = score(examples[1], use_parent=False)
     losses = F.binary_cross_entropy_with_logits(steps, hit.float(), reduction="none")
     # Normalize per instruction, so a long walk does not outweigh a short one.
     per_task = (losses * valid).sum(1) / valid.sum(1).clamp_min(1)
     loss = .5 * (own + shared) + .25 * per_task.mean()
     if extra is not None:
-        contrast, _ = score(extra)
+        contrast, _ = score(extra, use_parent=False)
         loss = loss + contrast * (len(extra[1]) / len(hit))
     return loss

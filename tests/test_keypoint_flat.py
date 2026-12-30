@@ -57,12 +57,12 @@ def case():
     return net,maps,m
 
 
-@pytest.mark.parametrize("align", [False, True])
-def test_four_way_ordered_features_keep_physical_directions_and_gradients(case, align):
+@pytest.mark.parametrize("previous_frame", [False, True])
+def test_four_way_ordered_features_keep_physical_directions_and_gradients(case, previous_frame):
     from train_route_world import bind
     from keypoint_ordered import OrderedPolicy
     from keypoint_world import AlongRoute
-    from keypoint_yaw import check_view, pose_view
+    from keypoint_yaw import align_building, check_view, pose_view
 
     _, maps, m = case
     m.link_features[:, :3] = m.xyz[m.links[1]] - m.xyz[m.links[0]]
@@ -71,8 +71,12 @@ def test_four_way_ordered_features_keep_physical_directions_and_gradients(case, 
                policy=dict(edge_budget=7), navigation=dict(success_m=3.))
     net = OrderedPolicy(cfg)
     net.map_encoder = maps.model
-    if align:
-        bind(SimpleNamespace(maps=maps), SimpleNamespace(module=net))
+    # The validation worker can reuse the map table from a different decoder.
+    if previous_frame:
+        maps.prepare_frame = align_building
+        assert maps(m).axes is not None
+    bind(SimpleNamespace(maps=maps), SimpleNamespace(module=net))
+    assert maps.prepare_frame is None
     net.navigation.refine = AlongRoute(cfg, "B")
     net.eval()
     here = torch.tensor([0, 1])
@@ -85,7 +89,7 @@ def test_four_way_ordered_features_keep_physical_directions_and_gradients(case, 
     def read(turn, heading):
         memory = net.encode(maps(m, turns=turn)).memory
         assert memory.index is m.index and memory.rows is m.rows
-        assert (memory.axes is not None) == align
+        assert memory.axes is None
         inputs = here, depth.float(), depth, words, mask, pose_view(rotation, heading)
         if turn == heading:
             check_view(m, memory, here, rotation, inputs[-1], turn)
@@ -114,10 +118,6 @@ def test_four_way_ordered_features_keep_physical_directions_and_gradients(case, 
     net.encode(maps(m, turns=1))
     cached = net.map_encoder._structure[m.scene][0]
     assert cached.native is None and cached.local is None
-    if align:
-        # Replaying an archived policy must restore its original map coordinates.
-        bind(SimpleNamespace(maps=maps), SimpleNamespace(module=SimpleNamespace(map_encoder=maps.model)))
-        assert maps(m).axes is None
 
 
 @pytest.mark.parametrize("degrees", [37, 90, 143, -77])

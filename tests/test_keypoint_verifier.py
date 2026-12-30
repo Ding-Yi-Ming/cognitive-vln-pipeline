@@ -181,6 +181,36 @@ def test_reciprocal_commands_require_identical_pose_disjoint_labels_and_valid_wa
         matched_walks([b], {"one": m}, 4)
 
 
+def test_verifier_only_hides_the_parent_on_training_contrasts():
+    m, state, groups, starts, critic = case()
+    x = critic.inputs(state, groups, state.geometry[1], starts)
+    targets_for_walk = targets(groups, starts, {0: {3, 5}, 1: {4}})
+    samples = [(tuple(z.detach().clone() for z in x), *targets_for_walk) for _ in range(3)]
+    for inputs, _, _ in samples:
+        for j in (3, 6, 8, 11, 12):
+            inputs[j].requires_grad_()
+    y, valid = prefix_labels(m.index, x, groups, starts, {0: {3, 5}, 1: {4}}, targets_for_walk[1])
+    seen = []
+    hook = critic.register_forward_pre_hook(lambda _m, args: seen.append(args))
+    for detach in (True, False):
+        seen.clear()
+        critic.requires_grad_(detach)
+        loss = verification_loss(critic, samples[:2], (y, valid, samples[2]), detach)
+        loss.backward()
+        assert len(seen) == 3
+        for i, (record, sample) in enumerate(zip(seen, samples, strict=True)):
+            assert all(torch.equal(a, b) for a, b in zip(record[:-1], sample[0][:-1], strict=True))
+            assert bool(record[-1].count_nonzero()) == (i == 0)
+            assert sample[0][-1].count_nonzero() > 0
+            if detach:
+                assert all(z.grad is None for z in sample[0])
+            else:
+                assert (sample[0][-1].grad is None) == (i != 0)
+                for j in (3, 6, 8, 11):
+                    assert sample[0][j].grad.norm() > 0
+    hook.remove()
+
+
 def test_replay_uses_the_winning_critic_even_when_the_generator_is_identical(tmp_path):
     import train_route_world as w
     net, _, _ = setup()
