@@ -1,0 +1,210 @@
+"""Small directed maps, no training or evaluation data and no optimizer step."""
+from collections import Counter
+from types import SimpleNamespace as N
+
+import pytest
+import torch
+
+import keypoint_decisions as d
+from keypoint_paths import PointIndex
+from keypoint_plan import decision_geometry
+from keypoint_ranking import Proposal, expand
+from test_keypoint_ordered import setup as toy
+
+
+def fork(reverse=True):
+    links = {u: {} for u in (10, 30, 50, 60, 70, 80, 90)}
+    for u, v in [(10, 30), (30, 50), (50, 60), (60, 70), (50, 80), (80, 90)]:
+        links[u][v] = N(length=1.)
+        if reverse:
+            links[v][u] = N(length=1.)
+    return PointIndex(N(links=links))
+
+
+def test_credit_preceding_keypoint_and_recover_at_actual_wrong_arrival():
+    index = fork()
+    bad = expand(index, 10, (30, 90), 12)
+    demo = (10, 30, 50, 60, 70)
+    first, back = d.corrections(index, 5, bad, [], demo, {70}, 12)
+    assert first == d.Decision(5, (30,), 30, 1, 2, (50, 60, 70))
+    assert back == d.Decision(5, (30, 90), 90, 4, 2, (50, 60, 70, 80), False, True)
+    assert len(d.corrections(index, 5, bad, [], demo, {70}, 7)) == 1
+    assert len(d.corrections(fork(False), 5, bad, [], demo, {70}, 12)) == 1
+    with pytest.raises(ValueError, match="executor"):
+        d.boundaries(index, Proposal((30, 90), (10, 30, 90), True))
+
+
+def test_early_stop_overshoot_and_accepted_alternate():
+    index = fork()
+    demo = (10, 30, 50, 60, 70)
+    early = expand(index, 10, (30,), 12)
+    wrong = expand(index, 10, (30, 80), 12)
+    alternate = expand(index, 10, (30, 90), 12)
+    first, = d.corrections(index, 0, early, [alternate], demo, {70, 90}, 12)
+    assert set(first.targets) == {50, 60, 70, 80, 90}
+    with pytest.raises(ValueError, match="successful"):
+        d.corrections(index, 0, alternate, [], demo, {70, 90}, 12)
+    assert not d.corrections(index, 0, wrong, [], (), {70}, 12)[0].trusted
+    late = expand(index, 10, (70, 30), 12)
+    first = d.corrections(index, 0, late, [], demo, {70}, 12)[0]
+    assert first.prefix == (70,) and first.stop and not first.targets
+
+
+def test_equal_failures_and_equal_success_rates_have_exactly_zero_credit():
+    z = torch.randn(4, 6, requires_grad=True)
+    choices = torch.arange(4).expand(4, -1)
+    active = torch.ones_like(choices).bool()
+    active[-1, 3] = False
+    hits = torch.zeros(4, 4, 2).bool()
+    hits[1] = True
+    hits[2, :, 1] = True
+    hits[3, 0] = True
+    hits[3, 2, 1] = True
+    loss, adv, info = d.group_loss(z.log_softmax(1), choices, active, hits)
+    assert info.tolist() == [False, False, False, True]
+    assert not adv[:3].any() and adv[-1, 3] == 0
+    loss.backward()
+    assert not z.grad[:3].any() and z.grad[3, 0] < 0 < z.grad[3, 1]
+
+
+def test_multitarget_action_mass_and_no_unsupported_gradient():
+    idx = fork()
+    logp = torch.tensor([[.1, .05, .25, .25, .10, .1, .05, .10]]).log().repeat(2, 1).requires_grad_()
+    valid = d.Decision(0, (), 10, 0, 0, (30, 50))
+    unknown = d.Decision(1, (), 10, 0, 0)
+    loss, used = d.expert_loss(logp, [valid, unknown], idx)
+    assert used.tolist() == [True, False]
+    torch.testing.assert_close(loss, -torch.tensor(.5).log())
+    loss.backward()
+    assert not logp.grad[1].any() and torch.isfinite(logp.grad).all()
+
+
+def test_real_pair_categories_and_both_directions_of_default_choice():
+    yes = Proposal((3,), (0, 1, 2, 3), True)
+    no = Proposal((4,), (0, 1, 3, 2, 4), True)
+    obs = {u: ((u,), {1}, (u, u*u)) for u in range(5)}
+    counts = Counter()
+    pairs, _ = d.hard_pairs([[yes, no, no], [no, yes, yes]], [{3}, {3}], obs, counts, True, [[-.2, -1., -1.]]*2)
+    assert len(pairs) == 2 and counts["lower_probability"] == 1
+    for key in ("landmark_turn", "landmark_order", "within_room", "late_fork", "missed_stop"):
+        assert counts[key] == 2
+    assert counts["replace_default"] == counts["preserve_default"] == counts["only_alternative"] == 1
+    logits = torch.zeros(2, 3, requires_grad=True)
+    d.pair_loss(logits, pairs).backward()
+    assert logits.grad[0, 0] < 0 < logits.grad[1, 0]
+    assert not logits.grad[:, 2].any()
+
+
+def test_different_prefix_lengths_replay_every_continuation_and_only_credit_fork():
+    model, m, state = toy()
+    model.eval()
+    geom = decision_geometry(m.index, "cpu", 3.)
+    tasks = [d.Decision(0, (), 0, 0, 0), d.Decision(1, (3,), 3, 1, 1),
+             d.Decision(0, (2, 4), 4, 2, 2)]
+    gen = torch.Generator().manual_seed(17)
+    counts = Counter()
+    loss, proof = d.branches(model, state, tasks, [{3, 5}, {5}], geom[1], gen, counts, True)
+    assert proof["left"] == [7, 6, 5]
+    assert proof["here"] == [0, 2, 3] and not proof["suffix_grad"]
+    assert counts["alternatives"] == 10 and counts["continuations"] == 20
+    for cols, valid in zip(proof["action_columns"], proof["active"]):
+        choices = [c for c, use in zip(cols, valid) if use]
+        assert len(choices) == len(set(choices))
+    loss.backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+
+
+def test_end_to_end_synthetic_fork_and_real_reachable_terminal_only():
+    model, m, state = toy()
+    model.eval()
+    state.geometry = decision_geometry(m.index, "cpu", 3.)
+    groups = [[expand(m.index, start, seq, 7) for seq in ((), (4,), (3,), (4, 5), (3, 5, 6))]
+              for start in (0, 2)]
+    rows = [dict(eid=i, stops=[3], route=([0, 2, 3] if i == 0 else [2, 3])) for i in range(2)]
+    batch = N(labels=True, starts=[N(eid=0), N(eid=1)], rows=rows)
+    stats = Counter()
+    loss, proof = d.learn(model, state, batch, groups, torch.tensor([[0., 4., 1., 3., 2.]]*2),
+                          572, 1, stats, True)
+    assert stats["dagger"] >= 2 and stats["forks"] and proof["branches"]["prefix"]
+    loss.backward()
+    assert model.navigation.query[1].weight.grad.abs().sum()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+
+
+
+def test_no_change_to_generated_plans_when_recording_low_probability_alternatives():
+    model, m, state = toy()
+    model.eval()
+    geometry = decision_geometry(m.index, "cpu", 3.)
+    starts = [N(node=0), N(node=2)]
+    for seed in (None, 724):
+        likelihood = []
+        with torch.no_grad():
+            base = model.generate(state, starts, geometry, seed)
+            actual = model.generate(state, starts, geometry, seed, likelihood=likelihood)
+        assert actual == base and len(likelihood) == 2
+        assert torch.tensor(likelihood).shape == (2, 5)
+        assert torch.isfinite(torch.tensor(likelihood)).all()
+
+
+def test_cannot_start_while_supervised_or_with_validation_tasks():
+    import train_joint_endpoints as j
+    arm = N(module=N(ordered=True, critic=N(route_verifier=True)), opt=None, matched_five=True)
+    ctx = N(supervised_only=True, decision_phase=True)
+    with pytest.raises(ValueError, match="forbidden"):
+        j.update(ctx, arm, None, 1, False, False, False, {})
+    ctx.supervised_only = False
+    ctx.train_ids = {"a"}
+    ctx.maps = N(allowed={1}, unseen={2})
+    for scene, eid in [(1, "held"), (2, "a")]:
+        with pytest.raises(ValueError, match="checked training"):
+            j.update(ctx, arm, N(scene=scene, starts=[N(eid=eid)]), 1, False, False, False, {}, step=1)
+
+
+def test_verified_winner_must_be_selected_across_all_epochs(tmp_path):
+    import json
+    import train_human_decisions as phase
+
+    parent = tmp_path/"B"
+    folder = parent/"joint"
+    (folder/"best-eval").mkdir(parents=True)
+
+    def put(path, value):
+        (tmp_path/path).write_text(json.dumps(value))
+    for stage in ("preflight", "features", "fit", "verify", "B/verify", "select"):
+        put(f"{stage}.exit", 0)
+    with pytest.raises(ValueError, match="runner"):
+        phase.selected_parent(parent)
+    put("runner.exit", 0)
+    put("config.json", dict(mode="human-supervised-ordered", ordered_read=phase.world.ARRIVAL_READ,
+                             grpo=False, dagger=False, expansion=False, unique_instructions=30554,
+                             scheduled={"r2r": 30554}, action_targets=109802, batches=2124))
+    training = dict(examples={"r2r": 30554}, policy_gradient_batches=0, points=109802,
+                    batches=2124, added={}, proposals={})
+    rows = [dict(tag=f"joint-{i:02}", training=training,
+                 r2r=dict(split="val_unseen", episodes=1839, counts={"success": n},
+                          success=n/1839, spl=spl, ndtw=.3))
+            for i, (n, spl) in enumerate([(900, .2), (900, .4), (800, .5)], 1)]
+    (folder/"epochs.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
+    put("winner.json", dict(winner="B", checkpoint=str(folder/"best.pt")))
+    put(folder/"selection.json", dict(stop=True, epochs=3, best=rows[1]["tag"]))
+    put(folder/"best.json", rows[1])
+    put(folder/"summary.json", rows[1])
+    put(folder/"best-eval/checkpoint.json", dict(tag="joint-02"))
+    assert phase.selected_parent(parent)[1]["tag"] == "joint-02"
+    put(folder/"best.json", rows[-1])
+    with pytest.raises(ValueError, match="disagrees"):
+        phase.selected_parent(parent)
+    put(folder/"best.json", rows[1])
+    put("verify.exit", 1)
+    with pytest.raises(ValueError, match="verify"):
+        phase.selected_parent(parent)
+
+
+def test_wrong_epoch_adam_moments_are_rejected(tmp_path):
+    import train_human_decisions as phase
+    (tmp_path/"joint").mkdir()
+    torch.save(dict(tag="joint-01", weights={}), tmp_path/"joint/best.pt")
+    torch.save(dict(tag="joint-03", weights={}), tmp_path/"joint/best-state.pt")
+    with pytest.raises(ValueError, match="Wrong selected epoch"):
+        phase.restore_selected(None, None, tmp_path, dict(tag="joint-01"))

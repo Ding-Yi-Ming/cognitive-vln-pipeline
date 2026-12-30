@@ -360,7 +360,9 @@ class OrderedPolicy(LanguagePolicy):
         # point). The next reverse step denoises the pending action with that
         # lookahead. Discard the lookahead after moving, including on replans.
         draft = tokens
-        if tokens.size(1) > slot + 2:
+        # Training on different real forks can mix prefix lengths in one batch.
+        variable = torch.is_tensor(slot)
+        if variable or tokens.size(1) > slot + 2:
             # Never save a no-grad cast for a later gradient-bearing pass.
             cast = (torch.autocast(tokens.device.type, enabled=tokens.is_cuda,
                                    dtype=torch.bfloat16, cache_enabled=False)
@@ -368,17 +370,19 @@ class OrderedPolicy(LanguagePolicy):
             with torch.no_grad(), cast:
                 rough = scores(tokens)
                 pending = torch.arange(tokens.size(1), device=tokens.device)
-                lookahead = (pending > slot) & (pending < lengths[:, None]-1)
+                lookahead = (pending > (slot[:, None] if variable else slot)) & (pending < lengths[:, None]-1)
                 draft = torch.where(lookahead, rough.argmax(-1), tokens)
         # Only the differentiable pass needs activations at backward. Reuse
         # the integer draft instead of re-running its discrete argmax pass.
+        output = None if variable else slot
         if recompute:
             with torch.autocast(tokens.device.type, enabled=tokens.is_cuda,
                                 dtype=torch.bfloat16, cache_enabled=False):
-                refined = checkpoint(scores, draft, slot, use_reentrant=False, preserve_rng_state=False)
+                refined = checkpoint(scores, draft, output, use_reentrant=False, preserve_rng_state=False)
         else:
-            refined = scores(draft, slot)
-        next_logits = refined[:, 0]
+            refined = scores(draft, output)
+        next_logits = (refined[torch.arange(len(slot), device=slot.device), slot]
+                       if variable else refined[:, 0])
         # A later draft is not a constraint on motion. Only the committed past
         # sets the current position, physical reachability and remaining budget.
         valid = (depth > 0) & (depth <= left[:, None])
@@ -386,7 +390,7 @@ class OrderedPolicy(LanguagePolicy):
         safe = next_logits.masked_fill(~next_logits.isfinite().any(1, keepdim=True), 0.)
         return pg.point_logits(safe, lengths == slot+1, nearby, temp)
 
-    def generate(self, state, starts, geometry, seed, *, reinforce=False):
+    def generate(self, state, starts, geometry, seed, *, reinforce=False, likelihood=None):
         """One greedy and four independent routes. No label or goal as input."""
         if self.training or len(starts) != len(state.here):
             raise ValueError("Generation needs one start per instruction and dropout off")
@@ -399,7 +403,7 @@ class OrderedPolicy(LanguagePolicy):
         live = torch.ones_like(row, dtype=torch.bool)
         prefix = row.new_empty((len(row), 0))
         counts = torch.zeros_like(row)
-        history, active = [], []
+        history, active, evidence = [], [], []
         retained = 0
         temp = pg.EXPLORATION_TEMP if reinforce else pg.MASS_TEMP
 
@@ -416,6 +420,10 @@ class OrderedPolicy(LanguagePolicy):
             else:
                 choice = torch.multinomial(probs, 1, generator=gen).flatten()
             choice = torch.where(greedy, detached.argmax(1), choice)
+            if likelihood is not None:
+                # Selected conditional probability at an actual decision.
+                # Ignore padded draws made after a particular route stopped.
+                evidence.append((detached.log_softmax(1)[row, choice].masked_fill(~valid, 0.), valid))
             if reinforce:
                 history.append(scores.log_softmax(1)[row, choice].view(-1, draws)[:, 1:].reshape(-1))
                 active.append(valid.view(-1, draws)[:, 1:].reshape(-1))
@@ -455,6 +463,12 @@ class OrderedPolicy(LanguagePolicy):
         if any(not p.complete or any(a == b for a, b in zip(p.points, p.points[1:]))
                for group in groups for p in group):
             raise RuntimeError("An accepted leg exceeded the physical edge budget")
+        if likelihood is not None:
+            values, mask = zip(*evidence)
+            # Length-normalized, so merely having more decisions cannot by
+            # itself make a route a low-probability positive.
+            mean_logp = torch.stack(values).sum(0) / torch.stack(mask).sum(0).clamp_min(1)
+            likelihood.extend(mean_logp.view(-1, draws).tolist())
         if not reinforce:
             return groups
         return groups, torch.stack(history, 1), torch.stack(active, 1)

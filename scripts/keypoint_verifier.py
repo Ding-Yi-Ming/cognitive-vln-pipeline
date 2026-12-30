@@ -268,7 +268,7 @@ def train_evidence(critic, state, batch, groups, stops, examples, pairs, audit):
     return (hit, valid, extra), proof
 
 
-def verification_loss(critic, examples, supervision, detach):
+def verification_loss(critic, examples, supervision, detach, *, fork_pairs=None, capture=None):
     """Verify the deployed walk and learn a second reading of the same map.
 
     The real proposals and all their prefix STOP labels use the full input.
@@ -287,7 +287,13 @@ def verification_loss(critic, examples, supervision, detach):
         if detach:
             features = tuple(x.detach() for x in features)
         final, steps = critic(*features, return_steps=True)
-        return ranking_loss(final, truth, keep, listwise=True), steps
+        rank = ranking_loss(final, truth, keep, listwise=True)
+        if use_parent and capture is not None:
+            capture.append(final.detach())
+        if use_parent and fork_pairs:
+            from keypoint_decisions import HARD_WEIGHT, pair_loss
+            rank = rank + HARD_WEIGHT * pair_loss(final, fork_pairs)
+        return rank, steps
 
     own, steps = score(examples[0], use_parent=True)
     shared, _ = score(examples[1], use_parent=False)

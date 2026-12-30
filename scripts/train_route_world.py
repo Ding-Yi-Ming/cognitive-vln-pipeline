@@ -717,6 +717,10 @@ def select(out, arms):
                 weights if improved else arms[0][0].full_reference / "joint/best.pt"
             ),
         )
+    if getattr(arms[0][0], "decision_phase", False):
+        parent = arms[0][0].full_reference / "joint/best.pt"
+        record.update(supervised_best=str(parent),
+                      preferred_checkpoint=str(weights if record["beats_parent"] else parent))
     t.write(out / "winner.json", record)
     print("Selected", record, flush=True)
 
@@ -934,7 +938,7 @@ def train_and_evaluate(root, parent, out, arms, epoch):
             with t.k.stage(out, f"evaluation-{epoch:02}"):
                 validate_round(root, out, active, stats, epoch)
             feedback(out, epoch)
-            if not getattr(arms[0][0], "supervised_only", False):
+            if not t.human_data(arms[0][0]):
                 apply_pending(root, parent, out, epoch)
             active = [(ctx, arm) for ctx, arm in active if not arm.stop]
     with t.k.stage(out, "verify"):
@@ -943,7 +947,7 @@ def train_and_evaluate(root, parent, out, arms, epoch):
             with t.k.stage(ctx.out, "verify"):
                 replay = replay_arm(out, arm)
                 bind(ctx, replay)
-                if getattr(ctx, "supervised_only", False):
+                if t.human_data(ctx):
                     ctx.net = replay.module
                 t.finish(t.evaluation_context(ctx, replay), replay)
                 dest = arm.folder / "best-eval"

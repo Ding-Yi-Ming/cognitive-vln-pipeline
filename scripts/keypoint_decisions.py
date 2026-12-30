@@ -1,0 +1,475 @@
+"""Train on real, fixed-prefix choices. No reference is passed to the sampler."""
+
+from collections import Counter
+from dataclasses import asdict, dataclass, replace
+import math
+import random
+
+import torch
+from torch.nn import functional as F
+from torch.nn.utils.rnn import pad_sequence
+
+import keypoint_grpo as pg
+
+
+# Retain all supervised batches and all generated plans. Limit only extra branches.
+BRANCHES = 4
+CONTINUATIONS = 2
+FORKS = 4
+INTERVAL = 3
+DAGGER_WEIGHT = .2
+GRPO_WEIGHT = .1
+HARD_WEIGHT = .5
+
+
+@dataclass(frozen=True)
+class Decision:
+    owner: int
+    prefix: tuple  # real committed graph nodes, excluding the starting point
+    at: int
+    spent: int  # physical edges
+    split: int  # physical position, possibly strictly inside the next leg
+    targets: tuple = ()
+    stop: bool = False
+    recovery: bool = False
+
+    @property
+    def trusted(self):
+        return self.stop or bool(self.targets)
+
+
+def shared_end(a, b):
+    """Index of last common physical observation, including the origin."""
+    if a[0] != b[0]:
+        raise ValueError("Different initial states")
+    return next((i-1 for i, (u, v) in enumerate(zip(a, b)) if u != v), min(len(a), len(b))-1)
+
+
+def boundaries(index, plan):
+    """Map a physical divergence back to the choice that dispatched that leg."""
+    if not plan.complete:
+        raise ValueError("Unexecuted route")
+    ends = [0]
+    for point in plan.points:
+        start = ends[-1]
+        path = index.path(plan.route[start], point)
+        ends.append(start + len(path))
+        if tuple(path) != plan.route[start+1:ends[-1]+1]:
+            raise ValueError("Prefix disagrees with the directed executor")
+    if ends[-1] != len(plan.route)-1:
+        raise ValueError("Unexplained motion")
+    return ends
+
+
+def safe_actions(index, path, left):
+    """All different next points whose actual execution preserves the suffix."""
+    if len(path)-1 > left or len(path) != len(set(path)):
+        return set()
+    choices = set()
+    for j, node in enumerate(path[1:], 1):
+        if tuple(index.path(path[0], node)) != path[1:j+1]:
+            # A shortest-path tree cannot re-enter this exact prefix later.
+            break
+        choices.add(node)
+    return choices
+
+
+def corrections(index, owner, bad, good, demo, stops, budget):
+    """Correct a bad route once, then teach recovery at the first real wrong arrival.
+
+    A demonstrated suffix or a successful sampled continuation is evidence.
+    An endpoint label alone cannot tell us which route a human intended.
+    """
+    path = bad.route
+    if path[-1] in stops:
+        raise ValueError("Never correct a successful alternative")
+    if demo and (demo[0] != path[0] or demo[-1] not in stops):
+        raise ValueError("Unverified reference")
+    ends = boundaries(index, bad)
+    # A harmless early detour that rejoins the same demonstration should not
+    # be blamed for a later mistake. Only accept a unique, forward rejoin.
+    ref = tuple(demo)
+    offset = 0
+    split = shared_end(path, ref) if ref else 0
+    if ref and len(set(ref)) == len(ref):
+        last = {u: j for j, u in enumerate(ref)}
+        for i in ends[1:]:
+            j = last.get(path[i], -1)
+            if i > split and j >= split + offset:
+                offset = j - i
+                split = i + shared_end(path[i:], ref[j:])
+    # A correct STOP site on the final approach takes precedence over
+    # prescribing further motion. Do not stop on an arbitrary early crossing.
+    if ref:
+        terminal = next((i for i in reversed(range(split+1)) if path[i] in stops), None)
+        if terminal is not None and all(u in stops for u in path[terminal:split+1]):
+            split = terminal
+    elif good:
+        split = max(shared_end(path, q.route) for q in good)
+    else:
+        # Unlabelled movement is not an expert. A visited positive STOP is.
+        split = next((i for i, u in enumerate(path) if u in stops), 0)
+    k = max(i for i, end in enumerate(ends) if end <= split)
+    start = ends[k]
+    at = path[start]
+    prefix = bad.points[:k]
+    actions = set()
+    if ref and start+offset >= 0 and at == ref[start+offset]:
+        actions |= safe_actions(index, ref[start+offset:], budget-start)
+    elif path[split] in stops:
+        actions |= safe_actions(index, path[start:split+1], budget-start)
+    for q in good:
+        # A successful continuation guarantees that the action is admissible
+        # only if it shares the exact physical history and local pose.
+        if q.route[:start+1] == path[:start+1]:
+            actions |= safe_actions(index, q.route[start:], budget-start)
+    primary = Decision(owner, prefix, at, start, split,
+                       () if at in stops else tuple(sorted(actions)), at in stops)
+    result = [primary]
+    if k == len(bad.points):
+        return result
+    # The preceding waypoint may have been far before the physical fork.
+    # Only now is there another opportunity to intervene.
+    arrival = ends[k+1]
+    here = path[arrival]
+    back = set()
+    if here not in stops and ref and split+offset < len(ref):
+        suffix = ref[split+offset:]
+        if here in suffix and suffix.count(here) == 1:
+            target = suffix[suffix.index(here):]
+        elif (here != suffix[0] and math.isfinite(index.tree(here)[0][index.column[suffix[0]]])):
+            # Check the reverse direction independently. Never assume an
+            # undirected graph or a direct shortcut to the final object.
+            target = (here, *index.path(here, suffix[0]), *suffix[1:])
+        else:
+            target = ()
+        if target and target[-1] in stops:
+            back = safe_actions(index, target, budget-arrival)
+    if back or here in stops:
+        result.append(Decision(owner, bad.points[:k+1], here, arrival, split,
+                               tuple(sorted(back)), here in stops, True))
+    return result
+
+
+def ordered_objects(route, observations):
+    # An inversion needs two distinct observations. Ties do not establish order.
+    first = {}
+    for i, u in enumerate(route):
+        for obj in observations[u][0]:
+            first.setdefault(obj, i)
+    return first
+
+
+def pair_tags(positive, negative, stops, observations):
+    """Observable indicators of ambiguity, without claiming referent labels."""
+    split = shared_end(positive, negative)
+    tags = []
+    if any(u in stops for u in negative[:-1]):
+        tags.append("missed_stop")
+    if split+1 < min(len(positive), len(negative)):
+        if split:
+            tags.append("late_fork")
+        objects, _, (x, z) = observations[positive[split]]
+        ax, az = observations[positive[split+1]][2]
+        bx, bz = observations[negative[split+1]][2]
+        a, b = (ax-x, az-z), (bx-x, bz-z)
+        norm = math.hypot(*a)*math.hypot(*b)
+        if objects and norm > 1.e-8 and sum(u*v for u, v in zip(a, b)) < .9999*norm:
+            tags.append("landmark_turn")
+    a, b = ordered_objects(positive, observations), ordered_objects(negative, observations)
+    common = a.keys() & b.keys()
+    if any(a[u] < a[v] and b[u] > b[v] for u in common for v in common):
+        tags.append("landmark_order")
+    (left, x, _), (right, y, _) = (observations[p[-1]] for p in (positive, negative))
+    if left and right and left[0] != right[0] and x & y:
+        tags.append("within_room")
+    return tags
+
+
+def observations_for(state):
+    m = state.map_memory
+    # Keep only the label-free neighbourhood IDs on CPU. Both maps have
+    # their own topology. No learned feature survives an optimizer step.
+    index = state.index
+    if not hasattr(index, "_decision_objects"):
+        ids = index._route_observations[1].tolist()
+        rooms = m.members[m.rows].bool().tolist()
+        xy = m.xyz[m.rows][:, (0, 2)].float().tolist()
+        index._decision_objects = {
+            int(node): (tuple(v for v in objs if v >= 0), {j for j, bit in enumerate(mask) if bit}, loc)
+            for node, objs, mask, loc in zip(index.rows, ids, rooms, xy, strict=True)}
+    return index._decision_objects
+
+
+def hard_pairs(groups, accepted, observations, stats, audit, likelihood):
+    """Only real proposals. Count every physical route once for pair training."""
+    rows, examples = [], []
+    for i, (group, stops) in enumerate(zip(groups, accepted, strict=True)):
+        unique = {}
+        for j, proposal in enumerate(group):
+            if proposal.complete:
+                unique.setdefault(proposal.route, j)
+        right = [j for route, j in unique.items() if route[-1] in stops]
+        wrong = [j for route, j in unique.items() if route[-1] not in stops]
+        for pos in right:
+            for neg in wrong:
+                tags = pair_tags(group[pos].route, group[neg].route, stops, observations)
+                if not pos:
+                    tags.append("preserve_default")
+                if not neg:
+                    tags.append("replace_default")
+                    if likelihood[i][pos] < likelihood[i][0]:
+                        tags.append("lower_probability")
+                    if len(right) == 1:
+                        tags.append("only_alternative")
+                if tags:
+                    stats.update(tags)
+                    rows.append((i, pos, neg, len(tags)))
+                    if audit and len(examples) < 8:
+                        examples.append(dict(owner=i, positive=pos, negative=neg, tags=tags,
+                                             mean_logp=[likelihood[i][pos], likelihood[i][neg]]))
+    stats.update(hard_pairs=len(rows))
+    return rows, examples
+
+
+def pair_loss(logits, rows):
+    if not rows:
+        return logits.new_zeros(())
+    owners, pos, neg, weight = torch.tensor(rows, device=logits.device).T
+    penalty = F.softplus(logits[owners, neg].float()-logits[owners, pos].float())
+    # Normalize within instructions so a large set of negatives is not a
+    # reason to systematically replace or protect the greedy proposal.
+    sums = penalty.new_zeros(len(logits)).scatter_add_(0, owners, weight.float())
+    return (penalty * weight / sums[owners]).sum() / (sums > 0).sum().clamp_min(1)
+
+
+def pack(state, tasks):
+    owners = torch.tensor([t.owner for t in tasks], device=state.here.device)
+    seqs = [owners.new_tensor([state.index.column[p] for p in t.prefix]) for t in tasks]
+    return owners, pad_sequence(seqs, batch_first=True, padding_value=-1)
+
+
+def local_policy(net, state, owners, prefix, nearby, gen, *, sample):
+    """P(STOP) and P(GO) P(next | GO, draft) given only the committed prefix.
+
+    Each branch at this fork sees the same provisional horizon, sampled
+    conditional on continuing. The horizon is discarded on arrival.
+    """
+    if net.training:
+        raise ValueError("Branch sampling requires dropout off")
+    done = (prefix >= 0).sum(1)
+    task, left, here = net.progress(state, owners, prefix, done)
+    counts, depth = net.distribution(state, owners, task, done, left, here)
+    halt = torch.arange(counts.size(1), device=owners.device) == done[:, None]
+    longer = counts.masked_fill(halt, -torch.inf)
+    mobile = longer.isfinite().any(1)
+    # A forced STOP has no gradient or spurious choices.
+    safe = longer.masked_fill(~mobile[:, None], 0.)
+    if sample:
+        horizon = torch.multinomial(safe.detach().softmax(1), 1, generator=gen).flatten()
+    else:
+        horizon = safe.detach().argmax(1)
+    horizon = torch.where(mobile, horizon, done+1)
+    width = int(horizon.max())
+    tokens = F.pad(prefix, (0, width-prefix.size(1)), value=-1)
+    # All non-key tensors remain in original batch order. One key bank per
+    # selected row, also when the same instruction has multiple recoveries.
+    view = replace(state, keys=state.keys[owners])
+    points = net.denoise(view, owners, 1, task, tokens, horizon, done, depth, left,
+                         nearby, pg.EXPLORATION_TEMP if sample else pg.MASS_TEMP,
+                         recompute=torch.is_grad_enabled() and tokens.numel()*depth.size(1) > 800_000)
+    feasible = (depth > 0) & (depth <= left[:, None])
+    points = points.masked_fill(~feasible, -torch.inf)
+    points = points.masked_fill(~mobile[:, None], 0.)
+    go = safe.logsumexp(1).masked_fill(~mobile, -torch.inf)
+    stop = counts.gather(1, done[:, None])
+    logp = torch.cat((stop, go[:, None]+points.log_softmax(1)), 1).log_softmax(1)
+    return logp, here, left
+
+
+def expert_loss(logp, tasks, index):
+    # Negative log mass of the whole verified set. Do not contrast one
+    # legitimate next point against another or teach a synthetic shortcut.
+    targets = [([0] if t.stop else [1+index.column[u] for u in t.targets]) for t in tasks]
+    width = max(1, max(map(len, targets)))
+    chosen = torch.tensor([row+[-1]*(width-len(row)) for row in targets], device=logp.device)
+    selected = logp.gather(1, chosen.clamp_min(0)).masked_fill(chosen < 0, -torch.inf)
+    valid = selected.isfinite().any(1)
+    # Do not backpropagate through a logsumexp row of all -inf.
+    loss = -selected.masked_fill(~valid[:, None], 0.).logsumexp(1)
+    return loss.masked_fill(~valid, 0.).sum()/valid.sum().clamp_min(1), valid
+
+
+def different_actions(logp, gen):
+    """Draw a slate without replacement. A short feasible set stays short."""
+    noise = torch.empty_like(logp).exponential_(generator=gen).log()
+    value, choice = (logp.detach()-noise).topk(min(BRANCHES, logp.size(1)), 1)
+    return choice, value.isfinite()
+
+
+@torch.no_grad()
+def finish_routes(net, state, owners, prefix, actions, active, nearby, gen):
+    """Independently replan after the forced action. No label enters the rollout."""
+    n, k = actions.shape
+    copies = k * CONTINUATIONS
+    task_ids = owners.repeat_interleave(copies)
+    history = prefix.repeat_interleave(copies, 0)
+    count = (history >= 0).sum(1)
+    here = state.here[task_ids]
+    if history.size(1):
+        last = history.gather(1, (count-1).clamp_min(0)[:, None]).flatten()
+        here = torch.where(count > 0, last, here)
+    choices = actions.flatten().repeat_interleave(CONTINUATIONS)
+    live = active.flatten().repeat_interleave(CONTINUATIONS) & (choices != 0)
+    index = live.nonzero().flatten()
+    history = F.pad(history, (0, net.budget-history.size(1)), value=-1)
+    while index.numel():
+        here[index] = choices[index]-1
+        history[index, count[index]] = here[index]
+        count[index] += 1
+        index = index[count[index] < net.budget]
+        if not index.numel():
+            break
+        width = int(count[index].max())
+        logp, _, _ = local_policy(net, state, task_ids[index], history[index, :width],
+                                   nearby, gen, sample=True)
+        draw = torch.multinomial(logp.exp(), 1, generator=gen).flatten()
+        choices[index] = draw
+        index = index[draw != 0]
+    return here.view(n, k, CONTINUATIONS), history.view(n, k, CONTINUATIONS, -1)
+
+
+def group_loss(logp, choice, active, hits):
+    """Single on-policy update, assigning credit to the fork action alone."""
+    rewards = 2*hits.float().mean(-1)-1
+    count = active.sum(1, keepdim=True).clamp_min(1)
+    mean = (rewards * active).sum(1, keepdim=True) / count
+    centered = (rewards-mean).masked_fill(~active, 0.)
+    deviation = (centered.square().sum(1, keepdim=True)/count).sqrt()
+    advantage = (centered / deviation.clamp_min(1.e-4)).detach()
+    informative = deviation.flatten() > 1.e-6
+    selected = logp.gather(1, choice).masked_fill(~active, 0.)
+    ratio = (selected-selected.detach()).exp()
+    per_state = -(ratio*advantage).sum(1)/count.flatten()
+    return per_state.sum()/informative.sum().clamp_min(1), advantage, informative
+
+
+def branches(net, state, tasks, accepted, nearby, gen, counts, audit):
+    owner, prefix = pack(state, tasks)
+    logp, here, left = local_policy(net, state, owner, prefix, nearby, gen, sample=True)
+    choice, active = different_actions(logp, gen)
+    ends, histories = finish_routes(net, state, owner, prefix, choice, active, nearby, gen)
+    allowed = torch.zeros((len(tasks), logp.size(1)-1), device=owner.device, dtype=torch.bool)
+    valid = [(i, state.index.column[u]) for i, task in enumerate(tasks) for u in accepted[task.owner]]
+    r, c = owner.new_tensor(valid).T
+    allowed[r, c] = True
+    hits = allowed[torch.arange(len(tasks), device=owner.device)[:, None, None], ends] & active[..., None]
+    loss, advantage, informative = group_loss(logp, choice, active, hits)
+    failures = ~hits.any((1, 2))
+    trusted = owner.new_tensor([t.trusted for t in tasks]).bool()
+    counts.update(branch_batches=1, gradient_batches=int(informative.any()), forks=len(tasks), after_start=sum(bool(t.prefix) for t in tasks),
+                  alternatives=int(active.sum()), continuations=int(active.sum())*CONTINUATIONS,
+                  successes=int(hits.sum()), informative=int(informative.sum()),
+                  all_failed=int(failures.sum()), fallback=int((failures & trusted).sum()),
+                  skipped=int((failures & ~trusted).sum()))
+    proof = {}
+    if audit:
+        if (not torch.isfinite(loss) or not torch.isfinite(advantage).all()
+                or (advantage[failures] != 0).any() or not logp.requires_grad):
+            raise ValueError("Invalid policy credit")
+        proof = dict(decisions=[asdict(t) for t in tasks], prefix=prefix.tolist(),
+                     here=here.tolist(), left=left.tolist(), action_columns=(choice-1).tolist(),
+                     active=active.tolist(), terminal_columns=ends.tolist(), hits=hits.tolist(),
+                     advantage=advantage.tolist(), suffix_grad=histories.requires_grad)
+        # Re-execute each sampled plan on the host, independently of tensor
+        # indexing, budget accounting, and the vectorized STOP reward.
+        from keypoint_ranking import expand
+        for i, task in enumerate(tasks):
+            start = int(state.index.rows[int(state.here[task.owner])])
+            for j in range(choice.size(1)):
+                if not proof["active"][i][j]:
+                    continue
+                col = proof["action_columns"][i][j]
+                for k, route in enumerate(histories[i, j].tolist()):
+                    plan = tuple(int(state.index.rows[u]) for u in route if u >= 0)
+                    replay = expand(state.index, start, plan, net.budget)
+                    expected = task.prefix + ((int(state.index.rows[col]),) if col >= 0 else ())
+                    if (not replay.complete or plan[:len(expected)] != expected
+                            or (col < 0 and plan != task.prefix)
+                            or state.index.column[replay.route[-1]] != proof["terminal_columns"][i][j][k]
+                            or (replay.route[-1] in accepted[task.owner]) != proof["hits"][i][j][k]):
+                        raise ValueError("Counterfactual rollout disagrees with the executor")
+    return loss, proof
+
+
+def learn(net, state, batch, groups, scores, seed, step, stats, audit):
+    """Aggregate online states into this update, retaining the full clean replay."""
+    if len(batch.rows) != len(groups) or len(groups) != len(scores):
+        raise ValueError("Unmatched decision contexts")
+    rng = random.Random(seed)
+    counts = Counter()
+    ranks = net.selection_scores(scores.detach()).argsort(1, descending=True).tolist()
+    accepted = [set(r["stops"]) for r in batch.rows]
+    tasks = []
+    for i, (group, stops, row) in enumerate(zip(groups, accepted, batch.rows, strict=True)):
+        if row["eid"] != batch.starts[i].eid or not stops:
+            raise ValueError("Unmatched task or missing training outcome")
+        good = [q for q in group if q.route[-1] in stops]
+        failures = [j for j in ranks[i] if group[j].route[-1] not in stops]
+        if not failures:
+            continue
+        # Replay what the selector actually got wrong. If it was right,
+        # include greedy errors and other plausible distractors.
+        j = failures[0] if ranks[i][0] in failures or 0 not in failures else 0
+        bad = group[j]
+        demo = row["route"] if batch.labels is not None else ()
+        found = corrections(state.index, i, bad, good, demo, stops, net.budget)
+        if not demo and not found[0].trusted and bad.points:
+            # No credible rejoin. Compare continuations at a visited state
+            # using only the final outcome, without making up a teacher.
+            k = rng.randrange(len(bad.points))
+            edge = boundaries(state.index, bad)[k]
+            found = [Decision(i, bad.points[:k], bad.route[edge], edge, edge)]
+        tasks.extend(found)
+        counts.update(failed_routes=1, selected_wrong=int(j == ranks[i][0]),
+                      interior=int(found[0].split > found[0].spent))
+    proof, result = {}, scores.new_zeros(())
+    # Every trusted prefix is supervised, including an all-failed group.
+    # No advantage or alternate expert is fabricated for untrusted rows.
+    candidates = [t for t in tasks if len(t.prefix) < net.budget and t.spent < net.budget]
+    teacher = [t for t in candidates if t.trusted]
+    gen = torch.Generator(device=state.here.device).manual_seed(seed+12037)
+    if teacher:
+        owner, prefix = pack(state, teacher)
+        policy, here, left = local_policy(net, state, owner, prefix, state.geometry[1], gen, sample=False)
+        dagger, valid = expert_loss(policy, teacher, state.index)
+        actual = valid.tolist()
+        counts.update(dagger=sum(actual), unsupported=len(valid)-sum(actual),
+                      dagger_stop=sum(t.stop and v for t, v in zip(teacher, actual)),
+                      alternatives_taught=sum(len(t.targets) > 1 and v for t, v in zip(teacher, actual)),
+                      recovery=sum(t.recovery and v for t, v in zip(teacher, actual)))
+        result = result + DAGGER_WEIGHT * dagger
+        if not all(actual):
+            # Hard feasibility masks (including the proposed horizon) can
+            # exclude an otherwise valid site. Never claim it as fallback.
+            dropped = {t for t, ok in zip(teacher, actual) if not ok}
+            candidates = [replace(t, targets=(), stop=False) if t in dropped else t for t in candidates]
+        if audit:
+            if (not torch.isfinite(dagger) or here.tolist() != [state.index.column[t.at] for t in teacher]
+                    or left.tolist() != [net.budget-t.spent for t in teacher]):
+                raise ValueError("Invalid expert, prefix position or remaining distance")
+            proof.update(expert=[asdict(t) for t in teacher], used=actual, dagger=float(dagger.detach()))
+    if candidates and (step-1) % INTERVAL == 0:
+        # Prefer branches after actual motion. Do not let frequent first
+        # moves crowd out recoveries or reward multiple copies of one state.
+        rng.shuffle(candidates)
+        later = [t for t in candidates if t.prefix]
+        selected = later[:FORKS//2]
+        selected += [t for t in candidates if t not in selected][:FORKS-len(selected)]
+        pg_loss, trace = branches(net, state, selected, accepted, state.geometry[1],
+                                  gen, counts, audit)
+        result = result + GRPO_WEIGHT * pg_loss
+        if audit:
+            proof.update(branches=trace)
+    stats.update(counts)
+    return result, dict(**proof, counts=dict(counts))

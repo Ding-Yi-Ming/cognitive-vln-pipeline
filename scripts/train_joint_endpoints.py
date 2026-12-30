@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
+import keypoint_decisions as decisions
 import keypoint_grpo as pg
 import keypoint_plan_recovery as recovery
 import keypoint_ranking as ranking
@@ -528,7 +529,10 @@ def backward_online(loss, words, proxy):
 
 def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, average=None, turns=0, step=None):
     net, opt = arm.module, arm.opt
-    if getattr(ctx, "supervised_only", False) and (
+    critical = getattr(ctx, "decision_phase", False)
+    if critical and getattr(ctx, "supervised_only", False):
+        raise ValueError("Decision learning is forbidden in the supervised phase")
+    if t.human_data(ctx) and (
             use_rl or extra is not None or getattr(arm, "recover", False)
             or any(hasattr(ctx, key) for key in ("panorama", "spatial", "expansion"))):
         raise ValueError("Unexpected reinforcement, recovery or additional data in supervised training")
@@ -537,6 +541,13 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     retrain = hasattr(net.critic, "review")
     matched = getattr(arm, "matched_five", False)
     sources = None
+    fork_pairs, captured, decision_audit = None, None, None
+    if critical:
+        if (not ordered or not matched or not walking or b.scene not in ctx.maps.allowed
+                or b.scene in ctx.maps.unseen or step is None
+                or any(s.eid not in ctx.train_ids for s in b.starts)):
+            raise ValueError("Critical updates require checked training tasks and the ordered verifier")
+        captured = []
     review_audit, task_audit = [], None
     before = sample_weights(net) if audit and hasattr(net, "map_encoder") else None
     stops = {r["eid"]: set(r["stops"]) for r in b.rows}
@@ -575,7 +586,9 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             stats["online"].update(counts)
         elif ordered:
             with torch.no_grad():
-                groups = net.generate(state, b.starts, geom, None if deploy else seed)
+                likelihood = [] if critical else None
+                groups = net.generate(state, b.starts, geom, None if deploy else seed,
+                                      **({"likelihood": likelihood} if critical else {}))
         else:
             groups = ranking.propose(net, state, b.starts, geom, None if deploy else seed)
         if matched:
@@ -593,7 +606,12 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             hits, valid, pairs = verification
             stats["own"].update(prefixes=valid.sum(), prefix_hits=(valid & hits).sum(),
                                 paired=0 if pairs is None else len(pairs[1]))
-            critic = verifier.verification_loss(net.critic.train(), examples, verification, True)
+            if critical:
+                fork_pairs, pair_audit = decisions.hard_pairs(
+                    groups, [stops[s.eid] for s in b.starts],
+                    decisions.observations_for(state), stats["decisions"], audit, likelihood)
+            critic = verifier.verification_loss(net.critic.train(), examples, verification, True,
+                                                 fork_pairs=fork_pairs)
         elif retrain:
             items = replan.train_review(net, state, b, groups, examples, stops, geom, deploy, audit)
             reviewed, review_audit = replan.review_loss(net.critic.train(), items, audit)
@@ -621,7 +639,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     net.critic.eval().requires_grad_(False)
     try:
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            feedback = (verifier.verification_loss(net.critic, examples, verification, False)
+            feedback = (verifier.verification_loss(net.critic, examples, verification, False,
+                                                    fork_pairs=fork_pairs, capture=captured)
                         if walking else score_loss(net.critic, examples, False, listwise=matched))
             loss = JOINT_WEIGHT * feedback
             if reinforcement is not None:
@@ -629,6 +648,14 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             if retrain:
                 contrast, task_audit = replan.task_loss(state, b, groups, ctx.competitors, audit)
                 loss = loss + replan.AUX_WEIGHT * contrast
+        if critical:
+            # Separate autocast cache from earlier no-grad proposal generation.
+            with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                extra_loss, decision_audit = decisions.learn(
+                    net, state, b, groups, captured[0], seed, step, stats["decisions"], audit)
+                loss = loss + extra_loss
+            if audit:
+                decision_audit["hard_pairs"] = pair_audit
         if audit:
             observation = state.map_memory.local if walking else (state.nodes if ordered else state.destination)
             gradients = torch.autograd.grad(feedback, (observation, state.joint_words),
@@ -641,7 +668,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     if hasattr(net.navigation, "refine"):
         net.lower.eval()
     if ordered and b.labels is None:
-        # Only the verifier and its shared features have supervision here.
+        # No human action targets. Decision-phase returns can still train the generator.
         supervised, evidence = feedback.new_zeros(()), {"decision": {"outcome_only": True}}
     else:
         encoded = training_map(ctx, net, b.scene, turns=turns)
@@ -723,6 +750,9 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             checks["map_view"] = teacher_view
         if ordered:
             checks["policy_gradient"] = use_rl
+            if critical:
+                checks["critical"] = decision_audit
+                checks["policy_gradient"] = decision_audit["counts"].get("informative", 0) > 0
             checks["endpoint_only"] = b.labels is None
             checks["map_view_source"] = ctx.maps.config["data"]["memory_root"]
             checks["greedy_plans"] = [p.points for p in anchors]
@@ -788,7 +818,12 @@ def train_steps(ctx, arm, epoch, *, added=None):
     seconds = Counter()
     started = time.perf_counter()
     torch.cuda.reset_peak_memory_stats()
-    supervised_only = getattr(ctx, "supervised_only", False)
+    # Both phases exclude the older full-trajectory reinforcement sampler.
+    disable_legacy = t.human_data(ctx)
+    critical = getattr(ctx, "decision_phase", False)
+    if critical:
+        for counters in stats.values():
+            counters["decisions"] = Counter()
     endpoint_ctx = ctx
     if hasattr(ctx, "endpoint_maps"):
         # The two audited graphs cover the same buildings with different node
@@ -796,7 +831,7 @@ def train_steps(ctx, arm, epoch, *, added=None):
         endpoint_ctx = copy.copy(ctx)
         endpoint_ctx.maps = ctx.endpoint_maps
         endpoint_ctx.geometry = ctx.endpoint_geometry
-    batches = schedule(ctx.data, epoch, supervised_only=supervised_only)
+    batches = schedule(ctx.data, epoch, supervised_only=disable_legacy)
     for step, (b, use_rl, deploy) in enumerate(batches, 1):
         t.exit_if_paused(ctx.out)
         before = time.perf_counter()
@@ -824,7 +859,8 @@ def train_steps(ctx, arm, epoch, *, added=None):
         seen[src] += n
         points += int((b.labels >= 0).sum()) if b.labels is not None else 0
         batch_counts[src] += 1
-        seconds["with_grpo" if use_rl else "without_grpo"] += time.perf_counter()-before
+        compare = critical and (step-1) % decisions.INTERVAL == 0
+        seconds["with_grpo" if use_rl or compare else "without_grpo"] += time.perf_counter()-before
         if audit:
             t.k.record(ctx.out, "audits.jsonl", dict(arm=arm.name, epoch=epoch, step=step, scene=b.scene,
                        source=src, ids=[s.eid for s in b.starts], **checks))
@@ -838,7 +874,8 @@ def train_steps(ctx, arm, epoch, *, added=None):
                   "panorama", novel["tasks"], "mixed five", novel["mixed"], "keypoints", executed,
                   "supervised/critic/feedback", [round(x, 5) for x in avg], "s", round(elapsed, 2),
                   "ms/batch", round(1000*elapsed/step, 2), "keypoints/s", round(executed/elapsed, 1),
-                  "GRPO mixed", sum(s["online"]["mixed"] for s in stats.values()),
+                  "GRPO mixed", sum(s["online"]["mixed"] + s.get("decisions", {}).get("informative", 0)
+                                    for s in stats.values()),
                   "peak GiB", round(torch.cuda.max_memory_allocated()/2**30, 2), flush=True)
         yield None
     if seen != ctx.expected or points != ctx.points or not torch.isfinite(total).all():
@@ -848,9 +885,9 @@ def train_steps(ctx, arm, epoch, *, added=None):
     for src, count in batch_counts.items():
         online_counts = stats[src]["online"]
         interval = t.policy_pair.INTERVAL
-        expected_online = 0 if supervised_only else (count+interval-1)//interval
+        expected_online = 0 if disable_legacy else (count+interval-1)//interval
         if (online_counts["batches"] != expected_online
-                or (supervised_only and online_counts)
+                or (disable_legacy and online_counts)
                 or online_counts["rollouts"] != online_counts["groups"]*pg.DRAWS
                 or online_counts["all_wrong"] + online_counts["mixed"] + online_counts["all_right"] != online_counts["groups"]
                 or (getattr(arm, "recover", False) and online_counts["all_wrong"] !=
@@ -864,14 +901,23 @@ def train_steps(ctx, arm, epoch, *, added=None):
         if sum(s["own"]["paired"] for s in stats.values()) != len(ctx.walk_pairs):
             raise ValueError("Missing reciprocal instruction contrasts")
     t.check_frozen(ctx)
-    print("Online policy rollouts", epoch, {src: s["online"] for src, s in stats.items()}, flush=True)
+    if critical:
+        counts = sum((s["decisions"] for s in stats.values()), Counter())
+        if (not counts["dagger"] or not counts["hard_pairs"] or not counts["forks"]
+                or counts["continuations"] != counts["alternatives"]*decisions.CONTINUATIONS
+                or counts["all_failed"] != counts["fallback"] + counts["skipped"]):
+            raise ValueError("Missing decision learning or inconsistent outcome fallback")
+        print("Critical decisions", epoch, counts, flush=True)
+    else:
+        print("Online policy rollouts", epoch, {src: s["online"] for src, s in stats.items()}, flush=True)
     caching = None
     if cache is not None:
         caching = dict(hits=cache.hits-prior_hits, misses=cache.misses-prior_misses,
                        bytes=cache.used, limit=cache.limit)
         print("Frozen text prefix", epoch, caching, flush=True)
     yield dict(batches=len(ctx.data), examples=seen, points=points, seconds=elapsed, times=seconds,
-                policy_gradient_batches=sum(s["online"]["batches"] for s in stats.values()),
+                policy_gradient_batches=sum(s["online"]["batches"] + s.get("decisions", {}).get("gradient_batches", 0)
+                                            for s in stats.values()),
                 rates={g["name"]: g["lr"] for g in arm.opt.param_groups},
                 prefix_cache=caching,
                 batches_by_quarter_turn=view_counts, spatial=spatial.finish() if spatial else None,
