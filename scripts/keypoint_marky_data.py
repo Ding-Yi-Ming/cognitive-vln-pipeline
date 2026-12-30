@@ -1,4 +1,4 @@
-"""Project English Marky-mT5 train panoramas onto the existing MP3D training maps.
+"""Project public training panoramas onto the existing MP3D training maps.
 
 Use the original bearing. Interpolate ONLY consecutive connected reference
 panoramas on Habitat's mesh. A checked segment is not a human CE trace.
@@ -20,6 +20,7 @@ from c8_equal_routes import C8, read
 from cognitive_vln.map_policy.auxiliary import route_key
 from cognitive_vln.map_policy.geometry_graph import GeometryGraph, Surface
 from cognitive_vln.map_policy.route_alignment import Aligner, AlignmentError
+from keypoint_wait import exit_if_paused
 
 
 def distribute(raw, out, scenes):
@@ -41,7 +42,7 @@ def distribute(raw, out, scenes):
     return count
 
 
-def building(job):
+def building(job, *, panoramas=False):
     scene, base, out, held_pairs, held_nodes = job
     cfg = read(C8 / "config.json")
     graph = GeometryGraph.load(read(base / "data/config.json"), scene)
@@ -61,8 +62,10 @@ def building(job):
 
     @lru_cache(None)
     def goals(k):
-        return sorted(int(align.rows[j]) for j in align.tree.query_ball_point(xyz[k], 3.01)
-                      if surface.distance(graph.xyz[align.rows[j]], xyz[k]) < 3.)
+        # Use the same mesh query as validation. A radius around the unsnapped
+        # point can exclude valid stops after Habitat snaps the goal.
+        exit_if_paused(out)
+        return sorted(int(u) for u in graph.links if surface.distance(graph.xyz[u], xyz[k]) < 3.)
 
     @lru_cache(None)
     def segment(a, b):
@@ -91,10 +94,13 @@ def building(job):
         for line in src:
             e = json.loads(line)
             path = e["path"]
-            if (e["scan"] != scene or e["language"] != "en" or e["instruction_id"] in used
-                    or not math.isfinite(e["heading"]) or abs(e["heading"]) > 2*math.pi + 1e-6):
+            if e["scan"] != scene:
                 raise ValueError("Invalid training annotation")
-            used.add(e["instruction_id"])
+            if not panoramas:
+                if (e["language"] != "en" or e["instruction_id"] in used
+                        or not math.isfinite(e["heading"]) or abs(e["heading"]) > 2*math.pi + 1e-6):
+                    raise ValueError("Invalid training annotation")
+                used.add(e["instruction_id"])
             if len(path) < 2 or not all(p in ix and attach(p) is not None for p in path):
                 stats["attachment"] += 1
                 continue
@@ -118,16 +124,19 @@ def building(job):
                 stats["corridor_or_budget"] += 1
                 continue
             suffix = 1 + max(j for j, node in enumerate(nodes) if node not in stops)
-            row = dict(id=f"marky/{scene}/{e['instruction_id']}", scene=scene, source="marky",
-                       text=e["instruction"], heading=math.degrees(e["heading"]), nodes=nodes,
-                       stops=stops, anchors=anchors, poses=[xyz[k] for k in path], suffix=suffix)
+            row = dict(scene=scene, nodes=nodes, stops=stops, anchors=anchors,
+                       poses=[xyz[k] for k in path], suffix=suffix)
+            if panoramas:
+                row["path"] = path
+            else:
+                row.update(id=f"marky/{scene}/{e['instruction_id']}", source="marky",
+                           text=e["instruction"], heading=math.degrees(e["heading"]))
             dest.write(json.dumps(row, separators=(",", ":")) + "\n")
             stats["aligned"] += 1
     return scene, stats
 
 
-def prepare(base, raw, out):
-    out.mkdir()
+def held_out_pairs(base):
     roster = read(base / "english-original.json")
     cfg = read(base / "data/config.json")
     scenes = set(roster["train"])
@@ -149,6 +158,13 @@ def prepare(base, raw, out):
         ids = row["node_ids"]
         if ids:
             exclusion[s][1].add((ids[0], ids[-1]))
+    return exclusion
+
+
+def prepare(base, raw, out):
+    out.mkdir()
+    exclusion = held_out_pairs(base)
+    scenes = set(exclusion)
     counts = distribute(raw, out, scenes)
     print("English training annotations", sum(counts.values()), len(counts))
     totals = Counter()

@@ -19,6 +19,7 @@ from keypoint_verifier import RouteCritic, fit_selection, matched_walks
 from keypoint_direct import direct_plan, direct_sites, prepare_direct, stop_comparison
 from keypoint_layers import FlatGraph
 from keypoint_ordered import OrderedPolicy, demonstrated_exits
+from keypoint_panorama_training import PanoramaTraining, retention
 from keypoint_spatial_training import SpatialTraining, WEIGHT
 from keypoint_world import AUX_WEIGHT, AlongRoute
 from keypoint_yaw import average_stops, map_view, pose_view
@@ -211,6 +212,10 @@ def parent_policy(ctx, parent, extra, policy=j.JointPolicy):
         print("Verified reciprocal instruction contrasts", len(ctx.walk_pairs), flush=True)
         ctx.expansion = added.AddedRoutes(ctx.catalog, ctx.base, ctx.maps)
         ctx.expansion.encoder = tok, net.lower
+        ctx.panorama = PanoramaTraining(ctx)
+        ctx.panorama_after = 0
+        ctx.panorama_anchor = None
+        cfg.update(panorama=ctx.panorama.config, panorama_after=0, panorama_anchor=None)
         ctx.ev.decision = ctx.seen.decision = "rank_five_rolling_prefix_plans_then_execute"
         cfg["policy"].update(credit="all executed horizon, move and STOP decisions")
         cfg.update(
@@ -659,6 +664,13 @@ def validate_round(root, out, arms, results, epoch):
             report = audit(
                 root, ctx, dest, dest / "analysis.json", out / "control.json"
             )
+            anchor = getattr(ctx, "panorama_anchor", None)
+            if anchor is not None:
+                before = t.read(arm.folder / anchor / "analysis.json")["episodes"]
+                after = t.read(dest / "analysis.json")["episodes"]
+                kept = retention(before, after)
+                t.write(dest / "retention.json", dict(reference=anchor, **kept))
+                print("Before data expansion", anchor, "vs", row["tag"], kept, flush=True)
             if report.get("success", 0) != row["r2r"]["counts"]["success"] or any(
                 report[k] != row["changes"][k] for k in ("won", "lost")
             ):
@@ -774,7 +786,7 @@ def resume_update(out, work, epoch, ctx, arm):
     # A decoder speed update preserves the validated stopping window.
     old = t.read(out / "config.json")
     changed = cfg["mode"] != ORDERED or any(
-        cfg.get(k) != old.get(k) for k in ("ordered_read", "ordered_critic"))
+        cfg.get(k) != old.get(k) for k in ("ordered_read", "ordered_critic", "panorama"))
     options = dict(updated_objective=changed)
     if (work / "from-best.json").is_file():
         restart = t.read(work / "from-best.json")
@@ -792,6 +804,19 @@ def resume_update(out, work, epoch, ctx, arm):
             ctx.control = max(r["r2r"]["counts"]["success"] for r in arm.rows)
     elif "objective_after" in old:
         ctx.objective_after = old["objective_after"]
+    if "panorama" in cfg:
+        if old.get("panorama") == cfg["panorama"]:
+            ctx.panorama_after, ctx.panorama_anchor = old["panorama_after"], old["panorama_anchor"]
+        else:
+            ctx.panorama_after = epoch
+            ctx.panorama_anchor = t.read(arm.folder / "best.json")["tag"]
+            # Checkpoints are published by atomic replacement. Keep the two
+            # pre-expansion states without an extra model write.
+            for name in ("latest.pt", "best.pt", "best-state.pt"):
+                if (arm.folder / name).is_file():
+                    (work / ("before-" + name)).hardlink_to(arm.folder / name)
+        result.update(panorama=cfg["panorama"], panorama_after=ctx.panorama_after,
+                      panorama_anchor=ctx.panorama_anchor)
     result.update(revision=(work / "revision.txt").read_text().strip(),
                   old_revision=last["training"]["revision"], first_epoch=epoch+1,
                   spatial=cfg.get("spatial"), learning_rates={g["name"]: g["lr"] for g in arm.opt.param_groups})
@@ -802,6 +827,9 @@ def resume_update(out, work, epoch, ctx, arm):
                       active_revision=result["revision"])
         if "restart" in options:
             before["restart"] = options["restart"]
+        if "panorama" in cfg:
+            before.update(panorama=cfg["panorama"], panorama_after=ctx.panorama_after,
+                          panorama_anchor=ctx.panorama_anchor)
         if cfg["mode"] == ORDERED and changed:
             before.update(ordered_read=cfg["ordered_read"], branch_loss=cfg["branch_loss"],
                           objective_after=epoch, early_stop_control=ctx.control)

@@ -536,8 +536,11 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     review_audit, task_audit = [], None
     before = sample_weights(net) if audit and hasattr(net, "map_encoder") else None
     stops = {r["eid"]: set(r["stops"]) for r in b.rows}
-    torch.cuda.manual_seed(seed)
     opt.zero_grad(set_to_none=True)
+    panorama = getattr(ctx, "panorama", None)
+    if panorama is not None:
+        panorama.gradients(ctx, arm, step, seed, audit)
+    torch.cuda.manual_seed(seed)
     net.eval()
     encoded = training_map(ctx, net, b.scene, turns=turns)
     geom = t.policy_pair.geometry(ctx, encoded.memory)
@@ -594,6 +597,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
         else:
             critic = score_loss(net.critic.train(), examples, True, listwise=matched)
     critic.backward()
+    if panorama is not None:
+        panorama.merge(arm, "critic")
     clip = torch.nn.utils.clip_grad_norm_
     norms = {"critic": clip(arm.parts["critic"], 1., error_if_nonfinite=True)}
     if retrain and audit:
@@ -652,6 +657,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     if extra is not None:
         auxiliary = ctx.expansion.backward(ctx, net, extra, average, audit)
     for k in groups_to_update:
+        if panorama is not None:
+            panorama.merge(arm, k)
         norms[k] = clip(arm.parts[k], 1., error_if_nonfinite=True)
     if audit and any(p.grad is not None for p in arm.parts["critic"]):
         raise ValueError("Policy update reached the critic")
@@ -715,6 +722,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             checks["proposals"] = [[p.points for p in group] for group in groups]
             if walking:
                 checks["walk_verifier"] = walk_audit
+            if panorama is not None:
+                checks["panorama"] = panorama.proof
     else:
         checks = None
     return values, checks
@@ -754,6 +763,9 @@ def train_steps(ctx, arm, epoch, *, added=None):
     spatial = getattr(ctx, "spatial", None)
     if spatial is not None:
         spatial.start(len(ctx.data), t.k.SEED+epoch)
+    panorama = getattr(ctx, "panorama", None)
+    if panorama is not None:
+        panorama.start(ctx, epoch)
     start_norm = (arm.module.tail.norm.weight.detach().clone()
                   if hasattr(arm.module.navigation, "refine") else None)
     seen, points, batch_counts = Counter(), 0, Counter()
@@ -800,11 +812,13 @@ def train_steps(ctx, arm, epoch, *, added=None):
         if step in (1, 10, len(ctx.data)) or step % 100 == 0:
             avg = (total/step).tolist()
             elapsed = time.perf_counter()-started
+            novel = panorama.totals if panorama is not None else Counter()
+            executed = points + added_points + novel["points"]
             print("fit", arm.name, epoch, step, "/", len(ctx.data), "examples", seen.total(),
                   "added", added_counts.total() + (spatial.seen.total() if spatial else 0),
-                  "keypoints", points+added_points,
+                  "panorama", novel["tasks"], "mixed five", novel["mixed"], "keypoints", executed,
                   "supervised/critic/feedback", [round(x, 5) for x in avg], "s", round(elapsed, 2),
-                  "ms/batch", round(1000*elapsed/step, 2), "keypoints/s", round((points+added_points)/elapsed, 1),
+                  "ms/batch", round(1000*elapsed/step, 2), "keypoints/s", round(executed/elapsed, 1),
                   "GRPO mixed", sum(s["online"]["mixed"] for s in stats.values()),
                   "peak GiB", round(torch.cuda.max_memory_allocated()/2**30, 2), flush=True)
         yield None
@@ -838,6 +852,7 @@ def train_steps(ctx, arm, epoch, *, added=None):
     yield dict(batches=len(ctx.data), examples=seen, points=points, seconds=elapsed, times=seconds,
                 prefix_cache=caching,
                 batches_by_quarter_turn=view_counts, spatial=spatial.finish() if spatial else None,
+                panorama=panorama.finish() if panorama is not None else None,
                 added=added_counts, added_points=added_points,
                 loss=avg[0], critic=avg[1], feedback=avg[2], proposals=stats)
 
