@@ -88,6 +88,46 @@ def test_probes_with_same_id_use_the_matching_sentence():
         bank.lookup("scene", start)
 
 
+def test_rollout_tokens_and_training_features_require_the_verified_sentence():
+    bank = InstructionBank()
+    features = torch.randn(3, 8)
+    full = torch.tensor([101, 341, 510, 701, 102])
+    bank.register("building", "10", features, full[1:-1], full)
+    other = torch.tensor([101, 341, 511, 701, 102])
+    bank.register("building", "10", features + 1, other[1:-1], other)
+    for words, target in [(full[1:-1], full), (features, full), (other[1:-1], other), (features + 1, other)]:
+        start = SimpleNamespace(eid="10", words=words.clone())
+        assert torch.equal(bank.lookup("building", start), target)
+    for words in (full, full[1:-1].flip(0), full[1:-1].float(), features + 2):
+        with pytest.raises(ValueError, match="Unverified"):
+            bank.lookup("building", SimpleNamespace(eid="10", words=words))
+    with pytest.raises(ValueError, match="Unaligned"):
+        bank.register("building", "10", features, full, full)
+
+
+def test_failed_rollout_keeps_training_state_and_prior_validated_checkpoint(tmp_path, monkeypatch):
+    net = torch.nn.Linear(2, 1)
+    opt = torch.optim.AdamW(net.parameters())
+    net(torch.ones(1, 2)).sum().backward()
+    opt.step()
+    adapt.save_atomic(tmp_path/"latest.pt", {"tag": "joint-01"})
+    arm = SimpleNamespace(module=net, opt=opt, folder=tmp_path)
+    monkeypatch.setattr(adapt, "activate", lambda *_: None)
+
+    def failed(*args):
+        raise RuntimeError("test rollout interrupted")
+
+    with pytest.raises(RuntimeError, match="test rollout interrupted"):
+        adapt.validate(SimpleNamespace(net=net, maps=None, ev=SimpleNamespace(run=failed)),
+                       arm, 2, {"batches": 1})
+    assert torch.load(tmp_path/"latest.pt", weights_only=True)["tag"] == "joint-01"
+    pending = torch.load(tmp_path/"pending.pt", weights_only=True)
+    assert pending["tag"] == "joint-02"
+    torch.testing.assert_close(pending["weights"], net.state_dict())
+    torch.testing.assert_close(pending["optimizer"], opt.state_dict())
+    assert adapt.read(tmp_path/"joint-02/training.json") == {"batches": 1}
+
+
 def test_neo_token_boundaries_and_padding():
     class Layer(torch.nn.Module):
         def forward(self, x, mask, freq, attention):

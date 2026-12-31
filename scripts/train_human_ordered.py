@@ -193,6 +193,17 @@ def initialize(ctx, cfg):
     checks = {}
     for source, rows in t.raw_inputs(ctx.c, ctx.info, ctx.inputs, ctx.wording):
         checks[source] = net.bank.fill(ctx.out, rows, tokenizer, net.lower, net.tail, tokens_only=True)
+    # Exercise the evaluator's real Start representation before any optimizer step.
+    for evaluation in (ctx.ev, ctx.seen):
+        roster = evaluation.roster
+        checked = 0
+        for scene, starts in roster.scenes.items():
+            for start in starts:
+                net.bank.lookup(scene, start)
+                checked += 1
+        if checked != checks[roster.split]["inputs"]:
+            raise ValueError(f"Incomplete rollout instruction bank for {roster.split}")
+        print("Verified rollout inputs", roster.split, checked, flush=True)
     t.write(ctx.out / "text-checks.json", checks)
     net.training_exits = demonstrated_exits(ctx.data, ctx.maps.memories)
     ctx.walk_pairs = matched_walks(ctx.data, ctx.maps.memories, net.budget)

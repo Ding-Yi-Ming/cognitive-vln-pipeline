@@ -61,9 +61,17 @@ class InstructionBank:
         # Probe rewordings can share an ID with an original. Match the actual
         # input as well. The episode identifier is never fed to the network.
         for frozen, value in self.rows.get((scene, start.eid), ()):
-            if torch.equal(frozen, start.words):
+            if frozen.dtype == start.words.dtype and torch.equal(frozen, start.words):
                 return value
         raise ValueError(f"Unverified instruction {scene}/{start.eid}")
+
+    def register(self, scene, eid, features, tokens, value):
+        """Index the two actual caller inputs after validating the same sentence."""
+        if tokens.dtype != torch.long or tokens.ndim != 1 or features.ndim != 2 or len(tokens) != len(features):
+            raise ValueError(f"Unaligned instruction {scene}/{eid}")
+        # R2R rollout supplies content IDs. Demonstrations, paraphrases and
+        # RxR supply the encoder features. Both require an exact input match.
+        self.rows[scene, eid].extend(((features, value), (tokens.clone(), value)))
 
     @torch.no_grad()
     def fill(self, out, rows, tokenizer, lower, top, *, tokens_only=False):
@@ -98,7 +106,8 @@ class InstructionBank:
             # all token states in host RAM can exhaust the worker's cgroup.
             hidden = inputs.input_ids.to(x.device) if tokens_only else x.detach()
             for i, (scene, eid, _, original) in enumerate(batch):
-                self.rows[scene, eid].append((original, hidden[i, :int(lengths[i])].clone()))
+                size = int(lengths[i])
+                self.register(scene, eid, original, inputs.input_ids[i, 1:size-1], hidden[i, :size].clone())
             if offset % 3200 == 0:
                 print("NeoBERT", "tokens" if tokens_only else "frozen prefix", offset+len(batch), "/", len(rows), worst,
                       "device GiB", round(torch.cuda.memory_allocated()/2**30, 2), flush=True)

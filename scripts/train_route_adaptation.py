@@ -567,6 +567,11 @@ def validate(ctx, arm, epoch, training):
     tag = f"joint-{epoch:02d}"
     dest = arm.folder/tag
     dest.mkdir()
+    # Keep the previous validated checkpoint usable while running the simulator.
+    # A failed rollout leaves the new weights and optimizer available for replay.
+    pending = arm.folder/"pending.pt"
+    save_atomic(pending, dict(tag=tag, weights=arm.module.state_dict(), optimizer=arm.opt.state_dict()))
+    write(dest/"training.json", training)
     t0 = time.perf_counter()
     result = ctx.ev.run(ctx.net, ctx.maps, epoch, dest/"r2r")
     changes = compare(ctx.out/"baseline", dest/"r2r")
@@ -597,8 +602,7 @@ def validate(ctx, arm, epoch, training):
         state.update(stop=epoch >= ctx.end_epoch, end_epoch=ctx.end_epoch,
                      low_return=state["stop"], patience=None)
     arm.stop = state["stop"]
-    save_atomic(arm.folder/"latest.pt", dict(tag=tag, weights=arm.module.state_dict(),
-                                            optimizer=arm.opt.state_dict()))
+    pending.replace(arm.folder/"latest.pt")
     if state["best"] == tag:
         if getattr(arm.module, "ordered", False):
             retain_best_state(arm.folder)
