@@ -426,6 +426,15 @@ class OfficialTrainingMap(unittest.TestCase):
                 if x == ".45":
                     self.assertEqual(sem["entities"]["s00000"]["anchor"], sem["entities"]["s00001"]["anchor"])
 
+    def test_stair_object_uses_local_tread_without_binding_to_another_flight(self):
+        room = dict(label="s", polygons=[(0., None)])
+        obj = dict(center=np.array([0., 2.35, 0.]), lo=np.array([-.1, 1.76, -.1]))
+        steps = [[.1, 3.2, 0.], [.3, .78, 0.], [.9, 0., 0.]]
+        self.assertEqual(object_floor(obj, room, steps), .78)
+        self.assertIsNone(object_floor(obj, room, [[0., 4., 0.], [0., -2., 0.]]))
+        self.assertEqual(object_floor(obj, dict(room, label="b"), steps), 0.)
+        self.assertFalse(object_targets(obj, [], {}, [], floor_y=None, walls=WallIndex([])))
+
     def test_nearest_footprint_beats_nearest_center_and_floor_is_room_relative(self):
         nav = np.ones((22, 22), dtype=bool)
         floor = Floor(0, 0, .1, (0, 0), nav.copy(), ~nav, nav.astype(float), nav, links=set())

@@ -328,8 +328,16 @@ def projected_obb(obj):
     return plane[hull.vertices], hull.equations
 
 
-def object_floor(obj, room):
+def object_floor(obj, room, positions=()):
     """Use the floor supporting the annotated room, including for hanging objects."""
+    if room.get("label") == "s":
+        # MP3D can give a whole staircase just one floor polygon at its base.
+        # Infer the local tread from same-room walkable nodes below the object.
+        x, _, z = obj["center"]
+        bottom = obj["lo"][1]
+        supports = [((px-x)**2 + (pz-z)**2, -py) for px, py, pz in positions
+                    if -.45 <= bottom-py <= POINT_PREFERRED_M]
+        return float(-min(supports)[1]) if supports else None
     heights = room["polygons"]
     if not heights:
         return float(room["lo"][1])
@@ -346,8 +354,10 @@ def object_targets(obj, candidates, nodes, floors, *, floor_y, walls, stats=None
     if blocked is None:
         blocked = {f.id: f.blocked for f in floors}
     stats = stats if stats is not None else {}
-    stats.update(same_room=len(candidates), floor_y=float(floor_y), same_floor=0,
+    stats.update(same_room=len(candidates), floor_y=floor_y, same_floor=0,
                  safe=0, local=0, wall_rejections=[])
+    if floor_y is None:
+        return []
     safe = []
     for n in candidates:
         row = nodes[n]
@@ -447,7 +457,8 @@ def build_entities(house, regions, nodes, floors):
         candidates = [n for rid in room_ids for n in regions[rid]["nodes"]]
         eid = f"s{i:05d}"
         stages[eid] = {}
-        targets = object_targets(obj, candidates, nodes, floors, floor_y=object_floor(obj, room) if room else 0.,
+        floor_y = object_floor(obj, room, (nodes[n]["position"] for n in candidates)) if room else None
+        targets = object_targets(obj, candidates, nodes, floors, floor_y=floor_y,
                                  walls=walls, stats=stages[eid], blocked=blocked)
         anchor = next((t["node"] for t in targets if t["approach_role"] == "primary"), None)
         rid = nodes[anchor]["regions"][0] if anchor else min(room_ids,
