@@ -10,7 +10,7 @@ from cognitive_vln.mapping.geometry import Floor
 from cognitive_vln.semantic.official_surface import bridge_components
 from cognitive_vln.semantic.official_training_map import (
     habitat_xyz, read_house, room_at, raster_navmesh, verified_cell_links,
-    connected_parts, make_floors, object_targets, training_scenes, convert, main,
+    connected_parts, make_floors, object_targets, approach_segment, training_scenes, convert, main,
     landmark_facts, sample_by_area, door_intersection, annotated_doorways,
 )
 
@@ -299,12 +299,51 @@ class OfficialTrainingMap(unittest.TestCase):
         obj = dict(center=np.array([1.45,.5,.55]), axes=np.eye(3), radii=np.array([.1,.5,.1]),
                    lo=np.array([1.35,0,.45]), hi=np.array([1.55,1,.65]))
         nodes = {"n":dict(position=[.55,0,.55], floor=0, adjacent=["e"], clearance_m=.5)}
-        self.assertEqual(len(object_targets(obj, nodes, nodes, floors, .1)), 1)
+        self.assertEqual(len(object_targets(obj, nodes, nodes, floors, .1, pf=pf)), 1)
         nodes["n"]["navigation_attributes"] = {"can_stop":False}
-        self.assertFalse(object_targets(obj, nodes, nodes, floors, .1))
+        self.assertFalse(object_targets(obj, nodes, nodes, floors, .1, pf=pf))
         nodes["n"]["navigation_attributes"] = {}
         floor.links = set()
-        self.assertFalse(object_targets(obj, nodes, nodes, floors, .1))
+        stats = {}
+        self.assertFalse(object_targets(obj, nodes, nodes, floors, .1, pf=pf, stats=stats))
+        self.assertEqual(stats["rejected_nodes"], {"unverified_cell_link": 1})
+        self.assertEqual(stats["native_step_support"], {})
+
+    def test_raster_boundary_is_not_occlusion_or_permission_to_walk(self):
+        pf = FlatPathfinder()
+        points = raster_navmesh(pf, 0, .1)
+        floors = make_floors(points, verified_cell_links(pf, points), set(points), .1)
+        floor = floors[0]
+        obj = dict(center=np.array([1.45,.5,.55]), axes=np.eye(3), radii=np.array([.1,.5,.1]),
+                   lo=np.array([1.35,0,.45]), hi=np.array([1.55,1,.65]))
+        nodes = {"n":dict(position=[.55,0,.55], floor=0, adjacent=["e"], clearance_m=.5)}
+        x, z = floor.index([.95, 0, .55])
+        floor.nav[x, :] = False
+        stats = {}
+        self.assertFalse(object_targets(obj, nodes, nodes, floors, .1, pf=pf, stats=stats))
+        self.assertEqual(stats["rejected_nodes"], {"off_navmesh_raster": 1})
+        self.assertEqual(stats["nearest_rejection"]["cell"], [x, z])
+        self.assertAlmostEqual(stats["nearest_rejection"]["gap_m"], .8)
+        self.assertEqual(set(stats["native_step_support"]), {"n"})
+        self.assertEqual(stats["clear"], 0)
+
+        def one_way(start, end):
+            return end if end[0] > start[0] else start
+
+        with patch.object(pf, "try_step_no_sliding", side_effect=one_way):
+            self.assertFalse(object_targets(obj, nodes, nodes, floors, .1, pf=pf, stats=stats))
+            self.assertEqual(stats["native_step_support"], {})
+        floor.occupied[x, :] = True
+        self.assertFalse(object_targets(obj, nodes, nodes, floors, .1, pf=pf, stats=stats))
+        self.assertEqual(stats["rejected_nodes"], {"explicit_block": 1})
+        self.assertEqual(stats["native_step_support"], {})
+        reason, cell, _ = approach_segment(floor, [.05, 0, .55], np.array([-.3, .55]), .5, floor.blocked)
+        self.assertIsNone(reason)
+        floor.nav[0, z] = True
+        floor.links.add(((0, z), (1, z)))
+        reason, cell, _ = approach_segment(floor, [.05, 0, .55], np.array([-.3, .55]), .1, floor.blocked)
+        self.assertEqual(reason, "outside_raster")
+        self.assertLess(cell[0], 0)
 
     def test_reference_partition(self):
         from cognitive_vln.semantic.official_training_map import full_splits
@@ -375,16 +414,18 @@ class OfficialTrainingMap(unittest.TestCase):
                    lo=np.array([.45, 2.9, .95]), hi=np.array([1.65, 3.1, 1.15]))
         nodes = {k: dict(position=floor.xyz(cell), floor=0, adjacent=["e"])
                  for k, cell in [("tip", (3, 10)), ("center", (10, 6))]}
-        targets = object_targets(obj, nodes, nodes, [floor], .1)
+        pf = FlatPathfinder()
+        targets = object_targets(obj, nodes, nodes, [floor], .1, pf=pf)
         self.assertEqual([t["node"] for t in targets if t["approach_role"] == "primary"], ["center"])
         floor.occupied[10, 8] = True
         stats = {}
-        target, = object_targets(obj, ["center"], nodes, [floor], .1, stats=stats)
+        target, = object_targets(obj, ["center"], nodes, [floor], .1, pf=pf, stats=stats)
         self.assertEqual(stats["alternate_contact"], 1)
+        self.assertNotIn("nearest_rejection", stats)
         self.assertGreater(target["approach_range_m"], .3)
         self.assertFalse(target.get("geometry_verified"))
         floor.occupied[:, 8] = True
-        self.assertFalse(object_targets(obj, ["center"], nodes, [floor], .1))
+        self.assertFalse(object_targets(obj, ["center"], nodes, [floor], .1, pf=pf))
         floor.occupied[:] = False
         floor.occupied[10, 6] = True
-        self.assertFalse(object_targets(obj, ["center"], nodes, [floor], .1))
+        self.assertFalse(object_targets(obj, ["center"], nodes, [floor], .1, pf=pf))
