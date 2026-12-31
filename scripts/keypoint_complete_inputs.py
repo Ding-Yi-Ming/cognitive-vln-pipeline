@@ -57,6 +57,9 @@ def build(job):
                if kind == KINDS.index("object")}
     physical_ids = set(raw["semantic"]["entities"])
     context_ids = set(raw["context_landmarks"])
+    surfaces = audit["geometry_only_surfaces"]
+    if objects.intersection(surfaces) or Counter(surfaces.values()) != audit["geometry_only_counts"]:
+        raise ValueError(f"Background surface retained or miscounted in {scene}")
     if (physical_ids & context_ids or objects != physical_ids | context_ids
             or len(context_ids) != audit["context_landmarks"]
             or len(physical_ids) != audit["exported_entities"]):

@@ -7,7 +7,7 @@ Navigation API: https://aihabitat.org/docs/habitat-sim/habitat_sim.nav.PathFinde
 import argparse
 import os
 import subprocess
-from scipy.spatial import ConvexHull
+from scipy.spatial import ConvexHull, cKDTree
 import random
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
@@ -37,7 +37,7 @@ from .navigation_protocol import NAVIGATION_POLICIES, NAVIGATION_PROTOCOL, OFFIC
 from .online_semantic_transfer import _attribute
 from .verified_instance_labeling import _category as physical_category
 
-SEMANTIC_POLICY = "mp3d_nearest_landing_v4"
+SEMANTIC_POLICY = "mp3d_nearest_landing_v5"
 ROOMS = dict(zip("abcdefghijklmnoprstuvwxyz", (
     "bathroom", "bedroom", "closet", "dining room", "entryway", "family room",
     "garage", "hallway", "library", "laundry room", "kitchen", "living room",
@@ -329,10 +329,11 @@ def projected_obb(obj):
 
 
 def object_floor(obj, room, positions=()):
-    """Use the floor supporting the annotated room, including for hanging objects."""
-    if room.get("label") == "s":
-        # MP3D can give a whole staircase just one floor polygon at its base.
-        # Infer the local tread from same-room walkable nodes below the object.
+    """Use the room's ground for hanging objects unless the assignment is impossible."""
+    if (not room or room.get("label") == "s" or
+            ("hi" in room and (obj["lo"][1] > room["hi"][1] or obj["hi"][1] < room["lo"][1]-.45))):
+        # A stairwell may have a single base polygon, or own an object several
+        # storeys above it. Estimate the local ground from nearby tread heights.
         x, _, z = obj["center"]
         bottom = obj["lo"][1]
         supports = [((px-x)**2 + (pz-z)**2, -py) for px, py, pz in positions
@@ -354,7 +355,7 @@ def object_targets(obj, candidates, nodes, floors, *, floor_y, walls, stats=None
     if blocked is None:
         blocked = {f.id: f.blocked for f in floors}
     stats = stats if stats is not None else {}
-    stats.update(same_room=len(candidates), floor_y=floor_y, same_floor=0,
+    stats.update(candidates=len(candidates), floor_y=floor_y, same_floor=0,
                  safe=0, local=0, wall_rejections=[])
     if floor_y is None:
         return []
@@ -402,10 +403,34 @@ def object_targets(obj, candidates, nodes, floors, *, floor_y, walls, stats=None
     return []
 
 
+def background_surface(raw, coarse):
+    """Return the structural surface kind, keeping distinct fixtures and floor coverings."""
+    name, group = normalize_label(raw), normalize_label(coarse)
+    # Check nouns, not substrings. MP3D also files rugs and mats under floor.
+    head = name.replace("\\", "/").split("/", 1)[0].strip()
+    noun = head.rsplit(" ", 1)[-1]
+    if noun in {"rug", "carpet", "mat", "matt", "doormat", "runner", "lamp", "light",
+                "fan", "clock", "painting", "art", "window", "door", "mirror"}:
+        return None
+    if group in {"wall", "ceiling"}:
+        return group
+    if group == "floor":
+        return "floor"
+    if group in {"misc", "shower", "objects", ""}:
+        if noun in {"wall", "walls", "ceiling", "floor", "roof"}:
+            return {"walls": "wall", "roof": "ceiling"}.get(noun, noun)
+        if head in {"wall detail", "wall top", "wall indent", "ceiling molding",
+                    "ceiling under staircase", "ceiling lower", "ceiling dome", "floor trim"}:
+            return head.split()[0]
+    return None
+
+
 def landmark_facts(raw, coarse):
     """Apply final-map noun rules, independently of the detector prompt list."""
     name, group = normalize_label(raw), normalize_label(coarse)
-    if group in {"void", "unlabeled", "wall", "ceiling", "window", "door",
+    if background_surface(raw, coarse):
+        return None
+    if group in {"void", "unlabeled", "window", "door",
                  "column", "beam", "railing"} or name in {"remove", "delete", "void", "unknown"}:
         return None
     if group == "stairs" and name != "ladder":
@@ -445,6 +470,8 @@ def build_entities(house, regions, nodes, floors):
     by_room = defaultdict(list)
     for rid, row in regions.items():
         by_room[row["official_room_id"]].append(rid)
+    names = list(nodes)
+    index = cKDTree(np.asarray([nodes[n]["position"][::2] for n in names]).reshape(-1, 2))
     for i, obj in sorted(house["objects"].items()):
         raw, coarse = house["categories"].get(obj["category"], ("", ""))
         facts = landmark_facts(raw, coarse)
@@ -454,16 +481,23 @@ def build_entities(house, regions, nodes, floors):
             continue
         category, aliases, attributes = facts
         room_ids = by_room.get(obj["region"], [])
-        candidates = [n for rid in room_ids for n in regions[rid]["nodes"]]
+        # An annotation's room is not a barrier. The bounding circle contains
+        # the full projected box expanded by the maximum association distance.
+        extent = (obj["hi"] - obj["lo"])[::2] * .5
+        radius = np.linalg.norm(extent) + POINT_PREFERRED_M
+        candidates = [names[j] for j in index.query_ball_point(obj["center"][::2], radius + 1e-6)]
         eid = f"s{i:05d}"
-        stages[eid] = {}
-        floor_y = object_floor(obj, room, (nodes[n]["position"] for n in candidates)) if room else None
+        stages[eid] = dict(annotated_room=obj["region"],
+                           same_room=sum(nodes[n]["regions"][0] in room_ids for n in candidates))
+        floor_y = object_floor(obj, room, (nodes[n]["position"] for n in candidates))
         targets = object_targets(obj, candidates, nodes, floors, floor_y=floor_y,
                                  walls=walls, stats=stages[eid], blocked=blocked)
         anchor = next((t["node"] for t in targets if t["approach_role"] == "primary"), None)
         rid = nodes[anchor]["regions"][0] if anchor else min(room_ids,
             key=lambda rid: min((abs(nodes[n]["position"][1]-obj["lo"][1])
                                   for n in regions[rid]["nodes"]), default=float("inf")), default=None)
+        if anchor:
+            stages[eid]["landing_room"] = regions[rid]["official_room_id"]
         row = dict(name=category, category=category, aliases=aliases, region=rid, position=obj["center"].tolist(),
             anchor=anchor, views=[], targets=targets, evidence_refs=[], threshold=None, connections=[],
             source=PROTOCOL, status="confirmed", confidence=None, attributes=attributes,
@@ -487,7 +521,7 @@ def refresh_features(regions, entities):
         region["features"] = sorted(counts, key=lambda c: (not is_core_review_category(c), -counts[c], c))[:3]
 
 
-def context_landmarks(house, regions, nodes, physical, exported, pruning):
+def context_landmarks(house, regions, nodes, physical, exported, pruning, *, surfaces=None):
     """Keep localized annotations independently of safe landing selection.
 
     The official instance ID is the identity. A target winning node/name
@@ -507,6 +541,11 @@ def context_landmarks(house, regions, nodes, physical, exported, pruning):
         name = normalize_label(raw)
         if name in {"", "-", "unknown", "remove", "delete", "void", "unlabeled",
                     "object", "objects", "misc"} or normalize_label(coarse) == "void":
+            continue
+        kind = background_surface(raw, coarse)
+        if kind:
+            if surfaces is not None:
+                surfaces[eid] = kind
             continue
         known = physical.get(eid)
         category, aliases, attributes = ((known["category"], known["aliases"], known["attributes"])
@@ -745,7 +784,11 @@ def populate_map(house, pf, scene, native, cell, radius, episodes, split):
     pruning = {}
     compact = compact_navigation_map(data, pruning_audit=pruning)
     final = compact["semantic"]
-    context = context_landmarks(house, regions, nodes, entities, final["entities"], pruning)
+    surfaces = {}
+    context = context_landmarks(house, regions, nodes, entities, final["entities"], pruning,
+                                surfaces=surfaces)
+    audit["geometry_only_surfaces"] = surfaces
+    audit["geometry_only_counts"] = dict(Counter(surfaces.values()))
     compact["context_landmarks"] = context
     audit["context_landmarks"] = len(context)
     audit["context_without_region"] = sum(r["region"] is None for r in context.values())
@@ -763,7 +806,7 @@ def populate_map(house, pf, scene, native, cell, radius, episodes, split):
         if row["category"] == "area":
             row["category"] = None  # A geometric partition has no annotated room class.
     compact["source"]["region_geometry"] = "navmesh_raster_centroid_and_xz_bounds"
-    audit["approach_method"] = "nearest_safe_footprint_same_room_floor_wall_mesh"
+    audit["approach_method"] = "nearest_safe_footprint_same_floor_wall_mesh"
     audit["navigation_region_policy"] = compact["source"]["navigation_region_policy"]
     audit["approach_candidates"] = sum(len(o["targets"]) for o in entities.values())
     audit["exported_approaches"] = sum(len(o["targets"]) for o in final["entities"].values())
@@ -780,7 +823,7 @@ def populate_map(house, pf, scene, native, cell, radius, episodes, split):
             counts["result"] = "kept"
         else:
             counts["result"] = next((reason for stage, reason in (
-                ("same_room", "no_room_node"), ("same_floor", "no_floor_node"),
+                ("candidates", "no_local_node"), ("same_floor", "no_floor_node"),
                 ("safe", "unsafe_node"), ("local", "no_local_node")) if not counts[stage]), "wall_separated")
     audit["approach_outcomes"] = dict(Counter(c["result"] for c in stages.values()))
     audit["wall_rejections"] = sum(len(c["wall_rejections"]) for c in stages.values())

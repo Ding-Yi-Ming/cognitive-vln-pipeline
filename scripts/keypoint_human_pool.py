@@ -10,10 +10,10 @@ from keypoint_candidate_sweep import read
 from keypoint_wait import exit_if_paused
 
 SOURCES = ("r2r", "rxr")
-COMPLETE = "diffusion-landing-v6"
-ROUTES = "landing-v6-aligned"
-STOPS = "landing-v6-stops"
-POOL = "human-landing-v6"
+COMPLETE = "diffusion-landing-v7"
+ROUTES = "landing-v7-aligned"
+STOPS = "landing-v7-stops"
+POOL = "human-landing-v7"
 
 
 def properties(path):
@@ -40,7 +40,10 @@ def check_landmarks(cfg, sc, record):
     house = read_house(Path(cfg["data"]["scene_root"]) / "mp3d" / sc / f"{sc}.house")
     # Ask the same exporter for the complete landmark census without granting
     # any object an approach. A blocked approach cannot remove an instance.
-    expected = context_landmarks(house, {}, {}, {}, {}, audit["pruning"])
+    surfaces = {}
+    expected = context_landmarks(house, {}, {}, {}, {}, audit["pruning"], surfaces=surfaces)
+    if surfaces != audit["geometry_only_surfaces"]:
+        raise ValueError(f"Mismatched background surface filter in {sc}")
     d = GraphInputs(cfg, sc).d
     rows = (d["node_kind"] == KINDS.index("object")).nonzero().flatten().tolist()
     ids = {d["node_ids"][i] for i in rows}
@@ -50,7 +53,8 @@ def check_landmarks(cfg, sc, record):
             or not d["coordinate_valid"][rows].all()
             or not all(d["records"]["texts"][i].strip() for i in rows)):
         raise ValueError(f"Incomplete semantic map in {sc}: {sorted(expected.keys()-ids)[:8]}")
-    return dict(raw=audit["official_objects"], kept=len(ids), approaches=audit["exported_entities"],
+    return dict(raw=audit["official_objects"], kept=len(ids), geometry_only=len(surfaces),
+                approaches=audit["exported_entities"],
                 context=audit["context_landmarks"], unassigned=audit["context_without_region"],
                 portals=portals, versions=input_versions(cfg, sc))
 

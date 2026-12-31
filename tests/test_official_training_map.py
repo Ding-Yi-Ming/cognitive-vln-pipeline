@@ -12,7 +12,7 @@ from cognitive_vln.semantic.official_walls import WallIndex
 from cognitive_vln.semantic.official_training_map import (
     habitat_xyz, read_house, room_at, raster_navmesh, verified_cell_links,
     connected_parts, make_floors, object_targets, object_floor, training_scenes, convert, main,
-    landmark_facts, sample_by_area, door_intersection, annotated_doorways,
+    landmark_facts, sample_by_area, door_intersection, annotated_doorways, context_landmarks,
 )
 
 
@@ -292,6 +292,42 @@ class OfficialTrainingMap(unittest.TestCase):
         with self.assertRaises(ValueError):
             convert(house, FlatPathfinder(), "mp3d/fixture/fixture.glb", split="test", episodes=[{}])
 
+    def test_surface_annotations_are_geometry_only_and_fixtures_survive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)/"fixture.house"
+            p.write_text(HOUSE)
+            house = read_house(p)
+        removed = [("wall", "wall"), ("ceiling", "ceiling"), ("roof", "ceiling"),
+                   ("floor", "floor"), ("shower wall", "shower"), ("tiled floor", "misc")]
+        kept = [("ceiling fan", "objects"), ("ceiling light", "lighting"), ("wall art", "picture"),
+                ("wall clock", "objects"), ("floor lamp", "lighting"), ("rug", "floor"),
+                ("carpet", "floor"), ("bath mat", "floor"), ("door", "door"),
+                ("window", "window"), ("stairs", "stairs")]
+        house["categories"] = dict(enumerate(removed + kept))
+        house["objects"] = {i: dict(house["objects"][0], category=i) for i in house["categories"]}
+        for name, group in removed:
+            self.assertIsNone(landmark_facts(name, group))
+        landmarks = context_landmarks(house, {}, {}, {}, {}, {"reflections": []})
+        self.assertEqual([o["name"] for o in landmarks.values()], [name for name, _ in kept])
+        self.assertEqual(len(house["objects"]), len(removed + kept))
+
+    def test_nearest_stop_can_have_a_different_room_number(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)/"fixture.house"
+            p.write_text(HOUSE)
+            house = read_house(p)
+        # A staircase spanning several levels can own an item on a landing
+        # which the floor raster assigns to an adjacent room.
+        house["rooms"][1] = dict(house["rooms"][0], label="s", polygons=[],
+                                 lo=np.array([0., -5., 0.]), hi=np.array([2., -1., 2.]))
+        house["objects"][0]["region"] = 1
+        data, audit = convert(house, FlatPathfinder(), "mp3d/fixture/fixture.glb")
+        stage = audit["approach_stages"]["s00000"]
+        self.assertEqual((stage["annotated_room"], stage["landing_room"]), (1, 0))
+        self.assertEqual(stage["same_room"], 0)
+        self.assertEqual(stage["floor_y"], 0.)
+        self.assertEqual(stage["node"], data["semantic"]["entities"]["s00000"]["anchor"])
+
     def test_nearest_uses_existing_safe_nodes_not_contact_raster(self):
         pf = FlatPathfinder()
         points = raster_navmesh(pf, 0, .1)
@@ -387,7 +423,7 @@ class OfficialTrainingMap(unittest.TestCase):
             with self.assertRaises(ValueError):
                 full_splits(root, scenes[1:62], val_path)
 
-    def test_vertical_translation_preserves_official_bindings(self):
+    def test_vertical_translation_preserves_bindings_only_inside_the_same_storey(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)/"fixture.house"
             p.write_text(HOUSE)
@@ -401,10 +437,18 @@ class OfficialTrainingMap(unittest.TestCase):
             self.assertEqual(stats["exported"], audit["exported_approaches"])
             return data["semantic"]["entities"]["s00000"]["targets"]
         expected = bindings()
-        for shift in (4., -8.):
+        for shift in (1.8, -1.8):
             for k in ("center", "lo", "hi"):
                 obj[k][1] += shift
             self.assertEqual(bindings(), expected)
+        # An object entirely beyond the annotated room cannot be assigned
+        # to its old floor solely on the strength of that room number.
+        for shift in (4., -8.):
+            for k in ("center", "lo", "hi"):
+                obj[k][1] += shift
+            data, audit = convert(house, FlatPathfinder(), "mp3d/fixture/fixture.glb")
+            self.assertEqual(audit["approach_outcomes"], {"no_floor_node": 1})
+            self.assertIn("s00000", data["context_landmarks"])
 
     def test_independent_same_name_instances_can_share_a_landing(self):
         from cognitive_vln.semantic.compact_map import compact_navigation_map
