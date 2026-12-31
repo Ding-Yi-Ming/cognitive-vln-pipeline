@@ -46,7 +46,7 @@ def _same_direction(nodes, center, first, second):
     return ux * vx + uz * vz >= scale * cos(radians(APPROACH_DIRECTION_DEG))
 
 
-def _directional_winners(entities, evidence, nodes, audit=None):
+def _directional_winners(entities, evidence, nodes, audit=None, *, preserve=()):
     """Resolve all names and directions once, without redistributing lost bids."""
     winners = {}
     for eid, obj in entities.items():
@@ -66,8 +66,7 @@ def _directional_winners(entities, evidence, nodes, audit=None):
             if key not in winners or rank < winners[key]:
                 winners[key] = rank
 
-    # A suppressed direction leaves its slot empty. Never reconsider a
-    # same-name loser, even if it would otherwise have no approach.
+    # Do not redistribute a direction to another instance after pruning.
     by_entity = defaultdict(list)
     for (nid, _), rank in winners.items():
         eid, index = rank[-2:]
@@ -84,16 +83,26 @@ def _directional_winners(entities, evidence, nodes, audit=None):
                 continue
             selected.append(nid)
             keep.add((eid, index))
+    # A confirmed instance can share its last safe node with a namesake.
+    # This protects identity without restoring redundant approach directions.
+    for eid in preserve:
+        if eid in by_entity:
+            continue
+        row = entities[eid]
+        choices = [(t["node"] != row.get("anchor"), t.get("approach_range_m", float("inf")), i)
+                   for i, t in enumerate(row["targets"]) if t.get("kind") == "near_landmark"]
+        if choices:
+            keep.add((eid, min(choices)[-1]))
     if audit is not None:
         audit["node_name_wins"] = {eid: len(rows) for eid, rows in by_entity.items()}
         audit["direction_wins"] = dict(Counter(eid for eid, _ in keep))
     return keep
 
 
-def _select_node_landmarks(entities, evidence, graph, nodes, audit=None):
+def _select_node_landmarks(entities, evidence, graph, nodes, audit=None, *, preserve=()):
     """Keep final node assignments and refresh anchors and reverse memberships."""
     high = set(graph.get("nodes", ()))
-    keep = _directional_winners(entities, evidence, nodes, audit)
+    keep = _directional_winners(entities, evidence, nodes, audit, preserve=preserve)
     for eid, obj in list(entities.items()):
         before = obj["targets"]
         targets = [t for i,t in enumerate(before)
@@ -183,6 +192,7 @@ def compact_navigation_map(data, *, pruning_audit=None):
     Keep measured geometry and the original review data intact.
     """
     from .approach_refine import is_point_approach,verified_near_target
+    from .evidence_trust import object_trust
     from ..pipeline.point_landmarks import point_only
     from .landmark_mapping import landmark_extent
     from .reflected_landmarks import reflected_landmarks
@@ -219,7 +229,7 @@ def compact_navigation_map(data, *, pruning_audit=None):
             if t.get("node") not in nodes:continue
             kind=t.get("kind")
             if kind=="near_landmark" and t.get("approach_quality") not in {None,"near"}:
-                if not (official and t.get("approach_quality") == "nearest"):
+                if not ((official or already_bound) and t.get("approach_quality") == "nearest"):
                     continue
             if kind=="near_landmark" and point_only(row) and not is_point_approach(t):continue
             if kind not in {"near_landmark","threshold"}:continue
@@ -231,26 +241,33 @@ def compact_navigation_map(data, *, pruning_audit=None):
                 elif verified_near_target(t):
                     target["geometry_verified"]=True
             targets.append(target)
+        # A confirmed object with no measured near landing can still have a
+        # same-room reference. Keep it distinct from a verified arrival goal.
+        if (not targets and not official and not point_only(row)
+                and object_trust(row) in {"verified", "reliable"}):
+            for t in row.get("targets", []):
+                if (t.get("same_region_no_wall") and t.get("node") in nodes
+                        and t["node"] == row.get("anchor")
+                        and row.get("region") in nodes[t["node"]].get("regions", [])
+                        and t.get("approach_quality") in {"candidate_near", "candidate_fallback", "fallback_visible"}):
+                    targets.append(dict(node=t["node"], kind="near_landmark", approach_quality="nearest",
+                                        approach_role="primary", approach_range_m=t["approach_range_m"]))
+                    break
         obj["targets"]=targets
         valid={t["node"] for t in targets}
         if obj.get("anchor") not in valid:obj["anchor"]=targets[0]["node"] if targets else None
         if obj.get("decision_anchor") not in valid:obj["decision_anchor"]=None
         entities[eid]=obj
     if official:
-        # The scan already supplies instance identities. Two chairs may share
-        # the same stop, even if their names and directions are identical.
         entities = {eid: obj for eid, obj in entities.items() if obj["targets"]}
-        bindings = {n: set() for n in nodes}
-        for eid, obj in entities.items():
-            stops = {t["node"] for t in obj["targets"]}
-            if len(stops) != len(obj["targets"]):
-                raise ValueError(f"Duplicate official landing for {eid}")
-            if obj["anchor"] != obj["targets"][0]["node"]:
-                raise ValueError(f"Lost official anchor for {eid}")
-            for node in stops:
-                bindings[node].add(eid)
-    else:
-        bindings = _select_node_landmarks(entities, sem.get("entities", {}), data["decision_graph"], nodes, pruning_audit)
+    preserve = {eid for eid in entities if official or already_bound
+                or object_trust(sem["entities"][eid]) in {"verified", "reliable"}}
+    bindings = _select_node_landmarks(entities, sem.get("entities", {}), data["decision_graph"], nodes,
+                                      pruning_audit, preserve=preserve)
+    if official:
+        # The offline reader stores the surviving primary first.
+        for obj in entities.values():
+            obj["targets"].sort(key=lambda t: t["node"] != obj["anchor"])
     # Finalize ownership only after filtering, same-name selection and pruning.
     # Keep the upstream physical partition intact for approach generation.
     region_fields = REGION_FIELDS
@@ -261,8 +278,7 @@ def compact_navigation_map(data, *, pruning_audit=None):
                 for rid, row in table.items()}
     regions = region_table(sem.get("regions", {}))
     groups = region_table(sem.get("region_groups", {}))
-    # The official anchor fixes the room. Extra stops across an open
-    # threshold give access to the object without moving it to another room.
+    # All measured alternatives of an official object use the anchor room.
     assigned = _bind_navigation_regions(entities, sem.get("entities", {}), nodes, regions, groups,
                                         already_bound or official)
     # Run once on the final bindings. A discarded member can rule out a

@@ -10,7 +10,7 @@ from scipy.ndimage import distance_transform_edt, label
 from ..habitat import camera_points
 from .hazards import HazardEvidence
 from .ground_support import landing_support
-from .elevation import ElevationEvidence, MAX_STEP_M, GROUND_RETURN_TOLERANCE_M
+from .elevation import ElevationEvidence, MAX_STEP_M, GROUND_RETURN_TOLERANCE_M, HEIGHT_QUANTUM_M
 from .support_boundary import MissingGroundEvidence
 from .spatial_tiles import SpatialTiles, clearance_raster
 
@@ -415,6 +415,34 @@ class Floor:
         self.hazard_regions=hazard_regions or []
         self.support_boundary=np.zeros_like(nav) if support_boundary is None else support_boundary
         self.review_conflict=np.zeros_like(nav)
+        # Semantic associations have their own structural barrier mask.
+        # It is never used to infer traversability or clear an obstacle.
+        self.binding_walls = np.zeros_like(nav, dtype=bool)
+
+    def record_binding_walls(self, elevation):
+        """Estimate vertical barriers from depth returns in this layer only.
+
+        Require support in the lower, middle and upper body bands and an
+        adjacent such column. Low furniture and missing floor are not walls.
+        """
+        supported = np.zeros_like(self.occupied, dtype=bool)
+        bottom = self.y + GROUND_RETURN_TOLERANCE_M
+        band = (elevation.agent_height - GROUND_RETURN_TOLERANCE_M) / 3
+        if band <= 0:
+            raise ValueError("Invalid body-height interval")
+        for x, z in np.argwhere(self.occupied):
+            column = elevation.columns.get((x + self.origin[0], z + self.origin[1]), ())
+            mask = 0
+            for h in column:
+                y = h * HEIGHT_QUANTUM_M - bottom
+                if 0 <= y <= 3 * band:
+                    mask |= 1 << min(2, int(y / band))
+                if mask == 7:
+                    supported[x, z] = True
+                    break
+        from scipy.ndimage import convolve
+        adjacent = convolve(supported.astype(np.uint8), np.ones((3, 3), dtype=np.uint8), mode="constant")
+        self.binding_walls = supported & (adjacent >= 2)
 
     def index(self, xyz):
         return tuple(np.floor(np.asarray(xyz)[[0, 2]] / self.cell).astype(int) - self.origin)
@@ -466,6 +494,8 @@ class Floor:
             result["hazard_regions"]=self.hazard_regions
         if self.support_boundary.any():
             result["support_boundary"]=np.argwhere(self.support_boundary).tolist()
+        if self.binding_walls.any():
+            result["binding_walls"]=np.argwhere(self.binding_walls).tolist()
         if self.walk.any():
             result["walked_centers"]=np.argwhere(self.walk).tolist()
         if self.walk_links:
@@ -497,7 +527,7 @@ class Floor:
                          if "verified_links" in source else None,
                    offsets=np.asarray(source["center_snap_offsets_m"]) if "center_snap_offsets_m" in source else None)
         for field,key in (("hazard","non_traversable"),("suspected_hazard","suspected_non_traversable"),
-                          ("support_boundary","support_boundary")):
+                          ("support_boundary","support_boundary"), ("binding_walls","binding_walls")):
             values=source.get(key,[])
             if values: getattr(obj,field)[tuple(np.asarray(values,dtype=int).T)]=True
         obj.hazard_regions=source.get("hazard_regions",[])

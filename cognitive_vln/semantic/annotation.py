@@ -165,16 +165,29 @@ def audit_region_hierarchy(data):
     if seen!=set(all_regions): raise ValueError("region hierarchy has unreachable or cyclic members")
     return {"leaf_regions":len(leaves),"parent_regions":len(groups),"connected":True}
 
+def crosses_binding_wall(floor, point, contact):
+    """Check a semantic association against walls, never against floor clearance."""
+    start, end = floor.index(point), floor.index(contact)
+    if start == end:
+        return False
+    xz = np.asarray([point, contact], dtype=float)[:, ::2]
+    steps = max(1, int(np.ceil(np.linalg.norm(xz[1] - xz[0]) / (.4 * floor.cell))))
+    cells = np.floor(np.linspace(*xz, steps + 1) / floor.cell).astype(int) - floor.origin
+    # Wall-mounted objects may end on a wall. Do not skip intervening walls.
+    cells = cells[(cells != end).any(1)]
+    cells = cells[((cells >= 0) & (cells < floor.binding_walls.shape)).all(1)]
+    return bool(floor.binding_walls[tuple(cells.T)].any())
+
+
 def approach_clear(floor, position, point, limit=1.10):
-    """Navigable landing and observed, unobstructed support toward the object."""
+    """Navigable landing and same-side association, independent of the ground in between."""
     gap=dist((point[0],point[2]),(position[0],position[2]))
     if gap>limit or abs(position[1]-point[1])>2. or not floor.contains(floor.index(point)):
         return False
-    stop=max(0.,1.-floor.cell/max(gap,.001))
-    pts=np.linspace(point,position,max(2,int(gap/(floor.cell*.5))+1))
-    checked=[q for q in pts if dist((point[0],point[2]),(q[0],q[2]))<=gap*stop]
-    return all(floor.contains(floor.index(q),floor.free) and
-               not floor.contains(floor.index(q),floor.occupied) for q in checked)
+    cell = floor.index(point)
+    return (not any(mask[cell] for mask in (floor.occupied, floor.hazard, floor.suspected_hazard,
+                                           floor.support_boundary))
+            and not crosses_binding_wall(floor, point, position))
 
 
 def approach_nodes(nodes, floors, position, view_anchors, limit=1.10):

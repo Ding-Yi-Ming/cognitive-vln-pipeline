@@ -12,13 +12,13 @@ from ..mapping.coverage import assert_connected_graph
 from ..mapping.geometry import Floor
 from ..mapping.original_photos import is_original
 from ..mapping.semantic import refresh_dimensions
-from .annotation import approach_fact
+from .annotation import approach_fact, crosses_binding_wall
 from .approach_refine import (NEAR_M, POINT_BINDING_PROTOCOL, approach_range, bind_point,
                               verified_near_target)
 from .evidence_trust import object_trust
-from .large_physical_approaches import clear_surface_ray, PHYSICAL_STATUS
+from .large_physical_approaches import PHYSICAL_STATUS
 
-PROTOCOL = "observed_directional_approaches_v2"
+PROTOCOL = "observed_directional_approaches_v3"
 
 
 def _observation(obs):
@@ -114,7 +114,7 @@ def _alternatives(obj, nodes, floor, blocked, observer, measurements, bounds, hi
         for m in sorted(measurements, key=lambda x: dist(point, x["point"])):
             ref, surface = m["frame"], m["point"]
             if (":" not in ref or dist(point[::2], surface[::2]) > NEAR_M + 1e-8
-                    or not clear_surface_ray(floor, point, np.asarray(surface), blocked)):
+                    or crosses_binding_wall(floor, point, surface)):
                 continue
             frame, view = ref.split(":", 1)
             views = observer.frames.get(frame, {}).get("views", {})

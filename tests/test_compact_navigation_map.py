@@ -36,6 +36,22 @@ def test_compact_map_removes_history_and_keeps_native_geometry():
     assert compact_navigation_map(m)==m
 
 
+def test_confirmed_object_retains_same_side_reference_without_faking_arrival():
+    from cognitive_vln.semantic.approach_refine import verified_near_target
+    obj = dict(name="vase", region="r", anchor="a", status="confirmed",
+               targets=[dict(node="a", kind="candidate_landmark", approach_quality="candidate_fallback",
+                             same_region_no_wall=True, approach_range_m=1.45)])
+    data = dict(geometry=dict(nodes={"a": {"regions": ["r"]}}, edges={}),
+                decision_graph=dict(nodes=["a"], edges={}),
+                semantic=dict(entities={"v": obj}, regions={"r": {"entities": ["v"]}}))
+    result = compact_navigation_map(data)
+    reference, = result["semantic"]["entities"]["v"]["targets"]
+    assert reference["approach_quality"] == "nearest" and not verified_near_target(reference)
+    assert result == compact_navigation_map(result)
+    obj["targets"][0]["same_region_no_wall"] = False
+    assert not compact_navigation_map(data)["semantic"]["entities"]
+
+
 def test_per_node_name_winners_preserve_other_targets_and_regions():
     def obj(name, a, b):
         return dict(name=name, category="curtain", region="r", anchor="a",

@@ -1,4 +1,4 @@
-"""Floor-relative barriers from the wall faces of the offline MP3D mesh."""
+"""Instance surfaces and structural barriers from the offline MP3D mesh."""
 
 from pathlib import Path
 
@@ -11,10 +11,8 @@ def wall_label(raw, group):
     return group == "wall" or name == "wall" or name.endswith(" wall")
 
 
-def wall_faces(path, labels):
-    """Read only recorded wall triangles. The mesh uses Z up, like .house."""
-    # A sofa's bounding box and a hole in the navigation raster are not walls.
-    # Conversely a wall OBB may fill an entire doorway, so use its actual faces.
+def semantic_mesh(path):
+    """Map the official face-to-instance table without copying the whole mesh."""
     path = Path(path)
     with path.open("rb") as stream:
         lines = []
@@ -43,17 +41,37 @@ def wall_faces(path, labels):
     faces = np.memmap(path, mode="r", dtype=face, offset=start, shape=nf)
     if not np.all(faces["n"] == 3):
         raise ValueError(f"Expected triangular semantic mesh in {path}")
-    selected = faces[np.isin(faces["instance"], list(labels))]
-    if set(np.unique(selected["instance"])) != set(labels):
-        raise ValueError(f"Missing wall geometry in {path}")
-    indices = selected["v"]
-    if indices.min() < 0 or indices.max() >= nv:
-        raise ValueError(f"Invalid wall indices in {path}")
+    return vertices, faces
+
+
+def _positions(vertices, indices, path):
+    if indices.min() < 0 or indices.max() >= len(vertices):
+        raise ValueError(f"Invalid vertex indices in {path}")
     xyz = vertices["xyz"][indices]
     xyz[..., 1] *= -1
     if not np.isfinite(xyz).all():
-        raise ValueError(f"Non-finite wall geometry in {path}")
+        raise ValueError(f"Non-finite geometry in {path}")
     return xyz[..., [0, 2, 1]]
+
+
+def instance_surfaces(path, labels):
+    """Yield measured Habitat XYZ vertices belonging to each annotated object."""
+    vertices, faces = semantic_mesh(path)
+    selected = faces[np.isin(faces["instance"], list(labels))]
+    order = np.argsort(selected["instance"], kind="stable")
+    ids, starts = np.unique(selected["instance"][order], return_index=True)
+    for label, first, stop in zip(ids, starts, [*starts[1:], len(order)]):
+        indices = np.unique(selected["v"][order[first:stop]])
+        yield int(label), _positions(vertices, indices, path)
+
+
+def wall_faces(path, labels):
+    """Use actual faces. A wall OBB may fill an entire doorway."""
+    vertices, faces = semantic_mesh(path)
+    selected = faces[np.isin(faces["instance"], list(labels))]
+    if set(np.unique(selected["instance"])) != set(labels):
+        raise ValueError(f"Missing wall geometry in {path}")
+    return _positions(vertices, selected["v"], path)
 
 
 class WallIndex:
@@ -82,8 +100,20 @@ class WallIndex:
         length = np.linalg.norm(delta)
         if not len(self.faces) or length <= 1e-6:
             return False
-        idx = np.asarray(self.tree.query_ball_point(
-            (start + end) * .5, length * .5 + self.radius + 1e-5), dtype=int)
+        # A distant fallback may be on the other side of a whole building.
+        # Query short pieces from the object outwards, but intersect with
+        # the original segment so tile boundaries never create a gap.
+        count = int(np.ceil(length))
+        step = delta / count
+        radius = length / count * .5 + self.radius + 1e-5
+        for j in range(count):
+            indices = self.tree.query_ball_point(end - (j + .5) * step, radius)
+            if indices and self._intersects(np.asarray(indices, dtype=int), p, end, delta, length):
+                return True
+        return False
+
+    def _intersects(self, idx, p, end, delta, length):
+        start = p[::2]
         # Only walls in the robot's vertical band. A lintel above a doorway
         # or the same footprint on the floor above cannot close a passage.
         idx = idx[(self.top[idx] > p[1] + .1) & (self.bottom[idx] < p[1] + 1.5)]

@@ -220,6 +220,8 @@ def build(args,cfg):
             print("Exporting connected partial map; unresolved frontiers remain unknown, not traversable.",flush=True)
         print("Validating the navigation graph",flush=True)
         nodes,edges=geometry(floors,traces)
+        for floor in floors:
+            floor.record_binding_walls(fusion.elevation)
         if not nodes:
             raise ValueError("observations yielded no clearance-checked traversable cells")
         assert_connected_graph(nodes,edges)

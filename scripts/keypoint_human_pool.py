@@ -10,10 +10,10 @@ from keypoint_candidate_sweep import read
 from keypoint_wait import exit_if_paused
 
 SOURCES = ("r2r", "rxr")
-COMPLETE = "diffusion-landing-v8"
-ROUTES = "landing-v8-aligned"
-STOPS = "landing-v8-stops"
-POOL = "human-landing-v8"
+COMPLETE = "diffusion-landing-v9"
+ROUTES = "landing-v9-aligned"
+STOPS = "landing-v9-stops"
+POOL = "human-landing-v9"
 
 
 def properties(path):

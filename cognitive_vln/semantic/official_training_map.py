@@ -29,15 +29,16 @@ from ..mapping.semantic import refresh_dimensions, LANDMARK_HIERARCHY_PROTOCOL, 
 from .map import rebuild_route_graph, summarize
 from .portal_review import crossing_candidates, _binding
 from .annotation import approach_fact, bind_automatic_relations
-from .approach_refine import NEAR_M, POINT_PREFERRED_M
-from .official_walls import WallIndex
-from .compact_map import compact_navigation_map
-from .large_physical_approaches import safe_landing
+from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, encode_surface
+from .approach_refine import NEAR_M, POINT_PREFERRED_M, align_primary
+from .official_walls import WallIndex, instance_surfaces
+from .compact_map import APPROACH_DIRECTION_DEG, compact_navigation_map
+from .large_physical_approaches import matching_surface_parts, physical_landings, safe_landing
 from .navigation_protocol import NAVIGATION_POLICIES, NAVIGATION_PROTOCOL, OFFICIAL_PROTOCOL as PROTOCOL
 from .online_semantic_transfer import _attribute
 from .verified_instance_labeling import _category as physical_category
 
-SEMANTIC_POLICY = "mp3d_footprint_landings_v6"
+SEMANTIC_POLICY = "mp3d_measured_surface_landings_v7"
 ROOMS = dict(zip("abcdefghijklmnoprstuvwxyz", (
     "bathroom", "bedroom", "closet", "dining room", "entryway", "family room",
     "garage", "hallway", "library", "laundry room", "kitchen", "living room",
@@ -351,7 +352,7 @@ def object_floor(obj, room, positions=()):
 
 
 def object_targets(obj, candidates, nodes, floors, *, floor_y, walls, stats=None, blocked=None):
-    """Bind all safe near stops, falling back to just the closest local stop."""
+    """Find the nearest safe seed for room ownership and point-only fallback."""
     if blocked is None:
         blocked = {f.id: f.blocked for f in floors}
     stats = stats if stats is not None else {}
@@ -387,28 +388,132 @@ def object_targets(obj, candidates, nodes, floors, *, floor_y, walls, stats=None
         closest[inside] = xz[inside]
     gaps = np.linalg.norm(closest - xz, axis=1)
     center = np.linalg.norm(xz - obj["center"][::2], axis=1)
-    # The point-landmark preference is a hard outer bound for this association.
-    # After rejecting a wall do not attach an object to the far end of a hall.
-    local = np.flatnonzero(gaps <= POINT_PREFERRED_M)
-    stats["local"] = len(local)
-    targets = []
-    for i in sorted(local, key=lambda i: (gaps[i], center[i], safe[i])):
-        if targets and gaps[i] > NEAR_M:
-            break
+    stats["local"] = int((gaps <= POINT_PREFERRED_M).sum())
+    for i in sorted(range(len(safe)), key=lambda i: (gaps[i], center[i], safe[i])):
         n = safe[i]
         if walls.crosses(nodes[n]["position"], closest[i]):
             stats["wall_rejections"].append(n)
             continue
-        landing = dict(node=n, gap_m=float(gaps[i]), contact_xz=closest[i].tolist())
-        if not targets:
-            stats.update(landing)
+        landing = dict(node=n, gap_m=float(gaps[i]), contact_xz=closest[i].tolist(),
+                       method="nearest_footprint")
+        stats.update(landing)
+        stats["seed"] = n
         stats["landings"].append(landing)
-        targets.append(approach_fact(
+        return [approach_fact(
             nodes, obj["center"], n, status="official_footprint_landing",
             approach_quality="near" if gaps[i] <= NEAR_M else "nearest",
-            approach_role="alternative" if targets else "primary",
-            approach_range_m=round(float(gaps[i]), 3)))
-    return targets
+            approach_role="primary", approach_range_m=round(float(gaps[i]), 3))]
+    return []
+
+
+def exposed_surface_seed(obj, xyz, stage, nodes, regions, floors, walls):
+    """Try the room-facing side of a wall fixture when its box is occluded.
+
+    Only use actual mesh vertices. A window's OBB may share the wall plane,
+    while the sill and frame protrude on the room side.
+    """
+    xz = xyz[:, ::2].astype(float)
+    tree = cKDTree(xz)
+    center = np.asarray(obj["position"])[::2]
+    names = [n for n, row in nodes.items() if abs(row["position"][1] - stage["floor_y"]) <= .45]
+    if not names:
+        return
+    points = np.asarray([nodes[n]["position"][::2] for n in names])
+    gaps, nearest = tree.query(points)
+    best = None
+    for i in np.argsort(gaps, kind="stable"):
+        if gaps[i] > POINT_PREFERRED_M or (best and gaps[i] > best[0]):
+            break
+        n = names[i]
+        row = nodes[n]
+        floor = floors[row["floor"]]
+        if not safe_landing(row, floor, floor.blocked):
+            continue
+        # Test the closest observed point and the frontmost point along
+        # the approach. Do not truncate the segment in front of the wall.
+        front = int(np.argmax(xz @ (points[i] - center)))
+        for k in dict.fromkeys((nearest[i], front)):
+            contact = xz[k]
+            gap = dist(points[i], contact)
+            if (gap <= POINT_PREFERRED_M and (not best or gap < best[0])
+                    and not walls.crosses(row["position"], contact)):
+                best = (gap, n, contact.tolist())
+    if best is None:
+        return
+    gap, n, contact = best
+    old, rid = obj["region"], nodes[n]["regions"][0]
+    if old != rid:
+        if old is not None:
+            regions[old]["entities"].remove(stage["instance"])
+        regions[rid]["entities"].append(stage["instance"])
+    proof = dict(node=n, gap_m=gap, contact_xz=contact, method="exposed_mesh_vertex")
+    stage.update(proof, seed=n, landings=[proof], landing_room=regions[rid]["official_room_id"])
+    if n in stage["wall_rejections"]:
+        stage["wall_rejections"].remove(n)
+    obj.update(region=rid, anchor=n, targets=[approach_fact(
+        nodes, obj["position"], n, status="official_mesh_landing", approach_role="primary",
+        approach_quality="near" if gap <= NEAR_M else "nearest", approach_range_m=round(gap, 3))])
+
+
+def bind_measured_surfaces(house, entities, stages, nodes, regions, floors, walls):
+    """Use the mapping agent's surface checks on real MP3D instance geometry.
+
+    The official NavMesh has no view observations. The seed chooses a leaf
+    region and is the sole fallback when no surface approach can be proven.
+    """
+    path = house["wall_mesh"]
+    active = {obj["official_object_id"]: eid for eid, obj in entities.items()
+              if obj["anchor"] or stages[eid]["safe"]}
+    if not active or not path.is_file():
+        return
+    measured = {}
+    for label, xyz in instance_surfaces(path, active):
+        eid = active[label]
+        obj = entities[eid]
+        stages[eid]["surface_vertices"] = len(xyz)
+        if not obj["anchor"] or stages[eid].get("gap_m", 0) > POINT_PREFERRED_M:
+            exposed_surface_seed(obj, xyz, stages[eid], nodes, regions, floors, walls)
+            if not obj["anchor"]:
+                continue
+        # Adapt the scan to the existing surface-voxel reader. These records
+        # stay local and supply no camera, visibility or view-count evidence.
+        surface = encode_surface(xyz, GRAPH_VOXEL_M)
+        measured[eid] = dict(position=obj["position"], region=obj["region"],
+                             category=obj["category"], status=obj["status"], targets=[],
+                             detections=[dict(values={GRAPH_FIELD: surface})])
+    parts = matching_surface_parts(measured)
+    # Every candidate here is an original node. As in the agent's reachability
+    # flood, an existing node in its own verified region cell is itself a seed.
+    reachable = defaultdict(set)
+    for row in nodes.values():
+        reachable[row["floor"]].add(tuple(row["cell"]))
+    for eid, scan in measured.items():
+        obj, stage = entities[eid], stages[eid]
+        rid = obj["region"]
+        floor = floors[regions[rid]["floor"]]
+        bounds = np.asarray(obj["bounds_xyz"])[:, ::2]
+        candidates = {}
+        for name in regions[rid]["nodes"]:
+            row = nodes[name]
+            x, y, z = row["position"]
+            if (abs(y - stage["floor_y"]) <= .45 and name not in stage["wall_rejections"]
+                    and bounds[0, 0] - NEAR_M - GRAPH_VOXEL_M <= x <= bounds[1, 0] + NEAR_M + GRAPH_VOXEL_M
+                    and bounds[0, 1] - NEAR_M - GRAPH_VOXEL_M <= z <= bounds[1, 1] + NEAR_M + GRAPH_VOXEL_M):
+                candidates[name] = row
+        valid, proofs = [], []
+        for t in physical_landings(scan, candidates, floor, rid, reachable[floor.id],
+                                   near_m=NEAR_M, parts=parts.get(eid), walls=walls):
+            n = t["node"]
+            p, contact = nodes[n]["position"], t["measured_surface_xyz"]
+            valid.append(t)
+            proofs.append(dict(node=n, gap_m=dist(p[::2], contact[::2]), contact_xz=contact[::2],
+                               method=t["physical_proximity_method"],
+                               surface_component=t.get("surface_component")))
+        stage["surface_candidates"] = len(valid)
+        if valid:
+            obj["targets"] = valid
+            align_primary(obj, nodes)
+            stage["landings"] = proofs
 
 
 def background_surface(raw, coarse):
@@ -472,6 +577,14 @@ def landmark_facts(raw, coarse):
     return category, [name] if name != category else [], attrs
 
 
+def named_annotation(raw, coarse):
+    name = normalize_label(raw)
+    if name in {"", "-", "unknown", "remove", "delete", "void", "unlabeled",
+                "object", "objects", "misc"} or normalize_label(coarse) == "void":
+        return None
+    return name
+
+
 def build_entities(house, regions, nodes, floors):
     walls = WallIndex.from_house(house)
     entities, excluded, stages = {}, Counter(), {}
@@ -483,24 +596,34 @@ def build_entities(house, regions, nodes, floors):
     index = cKDTree(np.asarray([nodes[n]["position"][::2] for n in names]).reshape(-1, 2))
     for i, obj in sorted(house["objects"].items()):
         raw, coarse = house["categories"].get(obj["category"], ("", ""))
-        facts = landmark_facts(raw, coarse)
-        room = house["rooms"].get(obj["region"])
-        if not facts or (room and room["label"] == "Z"):
+        name = named_annotation(raw, coarse)
+        if not name or background_surface(raw, coarse):
             excluded[raw or "<unlabelled>"] += 1
             continue
-        category, aliases, attributes = facts
+        # A door or a window is a spatial landmark. This association never
+        # proves a passage, which still requires a measured crossing.
+        category, aliases, attributes = landmark_facts(raw, coarse) or (name, [], {})
+        room = house["rooms"].get(obj["region"])
         room_ids = by_room.get(obj["region"], [])
         # An annotation's room is not a barrier. The bounding circle contains
-        # the full projected box expanded by the maximum association distance.
+        # the full projected box expanded by the preferred search distance.
         extent = (obj["hi"] - obj["lo"])[::2] * .5
         radius = np.linalg.norm(extent) + POINT_PREFERRED_M
         candidates = [names[j] for j in index.query_ball_point(obj["center"][::2], radius + 1e-6)]
         eid = f"s{i:05d}"
-        stages[eid] = dict(annotated_room=obj["region"],
+        stages[eid] = dict(instance=eid, annotated_room=obj["region"],
                            same_room=sum(nodes[n]["regions"][0] in room_ids for n in candidates))
         floor_y = object_floor(obj, room, (nodes[n]["position"] for n in candidates))
         targets = object_targets(obj, candidates, nodes, floors, floor_y=floor_y,
                                  walls=walls, stats=stages[eid], blocked=blocked)
+        if ((not targets or stages[eid].get("gap_m", 0) > POINT_PREFERRED_M)
+                and floor_y is not None and len(candidates) < len(names)):
+            # The first search is an accelerator. Never lower wall or floor
+            # requirements when expanding it, even for the very last point.
+            stages[eid]["expanded"] = True
+            stages[eid]["same_room"] = sum(nodes[n]["regions"][0] in room_ids for n in names)
+            targets = object_targets(obj, names, nodes, floors, floor_y=floor_y,
+                                     walls=walls, stats=stages[eid], blocked=blocked)
         anchor = next((t["node"] for t in targets if t["approach_role"] == "primary"), None)
         rid = nodes[anchor]["regions"][0] if anchor else min(room_ids,
             key=lambda rid: min((abs(nodes[n]["position"][1]-obj["lo"][1])
@@ -519,7 +642,9 @@ def build_entities(house, regions, nodes, floors):
         entities[eid] = row
         if rid is not None:
             regions[rid]["entities"].append(eid)
-        for t in targets:
+    bind_measured_surfaces(house, entities, stages, nodes, regions, floors, walls)
+    for eid, row in entities.items():
+        for t in row["targets"]:
             nodes[t["node"]]["entities"].append(eid)
     return entities, dict(excluded), stages
 
@@ -547,9 +672,8 @@ def context_landmarks(house, regions, nodes, physical, exported, pruning, *, sur
         if eid in exported or eid in pruning["reflections"]:
             continue
         raw, coarse = house["categories"].get(obj["category"], ("", ""))
-        name = normalize_label(raw)
-        if name in {"", "-", "unknown", "remove", "delete", "void", "unlabeled",
-                    "object", "objects", "misc"} or normalize_label(coarse) == "void":
+        name = named_annotation(raw, coarse)
+        if not name:
             continue
         kind = background_surface(raw, coarse)
         if kind:
@@ -815,7 +939,8 @@ def populate_map(house, pf, scene, native, cell, radius, episodes, split):
         if row["category"] == "area":
             row["category"] = None  # A geometric partition has no annotated room class.
     compact["source"]["region_geometry"] = "navmesh_raster_centroid_and_xz_bounds"
-    audit["approach_method"] = "safe_footprint_landings_same_floor_wall_mesh"
+    audit["approach_method"] = "measured_surface_same_layer_no_wall_directional"
+    audit["direction_separation_deg"] = APPROACH_DIRECTION_DEG
     audit["near_landing_range_m"] = NEAR_M
     audit["navigation_region_policy"] = compact["source"]["navigation_region_policy"]
     audit["approach_candidates"] = sum(len(o["targets"]) for o in entities.values())
@@ -826,22 +951,31 @@ def populate_map(house, pf, scene, native, cell, radius, episodes, split):
     for eid, counts in stages.items():
         obj = final["entities"].get(eid)
         counts["exported"] = len(obj["targets"]) if obj else 0
-        if counts.get("node") is not None:
-            if (not obj or obj["anchor"] != counts["node"]
-                    or [t["node"] for t in obj["targets"]] != [p["node"] for p in counts["landings"]]):
-                raise ValueError(f"Lost landing for {eid}")
+        if counts.get("seed") is not None:
+            by_node = {p["node"]: p for p in counts["landings"]}
+            counts["before_selection"] = len(by_node)
+            counts["landings"] = [by_node[t["node"]] for t in obj["targets"]] if obj else []
+            if counts["exported"] != pruning["direction_wins"].get(eid, 0):
+                raise ValueError(f"Lost directional landing for {eid}")
+            if not obj:
+                raise ValueError(f"Lost final binding for {eid}")
+            counts.update(counts["landings"][0])
+            if obj["anchor"] != counts["node"]:
+                raise ValueError(f"Lost primary landing for {eid}")
             counts["result"] = "kept"
         else:
             counts["result"] = next((reason for stage, reason in (
                 ("candidates", "no_local_node"), ("same_floor", "no_floor_node"),
-                ("safe", "unsafe_node"), ("local", "no_local_node")) if not counts[stage]), "wall_separated")
+                ("safe", "unsafe_node")) if not counts[stage]), "wall_separated")
     audit["approach_outcomes"] = dict(Counter(c["result"] for c in stages.values()))
     audit["wall_rejections"] = sum(len(c["wall_rejections"]) for c in stages.values())
-    audit["max_landing_range_m"] = POINT_PREFERRED_M
+    audit["preferred_landing_range_m"] = POINT_PREFERRED_M
+    audit["max_landing_range_m"] = max((p["gap_m"] for c in stages.values() for p in c["landings"]), default=0.)
+    audit["beyond_preferred_radius"] = sum(c.get("gap_m", 0) > POINT_PREFERRED_M for c in stages.values())
     audit["beyond_near_radius"] = sum(c.get("gap_m", 0) > NEAR_M for c in stages.values())
     audit["exported_entities_without_region"] = sum(o["region"] is None for o in final["entities"].values())
     audit["exported_entities"] = len(compact["semantic"]["entities"])
-    audit["unbound_entities_removed"] = audit["entities_without_approach"]
+    audit["unbound_entities_removed"] = len(entities) - audit["exported_entities"]
     for key in ("capture_root", "exploration_audit", "hazard_observations", "geometry_repair_audit"):
         compact.pop(key, None)
     for table in (compact["geometry"]["edges"], compact["decision_graph"]["edges"]):

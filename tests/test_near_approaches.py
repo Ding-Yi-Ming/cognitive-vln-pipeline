@@ -328,10 +328,11 @@ class PhysicalApproaches(unittest.TestCase):
         refine_object_approaches(data, [f], Observer(f.xyz((25, 1)), False))
         self.assertEqual({t["node"] for t in obj["targets"]}, {"g00000", "g00001"})
 
-    def test_extra_camera_station_cannot_bypass_a_blocked_surface_ray(self):
+    def test_extra_camera_station_cannot_bypass_a_wall(self):
         data, f, obj = self.large_fixture()
         obj["targets"].append(dict(obj["targets"][0], node="g00000", approach_role="alternative"))
         f.occupied[1, :] = True
+        f.binding_walls[1, :] = True
         f.free[1, :] = False
         refine_object_approaches(data, [f], Observer(f.xyz((25, 1)), False))
         self.assertEqual([t["node"] for t in obj["targets"]], ["g00001"])
@@ -360,15 +361,17 @@ class PhysicalApproaches(unittest.TestCase):
         f = Floor(0, 0., .1, (0, 0), nav.copy(), ~nav, np.ones_like(nav, float), nav, links=set())
         nodes = {"top": dict(position=f.xyz((17, 8)), adjacent=["edge"], regions=["r"], floor=0)}
         f.occupied[:, 13:16] = True
+        f.binding_walls[:, 13:16] = True
         args = (bed, nodes, f, "r", {(17, 8)})
         self.assertFalse(physical_landings(*args, near_m=1.1))
         target, = physical_landings(*args, near_m=1.1, parts=parts["b"])
         self.assertEqual(target["surface_component"], "h")
         self.assertEqual(target["node"], "top")
         f.occupied[:, 11] = True
+        f.binding_walls[:, 11] = True
         self.assertFalse(physical_landings(*args, near_m=1.1, parts=parts["b"]))
 
-    def test_rejects_occupied_ray_wrong_region_and_unreachable_node(self):
+    def test_rejects_walls_wrong_region_and_unreachable_node_but_not_furniture(self):
         data, f, obj = self.large_fixture()
         nodes = data["geometry"]["nodes"]
         reachable = {tuple(c) for c in np.argwhere(f.nav)}
@@ -378,6 +381,8 @@ class PhysicalApproaches(unittest.TestCase):
         self.assertFalse(physical_landings(obj, nodes, f, "r", set(), near_m=1.1))
         f.occupied[1, :] = True
         f.free[1, :] = False
+        self.assertTrue(physical_landings(obj, nodes, f, "r", reachable, near_m=1.1))
+        f.binding_walls[1, :] = True
         self.assertFalse(physical_landings(obj, nodes, f, "r", reachable, near_m=1.1))
 
     def test_rejects_missing_surface_and_two_isolated_voxels(self):

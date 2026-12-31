@@ -1,6 +1,5 @@
 """Complete object approaches from measured surfaces and frozen floor geometry."""
 from collections import defaultdict
-from math import ceil
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -9,11 +8,11 @@ from ..mapping.object_vocabulary import known_object_category, normalize_label
 from ..pipeline.point_landmarks import point_only
 from ..pipeline.surface_voxels import (FIELD, VOXEL_M, GRAPH_FIELD, GRAPH_VOXEL_M,
                                       decode_surface, voxel_centers)
-from .annotation import approach_fact
+from .annotation import approach_fact, crosses_binding_wall
 from .evidence_trust import object_trust
 
 PHYSICAL_STATUS = "geometry_verified_surface_landing"
-PHYSICAL_METHOD = "measured_surface_clear_floor_ray"
+PHYSICAL_METHOD = "measured_surface_same_layer_no_wall"
 CONTACT_M = .20
 STRIP_M = .10
 
@@ -121,28 +120,6 @@ def physical_candidates(entities, nodes, regions, floors, reachable, *, near_m):
             yield eid, obj, extra
 
 
-def surface_ray_cells(floor, point, surface):
-    gap = float(np.linalg.norm(np.asarray(point)[[0, 2]]-surface[[0, 2]]))
-    for sample in np.linspace(point, surface, max(2, ceil(gap/(.4*floor.cell))+1)):
-        yield floor.index(sample)
-
-
-def clear_surface_ray(floor, point, surface, blocked):
-    """Check the free horizontal segment, allowing only its object endpoint cell.
-
-    No camera station, visibility claim, new graph node, or invented free space.
-    """
-    endpoint = floor.index(surface)
-    if not all(0 <= c < size for c, size in zip(endpoint, floor.free.shape)):
-        return False
-    for cell in surface_ray_cells(floor, point, surface):
-        if cell == endpoint:
-            continue
-        if not floor.contains(cell, floor.free) or blocked[cell]:
-            return False
-    return True
-
-
 def safe_landing(row, floor, blocked):
     attrs = row.get("navigation_attributes", {})
     if (row.get("generated_for_approach") or row.get("floor") != floor.id
@@ -164,11 +141,11 @@ def ordered_contacts(gaps, surface_cells, near_m):
             yield i
 
 
-def physical_landings(obj, nodes, floor, region, reachable, *, near_m, parts=None):
-    """All distinct existing same-region, safe nodes with a clear measured surface ray.
+def physical_landings(obj, nodes, floor, region, reachable, *, near_m, parts=None, walls=None):
+    """Existing safe same-region nodes associated without crossing a wall.
 
     Keep the candidate pool intact until same-name conflicts are resolved.
-    A matched exterior part can be a ray endpoint, never a traversable cell.
+    A surface association does not imply a walkable segment or visual evidence.
     """
     points = measured_surface(obj)
     if points is None or not len(points):
@@ -198,7 +175,8 @@ def physical_landings(obj, nodes, floor, region, reachable, *, near_m, parts=Non
             continue
         for i in ordered_contacts(gaps, surface_cells, near_m):
             surface = points[i]
-            if not clear_surface_ray(floor, point, surface, blocked):
+            if (walls.crosses(point, surface[::2]) if walls is not None
+                    else crosses_binding_wall(floor, point, surface)):
                 continue
             result.append(approach_fact(nodes, obj["position"], node,
                 status=PHYSICAL_STATUS, approach_role="alternative", approach_quality="near",

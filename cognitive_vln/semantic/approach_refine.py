@@ -9,8 +9,8 @@ from ..mapping.navigation import line_checked
 from ..pipeline.point_landmarks import (point_only, captured_poses, glass_distance_groups,
                                         GLASS_SPACE_PROTOCOL, GLASS_SPACE_M)
 from ..mapping.coverage import pose_floor
-from .annotation import approach_fact
-from .large_physical_approaches import (clear_surface_ray, physical_candidates, physical_landings,
+from .annotation import approach_fact, crosses_binding_wall
+from .large_physical_approaches import (physical_candidates, physical_landings,
                                         PHYSICAL_STATUS)
 from .evidence_trust import object_trust
 from .navigation_attachment_policy import DETAIL_CARRIERS, CARRIER_CATEGORIES
@@ -19,10 +19,10 @@ from ..pipeline.surface_voxels import GRAPH_FIELD, GRAPH_VOXEL_M, decode_surface
 
 NEAR_M = 1.10
 POINT_PREFERRED_M = 3.0
-POINT_RAY = "approximate_point_clear_floor_ray_v1"
+POINT_RAY = "approximate_point_no_intervening_wall_v2"
 POINT_PROXIMITY = "approximate_point_same_region_v1"
-POINT_BINDING_PROTOCOL = "measured_point_prefer_clear_ray_v2"
-PROTOCOL = "geometry_first_multiview_landing_v9_surface_coverage"
+POINT_BINDING_PROTOCOL = "measured_point_same_layer_no_wall_v3"
+PROTOCOL = "geometry_first_multiview_landing_v10_wall_only"
 ATTACHMENT_PROTOCOL = "measured_semantic_carrier_shared_landing_v2"
 ATTACHMENT_CONTAINMENT = .80
 ATTACHMENT_SUPPORT = .25
@@ -245,7 +245,7 @@ def point_approach(nodes, views, position, *, region=None, safe=None, poses=(), 
         floor = floors[row["floor"]]
         # A hanging landmark can be high above its observed floor. Check the
         # horizontal footprint while keeping the observed floor restriction.
-        return clear_surface_ray(floor, row["position"], np.asarray(xyz), blocked[row["floor"]])
+        return not crosses_binding_wall(floor, row["position"], xyz)
 
     # A point can lie behind its own surface. The node must still be safe.
     # The segment to the estimate is never added to the navigation graph.
@@ -258,9 +258,6 @@ def point_approach(nodes, views, position, *, region=None, safe=None, poses=(), 
                 position, point_ref = xyz, sample_ref
                 candidates, proximity = nearby, POINT_RAY
                 break
-            if region_nodes and proximity is None:
-                position, point_ref = xyz, sample_ref
-                proximity = POINT_PROXIMITY
         if proximity:
             method = "approximate_point_proximity"
         elif observed:
@@ -529,6 +526,12 @@ def refine_object_approaches(data, floors, observer):
                 near = gap <= NEAR_M + 1e-8
                 if not near and not same_region:
                     continue
+                if node is not None:
+                    attrs = nodes[node].get("navigation_attributes", {})
+                    if not attrs.get("can_stop", True) or not attrs.get("can_traverse", True):
+                        continue
+                if crosses_binding_wall(f, point, obj["position"]):
+                    continue
                 # A direct proof is only a real observation of this object
                 # from the same cell, not a shifted camera pose.
                 registered = [(dist(p,point),ref,p) for ref,p in views[fid]
@@ -567,7 +570,8 @@ def refine_object_approaches(data, floors, observer):
                 approach_role="primary",approach_quality=quality,
                 approach_range_m=round(approach_range(nodes[node]["position"],bounds),3),
                 observation_offset_m=round(dist(pose,nodes[node]["position"]),3) if pose is not None else None,
-                status="observation_supported_landing" if proof else "geometry_candidate_requires_visibility")
+                status="observation_supported_landing" if proof else "geometry_candidate_requires_visibility",
+                same_region_no_wall=bool(row[7] and owner_id is not None))
 
         def verify(row, allow_ray=True):
             _,fid,c,node,point,registered,_,_=row
@@ -683,6 +687,8 @@ def refine_object_approaches(data, floors, observer):
             f = floors[station["floor"]]
             cell = f.index(station["position"])
             if not f.contains(cell) or blocked[f.id][cell]:
+                continue
+            if crosses_binding_wall(f, station["position"], obj["position"]):
                 continue
             gap = approach_range(station["position"], bounds)
             t["approach_range_m"] = round(gap, 3)

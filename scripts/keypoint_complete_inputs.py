@@ -80,10 +80,13 @@ def build(job):
             n = t["node"]
             point = raw["geometry"]["nodes"][n]
             gap = proof["gap_m"]
-            near = gap <= audit["near_landing_range_m"]
+            near = gap <= audit["near_landing_range_m"] + 1e-8
             if (n != proof["node"] or (eid, n) in expected or eid not in point["entities"]
                     or t["approach_role"] != ("primary" if i == 0 else "alternative")
                     or t["approach_quality"] != ("near" if near else "nearest")
+                    or obj["region"] not in point["regions"]
+                    or (len(targets) > 1 and proof["method"] != "measured_surface_same_layer_no_wall")
+                    or round(gap, 3) != t["approach_range_m"]
                     or not 0 <= gap <= audit["max_landing_range_m"]
                     or (not near and len(targets) != 1)
                     or abs(point["position"][1] - stage["floor_y"]) > .45

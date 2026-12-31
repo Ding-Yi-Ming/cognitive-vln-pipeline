@@ -8,7 +8,7 @@ import pytest
 from cognitive_vln.pipeline.point_landmarks import POINT_MODE
 from cognitive_vln.mapping.geometry import Floor
 from cognitive_vln.semantic import sol_navigation as sol
-from cognitive_vln.semantic.approach_refine import POINT_RAY, POINT_PROXIMITY
+from cognitive_vln.semantic.approach_refine import POINT_RAY
 from cognitive_vln.semantic.compact_map import compact_navigation_map
 from cognitive_vln.semantic.directional_bindings import PROTOCOL, _refresh_points
 from cognitive_vln.semantic.map import route_evidence
@@ -32,10 +32,9 @@ def scene():
     return data, floor, nodes, obj
 
 
-@pytest.mark.parametrize("unknown", [True, False])
-def test_old_point_across_wall_or_unknown_is_replaced_with_clear_side(unknown):
+def test_old_point_across_wall_is_replaced_with_same_side():
     data, f, nodes, obj = scene()
-    f.occupied[7, :] = not unknown
+    f.binding_walls[7, :] = True
     f.occupied[8, :] = True  # permit the occupied endpoint itself
     f.free[8, :] = False
     nodes["left"]["position"][0] = .65
@@ -51,10 +50,11 @@ def test_old_point_across_wall_or_unknown_is_replaced_with_clear_side(unknown):
     assert ev[0]["type"] == "near_point_estimate" and ev[0]["requires_visual_confirmation"]
 
 
-def test_high_point_keeps_observed_floor_and_clear_ray_in_navigation():
+def test_high_point_keeps_observed_floor_and_rejects_walls_in_navigation():
     from cognitive_vln.semantic.retrieval import environment
 
     data, floor, nodes, obj = scene()
+    floor.binding_walls[7, :] = True
     obj.update(position=[.85, 3.6, .15], threshold=None)
     upper = Floor.load({**floor.dictionary(), "id": 1, "y_m": 3.5})
     nodes["upstairs"] = dict(nodes["right"], position=[.85, 3.5, .15], floor=1)
@@ -69,14 +69,16 @@ def test_high_point_keeps_observed_floor_and_clear_ray_in_navigation():
     assert [v["id"] for v in nearby] == ["mirror"]
     assert nearby[0]["requires_visual_confirmation"]
     floor.occupied[10, :] = True
+    floor.binding_walls[10, :] = True
     _refresh_points(data, {0: floor, 1: upper})
-    assert obj["approach_state"] == "point_approach"
-    assert obj["anchor"] in {"left", "right"}
-    assert obj["targets"][0]["physical_proximity_method"] == POINT_PROXIMITY
+    assert obj["approach_state"] == "observation_only"
+    assert not any(t["kind"] == "near_landmark" for t in obj["targets"])
 
 
-def test_blocked_point_uses_nearest_safe_node_without_claiming_clearance():
+@pytest.mark.parametrize("unknown", [True, False])
+def test_blocked_point_uses_nearest_safe_node_without_claiming_clearance(unknown):
     data, floor, nodes, obj = scene()
+    floor.occupied[7, :] = not unknown
     floor.occupied[10, :] = True
     nodes["left"]["position"][0] = .65
     nodes["other"] = dict(nodes["right"], position=[.84, 0., .15], regions=["elsewhere"])
@@ -86,7 +88,7 @@ def test_blocked_point_uses_nearest_safe_node_without_claiming_clearance():
     _refresh_points(data, {0: floor})
     assert obj["anchor"] == "left"
     target, = obj["targets"]
-    assert target["physical_proximity_method"] == POINT_PROXIMITY
+    assert target["physical_proximity_method"] == POINT_RAY
     assert target["requires_visual_confirmation"]
     assert target["approximate_range_m"] == .2
     assert map_facts(data)[1]["left"] == {"near_point_estimate": ["mirror"]}
@@ -94,7 +96,7 @@ def test_blocked_point_uses_nearest_safe_node_without_claiming_clearance():
     assert ev["type"] == "near_point_estimate" and ev["requires_visual_confirmation"]
     compact = compact_navigation_map(data)
     kept, = compact["semantic"]["entities"]["mirror"]["targets"]
-    assert kept["physical_proximity_method"] == POINT_PROXIMITY
+    assert kept["physical_proximity_method"] == POINT_RAY
     assert not kept.get("geometry_verified")
     assert compact_navigation_map(compact) == compact
     assert not compact["geometry"]["edges"]
@@ -103,6 +105,7 @@ def test_blocked_point_uses_nearest_safe_node_without_claiming_clearance():
 def test_obstructed_representative_retries_retained_measurements_before_fallback():
     data, floor, nodes, obj = scene()
     floor.occupied[10, :] = True
+    floor.binding_walls[[7, 10], :] = True
     def sample(ref, x, support, **flags):
         return dict(frame=ref, values=dict(center_xyz=[x, 1., .15],
                     depth_quality=dict(point_depth_pixels=support), **flags))

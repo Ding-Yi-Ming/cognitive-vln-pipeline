@@ -14,6 +14,25 @@ def floor(mask, walls=None):
                  np.full(mask.shape,.23),mask.copy())
 
 
+def test_binding_wall_evidence_is_separate_from_navigation_obstacles():
+    from cognitive_vln.semantic.annotation import approach_clear
+    layer = floor(np.ones((12, 6), dtype=bool))
+    layer.occupied[5, :] = True
+    layer.free[5, :] = layer.nav[5, :] = False
+    evidence = Fusion(cell=.1).elevation
+    near, end = layer.xyz((2, 2)), layer.xyz((8, 2))
+    evidence.observe([[.55, y, z] for z in (.15, .25) for y in (.25, .7, 3.3, 3.9, 4.4)])
+    layer.record_binding_walls(evidence)
+    assert approach_clear(layer, end, near)
+    assert not line_checked(layer, near, end)
+    evidence.observe([[.55, 1.3, z] for z in (.15, .25)])
+    layer.record_binding_walls(evidence)
+    restored = Floor.load(layer.dictionary())
+    assert not approach_clear(restored, end, near)
+    assert not line_checked(restored, near, end)
+    assert np.array_equal(restored.nav, layer.nav)
+
+
 def test_uniform_coverage_and_disconnected_wall():
     mask=np.zeros((96,35),dtype=bool)
     mask[2:94,3:30]=True
