@@ -14,6 +14,8 @@ continuation() {
 msg="扩散导航对照或择优续训，先查 config.json 和训练目录确认臂、权重及训练目标。先读 reports/navigation/研究问题与证据.md 与 runs/v3_research/PLAN.md 顶部。每轮分析完整 R2R 的逐题得失、五候选覆盖与错选、长路线、方位与物体、训练实样和速度，区分地图证据、生成与评分。按实证提出可证伪假设再改进。只冻结继承的 NeoBERT 词嵌入和前 26 层。以正式 R2R 成功数、SPL、nDTW 择优，核对最佳回放、英语 RxR 和同楼泛化。主动修复失败，按用户指示从胜者继续迭代，保持小时与终态回执，不恢复旧组，不打包。"
 if [[ -s ${2:-}/control-series || -s ${2:-}/../control-mode ]]; then
   msg="三项对照从第46组joint-07原权重和全新AdamW分别出发，使用47组人工清单与单图方式。46组的DAgger、GRPO和单独评分器对照立即交替各跑一整轮。47组继续纯监督，到瓶颈并完成选模后只接入对照实证有效的方法，从47组最佳继续迭代。复查一直错、反复错和新错题，按证据微调训练或结构。取消单独监督续训对照。核对固定候选、校准、单图零更新、两种策略逐题得失及速度。队列自动接续，保持每小时和终态回执，不重复启动，不恢复旧联合队列、第46组或下载。先核对PLAN.md和研究问题与证据。"
+elif [[ ${2:-} == */decisions-grpo*/decisions-critic-choice || ${2:-} == */decisions-grpo*/decisions-critic-choice/round-* ]]; then
+  msg="第47组使用已复测的 GRPO 最佳权重与对应 AdamW，仅更新评分器。题序按父模型最佳轮接续。核对固定候选、误换、长路、英语 RxR 及训练集表现。保留原模型。"
 elif [[ ${2:-} == */decisions-supervised || ${2:-} == */decisions-supervised/round-* ]]; then
   msg="第47组从监督最佳第八轮和AdamW小学习率再做四轮纯监督训练。检查每轮两组固定1024条训练抽查与1839条R2R未见楼、判断是否过拟合，不混入GRPO或DAgger，保留并行的决策训练。$msg"
 elif [[ -s ${2:-}/decision-phase || -s ${2:-}/../decision-phase ]]; then
@@ -47,7 +49,14 @@ case "$1" in
     else
       out="$run/decisions-$objective"
     fi
-    test "$(cat "$run/human-only")" = human-supervised-ordered
+    roster="$run"
+    if test -s "$run/decision-phase"; then
+      [[ $1 == --queue-decisions && $objective == critic-choice ]]
+      [[ $(cat "$run/decision-phase") == grpo* ]]
+      roster=$(dirname "$run")
+    fi
+    test "$(cat "$roster/human-only")" = human-supervised-ordered
+    test ! -e "$roster/user-paused.json"
     test ! -e "$run/user-paused.json"
     test ! -e "$out"
     if [[ $1 == --queue-controls ]]; then
@@ -60,9 +69,9 @@ case "$1" in
         test "$(cat "$run/$stage.exit")" = 0
       done
       if [[ $objective != supervised ]]; then
-        test "$(cat "$run/controls/runner.exit")" = 0
-        test "$(cat "$run/controls/trial-$control.exit")" = 0
-        test -s "$run/controls/$control/comparison.json"
+        test "$(cat "$roster/controls/runner.exit")" = 0
+        test "$(cat "$roster/controls/trial-$control.exit")" = 0
+        test -s "$roster/controls/$control/comparison.json"
       fi
       if [[ $objective == grpo-* ]]; then
         previous=decisions-grpo
@@ -98,6 +107,7 @@ case "$1" in
     git rev-parse HEAD >"$out/revision.txt"
     echo "$out/code" >"$out/active-code.path"
     job=human-$(basename "$out")
+    if [[ $run != "$roster" ]]; then job="$job-$(cat "$run/decision-phase")"; fi
     tmux new-window -d -t "$session" -n "$job-wait" -c "$root" bash "$out/code/train_route_world.sh" --run "$root" "$out" "$parent"
     for i in {1..100}; do
       if test -s "$out/runner.pid"; then break; fi
@@ -243,7 +253,9 @@ PY
     test ! -e "$out/user-paused.json"
     printf '%s acquired %s\n' "$(date -u)" "$lock"
     if test -s "$out/decision-phase"; then
-      tmux rename-window -t "$TMUX_PANE" "human-$(basename "$out")-fit"
+      job=human-$(basename "$out")
+      if test -s "$out/../decision-phase"; then job="$job-$(cat "$out/../decision-phase")"; fi
+      tmux rename-window -t "$TMUX_PANE" "$job-fit"
     fi
     args=()
     if test -s "$out/ordered"; then

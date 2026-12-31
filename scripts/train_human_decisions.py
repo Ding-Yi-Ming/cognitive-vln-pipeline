@@ -25,9 +25,11 @@ EXTRA_SUPERVISED_EPOCHS = 4
 CONTROL_MEMORY_FRACTION = .175
 
 
-def selected_parent(parent, *, archive=False):
+def selected_parent(parent, *, archive=False, policy=False):
     """Must run before loading any training data, CUDA model or optimizer."""
     run = parent.parent
+    if archive and policy:
+        raise ValueError("Incompatible checkpoint sources")
     # A completed experiment can be read as a checkpoint archive while its
     # later, cancelled continuation stays paused. Never resume that worker.
     if parent.name != "B" or (archive and run.name != ARCHIVE):
@@ -42,6 +44,14 @@ def selected_parent(parent, *, archive=False):
     if archive:
         if cfg["mode"] != world.ORDERED or cfg["arm"] != "B":
             raise ValueError("Expected ordered diffusion archive B")
+    elif policy:
+        if (cfg["mode"] != "human-decision-continuation" or not cfg["grpo"] or cfg["dagger"]
+                or cfg["objective"] not in decisions.OBJECTIVES
+                or not decisions.OBJECTIVES[cfg["objective"]].grpo
+                or cfg["critic_only"] or not cfg["supervision_retained"] or cfg["expansion"]
+                or cfg["unique_instructions"] != 30554 or cfg["ordered_read"] != world.ARRIVAL_READ
+                or (run/"decision-phase").read_text().strip() != cfg["objective"]):
+            raise ValueError("Expected a complete GRPO continuation with human supervision")
     elif (cfg["mode"] != "human-supervised-ordered" or cfg["grpo"] or cfg["dagger"]
             or cfg["expansion"] or cfg["unique_instructions"] != 30554
             or cfg["ordered_read"] != world.ARRIVAL_READ):
@@ -57,12 +67,20 @@ def selected_parent(parent, *, archive=False):
             raise ValueError("Incomplete validation")
         if archive:
             continue
-        if (train["examples"] != cfg["scheduled"] or train["policy_gradient_batches"]
-                or train["points"] != cfg["action_targets"] or train["batches"] != cfg["batches"]
-                or train["added"] or any(s.get("decisions") for s in train["proposals"].values())):
-            raise ValueError("Incomplete epoch, extra data or non-supervised updates")
+        if (train["examples"] != cfg["scheduled"] or train["points"] != cfg["action_targets"]
+                or train["batches"] != cfg["batches"] or train["added"]):
+            raise ValueError("Incomplete epoch or extra data")
+        if policy:
+            updates = sum(s["decisions"].get("gradient_batches", 0) for s in train["proposals"].values())
+            if (not updates or train["policy_gradient_batches"] != updates
+                    or train["draw_epoch"] != cfg["draw_offset"] + i):
+                raise ValueError("Missing policy updates or inconsistent draw schedule")
+        elif train["policy_gradient_batches"] or any(s.get("decisions") for s in train["proposals"].values()):
+            raise ValueError("Unexpected non-supervised updates")
     selected = max(rows, key=lambda row: t.k.validation_rank(row["r2r"]))
     summary = t.read(folder/"summary.json")
+    if policy and t.k.validation_rank(t.read(folder/"best-eval/r2r/rollout.json")) != t.k.validation_rank(selected["r2r"]):
+        raise ValueError("Policy replay disagrees with its selected epoch")
     if archive:
         replay = t.read(folder/"best-eval/r2r/rollout.json")
         if (selected["tag"] != "joint-07" or selected["r2r"]["counts"]["success"] != 1217
@@ -74,6 +92,23 @@ def selected_parent(parent, *, archive=False):
             or selected != t.read(folder/"best.json") or selected["r2r"] != summary["r2r"]):
         raise ValueError("Selected checkpoint disagrees with full validation or independent replay")
     return cfg, summary
+
+
+def policy_critic_source(parent):
+    """Use a verified GRPO winner for scoring, and its original run for immutable inputs."""
+    run = parent.parent
+    roster = run.parent
+    old, supervised = selected_parent(roster/"B")
+    cfg, summary = selected_parent(parent, policy=True)
+    if (Path(cfg["roster_run"]) != roster or Path(cfg["initialized_from"]) != roster/"B/joint/best.pt"
+            or Path(cfg["optimizer_from"]) != roster/"B/joint/best-state.pt"
+            or cfg["tag"] != supervised["tag"] or cfg["scheduled"] != old["scheduled"]
+            or cfg["action_targets"] != old["action_targets"] or cfg["batches"] != old["batches"]):
+        raise ValueError("Policy does not descend from this supervised winner")
+    for name in ("roster.json", "text-checks.json", "B/trainable.json"):
+        if t.read(roster/name) != t.read(run/name):
+            raise ValueError(f"Policy input mismatch in {name}")
+    return old, summary, roster
 
 
 def restore_selected(ctx, arm, parent, summary, *, fresh=False):
@@ -323,7 +358,9 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
     trial = not from_supervised
     if supervised and trial:
         raise ValueError("Additional supervision requires the selected supervised optimizer")
-    if from_supervised and (roster_run != parent.parent or prior is not None
+    after_policy = (from_supervised and objectives.choice_only and roster_run == parent.parent.parent
+                    and (parent.parent/"decision-phase").is_file())
+    if from_supervised and ((roster_run != parent.parent and not after_policy) or prior is not None
                             or (objectives.critic_only and not objectives.choice_only)):
         raise ValueError("Continuation requires the selected policy's own data and optimizer")
     t.exit_if_paused(out)
@@ -402,6 +439,10 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
             if objectives.choice_only:
                 cfg.update(critic_loss="mixed own walks, calibrated success mass + KL(parent || live)",
                            decision_source="own train proposals only, no prefix or shared losses")
+                if after_policy:
+                    cfg.update(navigation_initialization="selected GRPO policy and AdamW",
+                               policy_parent=(parent.parent/"decision-phase").read_text().strip())
+                    ctx.supervised_checkpoint = roster_run/"B/joint/best.pt"
             t.write(folder/"config.json", cfg)
         t.write(out/"inherited.json", restored)
         print("Verified winner, initializing", objective, restored, flush=True)
@@ -627,7 +668,12 @@ def run(root, parent, out, objective, roster_run=None, prior=None, from_supervis
         raise ValueError("Select one tested policy objective for supervised continuation")
     if not from_supervised and objective not in (*CONTROLS, "controls"):
         raise ValueError("Expected a named control or a single continuation objective")
-    old, summary, roster_run = sources(root, parent, roster_run, trial=not from_supervised)
+    if from_supervised and (parent.parent/"decision-phase").is_file():
+        if objective != "critic-choice" or roster_run is not None:
+            raise ValueError("A policy continuation can provide its own candidates only to the choice critic")
+        old, summary, roster_run = policy_critic_source(parent)
+    else:
+        old, summary, roster_run = sources(root, parent, roster_run, trial=not from_supervised)
     if not from_supervised:
         torch.cuda.set_per_process_memory_fraction(CONTROL_MEMORY_FRACTION)
         limit = torch.cuda.get_device_properties(0).total_memory * CONTROL_MEMORY_FRACTION

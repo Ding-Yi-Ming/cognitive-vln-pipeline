@@ -747,7 +747,9 @@ def select(out, arms):
         )
     if getattr(arms[0][0], "decision_phase", False) or getattr(arms[0][0], "supervised_extension", False):
         parent = arms[0][0].full_reference / "joint/best.pt"
-        record.update(supervised_best=str(parent),
+        if hasattr(arms[0][0], "supervised_checkpoint"):
+            record["policy_best"] = str(parent)
+        record.update(supervised_best=str(getattr(arms[0][0], "supervised_checkpoint", parent)),
                       preferred_checkpoint=str(weights if record["beats_parent"] else parent))
     t.write(out / "winner.json", record)
     print("Selected", record, flush=True)

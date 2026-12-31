@@ -531,6 +531,66 @@ def test_verified_winner_must_be_selected_across_all_epochs(tmp_path):
         phase.selected_parent(parent)
 
 
+def test_policy_critic_checks_lineage_replay_and_actual_updates(tmp_path):
+    import json
+    import train_human_decisions as phase
+
+    def put(path, data):
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text(json.dumps(data))
+
+    policy = tmp_path/"decisions-grpo-peer"
+    for run in (tmp_path, policy):
+        folder = run/"B/joint"
+        grpo = run == policy
+        for stage in ("runner", "preflight", "features", "fit", "verify", "B/verify", "select"):
+            put(run/f"{stage}.exit", 0)
+        for name in ("roster.json", "B/trainable.json", "text-checks.json"):
+            put(run/name, ["same"])
+        config = dict(mode="human-supervised-ordered", grpo=grpo, dagger=False,
+                      ordered_read=phase.world.ARRIVAL_READ, expansion=False, unique_instructions=30554,
+                      scheduled={"r2r": 30554}, action_targets=109802, batches=2124)
+        if grpo:
+            (run/"decision-phase").write_text("grpo-peer\n")
+            config.update(mode="human-decision-continuation", objective="grpo-peer", critic_only=False,
+                          supervision_retained=True, roster_run=str(tmp_path), draw_offset=1, tag="joint-01",
+                          initialized_from=str(tmp_path/"B/joint/best.pt"),
+                          optimizer_from=str(tmp_path/"B/joint/best-state.pt"))
+        put(run/"config.json", config)
+        training = dict(examples=config["scheduled"], policy_gradient_batches=int(grpo), points=109802,
+                        batches=2124, added={}, proposals={}, draw_epoch=2 if grpo else 1)
+        if grpo:
+            training["proposals"] = {"r2r": {"decisions": {"gradient_batches": 1}}}
+        row = dict(tag="joint-01", training=training,
+                   r2r=dict(split="val_unseen", episodes=1839, counts={"success": 900},
+                            success=900/1839, spl=.4, ndtw=.3))
+        put(folder/"epochs.jsonl", row)
+        put(run/"winner.json", dict(winner="B", checkpoint=str(folder/"best.pt")))
+        put(folder/"selection.json", dict(stop=True, epochs=1, best="joint-01"))
+        put(folder/"best.json", row)
+        put(folder/"summary.json", row)
+        put(folder/"best-eval/checkpoint.json", dict(tag="joint-01"))
+        put(folder/"best-eval/r2r/rollout.json", row["r2r"])
+    with pytest.raises(ValueError, match="human supervision"):
+        phase.selected_parent(policy/"B")
+    original, winner, source = phase.policy_critic_source(policy/"B")
+    assert not original["grpo"] and winner["training"]["draw_epoch"] == 2 and source == tmp_path
+    with pytest.raises(ValueError, match="only to the choice critic"):
+        phase.run(tmp_path, policy/"B", tmp_path/"trial", "dagger", from_supervised=True)
+    put(policy/"roster.json", ["changed"])
+    with pytest.raises(ValueError, match="input mismatch"):
+        phase.policy_critic_source(policy/"B")
+    put(policy/"roster.json", ["same"])
+    put(folder/"best-eval/r2r/rollout.json", dict(row["r2r"], counts={"success": 1}, success=1/1839))
+    with pytest.raises(ValueError, match="replay"):
+        phase.policy_critic_source(policy/"B")
+    put(folder/"best-eval/r2r/rollout.json", row["r2r"])
+    row["training"]["policy_gradient_batches"] = 0
+    put(folder/"epochs.jsonl", row)
+    with pytest.raises(ValueError, match="policy updates"):
+        phase.policy_critic_source(policy/"B")
+
+
 def test_wrong_epoch_adam_moments_are_rejected(tmp_path):
     import train_human_decisions as phase
     (tmp_path/"joint").mkdir()
