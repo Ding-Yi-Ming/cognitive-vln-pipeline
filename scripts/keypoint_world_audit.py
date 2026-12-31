@@ -10,6 +10,45 @@ from keypoint_candidate_sweep import choose, old_runs, read, references, replay,
 from keypoint_wait import exit_if_paused
 
 
+def recorded_reference(folder, output, split):
+    """Check the selected run's existing scores without loading obsolete map IDs."""
+    joint = folder.parent
+    summary = read(joint / "summary.json")
+    tag = summary["tag"]
+    if (read(joint.parent / "verify.exit") != 0
+            or read(joint / "selection.json")["best"] != tag):
+        raise ValueError("Reference run was not verified")
+    path = (joint / tag / "analysis.json" if split == "r2r"
+            else folder / f"analysis-{split}.json")
+    report = read(path)
+    labels = report["episodes"]
+    rows = old_runs(folder, split)
+    if rows.keys() != labels.keys():
+        raise ValueError("Reference episode mismatch")
+    outcomes = ("success", "no_hit", "misrank", "unattached")
+    for eid, row in rows.items():
+        label = labels[eid]
+        if (label not in outcomes
+                or (label == "success") != row["success"]
+                or (row["success"] and row["status"] != "STOP")
+                or (label == "unattached") != (row["status"] == "NO_ATTACHMENT")):
+            raise ValueError(f"Reference outcome mismatch for {split}/{eid}")
+    counts = Counter(labels.values())
+    counts.update(n=len(rows), available=counts["success"] + counts["misrank"])
+    saved = report["counts"]["all"]
+    expected = summary["rxr" if split == "rxr-en" else split]["counts"]["success"]
+    if (counts["success"] != expected
+            or any(saved.get(k, 0) != counts[k] for k in (*outcomes, "n", "available"))):
+        raise ValueError("Reference totals disagree with the selected run")
+    # Prior transitions compare against an earlier model and do not belong here.
+    report["counts"] = {name: {k: n for k, n in group.items()
+                              if k not in ("won", "lost") and "->" not in k}
+                        for name, group in report["counts"].items()}
+    report["recorded_reference"] = str(path)
+    write(output, report)
+    return report["counts"]["all"]
+
+
 def score_one(row, index, positions, surface, goal):
     if not row["nodes"]:
         if row["status"] != "NO_ATTACHMENT" or row["success"]:

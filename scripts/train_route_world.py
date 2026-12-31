@@ -413,13 +413,16 @@ def bind(ctx, arm):
 def audit(root, ctx, folder, dest, reference=None, split="r2r"):
     # Historical trajectories contain node IDs from their own map. Never
     # reinterpret them on the current graph, or use them to build labels.
-    base = ctx.base
     if folder == ctx.full_reference / "joint/best-eval":
-        base = Path(t.read(ctx.full_reference / "config.json")["source"])
+        from keypoint_world_audit import recorded_reference
+
+        if reference is not None:
+            raise ValueError("Historical reference cannot be a new evaluation")
+        return recorded_reference(folder, dest, split)
     cmd = [
         str(root / ".sim/bin/python"),
         str(Path(__file__).with_name("keypoint_world_audit.py")),
-        str(base / "data/config.json"),
+        str(ctx.base / "data/config.json"),
         str(folder),
         str(reference or "-"),
         str(dest),
