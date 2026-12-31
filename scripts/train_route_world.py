@@ -408,16 +408,18 @@ def bind(ctx, arm):
     # boundary, never within a gradient, checkpoint recomputation or validation.
     ctx.maps.model = arm.module.map_encoder
     ctx.maps.prepare_frame = getattr(arm.module, "prepare_frame", None)
-    if hasattr(ctx, "endpoint_maps"):
-        ctx.endpoint_maps.model = arm.module.map_encoder
-        ctx.endpoint_maps.prepare_frame = ctx.maps.prepare_frame
 
 
 def audit(root, ctx, folder, dest, reference=None, split="r2r"):
+    # Historical trajectories contain node IDs from their own map. Never
+    # reinterpret them on the current graph, or use them to build labels.
+    base = ctx.base
+    if folder == ctx.full_reference / "joint/best-eval":
+        base = Path(t.read(ctx.full_reference / "config.json")["source"])
     cmd = [
         str(root / ".sim/bin/python"),
         str(Path(__file__).with_name("keypoint_world_audit.py")),
-        str(ctx.base / "data/config.json"),
+        str(base / "data/config.json"),
         str(folder),
         str(reference or "-"),
         str(dest),

@@ -53,6 +53,14 @@ def build(job):
     ):
         raise ValueError(f"Unverified map or split in {scene}")
     g = graph(raw)
+    objects = {name for name, kind in zip(g["ids"], g["kind"].tolist(), strict=True)
+               if kind == KINDS.index("object")}
+    physical_ids = set(raw["semantic"]["entities"])
+    context_ids = set(raw["context_landmarks"])
+    if (physical_ids & context_ids or objects != physical_ids | context_ids
+            or len(context_ids) != audit["context_landmarks"]
+            or len(physical_ids) != audit["exported_entities"]):
+        raise ValueError(f"Lost or repeated landmark in {scene}")
     idx = build_index(g)
     nodes = raw["geometry"]["nodes"]
     positions = g["x"][:, :3].contiguous()

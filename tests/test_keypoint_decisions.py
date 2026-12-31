@@ -927,7 +927,7 @@ def test_live_roster_never_needs_a_selected_policy_for_archived_controls(tmp_pat
     roster = tmp_path/"human"
     roster.mkdir()
     (roster/"config.json").write_text(json.dumps(dict(mode="human-supervised-ordered",
-        unique_instructions=30554, reference_metrics=str(parent/"joint/summary.json"))))
+        unique_instructions=30554, scheduled={"r2r": 30554}, reference_metrics=str(parent/"joint/summary.json"))))
     seen = []
     def selected(path, *, archive=False):
         seen.append((path, archive))
@@ -951,10 +951,10 @@ def test_interleaving_rebinds_both_maps_and_separates_same_named_graphs():
     assert not g1 and g2 and not hasattr(first, "_metric_edges") and second._metric_edges == 2
     cache.clear()
     assert not g2 and cache.used == 0
-    ctx = N(maps=N(), endpoint_maps=N())
+    ctx = N(maps=N())
     for model in (object(), object()):
         phase.world.bind(ctx, N(module=N(map_encoder=model)))
-        assert ctx.maps.model is ctx.endpoint_maps.model is model
+        assert ctx.maps.model is model
 
 
 def test_evicted_training_graph_rebuilds_the_original_distances_and_events():

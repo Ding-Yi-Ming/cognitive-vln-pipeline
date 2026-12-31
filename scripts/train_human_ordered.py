@@ -8,12 +8,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
-from torch.nn import functional as F
 
+import keypoint_human_pool as pool
 import train_joint_endpoints as j
 import train_route_adaptation as t
 import train_route_world as world
-from keypoint_endpoint_data import reachable
 from keypoint_ordered import OrderedPolicy, demonstrated_exits
 from keypoint_verifier import RouteCritic, matched_walks
 from train_keypoint_mix import DECAY_EPOCHS, RATES as BASE_RATES
@@ -32,99 +31,104 @@ def set_rates(opt, step, *, batches):
         group["lr"] = RATES[group["name"]] * factor
 
 
-def verified_stops(data, maps, folder, budget):
-    """Use exhaustively scored train stops for the critic and for the final move."""
-    if t.read(folder / "done.exit") or t.read(folder / "summary.json")["tasks"] != sum(t.EXPECTED.values()):
-        raise ValueError("Incomplete physical stop enumeration")
-    tables = {sc: t.read(folder / f"{sc}.json") for sc in maps.allowed}
-    changed = Counter()
-    for k, (sc, src, starts, rows, y, choices, sites) in enumerate(data):
-        index = maps.memories[sc].index
-        for i, row in enumerate(rows):
-            valid = tables[sc].pop(row["eid"])
-            old = set(row["stops"])
-            if old == set(valid):
-                continue
-            if not old < set(valid):
-                raise ValueError("A previously positive site no longer passes the scorer")
-            changed.update(tasks=1, additional=len(valid) - len(old))
-            row["stops"] = valid
-            col = torch.tensor([index.column[u] for u in valid])
-            last = int((y[i] >= 0).sum()) - 1
-            origin = row["node"] if not last else int(index.rows[y[i, last-1]])
-            suffix = index.path(origin, row["route"][-1])
-            if not suffix or list(suffix) != row["route"][-len(suffix):]:
-                raise ValueError("Inconsistent final movement")
-            remaining = budget - (len(row["route"]) - 1 - len(suffix))
-            distance = index.tree(origin)[0]
-            eligible = [index.column[u] for u in valid if u != origin
-                        and math.isfinite(distance[index.column[u]])
-                        and len(index.path(origin, u)) <= remaining]
-            before = set(choices[i, last].tolist()) - {-1}
-            if not before <= set(eligible) or int(y[i, last]) not in eligible:
-                raise ValueError("Lost supervised waypoint")
-            # Never edit the demonstration cache, even when the old tensor has room.
-            sites = F.pad(sites, (0, max(0, len(col) - sites.size(1))), value=-1)
-            choices = F.pad(choices, (0, max(0, len(eligible) - choices.size(2))), value=-1)
-            sites[i].fill_(-1)[:len(col)] = col
-            choices[i, last].fill_(-1)[:len(eligible)] = torch.tensor(eligible)
-        data[k] = sc, src, starts, rows, y, choices, sites
-    if any(tables.values()):
-        raise ValueError("Stop set and training IDs differ")
-    return changed
+def verified_dataset(research):
+    """Refuse a mixture of indices even if the old and new graphs have similar sizes."""
+    base = research / pool.POOL
+    if t.read(base / "done.exit") != 0:
+        raise ValueError("Incomplete route reconstruction")
+    manifest = t.read(base / "coverage.json")
+    cfg, info = t.read(base / "data/config.json"), t.read(base / "english.json")
+    complete = research / "diffusion-complete"
+    catalog = t.read(complete / "graphs.json")
+    source = cfg["data"]
+    if (Path(cfg["run"]) != base or Path(manifest["complete"]) != complete
+            or source["surface_protocol"] != catalog["protocol"]
+            or any(Path(source[key]) != complete / folder for key, folder in
+                   (("memory_root", "memory"), ("map_text", "text"), ("rxr_inputs", "rxr")))
+            or cfg["navigation"]["success_m"] != 3 or cfg["policy"]["edge_budget"] != 117
+            or info["held_out_rxr"] != manifest["held_out"]
+            or manifest["graphs"].keys() != catalog["maps"].keys()
+            or manifest["labels"].keys() != set(info["train"])):
+        raise ValueError("Changed map, roster or navigation protocol")
+    for sc, stamp in manifest["graphs"].items():
+        path = base / "data" / f"{sc}.graph"
+        if (not path.samefile(complete / "data" / path.name) or pool.properties(path) != stamp
+                or pool.input_versions(cfg, sc) != manifest["inventory"][sc]["versions"]):
+            raise ValueError(f"Rebuild trajectories on the active graph in {sc}")
+    for sc, stamp in manifest["labels"].items():
+        if pool.properties(base / "labels" / f"{sc}.json") != stamp:
+            raise ValueError(f"Changed route labels in {sc}")
+    return base, cfg, info, manifest
 
 
-def endpoints(ctx, labels, research):
-    """All other reachable commands, including new wordings for known routes."""
-    missing = t.read(labels / "endpoints.json")
-    by_scene, texts = defaultdict(list), []
+def action_data(research, base, maps, info, manifest, out):
+    """Only read human text features from prior caches. Recheck all action IDs."""
     dense = {i for _, _, i in t.read(t.k.rxr_fit_pool.POOL / "roster.json")["dense"]}
     words = research / "rxr-scratch-checks/en/data/words"
-    scenes = {row["scene"] for row in missing.values()}
-    if not scenes <= ctx.maps.allowed or scenes & ctx.maps.unseen:
-        raise ValueError("Held-out building in endpoint-only prompts")
-    for sc in sorted(scenes):
-        mem = ctx.endpoint_maps.memories[sc]
-        table = t.load(words / f"train-{sc}.pt")
-        other = None
+    starts = {s: t.read(base / "data" / f"{name}-episodes.json")
+              for s, name in (("r2r", "train"), ("rxr", "rxr_train"))}
+    inputs, data = {}, []
+    rejected = set(manifest["disconnected"]) | manifest["excluded"].keys()
+    for sc in sorted(maps.allowed):
+        t.exit_if_paused(out)
+        labels = t.read(base / "labels" / f"{sc}.json")
+        index = maps.memories[sc].index
+        tables = {}
         for src, e in t.k.rxr_fit_pool.jobs(sc):
             eid = e["id"]
-            if eid not in missing:
+            if eid in rejected:
                 continue
-            label = missing.pop(eid)
-            u, stops = label["node"], label["stops"]
-            if (eid in ctx.inputs or label["source"] != src or label["scene"] != sc
-                    or eid in ctx.info["held_out_rxr"] or e["scene"] != sc
-                    or not set(stops) <= mem.index.column.keys()
-                    or not reachable(mem.index.graph.links, u, set(stops), ctx.c["policy"]["edge_budget"])):
-                raise ValueError(f"Invalid endpoint for {sc}/{eid}")
-            if eid in dense:
-                # Nine routes failed action verification after initial tokenization.
-                if other is None:
-                    other = t.load(t.k.rxr_fit_pool.POOL / f"data/words/train-{sc}.pt")
-                text, features = other[eid]
-            else:
-                text, features = table[eid]
-            if text != e["text"] or not text.strip():
-                raise ValueError("Broken instruction pairing")
-            texts.append((sc, eid, text, features))
-            start = t.Start(eid, u, e["rotation"], features)
-            by_scene[sc, src].append((start, dict(eid=eid, stops=stops)))
-    if missing:
-        raise ValueError("Incomplete endpoint coverage")
-    for (sc, src), pairs in by_scene.items():
-        starts, rows = zip(*pairs, strict=True)
-        ctx.data.append((sc, src + "_endpoint", starts, rows, None, None, None))
-    return texts
+            r = labels.pop(eid)
+            route, y, choices, valid = r["route"], r["labels"], r["choices"], r["stops"]
+            if (src != r["source"] or sc != e["scene"] or eid in inputs
+                    or r["trajectory"] != str(e["trajectory"]) or r["rotation"] != e["rotation"]
+                    or starts[src][eid] != dict(scene=sc, start=route[0])
+                    or route[-1] not in valid or not 1 <= len(route)-1 <= 117 or not y
+                    or len(y) != len(choices) or any(u not in index.column for u in valid)):
+                raise ValueError(f"Unpaired or repeated demonstration at {sc}/{eid}")
+            walk = [route[0]]
+            for k, group in zip(y, choices, strict=True):
+                if k not in group or not all(0 <= v < len(index.rows) for v in group):
+                    raise ValueError("Missing or invalid action choice")
+                walk.extend(index.path(walk[-1], int(index.rows[k])))
+            if walk != route:
+                raise ValueError(f"Decoded route changed for {sc}/{eid}")
+            folder = t.k.rxr_fit_pool.POOL / "data/words" if eid in dense else words
+            if folder not in tables:
+                tables[folder] = t.load(folder / f"train-{sc}.pt")
+            text, features = tables[folder][eid]
+            if text != r["text"] or text != e["text"] or not text.strip():
+                raise ValueError("Mismatched original English text")
+            start = t.Start(eid, route[0], r["rotation"], features)
+            inputs[eid] = sc, start
+            row = dict(eid=eid, node=route[0], rotation=start.rotation, words=features, route=route, stops=valid)
+            opts = torch.nn.utils.rnn.pad_sequence([torch.tensor(g) for g in choices],
+                                                   batch_first=True, padding_value=-1)
+            sites = torch.tensor([[index.column[u] for u in valid]])
+            data.append((sc, src, [start], [row], torch.tensor([y]), opts[None], sites))
+        if labels:
+            raise ValueError(f"Unpaired labels in {sc}")
+    if inputs.keys() | rejected != starts["r2r"].keys() | starts["rxr"].keys():
+        raise ValueError("Missing instruction disposition")
+    pools = {}
+    for source, items in info["diagnostic"].items():
+        probe = defaultdict(list)
+        for sc, i in items:
+            actual, start = inputs[i]
+            if actual != sc:
+                raise ValueError("Probe building changed")
+            probe[sc].append(start)
+        pools[source] = SimpleNamespace(starts=probe)
+    return data, inputs, pools
 
 
 def check_batches(data, coverage, held):
     used = set()
     counts = Counter()
     for b in data:
-        src = b.source.removesuffix("_endpoint")
-        if src not in ("r2r", "rxr") or (b.labels is None) != b.source.endswith("_endpoint"):
-            raise ValueError("Mixed source or invented action labels")
+        src = b.source
+        if src not in pool.SOURCES or b.labels is None:
+            raise ValueError("Human batches require a certified action sequence")
         for start, row in zip(b.starts, b.rows, strict=True):
             i = start.eid
             if (i != row["eid"] or i in held or i in used or not row["stops"]
@@ -137,64 +141,44 @@ def check_batches(data, coverage, held):
     return counts
 
 
-def prepare(research, labels, reference, out):
-    if t.read(labels / "done.exit") != 0:
-        raise ValueError("Incomplete endpoint verification")
-    manifest = t.read(labels / "coverage.json")
-    prepared = research / "adapt27/preflight"
-    base = Path(t.read(prepared / "prepared.json")["parent"])
-    complete = research / "diffusion-complete"
-    if (manifest["prepared"] != str(prepared) or manifest["complete"] != str(complete)
-            or manifest["used"] != 30554):
-        raise ValueError("Unexpected label provenance")
-    c, info = t.read(base / "data/config.json"), t.read(base / "english.json")
-    if (c["navigation"]["success_m"] != 3 or c["policy"]["edge_budget"] != 117
-            or set(info["held_out_rxr"]) != set(manifest["held_out"])):
-        raise ValueError("Changed navigation protocol or overlap exclusions")
+def prepare(research, reference, out, *, device="cuda"):
+    base, c, info, manifest = verified_dataset(research)
     t.k.seed_all(t.k.SEED)
-    # No parent model is constructed. The saved tensors are raw graphs,
-    # instruction features for tokenizer checks and verified demonstration labels.
-    maps = t.KeypointMaps(c, info, "cuda")
-    secondary = t.KeypointMaps(t.read(complete / "data/config.json"), info, "cuda",
-                               shared_training_encoder=maps.model)
-    ev = t.PlanEvaluation(c, "cuda", memories=maps.memories)
-    seen = t.PlanEvaluation(c, "cuda", split="val_seen", memories=maps.memories)
+    maps = t.KeypointMaps(c, info, device)
+    ev = t.PlanEvaluation(c, device, memories=maps.memories)
+    seen = t.PlanEvaluation(c, device, split="val_seen", memories=maps.memories)
     if set(ev.roster.scenes) != maps.unseen or not set(seen.roster.scenes) <= maps.allowed:
         raise ValueError("Invalid evaluation partition")
-    data, inputs, pools = t.get_data(prepared, base, info, out)
+    data, inputs, pools = action_data(research, base, maps, info, manifest, out)
     held, wording = t.wording_inputs(c, base, inputs)
-    truth = reference.parent / "checks/routeLabels46"
-    changes = verified_stops(data, maps, truth, c["policy"]["edge_budget"])
-    ctx = SimpleNamespace(out=out, base=base, c=c, info=info, inputs=inputs, pools=pools, data=data,
-                          ev=ev, seen=seen, held=held, wording=wording, maps=maps, endpoint_maps=secondary,
-                          geometry={}, endpoint_geometry={}, encoded=None, mode="human", end_epoch=None,
+    ctx = SimpleNamespace(out=out, base=base, c=c, info=info, inputs=inputs, pools=pools,
+                          ev=ev, seen=seen, held=held, wording=wording, maps=maps,
+                          geometry={}, encoded=None, mode="human", end_epoch=None,
                           supervised_only=True, continuing=False, control=0, full_reference=reference,
                           ref=t.read(reference / "joint/summary.json"))
     ctx.tag = ctx.ref["tag"]
-    extra = endpoints(ctx, labels, research)
-    ctx.data, groups = j.regroup(ctx.data)
-    ctx.expected = check_batches(ctx.data, manifest["coverage"],
-                                 set(manifest["disconnected"] + manifest["held_out"]))
-    ctx.points = sum(int((b.labels >= 0).sum()) for b in ctx.data if b.labels is not None)
-    if ctx.points != 109802 or sum(ctx.expected.values()) != len(inputs) + len(extra):
+    ctx.data, groups = j.regroup(data)
+    rejected = set(manifest["disconnected"] + manifest["held_out"]) | manifest["excluded"].keys()
+    ctx.expected = check_batches(ctx.data, manifest["coverage"], rejected)
+    ctx.points = sum(int((b.labels >= 0).sum()) for b in ctx.data)
+    if (ctx.points != manifest["points"] or sum(ctx.expected.values()) != len(inputs)
+            or len(inputs) != manifest["used"] or len(inputs) + len(rejected) != 30806+9):
         raise ValueError("Changed action targets or duplicate commands")
     t.write(out / "roster.json", [dict(scene=b.scene, source=b.source,
                                        ids=[s.eid for s in b.starts]) for b in ctx.data])
-    print("Human data", ctx.expected, "batches", len(ctx.data), "actions", ctx.points,
-          "corrected stops", changes, flush=True)
-    cfg = dict(mode="human-supervised-ordered", source=str(base), prepared=str(prepared),
-               human_labels=str(labels), reference_metrics=str(reference / "joint/summary.json"),
-               route_stop_labels=str(truth), adjusted_stops=changes, endpoint_maps=str(complete),
+    print("Human data", ctx.expected, "batches", len(ctx.data), "actions", ctx.points, flush=True)
+    cfg = dict(mode="human-supervised-ordered", source=str(base), human_labels=str(base / "labels"),
+               reference_metrics=str(reference / "joint/summary.json"), surface=c["data"]["surface_protocol"],
                buildings=len(maps.allowed), scheduled=ctx.expected, matched_groups=groups, seed=t.k.SEED,
-               unique_instructions=sum(ctx.expected.values()), action_targets=ctx.points,
-               endpoint_only=len(extra), batches=len(ctx.data), initialized_from=None, inherited_tensors=0,
+               unique_instructions=len(inputs), action_targets=ctx.points,
+               endpoint_only=0, batches=len(ctx.data), initialized_from=None, inherited_tensors=0,
                grpo=False, dagger=False, expansion=False, online_policy_weight=0., critic_feedback_weight=j.JOINT_WEIGHT,
                candidates=5, rates=RATES, decay_epochs=DECAY_EPOCHS, warmup_batches=200,
                validation="R2R val_unseen", patience=t.WINDOW, min_gain=t.MIN_GAIN)
-    return ctx, extra, cfg
+    return ctx, cfg
 
 
-def initialize(ctx, extra, cfg):
+def initialize(ctx, cfg):
     net = OrderedPolicy(ctx.c).cuda()
     net.map_encoder = ctx.maps.model
     net.critic = RouteCritic(ctx.c["model"], t.WIDTHS["endpoint"]).cuda()
@@ -207,7 +191,6 @@ def initialize(ctx, extra, cfg):
     checks = {}
     for source, rows in t.raw_inputs(ctx.c, ctx.info, ctx.inputs, ctx.wording):
         checks[source] = net.bank.fill(ctx.out, rows, tokenizer, net.lower, net.tail, tokens_only=True)
-    checks["endpoint"] = net.bank.fill(ctx.out, extra, tokenizer, net.lower, net.tail, tokens_only=True)
     t.write(ctx.out / "text-checks.json", checks)
     net.training_exits = demonstrated_exits(ctx.data, ctx.maps.memories)
     ctx.walk_pairs = matched_walks(ctx.data, ctx.maps.memories, net.budget)
@@ -226,14 +209,14 @@ def make_training_arm(root, reference, out, *, check_control):
     """Recreate immutable input tables. Never re-run a completed optimizer step."""
     research = root / "runs/v3_research"
     with t.k.stage(out, "preflight"):
-        common, extra, cfg = prepare(research, research / "human47-labels", reference, out)
+        common, cfg = prepare(research, reference, out)
         if check_control:
             baseline = world.audit(root, common, reference / "joint/best-eval", out / "control.json")
             if baseline["success"] != common.ref["r2r"]["counts"]["success"]:
                 raise ValueError("Invalid comparison metrics")
     with t.k.stage(out, "features"):
         cfg.update(ordered_read=world.ARRIVAL_READ, ordered_critic=world.ORDERED_CRITIC)
-        net = initialize(common, extra, cfg)
+        net = initialize(common, cfg)
         ctx, arm = world.make_arm(common, net, "B", rates=RATES)
         arm.lr_schedule = partial(set_rates, batches=len(ctx.data))
         if arm.opt.state or any(hasattr(ctx, name) for name in ("panorama", "spatial", "expansion")):

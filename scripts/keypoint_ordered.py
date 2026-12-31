@@ -18,7 +18,7 @@ from keypoint_diffusion import RouteContext
 from keypoint_language import LanguagePolicy
 from keypoint_plan import decision_geometry, plan_losses
 from keypoint_policy import relative
-from keypoint_world import frame_vector, prepare_scene
+from keypoint_world import frame_vector, local_descriptions, prepare_scene
 from keypoint_yaw import align_building, body_in_map, relative_frames
 
 
@@ -151,9 +151,7 @@ def branch_contrast(m, logits, here, left, choices, target, sites, terminal, exi
         local = F.normalize(m.local[m.rows].float(), dim=-1)
         similarity = local[target] @ local.T
         # A duplicate object name alone does not imply that this is the right exit.
-        ids = m.index._route_observations[1]
-        desc = m.descriptions[ids.clamp_min(0)].float().masked_fill((ids < 0)[..., None], 0.)
-        cue = F.normalize(desc.sum(1), dim=-1)
+        cue = F.normalize(local_descriptions(m), dim=-1)
         similarity = similarity + cue[target] @ cue.T
         priority = (logits.detach() + similarity).masked_fill(~wrong, -torch.inf)
         value, rival = priority.max(1)

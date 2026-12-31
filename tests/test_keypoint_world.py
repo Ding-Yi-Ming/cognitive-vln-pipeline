@@ -40,6 +40,28 @@ def scene(objects=True):
     )
 
 
+def test_landmark_context_is_not_a_landing_or_an_arbitrary_four_item_subset():
+    from keypoint_world import prepare_scene
+    m = scene(False)
+    m.kind = torch.tensor([0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1])
+    m.xyz = torch.cat((m.xyz, torch.zeros(5, 3)))
+    m.descriptions = torch.randn(14, 16)
+    m.valid = torch.ones(14, dtype=torch.bool)
+    m.members = torch.zeros(14, 2)
+    m.members[[0, 1, 8, 9, 10, 11, 12], 0] = 1
+    m.members[13, 1] = 1
+    from keypoint_world import local_descriptions
+    m.index._route_observations = prepare_scene(m)
+    _, ids, _ = m.index._route_observations
+    assert set(ids[0].tolist()) == {1, 8, 9, 10, 11, 12}
+    assert (ids[1:] == -1).all()
+    means = local_descriptions(m)
+    torch.testing.assert_close(means[0], m.descriptions[[1, 8, 9, 10, 11, 12]].mean(0))
+    assert not means[1:].count_nonzero()
+    assert not set(ids[0].tolist()).intersection(m.index.column)
+    assert not torch.isfinite(torch.as_tensor(m.index.tree(0)[0])[-1])
+
+
 def test_all_pairs_observations_replay_executor():
     m = scene()
     idx = m.index

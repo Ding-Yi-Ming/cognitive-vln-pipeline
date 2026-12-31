@@ -242,6 +242,7 @@ def test_inference_first_geometry_and_site_cache_can_backpropagate():
             return np.array([[0., 3.], [1., 0.]]), None
 
     ix = Index()
+    ix._route_observations = (None, torch.full((2, 1), -1), None)
     m = N(index=ix, rows=torch.tensor([0, 1]), regions=torch.tensor([2]),
           descriptions=torch.ones(3, 4), members=torch.ones(3, 1),
           links=torch.empty((2, 0), dtype=torch.long), link_features=torch.empty((0, 1)),

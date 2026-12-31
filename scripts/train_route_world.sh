@@ -29,7 +29,7 @@ elif [[ ${2:-} == */decisions-supervised || ${2:-} == */decisions-supervised/rou
 elif [[ -s ${2:-}/decision-phase || -s ${2:-}/../decision-phase ]]; then
   msg="第47组从复测后的监督最佳参数和AdamW继续。核对decision-phase指定的单项、继承和真实更新、全量人工数据和固定错题，不启用其他额外目标。保留监督最佳。$msg"
 elif [[ -s ${2:-}/human-only || -s ${2:-}/../human-only ]]; then
-  msg="第47组仅使用R2R和英语RxR。导航随机初始化，公开NeoBERT只微调尾两层和归一化。第3轮起单图编码与相对转向。保持本阶段纯监督，到瓶颈选模后核对46单项对照实测，仅将有效的方法接入47最佳继续迭代，先核对最新PLAN.md与新阶段的队列，禁止重复启动。核对每轮30554条、完整R2R验证及最终分开回放。第46组第十轮已删除，下载继续暂停。$msg"
+  msg="仅使用完整地图上的R2R和英语RxR按序示范。先核对最新PLAN.md和暂停标记，按human-complete-verified/coverage.json核对实际监督、完整R2R验证及最终分开回放。$msg"
 fi
 case "$1" in
   --queue-decisions|--queue-controls)
@@ -329,7 +329,8 @@ PY
     if [[ $tag == human-ordered ]]; then
       test -s "$parent/joint/summary.json"
       test -s "$parent/joint/best-eval/r2r/trajectories.jsonl.gz"
-      test -s "$root/runs/v3_research/human47-labels/coverage.json"
+      test -s "$root/runs/v3_research/human-complete-verified/coverage.json"
+      test "$(cat "$root/runs/v3_research/human-complete-verified/done.exit")" = 0
     else
       test -f "$parent/joint/best.pt"
       test ! -e "$parent/user-paused.json"

@@ -9,7 +9,6 @@ from torch import nn
 from torch.nn import functional as F
 
 SITES = 3  # departure, interior arrival, last arrival
-OBJECTS = 4  # distinct local instances per observation, never a limit on actions
 DIM = 128
 AUX_WEIGHT = 0.15
 
@@ -22,11 +21,16 @@ def prepare_scene(m, *, tables=None):
     with torch.autocast(device.type, enabled=False):
         meters, paths = m.index.distances(events=True) if tables is None else tables
         paths = torch.as_tensor(paths, device=device)
-        objects, points = m.links[:, m.link_features[:, -1].bool()]
+        linked, points = m.links[:, m.link_features[:, -1].bool()]
         column = torch.full_like(m.kind, -1, dtype=torch.long)
         column[m.rows] = torch.arange(len(m.rows), device=device)
-        keep = (column[points] >= 0) & m.valid[objects]
-        objects, inv = objects[keep].unique(return_inverse=True)
+        keep = (column[points] >= 0) & m.valid[linked]
+        # Only verified approach links carry a walking distance. An unbound
+        # annotation can still be local evidence in its own recorded room.
+        landmark = (m.kind == 1) & m.valid
+        landmark[linked[keep]] = True
+        objects = landmark.nonzero().flatten()
+        inv = torch.searchsorted(objects, linked[keep])
         points = column[points[keep]]
         # A landmark can have many approach links. Each instance gets one vote.
         costs = m.xyz.new_full((len(m.rows), len(objects)), torch.inf)
@@ -35,17 +39,21 @@ def prepare_scene(m, *, tables=None):
             costs.scatter_reduce_(
                 1, inv[None].expand(len(costs), -1), distance[:, points], reduce="amin"
             )
-            # Tie-break objects with the same approach using their physical range.
-            separation = torch.cdist(m.xyz[m.rows].float(), m.xyz[objects].float())
-            costs = (costs + 0.2 * separation).masked_fill(
-                (costs >= 3) | (separation > 4), torch.inf
-            )
-            costs = costs.masked_fill(~m.valid[m.rows, None], torch.inf)
-        n = min(len(objects), OBJECTS)
-        cost, order = costs.topk(n, largest=False)
-        ids = F.pad(
-            objects[order].masked_fill(~cost.isfinite(), -1), (0, OBJECTS - n), value=-1
+        separation = torch.cdist(m.xyz[m.rows].float(), m.xyz[objects].float())
+        costs = (costs + 0.2 * separation).masked_fill(
+            (costs >= 3) | (separation > 4), torch.inf
         )
+        unbound = torch.ones_like(objects, dtype=torch.bool)
+        unbound[inv] = False
+        same_room = (m.members[m.rows].float() @ m.members[objects].float().T) > 0
+        local = same_room & unbound[None] & (separation <= 3)
+        costs = torch.where(local, separation, costs).masked_fill(~m.valid[m.rows, None], torch.inf)
+        # Pad to the actual scene maximum. Never truncate a crowded room.
+        n = int(costs.isfinite().sum(1).max())
+        cost, order = costs.topk(n, largest=False)
+        ids = objects[order].masked_fill(~cost.isfinite(), -1)
+        if not n:
+            ids = ids.new_full((len(m.rows), 1), -1)
         # Use a fixed, centred description as an auxiliary semantic target.
         # Neither coordinates nor instance indices enter the inverse condition.
         center = (
@@ -54,6 +62,18 @@ def prepare_scene(m, *, tables=None):
             else m.descriptions.new_zeros(m.descriptions.size(-1)).float()
         )
         return paths, ids, center
+
+
+def local_descriptions(m):
+    """Average the same distinct instances used during generation and verification."""
+    if not hasattr(m.index, "_route_observations"):
+        m.index._route_observations = prepare_scene(m)
+    ids = m.index._route_observations[1]
+    # Avoid materializing [all geometry, busiest room, text dimension].
+    weights = (ids >= 0).float()
+    values = F.embedding_bag(ids.clamp_min(0), m.descriptions.float(), mode="sum",
+                             per_sample_weights=weights)
+    return values / weights.sum(1, keepdim=True).clamp_min(1)
 
 
 @dataclass
@@ -131,7 +151,7 @@ def trace(m, here, rotation, draft, active):
 
 
 def event_targets(m, facts):
-    """The closest linked object has a signed offset. Missing instances are unknown."""
+    """The nearest local landmark has a signed offset. Missing instances are unknown."""
     known = facts.seen[..., 0]
     raw = m.descriptions[facts.landmarks[..., 0]].float() - facts.center
     identity = F.normalize(raw, dim=-1).masked_fill(~known[..., None], 0.0)

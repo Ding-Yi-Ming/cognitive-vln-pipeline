@@ -949,13 +949,6 @@ def train_steps(ctx, arm, epoch, *, added=None):
     if critical:
         for counters in stats.values():
             counters["decisions"] = Counter()
-    endpoint_ctx = ctx
-    if hasattr(ctx, "endpoint_maps"):
-        # The two audited graphs cover the same buildings with different node
-        # indices. Share the encoder and text cache, never the distance tables.
-        endpoint_ctx = copy.copy(ctx)
-        endpoint_ctx.maps = ctx.endpoint_maps
-        endpoint_ctx.geometry = ctx.endpoint_geometry
     draw_epoch = epoch + getattr(ctx, "draw_offset", 0)
     batches = schedule(ctx.data, draw_epoch, supervised_only=disable_legacy)
     for step, (b, use_rl, deploy) in enumerate(batches, 1):
@@ -976,7 +969,6 @@ def train_steps(ctx, arm, epoch, *, added=None):
         # Independent of batch ordering, policy sampling and dropout streams.
         turns = random.Random(seed).randrange(4) if getattr(arm, "turn_maps", False) else 0
         view_counts[turns] += 1
-        current = endpoint_ctx if b.labels is None else ctx
         text_mask = None
         if hasattr(ctx, "description_sampler") and b.labels is not None:
             sampler = ctx.description_sampler
@@ -989,7 +981,7 @@ def train_steps(ctx, arm, epoch, *, added=None):
                 exposures[kind + "/masked"] += n * len(getattr(text_mask, kind + "s"))
         if hasattr(arm, "lr_schedule"):
             arm.lr_schedule(arm.opt, (epoch - 1) * len(ctx.data) + step)
-        values, checks = update(current, arm, b, seed, use_rl, deploy, audit, stats[src],
+        values, checks = update(ctx, arm, b, seed, use_rl, deploy, audit, stats[src],
                                 extra=extra, average=average, turns=turns, step=step, text_mask=text_mask)
         total += values
         seen[src] += n

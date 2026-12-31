@@ -44,13 +44,15 @@ def selected_parent(parent, *, archive=False, policy=False, scored=False, masked
         if not marker.is_file() or t.read(marker) != 0:
             raise ValueError(f"Supervised stage {stage} has not completed successfully")
     cfg = t.read(run/"config.json")
+    if not archive and cfg["unique_instructions"] != sum(cfg["scheduled"].values()):
+        raise ValueError("Inconsistent training roster")
     if archive:
         if cfg["mode"] != world.ORDERED or cfg["arm"] != "B":
             raise ValueError("Expected ordered diffusion archive B")
     elif masked:
         if (cfg["mode"] != "human-supervised-extension" or cfg["objective"] != "masked"
                 or cfg["grpo"] or cfg["dagger"] or cfg["critic_only"] or cfg["expansion"]
-                or not cfg["supervision_retained"] or cfg["unique_instructions"] != 30554
+                or not cfg["supervision_retained"]
                 or cfg["ordered_read"] != world.ARRIVAL_READ or cfg["rates"] != RATES
                 or (run/"decision-phase").read_text().strip() != "masked"):
             raise ValueError("Expected verified masked supervision")
@@ -58,7 +60,7 @@ def selected_parent(parent, *, archive=False, policy=False, scored=False, masked
         if (cfg["mode"] != "human-decision-continuation" or cfg["objective"] != "critic-choice"
                 or cfg["grpo"] or cfg["dagger"] or not cfg["critic_only"] or not cfg["fixed_calibration"]
                 or cfg["supervision_retained"] or cfg["expansion"] or cfg["action_targets"]
-                or cfg["unique_instructions"] != 30554 or cfg["ordered_read"] != world.ARRIVAL_READ
+                or cfg["ordered_read"] != world.ARRIVAL_READ
                 or (run/"decision-phase").read_text().strip() != cfg["objective"]
                 or t.read(run/"fixed-candidates.exit") != 0
                 or t.read(parent/"critic-comparison.json")["identical_proposals"] != 1839):
@@ -68,11 +70,11 @@ def selected_parent(parent, *, archive=False, policy=False, scored=False, masked
                 or cfg["objective"] not in decisions.OBJECTIVES
                 or not decisions.OBJECTIVES[cfg["objective"]].grpo
                 or cfg["critic_only"] or not cfg["supervision_retained"] or cfg["expansion"]
-                or cfg["unique_instructions"] != 30554 or cfg["ordered_read"] != world.ARRIVAL_READ
+                or cfg["ordered_read"] != world.ARRIVAL_READ
                 or (run/"decision-phase").read_text().strip() != cfg["objective"]):
             raise ValueError("Expected a complete GRPO continuation with human supervision")
     elif (cfg["mode"] != "human-supervised-ordered" or cfg["grpo"] or cfg["dagger"]
-            or cfg["expansion"] or cfg["unique_instructions"] != 30554
+            or cfg["expansion"]
             or cfg["ordered_read"] != world.ARRIVAL_READ):
         raise ValueError("Expected complete human supervision and single-map execution")
     folder = parent/"joint"
@@ -253,7 +255,8 @@ def critic_reference(root, ctx, arm):
     zero.mkdir()
     start = zero/"r2r"
     torch.cuda.reset_peak_memory_stats()
-    if ctx.ref["training"]["ordered_read"] == world.ARRIVAL_READ:
+    if (ctx.ref["training"]["ordered_read"] == world.ARRIVAL_READ
+            and Path(t.read(ctx.full_reference / "config.json")["source"]) == ctx.base):
         start.symlink_to(ctx.full_reference/"joint/best-eval/r2r")
     else:
         # A winner from before the change of frames needs a zero-update
@@ -389,7 +392,7 @@ def sources(root, parent, roster_run, *, trial):
         # This run supplies immutable inputs only. Its current epoch, weights
         # and eventual winner have no bearing on an archive comparison.
         old = t.read(roster_run/"config.json")
-        if (old["mode"] != "human-supervised-ordered" or old["unique_instructions"] != 30554
+        if (old["mode"] != "human-supervised-ordered" or old["unique_instructions"] != sum(old["scheduled"].values())
                 or Path(old["reference_metrics"]) != parent/"joint/summary.json"):
             raise ValueError("Unexpected human roster or reference")
         _, summary = selected_parent(parent, archive=True)

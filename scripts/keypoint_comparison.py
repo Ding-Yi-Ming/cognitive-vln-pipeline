@@ -24,7 +24,9 @@ class Sites:
 
 
 def site_table(memory, nearby):
-    """Gather room names and the objects approachable from the local neighbourhood."""
+    """Use the same room and instance evidence as the ordered route reader."""
+    from keypoint_world import local_descriptions
+
     index = memory.index
     if hasattr(index, "_endpoint_sites"):
         return index._endpoint_sites
@@ -34,11 +36,9 @@ def site_table(memory, nearby):
         text = memory.descriptions.float()
         membership = memory.members[memory.rows].float()
         room = membership @ text[memory.regions] / membership.sum(1, True).clamp_min(1)
-        # Semantic edges go from object instances to physical approach sites.
-        objects, points = memory.links[:, memory.link_features[:, -1].bool()]
-        sums = text.new_zeros(text.shape).index_add_(0, points, text[objects])
-        votes = text.new_zeros(len(text)).index_add_(0, points, text.new_ones(len(points)))
-        landmarks = (nearby @ sums[memory.rows]) / (nearby @ votes[memory.rows])[:, None].clamp_min(1)
+        if nearby.shape != (len(memory.rows), len(memory.rows)):
+            raise ValueError("Mismatched site geometry")
+        landmarks = local_descriptions(memory)
         descriptions = torch.cat((room, landmarks), -1).bfloat16()
     regions = {row: j for j, row in enumerate(memory.regions.tolist())}
     adjacent = np.zeros((len(regions), len(regions)), dtype=bool)
