@@ -284,10 +284,12 @@ def graph(data):
     )
 
 
-def manifests(base):
+def manifests(base, *, partitions=None):
     seen, splits, paths = set(), {}, {}
     revision = None
     for split, (folder, count) in SPLITS.items():
+        if partitions is not None and split not in partitions:
+            continue
         folder = base / folder
         manifest = read(folder / "manifest.json")
         scenes = manifest["scenes"]
@@ -309,6 +311,8 @@ def manifests(base):
             if scenes[scene]["map"] != f"{scene}/map.json":
                 raise ValueError(f"unexpected map path {scene}")
             paths[scene] = (folder / scene / "map.json", manifest["revision"])
+    if partitions is not None and set(partitions) != splits.keys():
+        raise ValueError("Unknown official building split")
     return splits, paths
 
 

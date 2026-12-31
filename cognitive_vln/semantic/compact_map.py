@@ -4,7 +4,8 @@ from copy import deepcopy
 from math import cos, dist, hypot, isclose, isfinite, radians
 
 from .nearby_landmarks import landmark_name, nearby_duplicates
-from .navigation_protocol import NAVIGATION_PROTOCOL as PROTOCOL, OFFICIAL_PROTOCOL, REGION_POLICY, PRUNING_POLICY
+from .navigation_protocol import (NAVIGATION_PROTOCOL as PROTOCOL, OFFICIAL_PROTOCOL,
+                                  OFFICIAL_PRUNING_POLICY, REGION_POLICY, PRUNING_POLICY)
 
 APPROACH_DIRECTION_DEG = 35.0
 ENTITY_FIELDS=("name","category","aliases","position","region","attributes","landmark_extent",
@@ -190,6 +191,7 @@ def compact_navigation_map(data, *, pruning_audit=None):
          "semantic","geometry","decision_graph","frames","semantic_observation_audit",
          "approach_revisit_requests","region_connectivity_audit"}}
     already_bound = out.get("source", {}).get("navigation_region_policy") == REGION_POLICY
+    official = out.get("source", {}).get("training_map_protocol") == OFFICIAL_PROTOCOL
     out["source"]={**out.get("source",{}),"navigation_map_protocol":PROTOCOL,
                    "navigation_region_policy":REGION_POLICY}
     entities={}
@@ -216,12 +218,14 @@ def compact_navigation_map(data, *, pruning_audit=None):
         for t in row.get("targets",[]):
             if t.get("node") not in nodes:continue
             kind=t.get("kind")
-            if kind=="near_landmark" and t.get("approach_quality") not in {None,"near"}:continue
+            if kind=="near_landmark" and t.get("approach_quality") not in {None,"near"}:
+                if not (official and t.get("approach_quality") == "nearest"):
+                    continue
             if kind=="near_landmark" and point_only(row) and not is_point_approach(t):continue
             if kind not in {"near_landmark","threshold"}:continue
             target=_pick(t,TARGET_FIELDS)
             if kind=="near_landmark":
-                target["approach_quality"]="near"
+                target["approach_quality"] = t.get("approach_quality") or "near"
                 if point_only(row):
                     target["physical_proximity_method"]=t["physical_proximity_method"]
                 elif verified_near_target(t):
@@ -232,11 +236,21 @@ def compact_navigation_map(data, *, pruning_audit=None):
         if obj.get("anchor") not in valid:obj["anchor"]=targets[0]["node"] if targets else None
         if obj.get("decision_anchor") not in valid:obj["decision_anchor"]=None
         entities[eid]=obj
-    bindings = _select_node_landmarks(entities, sem.get("entities", {}), data["decision_graph"], nodes, pruning_audit)
+    if official:
+        # The scan already supplies instance identities. Two chairs may share
+        # the same stop, even if their names and directions are identical.
+        entities = {eid: obj for eid, obj in entities.items() if obj["targets"]}
+        bindings = {n: set() for n in nodes}
+        for eid, obj in entities.items():
+            if len(obj["targets"]) != 1 or obj["anchor"] != obj["targets"][0]["node"]:
+                raise ValueError(f"Expected one official landing for {eid}")
+            bindings[obj["anchor"]].add(eid)
+    else:
+        bindings = _select_node_landmarks(entities, sem.get("entities", {}), data["decision_graph"], nodes, pruning_audit)
     # Finalize ownership only after filtering, same-name selection and pruning.
     # Keep the upstream physical partition intact for approach generation.
     region_fields = REGION_FIELDS
-    if out["source"].get("training_map_protocol") == OFFICIAL_PROTOCOL:
+    if official:
         region_fields += ("position", "landmark_extent")
     def region_table(table):
         return {rid: {**_pick(row, region_fields), "entities": [e for e in row.get("entities", []) if e in entities]}
@@ -246,7 +260,11 @@ def compact_navigation_map(data, *, pruning_audit=None):
     assigned = _bind_navigation_regions(entities, sem.get("entities", {}), nodes, regions, groups, already_bound)
     # Run once on the final bindings. A discarded member can rule out a
     # transitive merge, and its evidence is absent on a second export.
-    if out["source"].get("navigation_pruning_policy") != PRUNING_POLICY:
+    if official:
+        out["source"]["navigation_pruning_policy"] = OFFICIAL_PRUNING_POLICY
+        if pruning_audit is not None:
+            pruning_audit.update(reflections={}, nearby_duplicates={})
+    elif out["source"].get("navigation_pruning_policy") != PRUNING_POLICY:
         evidence = sem.get("entities", {})
         reflections = reflected_landmarks(entities, evidence, data.get("frames", {}), data.get("capture_root"))
         for eid in reflections:

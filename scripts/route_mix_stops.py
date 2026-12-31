@@ -35,8 +35,10 @@ def calculate(args):
 
 def complete_stops(research, out, workers=4):
     """Enumerate training stops afresh, including non-primary navigation islands."""
+    from keypoint_human_pool import COMPLETE
+
     read = lambda p: json.loads(p.read_text())
-    folder = research / "diffusion-complete"
+    folder = research / COMPLETE
     cfg = read(folder / "data/config.json")
     info = read(folder / "graphs.json")
     entries = read(folder / "attachment.json")["entries"]

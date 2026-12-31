@@ -33,16 +33,18 @@ def set_rates(opt, step, *, batches):
 
 def verified_dataset(research):
     """Refuse a mixture of indices even if the old and new graphs have similar sizes."""
+    from cognitive_vln.semantic.navigation_protocol import OFFICIAL_PROTOCOL
+
     base = research / pool.POOL
     if t.read(base / "done.exit") != 0:
         raise ValueError("Incomplete route reconstruction")
     manifest = t.read(base / "coverage.json")
     cfg, info = t.read(base / "data/config.json"), t.read(base / "english.json")
-    complete = research / "diffusion-complete"
+    complete = research / pool.COMPLETE
     catalog = t.read(complete / "graphs.json")
     source = cfg["data"]
     if (Path(cfg["run"]) != base or Path(manifest["complete"]) != complete
-            or source["surface_protocol"] != catalog["protocol"]
+            or source["surface_protocol"] != catalog["protocol"] or catalog["protocol"] != OFFICIAL_PROTOCOL
             or any(Path(source[key]) != complete / folder for key, folder in
                    (("memory_root", "memory"), ("map_text", "text"), ("rxr_inputs", "rxr")))
             or cfg["navigation"]["success_m"] != 3 or cfg["policy"]["edge_budget"] != 117

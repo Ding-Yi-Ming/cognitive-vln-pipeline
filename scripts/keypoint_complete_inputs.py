@@ -61,6 +61,20 @@ def build(job):
             or len(context_ids) != audit["context_landmarks"]
             or len(physical_ids) != audit["exported_entities"]):
         raise ValueError(f"Lost or repeated landmark in {scene}")
+    landings = audit["approach_stages"]
+    assigned = {eid for eid, row in landings.items() if row["result"] == "kept"}
+    if assigned != physical_ids or len(assigned) != audit["exported_approaches"]:
+        raise ValueError(f"Incomplete nearest landings in {scene}")
+    for eid, obj in raw["semantic"]["entities"].items():
+        node = obj["anchor"]
+        point = raw["geometry"]["nodes"][node]
+        stage = landings[eid]
+        if (len(obj["targets"]) != 1 or obj["targets"][0]["node"] != node
+                or node != stage["node"] or eid not in point["entities"]
+                or obj["region"] not in point["regions"]
+                or abs(point["position"][1] - stage["floor_y"]) > .45
+                or node in stage["wall_rejections"]):
+            raise ValueError(f"Invalid nearest landing in {scene}/{eid}")
     idx = build_index(g)
     nodes = raw["geometry"]["nodes"]
     positions = g["x"][:, :3].contiguous()
@@ -120,7 +134,7 @@ def build(job):
 
 def prepare(source, folder, workers):
     torch.set_num_threads(1)
-    split, paths = manifests(source)
+    split, paths = manifests(source, partitions=("train", "val_unseen"))
     for sub in ("memory", "data", "text"):
         (folder / sub).mkdir(exist_ok=True, parents=True)
     candidates = read(Path("runs/map_point_policy_joint_c8/data/config.json"))[

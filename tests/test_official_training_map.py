@@ -8,9 +8,10 @@ import numpy as np
 
 from cognitive_vln.mapping.geometry import Floor
 from cognitive_vln.semantic.official_surface import bridge_components
+from cognitive_vln.semantic.official_walls import WallIndex
 from cognitive_vln.semantic.official_training_map import (
     habitat_xyz, read_house, room_at, raster_navmesh, verified_cell_links,
-    connected_parts, make_floors, object_targets, approach_segment, training_scenes, convert, main,
+    connected_parts, make_floors, object_targets, object_floor, training_scenes, convert, main,
     landmark_facts, sample_by_area, door_intersection, annotated_doorways,
 )
 
@@ -234,8 +235,9 @@ class OfficialTrainingMap(unittest.TestCase):
             p = Path(tmp) / "fixture.house"
             p.write_text(HOUSE)
             house = read_house(p)
-        with patch("cognitive_vln.semantic.official_training_map.object_targets", return_value=[]):
+        with patch.object(WallIndex, "crosses", return_value=True):
             data, audit = convert(house, FlatPathfinder(), "mp3d/fixture/fixture.glb")
+        self.assertEqual(audit["approach_outcomes"], {"wall_separated": 1})
         self.assertEqual(audit["entities"], 1)
         self.assertEqual(audit["unbound_entities_removed"], 1)
         self.assertEqual(audit["exported_entities"], 0)
@@ -272,7 +274,7 @@ class OfficialTrainingMap(unittest.TestCase):
         with self.assertRaises(ValueError):
             training_scenes("val_unseen/val_unseen.json.gz")
 
-    def test_all_candidates_before_export_and_region_geometry(self):
+    def test_single_nearest_landing_and_region_geometry(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)/"fixture.house"
             p.write_text(HOUSE)
@@ -280,8 +282,8 @@ class OfficialTrainingMap(unittest.TestCase):
         data, audit = convert(house, FlatPathfinder(), "mp3d/fixture/fixture.glb", split="test")
         self.assertFalse(data["source"]["official_training_only"])
         self.assertTrue(data["source"]["official_reference_only"])
-        self.assertGreater(audit["approach_candidates"], 4)
-        self.assertGreater(audit["exported_approaches"], 4)
+        self.assertEqual(audit["approach_candidates"], 1)
+        self.assertEqual(audit["exported_approaches"], 1)
         self.assertEqual(audit["exported_approaches"], len(data["semantic"]["entities"]["s00000"]["targets"]))
         region = data["semantic"]["regions"]["mp3d_r0_f0"]
         np.testing.assert_allclose(region["position"], [1,0,1])
@@ -290,60 +292,82 @@ class OfficialTrainingMap(unittest.TestCase):
         with self.assertRaises(ValueError):
             convert(house, FlatPathfinder(), "mp3d/fixture/fixture.glb", split="test", episodes=[{}])
 
-    def test_obb_clearance_links_and_safety(self):
-        pf = FlatPathfinder()
-        points = raster_navmesh(pf, 0, .1)
-        links = verified_cell_links(pf, points)
-        floors = make_floors(points, links, set(points), .1)
-        floor = floors[0]
-        obj = dict(center=np.array([1.45,.5,.55]), axes=np.eye(3), radii=np.array([.1,.5,.1]),
-                   lo=np.array([1.35,0,.45]), hi=np.array([1.55,1,.65]))
-        nodes = {"n":dict(position=[.55,0,.55], floor=0, adjacent=["e"], clearance_m=.5)}
-        self.assertEqual(len(object_targets(obj, nodes, nodes, floors, .1, pf=pf)), 1)
-        nodes["n"]["navigation_attributes"] = {"can_stop":False}
-        self.assertFalse(object_targets(obj, nodes, nodes, floors, .1, pf=pf))
-        nodes["n"]["navigation_attributes"] = {}
-        floor.links = set()
-        stats = {}
-        self.assertFalse(object_targets(obj, nodes, nodes, floors, .1, pf=pf, stats=stats))
-        self.assertEqual(stats["rejected_nodes"], {"unverified_cell_link": 1})
-        self.assertEqual(stats["native_step_support"], {})
-
-    def test_raster_boundary_is_not_occlusion_or_permission_to_walk(self):
+    def test_nearest_uses_existing_safe_nodes_not_contact_raster(self):
         pf = FlatPathfinder()
         points = raster_navmesh(pf, 0, .1)
         floors = make_floors(points, verified_cell_links(pf, points), set(points), .1)
         floor = floors[0]
-        obj = dict(center=np.array([1.45,.5,.55]), axes=np.eye(3), radii=np.array([.1,.5,.1]),
-                   lo=np.array([1.35,0,.45]), hi=np.array([1.55,1,.65]))
-        nodes = {"n":dict(position=[.55,0,.55], floor=0, adjacent=["e"], clearance_m=.5)}
-        x, z = floor.index([.95, 0, .55])
-        floor.nav[x, :] = False
+        obj = dict(center=np.array([1.45, .5, .55]), axes=np.eye(3), radii=np.array([.1, .5, .1]))
+        nodes = {n: dict(position=[x, y, .55], floor=0, adjacent=["e"])
+                 for n, x, y in (("near", .75, 0), ("far", .55, 0), ("upstairs", 1.45, 3))}
+        # Missing travel cells in front of a sink do not invalidate the stop.
+        floor.nav[floor.index([.95, 0, .55])[0], :] = False
+        def bind():
+            return object_targets(obj, nodes, nodes, floors, floor_y=0., walls=WallIndex([]))
+        self.assertEqual([t["node"] for t in bind()], ["near"])
+        nodes["near"]["navigation_attributes"] = {"can_stop": False}
+        self.assertEqual([t["node"] for t in bind()], ["far"])
+        nodes["far"]["navigation_attributes"] = {"can_traverse": False}
+        self.assertFalse(bind())
+        nodes["far"]["navigation_attributes"] = {}
+        floor.occupied[floor.index(nodes["far"]["position"])] = True
+        self.assertFalse(bind())
+
+    def test_wall_blocks_nearest_but_not_other_side_or_another_storey(self):
+        pf = FlatPathfinder()
+        points = raster_navmesh(pf, 0, .1)
+        floors = make_floors(points, verified_cell_links(pf, points), set(points), .1)
+        obj = dict(center=np.array([1.05, .5, .55]), axes=np.eye(3), radii=np.array([.1, .5, .1]))
+        nodes = {n: dict(position=[x, 0, .55], floor=0, adjacent=["e"])
+                 for n, x in (("near", .75), ("far", 1.75))}
+        wall = np.array([[[.85, 0., .35], [.85, 2., .35], [.85, 0., .75]]])
         stats = {}
-        self.assertFalse(object_targets(obj, nodes, nodes, floors, .1, pf=pf, stats=stats))
-        self.assertEqual(stats["rejected_nodes"], {"off_navmesh_raster": 1})
-        self.assertEqual(stats["nearest_rejection"]["cell"], [x, z])
-        self.assertAlmostEqual(stats["nearest_rejection"]["gap_m"], .8)
-        self.assertEqual(set(stats["native_step_support"]), {"n"})
-        self.assertEqual(stats["clear"], 0)
+        targets = object_targets(obj, nodes, nodes, floors, floor_y=0., walls=WallIndex(wall), stats=stats)
+        self.assertEqual(stats["wall_rejections"], ["near"])
+        self.assertEqual([t["node"] for t in targets], ["far"])
+        self.assertFalse(object_targets(obj, ["near"], nodes, floors, floor_y=0., walls=WallIndex(wall)))
+        for shift in [[0, 3, 0], [0, 0, .6], [.4, 0, 0]]:
+            t, = object_targets(obj, nodes, nodes, floors, floor_y=0., walls=WallIndex(wall + shift))
+            self.assertEqual(t["node"], "near")
+        self.assertTrue(WallIndex(wall).crosses([.85, 0., .1], [.85, 1.2]))
 
-        def one_way(start, end):
-            return end if end[0] > start[0] else start
+    def test_no_distant_landing_when_nearby_stop_is_across_a_wall(self):
+        nav = np.ones((160, 20), dtype=bool)
+        floor = Floor(0, 0, .1, (0, 0), nav.copy(), ~nav, nav.astype(float), nav, links=set())
+        obj = dict(center=np.array([1., 1., .5]), axes=np.eye(3), radii=np.array([.1, .5, .1]))
+        nodes = {n: dict(position=[x, 0., .5], floor=0, adjacent=["e"])
+                 for n, x in (("behind", .5), ("distant", 13.49))}
+        wall = WallIndex([[[.75, 0, 0], [.75, 2, 0], [.75, 0, 1]]])
+        stats = {}
+        self.assertFalse(object_targets(obj, nodes, nodes, [floor], floor_y=0., walls=wall, stats=stats))
+        self.assertEqual(stats["wall_rejections"], ["behind"])
+        self.assertEqual(stats["local"], 1)
+        nodes["distant"]["position"][0] = 3.
+        target, = object_targets(obj, nodes, nodes, [floor], floor_y=0., walls=wall)
+        self.assertEqual(target["approach_quality"], "nearest")
+        self.assertEqual(target["node"], "distant")
 
-        with patch.object(pf, "try_step_no_sliding", side_effect=one_way):
-            self.assertFalse(object_targets(obj, nodes, nodes, floors, .1, pf=pf, stats=stats))
-            self.assertEqual(stats["native_step_support"], {})
-        floor.occupied[x, :] = True
-        self.assertFalse(object_targets(obj, nodes, nodes, floors, .1, pf=pf, stats=stats))
-        self.assertEqual(stats["rejected_nodes"], {"explicit_block": 1})
-        self.assertEqual(stats["native_step_support"], {})
-        reason, cell, _ = approach_segment(floor, [.05, 0, .55], np.array([-.3, .55]), .5, floor.blocked)
-        self.assertIsNone(reason)
-        floor.nav[0, z] = True
-        floor.links.add(((0, z), (1, z)))
-        reason, cell, _ = approach_segment(floor, [.05, 0, .55], np.array([-.3, .55]), .1, floor.blocked)
-        self.assertEqual(reason, "outside_raster")
-        self.assertLess(cell[0], 0)
+    def test_wall_mesh_uses_instance_id_and_converts_axes(self):
+        import struct
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "scan_semantic.ply"
+            header = ("ply\nformat binary_little_endian 1.0\nelement vertex 3\n"
+                      "property float x\nproperty float y\nproperty float z\nproperty uchar red\n"
+                      "property uchar green\nproperty uchar blue\nelement face 1\n"
+                      "property list uchar int vertex_indices\nproperty int object_id\nend_header\n")
+            with path.open("wb") as f:
+                f.write(header.encode())
+                for p in [[1, -2, 0], [1, -2, 2], [1, -3, 0]]:
+                    f.write(struct.pack("<fffBBB", *p, 0, 0, 0))
+                f.write(struct.pack("<Biiii", 3, 0, 1, 2, 7))
+            house = dict(wall_mesh=path, objects={7: dict(category=3)}, categories={3: ("wall", "wall")})
+            self.assertTrue(WallIndex.from_house(house).crosses([0., 0., 2.4], [2., 2.4]))
+            house["categories"][3] = ("cabinet", "cabinet")
+            self.assertFalse(WallIndex.from_house(house).crosses([0., 0., 2.4], [2., 2.4]))
+            house["categories"][3] = ("wall", "wall")
+            path.write_bytes(b"malformed")
+            with self.assertRaises(ValueError):
+                WallIndex.from_house(house)
 
     def test_reference_partition(self):
         from cognitive_vln.semantic.official_training_map import full_splits
@@ -373,7 +397,7 @@ class OfficialTrainingMap(unittest.TestCase):
             data, audit = convert(house, FlatPathfinder(), "mp3d/fixture/fixture.glb")
             self.assertEqual(audit["approach_outcomes"], {"kept": 1})
             stats = audit["approach_stages"]["s00000"]
-            self.assertEqual(stats["clear"], audit["approach_candidates"])
+            self.assertEqual(stats["node"], data["semantic"]["entities"]["s00000"]["anchor"])
             self.assertEqual(stats["exported"], audit["exported_approaches"])
             return data["semantic"]["entities"]["s00000"]["targets"]
         expected = bindings()
@@ -382,50 +406,40 @@ class OfficialTrainingMap(unittest.TestCase):
                 obj[k][1] += shift
             self.assertEqual(bindings(), expected)
 
-    def test_official_uses_final_navigation_pruning_once(self):
+    def test_independent_same_name_instances_can_share_a_landing(self):
         from cognitive_vln.semantic.compact_map import compact_navigation_map
         from cognitive_vln.semantic.navigation_protocol import NAVIGATION_POLICIES
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)/"fixture.house"
             base = HOUSE.replace("O 0 0 0 1 -1", "O 0 0 0 .45 -1")
-            for x, reason in [(".45", "binding_competition"), (".55", "nearby_duplicate")]:
+            for x in (".45", ".55"):
                 p.write_text(base + f"O 1 0 0 {x} -1 .5 1 0 0 0 1 0 .2 .2 .5 0 0 0 0 0 0 0 0\n")
                 data, audit = convert(read_house(p), FlatPathfinder(), "mp3d/fixture/fixture.glb")
                 self.assertEqual(data, compact_navigation_map(data))
                 self.assertTrue(NAVIGATION_POLICIES.items() <= data["source"].items())
-                self.assertEqual(audit["approach_outcomes"], {"kept": 1, reason: 1})
-                lost = audit["approach_stages"]["s00001"]
-                self.assertGreater(lost["clear"], 0)
-                self.assertEqual(lost["node_name_wins"] == 0, reason == "binding_competition")
-                self.assertEqual(lost["direction_wins"] == 0, reason == "binding_competition")
-                self.assertEqual(lost["exported"], 0)
-                self.assertEqual(audit["pruning"]["reflections"], {})
-                self.assertEqual(audit["region_connectivity"]["represented_regions"], 1)
-                self.assertEqual(data["semantic"]["regions"]["mp3d_r0_f0"]["entities"], ["s00000"])
-                for node in data["geometry"]["nodes"].values():
-                    self.assertNotIn("s00001", node["entities"])
+                self.assertEqual(audit["approach_outcomes"], {"kept": 2})
+                sem = data["semantic"]
+                self.assertEqual(sem["regions"]["mp3d_r0_f0"]["entities"], ["s00000", "s00001"])
+                for eid, obj in sem["entities"].items():
+                    self.assertEqual(len(obj["targets"]), 1)
+                    self.assertIn(eid, data["geometry"]["nodes"][obj["anchor"]]["entities"])
+                if x == ".45":
+                    self.assertEqual(sem["entities"]["s00000"]["anchor"], sem["entities"]["s00001"]["anchor"])
 
-    def test_projected_contacts_require_clear_links_and_center_primary(self):
+    def test_nearest_footprint_beats_nearest_center_and_floor_is_room_relative(self):
         nav = np.ones((22, 22), dtype=bool)
-        links = {tuple(sorted(((x, z), (x+dx, z+dz))))
-                 for x, z in np.ndindex(nav.shape) for dx, dz in ((0, 1), (1, 0), (1, 1), (1, -1))}
-        floor = Floor(0, 0, .1, (0, 0), nav.copy(), ~nav, nav.astype(float), nav, links=links)
-        obj = dict(center=np.array([1.05, 3., 1.05]), axes=np.eye(3), radii=np.array([.6, .1, .1]),
-                   lo=np.array([.45, 2.9, .95]), hi=np.array([1.65, 3.1, 1.15]))
+        floor = Floor(0, 0, .1, (0, 0), nav.copy(), ~nav, nav.astype(float), nav, links=set())
+        obj = dict(center=np.array([1.05, 2.5, 1.05]), axes=np.eye(3), radii=np.array([.6, .1, .1]))
         nodes = {k: dict(position=floor.xyz(cell), floor=0, adjacent=["e"])
                  for k, cell in [("tip", (3, 10)), ("center", (10, 6))]}
-        pf = FlatPathfinder()
-        targets = object_targets(obj, nodes, nodes, [floor], .1, pf=pf)
-        self.assertEqual([t["node"] for t in targets if t["approach_role"] == "primary"], ["center"])
-        floor.occupied[10, 8] = True
-        stats = {}
-        target, = object_targets(obj, ["center"], nodes, [floor], .1, pf=pf, stats=stats)
-        self.assertEqual(stats["alternate_contact"], 1)
-        self.assertNotIn("nearest_rejection", stats)
-        self.assertGreater(target["approach_range_m"], .3)
+        polygon = np.array([[0., 0.], [2., 0.], [2., 2.], [0., 2.]])
+        room = dict(polygons=[(0., polygon), (3., polygon)])
+        y = object_floor(obj, room)
+        self.assertEqual(y, 0.)
+        target, = object_targets(obj, nodes, nodes, [floor], floor_y=y, walls=WallIndex([]))
+        self.assertEqual(target["node"], "tip")
         self.assertFalse(target.get("geometry_verified"))
-        floor.occupied[:, 8] = True
-        self.assertFalse(object_targets(obj, ["center"], nodes, [floor], .1, pf=pf))
-        floor.occupied[:] = False
-        floor.occupied[10, 6] = True
-        self.assertFalse(object_targets(obj, ["center"], nodes, [floor], .1, pf=pf))
+        self.assertAlmostEqual(target["approach_range_m"], .1)
+        obj["center"][1] += 3.
+        self.assertEqual(object_floor(obj, room), 3.)
+        self.assertFalse(object_targets(obj, nodes, nodes, [floor], floor_y=3., walls=WallIndex([])))

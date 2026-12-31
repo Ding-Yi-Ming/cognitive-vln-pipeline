@@ -29,7 +29,7 @@ elif [[ ${2:-} == */decisions-supervised || ${2:-} == */decisions-supervised/rou
 elif [[ -s ${2:-}/decision-phase || -s ${2:-}/../decision-phase ]]; then
   msg="第47组从复测后的监督最佳参数和AdamW继续。核对decision-phase指定的单项、继承和真实更新、全量人工数据和固定错题，不启用其他额外目标。保留监督最佳。$msg"
 elif [[ -s ${2:-}/human-only || -s ${2:-}/../human-only ]]; then
-  msg="仅使用完整地图上的R2R和英语RxR按序示范。先核对最新PLAN.md和暂停标记，按human-complete-verified/coverage.json核对实际监督、完整R2R验证及最终分开回放。$msg"
+  msg="仅使用完整地图上的R2R和英语RxR按序示范。先核对最新PLAN.md和暂停标记，按human-nearest-verified/coverage.json核对实际监督、完整R2R验证及最终分开回放。$msg"
 fi
 case "$1" in
   --queue-decisions|--queue-controls)
@@ -217,6 +217,10 @@ PY
     nav=$(cat runs/static_map_spatial_c9/source.path)
     code=$(cd "$(dirname "$0")" && pwd -P)
     export PYTHONPATH="$nav:$code:$root/artifacts/static-map-20261218/deps:$src"
+    # Load the published map reader and protocol before the frozen C8 modules.
+    if [[ -s "$out/human-only" || -s "$out/decision-phase" || -s "$out/control-series" ]]; then
+      export PYTHONPATH="$code:$root:$PYTHONPATH"
+    fi
     export CUBLAS_WORKSPACE_CONFIG=:4096:8 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
     export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True XFORMERS_IGNORE_FLASH_VERSION_CHECK=1
     export PYTHONUNBUFFERED=1 MAGNUM_LOG=quiet HABITAT_SIM_LOG=quiet HF_HUB_OFFLINE=1
@@ -329,8 +333,8 @@ PY
     if [[ $tag == human-ordered ]]; then
       test -s "$parent/joint/summary.json"
       test -s "$parent/joint/best-eval/r2r/trajectories.jsonl.gz"
-      test -s "$root/runs/v3_research/human-complete-verified/coverage.json"
-      test "$(cat "$root/runs/v3_research/human-complete-verified/done.exit")" = 0
+      test -s "$root/runs/v3_research/human-nearest-verified/coverage.json"
+      test "$(cat "$root/runs/v3_research/human-nearest-verified/done.exit")" = 0
     else
       test -f "$parent/joint/best.pt"
       test ! -e "$parent/user-paused.json"

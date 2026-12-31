@@ -10,9 +10,10 @@ from keypoint_candidate_sweep import read
 from keypoint_wait import exit_if_paused
 
 SOURCES = ("r2r", "rxr")
-ROUTES = "map-repair-aligned"
-STOPS = "map-repair-stops"
-POOL = "human-complete-verified"
+COMPLETE = "diffusion-nearest"
+ROUTES = "nearest-aligned"
+STOPS = "nearest-stops"
+POOL = "human-nearest-verified"
 
 
 def properties(path):
@@ -25,6 +26,7 @@ def input_versions(cfg, sc):
     scene = Path(data["scene_root"]) / "mp3d" / sc / sc
     return {name: properties(path) for name, path in (
         ("house", scene.with_suffix(".house")), ("mesh", scene.with_suffix(".navmesh")),
+        ("walls", scene.with_name(sc + "_semantic.ply")),
         ("memory", Path(data["memory_root"]) / f"{sc}.pt"))}
 
 
@@ -146,7 +148,7 @@ def scene_labels(args):
 def build(research, roster, out, workers=4):
     from cognitive_vln.semantic.navigation_protocol import OFFICIAL_PROTOCOL
 
-    complete = research / "diffusion-complete"
+    complete = research / COMPLETE
     cfg = read(complete / "data/config.json")
     info = read(roster / "english.json")
     meta = read(complete / "graphs.json")
