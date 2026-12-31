@@ -63,7 +63,6 @@ case "$1" in
       test "$(cat "$run/features.exit")" = 0
       test -s "$run/roster.json"
     else
-      # The supervised extension has its own memory-bounded slot.
       control=${objective%%-*}
       for stage in runner fit verify B/verify select; do
         test "$(cat "$run/$stage.exit")" = 0
@@ -245,8 +244,14 @@ PY
       test "$(cat "$parent/../runner.exit")" = 0
       echo 0 >"$out/supervised.exit"
     fi
+    # A critic trained on a completed GRPO policy reads an immutable parent.
+    # Share the supervised slot with it, keeping the two-worker limit while
+    # another policy is updating in the adaptation slot.
     lock=route-adaptation
-    if [[ ${objective:-} == supervised ]]; then lock=route-supervised; fi
+    if [[ ${objective:-} == supervised ]] ||
+        [[ ${objective:-} == critic-choice && -s "$out/../decision-phase" ]]; then
+      lock=route-supervised
+    fi
     exec 9>"$root/runs/$lock.lock"
     printf '%s waiting for %s\n' "$(date -u)" "$lock"
     flock -x 9
