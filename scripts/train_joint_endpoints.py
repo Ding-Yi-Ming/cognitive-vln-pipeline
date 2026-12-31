@@ -14,6 +14,7 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 import keypoint_decisions as decisions
+import keypoint_paired as paired
 import keypoint_grpo as pg
 import keypoint_plan_recovery as recovery
 import keypoint_ranking as ranking
@@ -652,7 +653,25 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                                 hits[arrivals].bool().view(-1, 2),
                                 hits.new_tensor([[True, False]], dtype=torch.bool).expand(len(arrival_pairs), 2)):
                             raise ValueError("Mismatched positive and negative STOP outcomes")
-            if objectives.choice_only:
+            if objectives.paired:
+                # Snapshot the deployed winner before this batch updates the
+                # verifier. Only the critic gets the calibrated choice loss.
+                features, truth, _ = examples[0]
+                inputs = tuple(x.detach() for x in features)
+                with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                    with torch.no_grad():
+                        reference = ctx.reference_critic(*inputs)
+                    raw = net.critic.eval()(*inputs)
+                    captured.append(raw.detach())
+                    choice, mixed, _, _, _ = verifier.choice_loss(
+                        raw, reference, truth, inputs[2], net.selection_weights)
+                    selected = net.selection_scores(raw.detach()).argmax(1)
+                    correct = truth.gather(1, selected[:, None]).flatten().bool()
+                    n, kept = torch.stack((mixed.sum(), (mixed & correct).sum())).tolist()
+                    stats["decisions"].update(choice_mixed_actual=n, choice_kept=kept, choice_error=n-kept)
+                critic = verifier.verification_loss(net.critic.train(), examples, verification, True)
+                critic = critic + paired.CHOICE_WEIGHT * choice
+            elif objectives.choice_only:
                 critic, critic_step, choice_audit = verifier.fit_choices(
                     net.critic.eval(), ctx.reference_critic, examples[0], net.selection_weights,
                     stats["decisions"], audit)
@@ -710,7 +729,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
         with torch.autocast("cuda", dtype=torch.bfloat16):
             feedback = (verifier.verification_loss(net.critic, examples, verification, False,
                                                     fork_pairs=fork_pairs,
-                                                    capture=None if objectives.selected_only or objectives.arrivals
+                                                    capture=None if objectives.selected_only or objectives.arrivals or objectives.paired
                                                     else captured, arrivals=arrivals)
                         if walking else score_loss(net.critic, examples, False, listwise=matched))
             loss = JOINT_WEIGHT * feedback
@@ -976,7 +995,7 @@ def train_steps(ctx, arm, epoch, *, added=None):
         seen[src] += n
         points += int((b.labels >= 0).sum()) if b.labels is not None else 0
         batch_counts[src] += 1
-        compare = objectives.grpo and (step-1) % decisions.INTERVAL == 0
+        compare = objectives.grpo and (objectives.paired or (step-1) % decisions.INTERVAL == 0)
         seconds["with_grpo" if use_rl or compare else "without_grpo"] += time.perf_counter()-before
         if audit:
             t.k.record(ctx.out, "audits.jsonl", dict(arm=arm.name, epoch=epoch, step=step, scene=b.scene,
@@ -1030,7 +1049,7 @@ def train_steps(ctx, arm, epoch, *, added=None):
                 or counts["choice_updates"] + counts["choice_skipped_batches"] != len(ctx.data)
                 or counts["choice_protect"] + counts["choice_fix"] != counts["choice_mixed"]):
             raise ValueError("Incomplete selection supervision")
-        if objectives.selected_only and counts["screened"] != sum(seen.values()):
+        if (objectives.selected_only or objectives.paired) and counts["screened"] != sum(seen.values()):
             raise ValueError("Incomplete correction screening")
         if objectives.arrivals and counts["arrival_seen"] != sum(seen.values()):
             raise ValueError("Incomplete arrival screening")

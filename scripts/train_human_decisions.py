@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 
 import keypoint_decisions as decisions
+import keypoint_paired as paired
 from keypoint_masking import DescriptionSampler
 import train_human_ordered as human
 from train_human_ordered import t, world
@@ -20,7 +21,7 @@ from train_human_ordered import t, world
 RATES = dict(world.ORDERED_RATES, refine=1.e-5)
 ARCHIVE = "map_point_policy_joint_iteration_46_ordered"
 CONTROLS = ("dagger", "grpo", "critic")
-REFINEMENTS = ("critic-choice", "dagger-selected", "dagger-arrival")
+REFINEMENTS = ("critic-choice", "dagger-selected", "dagger-arrival", "grpo-paired")
 SUPERVISED_RUNS = ("supervised", "masked")
 CONTINUATIONS = (*SUPERVISED_RUNS, "dagger", "grpo", "grpo-stop", "grpo-peer", *REFINEMENTS)
 EXTRA_SUPERVISED_EPOCHS = 4
@@ -446,6 +447,9 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
             ctx.end_epoch = 1 if objective == "masked" else EXTRA_SUPERVISED_EPOCHS
             if objective == "masked":
                 ctx.description_sampler = DescriptionSampler(ctx.maps.memories, len(ctx.data))
+        if objectives.paired:
+            ctx.reference_critic = copy.deepcopy(arm.module.critic).eval().requires_grad_(False)
+        if supervised or objectives.paired:
             ctx.epoch_probes = True
             ctx.graph_cache = GraphCache(limit=9 * 2**30)
             ctx.prefix_cache = world.j.FrozenPrefixCache(limit=6 * 2**30)
@@ -486,6 +490,14 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
                                if objectives.compare_stop else
                                "signed final success per independent continuation, credited only at fork"
                                if objectives.grpo else None))
+            if objectives.paired:
+                cfg.update(continuations=paired.DRAWS, max_continuations=2*paired.DRAWS,
+                           interval=1, epoch_train_probes=True, choice_weight=paired.CHOICE_WEIGHT,
+                           minimum_lead=paired.MIN_LEAD, reward_normalization="conditional policy mean",
+                           decision_source="selected no-hit walk, demonstrated fork or recovery",
+                           branch_actions=["original", "verified", "highest remaining", "random remaining"],
+                           reward="final success at the fixed prefix, repeat close comparisons once",
+                           choice_supervision="own mixed five, calibrated success mass and frozen verifier KL")
             if supervised:
                 cfg.update(patience=None, epoch_train_probes=True)
                 if objective == "masked":

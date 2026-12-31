@@ -6,7 +6,7 @@ session=navigation-research
 wake="$HOME/.local/share/research-tools/codex_wake_on_result.py"
 controls=(dagger grpo critic)
 refinement() {
-  [[ $1 == critic-choice || $1 == dagger-selected || $1 == dagger-arrival ]]
+  [[ $1 == critic-choice || $1 == dagger-selected || $1 == dagger-arrival || $1 == grpo-paired ]]
 }
 continuation() {
   [[ $1 == grpo || $1 == dagger || $1 == grpo-stop || $1 == grpo-peer || $1 == supervised || $1 == masked ]] || refinement "$1"
@@ -14,6 +14,8 @@ continuation() {
 msg="扩散导航对照或择优续训，先查 config.json 和训练目录确认臂、权重及训练目标。先读 reports/navigation/研究问题与证据.md 与 runs/v3_research/PLAN.md 顶部。每轮分析完整 R2R 的逐题得失、五候选覆盖与错选、长路线、方位与物体、训练实样和速度，区分地图证据、生成与评分。按实证提出可证伪假设再改进。只冻结继承的 NeoBERT 词嵌入和前 26 层。以正式 R2R 成功数、SPL、nDTW 择优，核对最佳回放、英语 RxR 和同楼泛化。主动修复失败，按用户指示从胜者继续迭代，保持小时与终态回执，不恢复旧组，不打包。"
 if [[ -s ${2:-}/control-series || -s ${2:-}/../control-mode ]]; then
   msg="三项对照从第46组joint-07原权重和全新AdamW分别出发，使用47组人工清单与单图方式。46组的DAgger、GRPO和单独评分器对照立即交替各跑一整轮。47组继续纯监督，到瓶颈并完成选模后只接入对照实证有效的方法，从47组最佳继续迭代。复查一直错、反复错和新错题，按证据微调训练或结构。取消单独监督续训对照。核对固定候选、校准、单图零更新、两种策略逐题得失及速度。队列自动接续，保持每小时和终态回执，不重复启动，不恢复旧联合队列、第46组或下载。先核对PLAN.md和研究问题与证据。"
+elif [[ ${2:-} == */decisions-grpo-paired || ${2:-} == */decisions-grpo-paired/round-* ]]; then
+  msg="第47组同监督第八轮、同AdamW和题序，实选全错时比较原动作、可信纠错和竞争动作，混合候选训练评分器。与同题序纯监督1104题和原DAgger、GRPO比较。复核纠错、恢复、全败和重复续走。$msg"
 elif [[ ${2:-} == */decisions-dagger-arrival || ${2:-} == */decisions-dagger-arrival/round-* ]]; then
   msg="第47组从跨表述 GRPO 加独立评分器胜者恢复全模型训练，冻结语言前部。核对同指令的实际到达位置、评分器路径和停止证据，禁止用验证数据训练。与1124题父模型比较，保留原权重。$msg"
 elif [[ ${2:-} == */decisions-grpo*/decisions-critic-choice || ${2:-} == */decisions-grpo*/decisions-critic-choice/round-* ]]; then

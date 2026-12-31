@@ -774,7 +774,7 @@ def test_partial_probe_traces_are_complete_and_match_score_inputs(tmp_path):
 
 
 @pytest.mark.parametrize("objective", ["grpo", "grpo-stop", "grpo-peer", "supervised", "masked", "masked-next",
-                                      "dagger-selected", "critic-choice"])
+                                      "dagger-selected", "critic-choice", "grpo-paired"])
 def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_path, monkeypatch, objective):
     import json
     import train_human_decisions as phase
@@ -798,6 +798,8 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
     model = torch.nn.Module()
     model.lower = torch.nn.Linear(2, 2).requires_grad_(False).eval()
     model.reader = torch.nn.Linear(2, 1)
+    if objective == "grpo-paired":
+        model.critic = torch.nn.Linear(2, 1)
     if objective == "critic-choice":
         model.map_encoder = torch.nn.Linear(2, 2)
         model.critic = torch.nn.Linear(2, 1)
@@ -845,6 +847,10 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
         elif objective in phase.REFINEMENTS:
             assert ctx.end_epoch == 1 and ctx.decision_phase and not ctx.supervised_only
             assert ctx.objectives == d.OBJECTIVES[objective]
+            if objective == "grpo-paired":
+                assert ctx.epoch_probes and model.reader.weight.requires_grad
+                assert not ctx.reference_critic.weight.requires_grad and model.critic.weight.requires_grad
+                assert torch.equal(ctx.reference_critic.weight, model.critic.weight)
             if objective == "critic-choice":
                 assert ctx.reference_critic is not model.critic
                 assert not ctx.reference_critic.weight.requires_grad and model.critic.weight.requires_grad
@@ -879,7 +885,10 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
     assert cfg["grpo"] == (cfg["online_policy_weight"] > 0) == objective.startswith("grpo")
     assert cfg["compare_omitted_stop"] == (objective == "grpo-stop")
     assert cfg["peer_weight"] == (d.PEER_WEIGHT if objective == "grpo-peer" else 0.)
-    assert cfg["dagger"] == cfg["selected_and_greedy_failed"] == (objective == "dagger-selected")
+    assert cfg["dagger"] == (objective in ("dagger-selected", "grpo-paired"))
+    assert cfg["selected_and_greedy_failed"] == (objective == "dagger-selected")
+    if objective == "grpo-paired":
+        assert (cfg["interval"], cfg["continuations"], cfg["max_continuations"]) == (1, 4, 8)
     assert cfg["fixed_calibration"] == cfg["critic_only"] == (objective == "critic-choice")
     assert not cfg["hard_pairs"] and cfg["hard_pair_weight"] == 0
     assert cfg["dagger_weight"] == (d.DAGGER_WEIGHT if cfg["dagger"] else 0.)

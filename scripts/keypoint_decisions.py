@@ -34,9 +34,14 @@ class Objectives:
     selected_only: bool = False
     choice_only: bool = False
     arrivals: bool = False
+    paired: bool = False
 
     def verify(self, counts):
         """Check what was actually trained rather than just reporting flags."""
+        if self.paired:
+            from keypoint_paired import verify
+            verify(counts)
+            return
         if (bool(counts["dagger"]) != self.dagger
                 or bool(counts["hard_pairs"]) != self.hard_pairs
                 or bool(counts["forks"]) != self.grpo
@@ -77,6 +82,7 @@ OBJECTIVES = {
     "critic-choice": Objectives(critic_only=True, choice_only=True),
     "dagger-selected": Objectives(dagger=True, selected_only=True),
     "dagger-arrival": Objectives(dagger=True, arrivals=True),
+    "grpo-paired": Objectives(dagger=True, grpo=True, paired=True),
 }
 
 
@@ -602,10 +608,10 @@ def different_actions(logp, gen):
 
 
 @torch.no_grad()
-def finish_routes(net, state, owners, prefix, actions, active, nearby, gen):
+def finish_routes(net, state, owners, prefix, actions, active, nearby, gen, *, repeats=CONTINUATIONS):
     """Independently replan after the forced action. No label enters the rollout."""
     n, k = actions.shape
-    copies = k * CONTINUATIONS
+    copies = k * repeats
     task_ids = owners.repeat_interleave(copies)
     history = prefix.repeat_interleave(copies, 0)
     count = (history >= 0).sum(1)
@@ -613,8 +619,8 @@ def finish_routes(net, state, owners, prefix, actions, active, nearby, gen):
     if history.size(1):
         last = history.gather(1, (count-1).clamp_min(0)[:, None]).flatten()
         here = torch.where(count > 0, last, here)
-    choices = actions.flatten().repeat_interleave(CONTINUATIONS)
-    live = active.flatten().repeat_interleave(CONTINUATIONS) & (choices != 0)
+    choices = actions.flatten().repeat_interleave(repeats)
+    live = active.flatten().repeat_interleave(repeats) & (choices != 0)
     index = live.nonzero().flatten()
     history = F.pad(history, (0, net.budget-history.size(1)), value=-1)
     while index.numel():
@@ -630,7 +636,7 @@ def finish_routes(net, state, owners, prefix, actions, active, nearby, gen):
         draw = torch.multinomial(logp.exp(), 1, generator=gen).flatten()
         choices[index] = draw
         index = index[draw != 0]
-    return here.view(n, k, CONTINUATIONS), history.view(n, k, CONTINUATIONS, -1)
+    return here.view(n, k, repeats), history.view(n, k, repeats, -1)
 
 
 def group_loss(logp, choice, active, hits):
@@ -762,6 +768,9 @@ def learn(net, state, batch, groups, scores, seed, step, stats, audit, *, object
         raise ValueError("No decision objective enabled")
     if len(batch.rows) != len(groups) or len(groups) != len(scores):
         raise ValueError("Unmatched decision contexts")
+    if objectives.paired:
+        from keypoint_paired import learn as learn_paired
+        return learn_paired(net, state, batch, groups, scores, seed, stats, audit)
     rng = random.Random(seed)
     counts = Counter()
     ranks = net.selection_scores(scores.detach()).argsort(1, descending=True).tolist()
