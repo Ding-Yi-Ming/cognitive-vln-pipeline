@@ -14,6 +14,7 @@ from cognitive_vln.map_policy.config import read, static_source, write
 from cognitive_vln.map_policy.geometry_graph import GeometryGraph
 from cognitive_vln.map_policy.memory_adapter import MemoryAdapter, graph_evidence
 from keypoint_layers import FlatGraph
+from cognitive_vln.static_map.data import KINDS
 from cognitive_vln.static_map.passage import connectivity
 
 J2 = Path("runs/map_point_policy_c8_j2")
@@ -179,7 +180,7 @@ class KeypointMaps(torch.nn.Module):
         if self.allowed & (self.unseen | set(split["test"])):
             raise ValueError("Invalid training buildings")
 
-    def forward(self, base, *, turns=0):
+    def forward(self, base, *, turns=0, hide_region_text=False):
         if base is not self.memories[base.scene] or (
             base.scene not in self.allowed and
             (self.training or torch.is_grad_enabled() or base.scene not in self.unseen)
@@ -190,6 +191,13 @@ class KeypointMaps(torch.nn.Module):
         if prepare is not None:
             base, axes = prepare(base)
             base = replace(base, axes=axes)
+        if hide_region_text:
+            if base.scene not in self.allowed or not self.model.training or not torch.is_grad_enabled():
+                raise ValueError("Only training demonstrations can hide region descriptions")
+            # Remove the name and typical-object summary before either graph
+            # attention or the independent landmark read sees the descriptions.
+            rows = (base.kind == KINDS.index("region"))[:, None]
+            base = replace(base, descriptions=base.descriptions.masked_fill(rows, 0))
         with torch.autocast(self.device.type, enabled=self.device.type == "cuda", dtype=torch.bfloat16):
             native, local = self.model(base)
         return replace(base, native=native, local=local)

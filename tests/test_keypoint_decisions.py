@@ -722,7 +722,7 @@ def test_partial_probe_traces_are_complete_and_match_score_inputs(tmp_path):
         assert [json.loads(row)["episode"] for row in stream] == [1, 2]
 
 
-@pytest.mark.parametrize("objective", ["grpo", "grpo-stop", "grpo-peer", "supervised",
+@pytest.mark.parametrize("objective", ["grpo", "grpo-stop", "grpo-peer", "supervised", "masked",
                                       "dagger-selected", "critic-choice"])
 def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_path, monkeypatch, objective):
     import json
@@ -774,9 +774,10 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
         assert reference == parent and path == out and epoch == 0
         assert arms[0][1] is arm and arms[0][0] is ctx
         assert ctx.draw_offset == 8
-        if objective == "supervised":
+        if objective in ("supervised", "masked"):
             assert not ctx.decision_phase and ctx.supervised_only
-            assert ctx.epoch_probes and ctx.end_epoch == 4 and ctx.objectives == d.SUPERVISED
+            assert ctx.epoch_probes and ctx.end_epoch == (1 if objective == "masked" else 4)
+            assert ctx.mask_region_text == (objective == "masked") and ctx.objectives == d.SUPERVISED
         elif objective in phase.REFINEMENTS:
             assert ctx.end_epoch == 1 and ctx.decision_phase and not ctx.supervised_only
             assert ctx.objectives == d.OBJECTIVES[objective]
@@ -803,6 +804,11 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
     assert called == [True]
     cfg = json.loads((out/"config.json").read_text())
     assert cfg["optimizer_from"] == str(folder/"best-state.pt") and cfg["draw_offset"] == 8
+    if objective == "masked":
+        assert cfg["region_mask"]["probability"] == 1 / 3
+        assert not any(cfg["region_mask"][key] for key in ("online", "calibration", "evaluation"))
+    else:
+        assert "region_mask" not in cfg
     assert cfg["supervision_retained"] == (objective != "critic-choice")
     assert cfg["grpo"] == (cfg["online_policy_weight"] > 0) == objective.startswith("grpo")
     assert cfg["compare_omitted_stop"] == (objective == "grpo-stop")

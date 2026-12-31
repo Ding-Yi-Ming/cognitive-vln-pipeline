@@ -20,7 +20,8 @@ RATES = dict(world.ORDERED_RATES, refine=1.e-5)
 ARCHIVE = "map_point_policy_joint_iteration_46_ordered"
 CONTROLS = ("dagger", "grpo", "critic")
 REFINEMENTS = ("critic-choice", "dagger-selected", "dagger-arrival")
-CONTINUATIONS = ("supervised", "dagger", "grpo", "grpo-stop", "grpo-peer", *REFINEMENTS)
+SUPERVISED_RUNS = ("supervised", "masked")
+CONTINUATIONS = (*SUPERVISED_RUNS, "dagger", "grpo", "grpo-stop", "grpo-peer", *REFINEMENTS)
 EXTRA_SUPERVISED_EPOCHS = 4
 CONTROL_MEMORY_FRACTION = .175
 
@@ -388,7 +389,7 @@ def sources(root, parent, roster_run, *, trial):
 
 def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx, arm, prior=None,
                      *, from_supervised=False):
-    supervised = objective == "supervised"
+    supervised = objective in SUPERVISED_RUNS
     objectives = decisions.SUPERVISED if supervised else decisions.OBJECTIVES[objective]
     trial = not from_supervised
     if supervised and trial:
@@ -423,7 +424,8 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
         if trial or objective in REFINEMENTS:
             ctx.end_epoch = 1
         if supervised:
-            ctx.end_epoch = EXTRA_SUPERVISED_EPOCHS
+            ctx.mask_region_text = objective == "masked"
+            ctx.end_epoch = 1 if ctx.mask_region_text else EXTRA_SUPERVISED_EPOCHS
             ctx.epoch_probes = True
             ctx.graph_cache = GraphCache(limit=9 * 2**30)
             ctx.prefix_cache = world.j.FrozenPrefixCache(limit=6 * 2**30)
@@ -466,6 +468,12 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
                                if objectives.grpo else None))
             if supervised:
                 cfg.update(patience=None, epoch_train_probes=True)
+                if ctx.mask_region_text:
+                    cfg["region_mask"] = dict(
+                        input="region descriptions before graph encoding",
+                        probability=1 / world.j.REGION_MASK_INTERVAL,
+                        unit="demonstration batch", seed="region-text/{seed}",
+                        online=False, calibration=False, evaluation=False)
             if after_score:
                 cfg.update(navigation_initialization="verified GRPO plus selected critic and AdamW",
                            decision_source="paired STOP evidence on own executed training keypoints",
@@ -726,7 +734,7 @@ def run(root, parent, out, objective, roster_run=None, prior=None, from_supervis
     if objective == "supervised" and torch.cuda.is_available():
         # A separate GPU slot shares this device with the decision worker.
         torch.cuda.set_per_process_memory_fraction(.42)
-    objectives = decisions.SUPERVISED if objective == "supervised" else decisions.OBJECTIVES[objective]
+    objectives = decisions.SUPERVISED if objective in SUPERVISED_RUNS else decisions.OBJECTIVES[objective]
     source = Path(old["reference_metrics"]).parents[1]
     ctx, arm = human.make_training_arm(root, source, out, check_control=False)
     initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx, arm, prior,

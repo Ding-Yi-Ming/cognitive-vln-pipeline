@@ -9,7 +9,7 @@ refinement() {
   [[ $1 == critic-choice || $1 == dagger-selected || $1 == dagger-arrival ]]
 }
 continuation() {
-  [[ $1 == grpo || $1 == dagger || $1 == grpo-stop || $1 == grpo-peer || $1 == supervised ]] || refinement "$1"
+  [[ $1 == grpo || $1 == dagger || $1 == grpo-stop || $1 == grpo-peer || $1 == supervised || $1 == masked ]] || refinement "$1"
 }
 msg="扩散导航对照或择优续训，先查 config.json 和训练目录确认臂、权重及训练目标。先读 reports/navigation/研究问题与证据.md 与 runs/v3_research/PLAN.md 顶部。每轮分析完整 R2R 的逐题得失、五候选覆盖与错选、长路线、方位与物体、训练实样和速度，区分地图证据、生成与评分。按实证提出可证伪假设再改进。只冻结继承的 NeoBERT 词嵌入和前 26 层。以正式 R2R 成功数、SPL、nDTW 择优，核对最佳回放、英语 RxR 和同楼泛化。主动修复失败，按用户指示从胜者继续迭代，保持小时与终态回执，不恢复旧组，不打包。"
 if [[ -s ${2:-}/control-series || -s ${2:-}/../control-mode ]]; then
@@ -18,6 +18,8 @@ elif [[ ${2:-} == */decisions-dagger-arrival || ${2:-} == */decisions-dagger-arr
   msg="第47组从跨表述 GRPO 加独立评分器胜者恢复全模型训练，冻结语言前部。核对同指令的实际到达位置、评分器路径和停止证据，禁止用验证数据训练。与1124题父模型比较，保留原权重。$msg"
 elif [[ ${2:-} == */decisions-grpo*/decisions-critic-choice || ${2:-} == */decisions-grpo*/decisions-critic-choice/round-* ]]; then
   msg="第47组使用已复测的 GRPO 最佳权重与对应 AdamW，仅更新评分器。题序按父模型最佳轮接续。核对固定候选、误换、长路、英语 RxR 及训练集表现。保留原模型。"
+elif [[ ${2:-} == */decisions-masked || ${2:-} == */decisions-masked/round-* ]]; then
+  msg="第47组从监督第八轮1097题及其AdamW出发，一轮完整人工数据。只在约三分之一示范批次遮蔽区域描述，实走、评分、校准和验证输入完整。与同题序监督续训第一轮1104题逐例对照，检查物体、方向、长路及训练泛化。$msg"
 elif [[ ${2:-} == */decisions-supervised || ${2:-} == */decisions-supervised/round-* ]]; then
   msg="第47组从监督最佳第八轮和AdamW小学习率再做四轮纯监督训练。检查每轮两组固定1024条训练抽查与1839条R2R未见楼、判断是否过拟合，不混入GRPO或DAgger，保留并行的决策训练。$msg"
 elif [[ -s ${2:-}/decision-phase || -s ${2:-}/../decision-phase ]]; then
@@ -73,7 +75,7 @@ case "$1" in
       for stage in runner fit verify B/verify select; do
         test "$(cat "$run/$stage.exit")" = 0
       done
-      if [[ $objective != supervised ]]; then
+      if [[ $objective != supervised && $objective != masked ]]; then
         test "$(cat "$roster/controls/runner.exit")" = 0
         test "$(cat "$roster/controls/trial-$control.exit")" = 0
         test -s "$roster/controls/$control/comparison.json"
@@ -254,7 +256,7 @@ PY
     # Share the supervised slot with it, keeping the two-worker limit while
     # another policy is updating in the adaptation slot.
     lock=route-adaptation
-    if [[ ${objective:-} == supervised ]] ||
+    if [[ ${objective:-} == supervised || ${objective:-} == masked ]] ||
         [[ ${objective:-} == critic-choice && -s "$out/../decision-phase" ]]; then
       lock=route-supervised
     fi

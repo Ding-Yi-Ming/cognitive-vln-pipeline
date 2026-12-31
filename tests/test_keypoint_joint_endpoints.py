@@ -8,6 +8,69 @@ import train_joint_endpoints as joint
 from keypoint_ranking import Proposal, targets
 
 
+def test_teacher_region_mask_is_applied_before_encoding_and_leaves_raw_map_intact():
+    from dataclasses import replace
+    from keypoint_model import KeypointMaps, KeypointMap
+
+    class Encoder(torch.nn.Module):
+        def forward(self, memory):
+            return memory.descriptions, memory.descriptions.sum(0)
+
+    maps = KeypointMaps.__new__(KeypointMaps)
+    torch.nn.Module.__init__(maps)
+    maps.model = Encoder()
+    maps.device = torch.device("cpu")
+    maps.allowed, maps.unseen = {"train"}, {"val"}
+    features = torch.arange(1., 13.).view(6, 2).requires_grad_()
+    block = {key: None for key in KeypointMap.__dataclass_fields__}
+    block.update(scene="train", descriptions=features, kind=torch.tensor([0, 1, 2, 3, 4, 2]),
+                 rows=torch.tensor([0]), index=object())
+    base = KeypointMap(**block)
+    maps.memories = {"train": base, "val": replace(base, scene="val")}
+    ctx = N(maps=maps, encoded=None)
+    net = N(map_encoder=maps.model, encode=lambda x: x)
+    original = features.detach().clone()
+    masked = joint.training_map(ctx, net, "train", hide_region_text=True)
+    assert joint.check_descriptions(base, masked, True) == dict(hidden=True, regions=2, objects=1)
+    assert masked.native[[2, 5]].count_nonzero() == 0
+    assert torch.equal(masked.local, original[[0, 1, 3, 4]].sum(0))
+    masked.local.sum().backward()
+    assert (features.grad[[0, 1, 3, 4]] == 1).all() and (features.grad[[2, 5]] == 0).all()
+    assert torch.equal(joint.training_map(ctx, net, "train").descriptions, original)
+    with pytest.raises(ValueError):
+        joint.training_map(ctx, net, "val", hide_region_text=True)
+    with torch.no_grad(), pytest.raises(ValueError):
+        joint.training_map(ctx, net, "train", hide_region_text=True)
+    maps.eval()
+    with pytest.raises(ValueError):
+        joint.training_map(ctx, net, "train", hide_region_text=True)
+
+
+def test_mask_draws_are_independent_of_training_randomness():
+    import random
+    state, rng = random.getstate(), torch.get_rng_state()
+    decisions = [joint.mask_demonstration(seed) for seed in range(2124)]
+    assert 600 < sum(decisions) < 800
+    assert decisions == [joint.mask_demonstration(seed) for seed in range(2124)]
+    assert random.getstate() == state and torch.equal(torch.get_rng_state(), rng)
+
+
+def test_ordered_checkpoints_share_one_file_and_survive_next_update(tmp_path):
+    import train_route_adaptation as adaptation
+    latest = tmp_path / "latest.pt"
+    winner = tmp_path / "best.pt"
+    state = tmp_path / "best-state.pt"
+    for step in range(3):
+        adaptation.save_atomic(latest, dict(tag=step, weights=dict(w=torch.tensor([step])),
+                                            optimizer=dict(step=step)))
+        if step != 1:
+            adaptation.retain_best_state(tmp_path)
+        assert winner.samefile(state)
+        assert winner.samefile(latest) == (step != 1)
+        ckpt = torch.load(winner, weights_only=True, mmap=True)
+        assert ckpt["weights"]["w"].item() == ckpt["optimizer"]["step"] == (0 if step == 1 else step)
+
+
 def test_trainable_map_rebuilds_even_on_the_same_scene():
     class Maps(torch.nn.Module):
         def __init__(self):
