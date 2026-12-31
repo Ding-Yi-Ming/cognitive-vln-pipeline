@@ -18,8 +18,8 @@ elif [[ ${2:-} == */decisions-dagger-arrival || ${2:-} == */decisions-dagger-arr
   msg="第47组从跨表述 GRPO 加独立评分器胜者恢复全模型训练，冻结语言前部。核对同指令的实际到达位置、评分器路径和停止证据，禁止用验证数据训练。与1124题父模型比较，保留原权重。$msg"
 elif [[ ${2:-} == */decisions-grpo*/decisions-critic-choice || ${2:-} == */decisions-grpo*/decisions-critic-choice/round-* ]]; then
   msg="第47组使用已复测的 GRPO 最佳权重与对应 AdamW，仅更新评分器。题序按父模型最佳轮接续。核对固定候选、误换、长路、英语 RxR 及训练集表现。保留原模型。"
-elif [[ ${2:-} == */decisions-masked || ${2:-} == */decisions-masked/round-* ]]; then
-  msg="第47组从监督第八轮1097题及其AdamW出发，一轮完整人工数据。只在约三分之一示范批次遮蔽区域描述，实走、评分、校准和验证输入完整。与同题序监督续训第一轮1104题逐例对照，检查物体、方向、长路及训练泛化。$msg"
+elif [[ ${2:-} == */decisions-masked || ${2:-} == */decisions-masked/* ]]; then
+  msg="第47组随机遮挡继续监督训练，核对本轮配置、抽样序号及训练数据。先分开遮区域或物体，再混合遮，实走、评分、校准和验证输入完整。与同题序纯监督、上一轮和第8轮比较，检查物体、方向、长路及训练泛化。$msg"
 elif [[ ${2:-} == */decisions-supervised || ${2:-} == */decisions-supervised/round-* ]]; then
   msg="第47组从监督最佳第八轮和AdamW小学习率再做四轮纯监督训练。检查每轮两组固定1024条训练抽查与1839条R2R未见楼、判断是否过拟合，不混入GRPO或DAgger，保留并行的决策训练。$msg"
 elif [[ -s ${2:-}/decision-phase || -s ${2:-}/../decision-phase ]]; then
@@ -58,6 +58,10 @@ case "$1" in
       [[ $(cat "$run/decision-phase") == critic-choice && $(cat "$run/../decision-phase") == grpo* ]]
       test "$(cat "$run/fixed-candidates.exit")" = 0
       roster=$(dirname "$(dirname "$run")")
+    elif [[ ${objective:-} == masked && -s "$run/decision-phase" ]]; then
+      [[ $(cat "$run/decision-phase") == masked && $(basename "$run") == decisions-masked ]]
+      roster=$(dirname "$run")
+      out="$run/continuation-02"
     elif test -s "$run/decision-phase"; then
       [[ $1 == --queue-decisions && $objective == critic-choice ]]
       [[ $(cat "$run/decision-phase") == grpo* ]]
@@ -96,7 +100,7 @@ case "$1" in
     # A completed run's watcher can still be delivering its terminal receipt.
     # Only a live worker can compete for the training slot.
     if [[ ${objective:-} != supervised ]] && ! refinement "${objective:-}" && tmux list-windows -t "$session" -F '#W' |
-        grep -v '^human-decisions-supervised-' | grep -Eq '^human-(decisions(-[a-z]+)*|controls)-(wait|fit|critic)$'; then
+        grep -v '^human-decisions-supervised-' | grep -Eq '^human-(decisions(-[a-z]+)*|continuation-02-masked|controls)-(wait|fit|critic)$'; then
       echo "Decision queue already active" >&2
       exit 1
     fi

@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 
 import keypoint_decisions as decisions
+from keypoint_masking import DescriptionSampler
 import train_human_ordered as human
 from train_human_ordered import t, world
 
@@ -26,10 +27,10 @@ EXTRA_SUPERVISED_EPOCHS = 4
 CONTROL_MEMORY_FRACTION = .175
 
 
-def selected_parent(parent, *, archive=False, policy=False, scored=False):
+def selected_parent(parent, *, archive=False, policy=False, scored=False, masked=False):
     """Must run before loading any training data, CUDA model or optimizer."""
     run = parent.parent
-    if sum((archive, policy, scored)) > 1:
+    if sum((archive, policy, scored, masked)) > 1:
         raise ValueError("Incompatible checkpoint sources")
     # A completed experiment can be read as a checkpoint archive while its
     # later, cancelled continuation stays paused. Never resume that worker.
@@ -45,6 +46,13 @@ def selected_parent(parent, *, archive=False, policy=False, scored=False):
     if archive:
         if cfg["mode"] != world.ORDERED or cfg["arm"] != "B":
             raise ValueError("Expected ordered diffusion archive B")
+    elif masked:
+        if (cfg["mode"] != "human-supervised-extension" or cfg["objective"] != "masked"
+                or cfg["grpo"] or cfg["dagger"] or cfg["critic_only"] or cfg["expansion"]
+                or not cfg["supervision_retained"] or cfg["unique_instructions"] != 30554
+                or cfg["ordered_read"] != world.ARRIVAL_READ or cfg["rates"] != RATES
+                or (run/"decision-phase").read_text().strip() != "masked"):
+            raise ValueError("Expected verified masked supervision")
     elif scored:
         if (cfg["mode"] != "human-decision-continuation" or cfg["objective"] != "critic-choice"
                 or cfg["grpo"] or cfg["dagger"] or not cfg["critic_only"] or not cfg["fixed_calibration"]
@@ -92,9 +100,11 @@ def selected_parent(parent, *, archive=False, policy=False, scored=False):
                 raise ValueError("Missing policy updates or inconsistent draw schedule")
         elif train["policy_gradient_batches"] or any(s.get("decisions") for s in train["proposals"].values()):
             raise ValueError("Unexpected non-supervised updates")
+        if masked and (train["draw_epoch"] != cfg["draw_offset"] + i or train["rates"] != RATES):
+            raise ValueError("Inconsistent masking draw or optimizer schedule")
     selected = max(rows, key=lambda row: t.k.validation_rank(row["r2r"]))
     summary = t.read(folder/"summary.json")
-    if (policy or scored) and t.k.validation_rank(t.read(folder/"best-eval/r2r/rollout.json")) != t.k.validation_rank(selected["r2r"]):
+    if (policy or scored or masked) and t.k.validation_rank(t.read(folder/"best-eval/r2r/rollout.json")) != t.k.validation_rank(selected["r2r"]):
         raise ValueError("Policy replay disagrees with its selected epoch")
     if archive:
         replay = t.read(folder/"best-eval/r2r/rollout.json")
@@ -109,17 +119,20 @@ def selected_parent(parent, *, archive=False, policy=False, scored=False):
     return cfg, summary
 
 
-def policy_critic_source(parent):
-    """Use a verified GRPO winner for scoring, and its original run for immutable inputs."""
+def continuation_source(parent, *, masked=False):
+    """Load the verified continuation and the original run's immutable inputs."""
     run = parent.parent
     roster = run.parent
     old, supervised = selected_parent(roster/"B")
-    cfg, summary = selected_parent(parent, policy=True)
+    cfg, summary = selected_parent(parent, policy=not masked, masked=masked)
     if (Path(cfg["roster_run"]) != roster or Path(cfg["initialized_from"]) != roster/"B/joint/best.pt"
             or Path(cfg["optimizer_from"]) != roster/"B/joint/best-state.pt"
             or cfg["tag"] != supervised["tag"] or cfg["scheduled"] != old["scheduled"]
             or cfg["action_targets"] != old["action_targets"] or cfg["batches"] != old["batches"]):
         raise ValueError("Policy does not descend from this supervised winner")
+    if masked and (cfg["draw_offset"] != draw_epoch(supervised)
+                   or cfg["end_epoch"] != 1 or summary["tag"] != "joint-01"):
+        raise ValueError("Expected the completed first masking epoch")
     for name in ("roster.json", "text-checks.json", "B/trainable.json"):
         if t.read(roster/name) != t.read(run/name):
             raise ValueError(f"Policy input mismatch in {name}")
@@ -130,7 +143,7 @@ def arrival_source(parent):
     """Resume the winning scorer together with the policy it actually scored."""
     run = parent.parent
     policy = run.parent / "B"
-    old, base, roster = policy_critic_source(policy)
+    old, base, roster = continuation_source(policy)
     cfg, summary = selected_parent(parent, scored=True)
     winner = t.read(run/"winner.json")
     if (Path(cfg["roster_run"]) != roster or cfg["scheduled"] != old["scheduled"]
@@ -387,6 +400,10 @@ def sources(root, parent, roster_run, *, trial):
     return old, summary, roster_run
 
 
+def draw_epoch(summary):
+    return int(summary["training"].get("draw_epoch", summary["tag"].split("-")[1]))
+
+
 def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx, arm, prior=None,
                      *, from_supervised=False):
     supervised = objective in SUPERVISED_RUNS
@@ -398,7 +415,9 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
                     and (parent.parent/"decision-phase").is_file())
     after_score = (from_supervised and objectives.arrivals and roster_run == parent.parent.parent.parent
                    and (parent.parent/"decision-phase").is_file())
-    if from_supervised and ((roster_run != parent.parent and not (after_policy or after_score)) or prior is not None
+    after_mask = (from_supervised and objective == "masked" and roster_run == parent.parent.parent
+                  and (parent.parent/"decision-phase").is_file())
+    if from_supervised and ((roster_run != parent.parent and not (after_policy or after_score or after_mask)) or prior is not None
                             or (objectives.critic_only and not objectives.choice_only)):
         raise ValueError("Continuation requires the selected policy's own data and optimizer")
     t.exit_if_paused(out)
@@ -420,12 +439,13 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
         ctx.supervised_extension = supervised
         ctx.objectives = objectives
         # Restart validation history but keep draws aligned to the winning checkpoint.
-        ctx.draw_offset = int(summary["training"].get("draw_epoch", summary["tag"].split("-")[1]))
+        ctx.draw_offset = draw_epoch(summary)
         if trial or objective in REFINEMENTS:
             ctx.end_epoch = 1
         if supervised:
-            ctx.mask_region_text = objective == "masked"
-            ctx.end_epoch = 1 if ctx.mask_region_text else EXTRA_SUPERVISED_EPOCHS
+            ctx.end_epoch = 1 if objective == "masked" else EXTRA_SUPERVISED_EPOCHS
+            if objective == "masked":
+                ctx.description_sampler = DescriptionSampler(ctx.maps.memories, len(ctx.data))
             ctx.epoch_probes = True
             ctx.graph_cache = GraphCache(limit=9 * 2**30)
             ctx.prefix_cache = world.j.FrozenPrefixCache(limit=6 * 2**30)
@@ -468,12 +488,11 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
                                if objectives.grpo else None))
             if supervised:
                 cfg.update(patience=None, epoch_train_probes=True)
-                if ctx.mask_region_text:
-                    cfg["region_mask"] = dict(
-                        input="region descriptions before graph encoding",
-                        probability=1 / world.j.REGION_MASK_INTERVAL,
-                        unit="demonstration batch", seed="region-text/{seed}",
-                        online=False, calibration=False, evaluation=False)
+                if objective == "masked":
+                    cfg["description_mask"] = ctx.description_sampler.cfg
+                    cfg["mask_round"] = 2 if after_mask else 1
+                    if after_mask:
+                        cfg["navigation_initialization"] = "preceding masking epoch and matching AdamW"
             if after_score:
                 cfg.update(navigation_initialization="verified GRPO plus selected critic and AdamW",
                            decision_source="paired STOP evidence on own executed training keypoints",
@@ -719,10 +738,14 @@ def run(root, parent, out, objective, roster_run=None, prior=None, from_supervis
         if roster_run is not None:
             raise ValueError("Arrival supervision must use the original roster")
         old, summary, roster_run = arrival_source(parent)
+    elif from_supervised and objective == "masked" and (parent.parent/"decision-phase").is_file():
+        if roster_run is not None:
+            raise ValueError("Masked supervision must use the original roster")
+        old, summary, roster_run = continuation_source(parent, masked=True)
     elif from_supervised and (parent.parent/"decision-phase").is_file():
         if objective != "critic-choice" or roster_run is not None:
             raise ValueError("A policy continuation can provide its own candidates only to the choice critic")
-        old, summary, roster_run = policy_critic_source(parent)
+        old, summary, roster_run = continuation_source(parent)
     else:
         old, summary, roster_run = sources(root, parent, roster_run, trial=not from_supervised)
     if not from_supervised:

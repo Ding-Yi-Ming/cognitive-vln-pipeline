@@ -21,9 +21,9 @@ import keypoint_replan as replan
 import keypoint_verifier as verifier
 import train_route_adaptation as t
 from keypoint_language import FrozenPrefixCache
+from keypoint_masking import check_descriptions
 from keypoint_plan import destination_loss
 from keypoint_yaw import check_view, pose_view
-from cognitive_vln.static_map.data import KINDS
 
 RATES = {"policy": 5e-6, "language": 5e-7, "critic": t.RATES["endpoint"]}
 JOINT_WEIGHT = .2
@@ -455,34 +455,15 @@ def supervision(net, encoded, b, audit, frozen, *, words=None, geometry=None):
     return loss, evidence
 
 
-REGION_MASK_INTERVAL = 3
-
-
-def mask_demonstration(seed):
-    """Separate stream so toggling augmentation cannot change the paired rollout."""
-    return random.Random(f"region-text/{seed}").randrange(REGION_MASK_INTERVAL) == 0
-
-
-def check_descriptions(base, view, hidden):
-    region = base.kind == KINDS.index("region")
-    expected = base.descriptions.masked_fill(region[:, None], 0) if hidden else base.descriptions
-    if (view.index is not base.index or view.rows is not base.rows
-            or not torch.equal(view.descriptions, expected)
-            or (hidden and torch.equal(view.descriptions, base.descriptions))):
-        raise ValueError("Incorrect training graph or region mask")
-    return dict(hidden=hidden, regions=int(region.sum()),
-                objects=int((base.kind == KINDS.index("object")).sum()))
-
-
-def training_map(ctx, net, scene, *, turns=0, hide_region_text=False):
+def training_map(ctx, net, scene, *, turns=0, text_mask=None):
     if hasattr(net, "map_encoder"):
         if ctx.encoded is not None or net.map_encoder is not ctx.maps.model:
             raise RuntimeError("Trainable map encoder cannot use a stale map or another model")
         base = ctx.maps.memories[scene]
-        if hide_region_text:
-            return net.encode(ctx.maps(base, turns=turns, hide_region_text=True))
+        if text_mask is not None:
+            return net.encode(ctx.maps(base, turns=turns, text_mask=text_mask))
         return net.encode(ctx.maps(base, turns=turns) if turns else ctx.maps(base))
-    if turns or hide_region_text:
+    if turns or text_mask is not None:
         raise ValueError("A coordinate change requires a fresh map encoding")
     return ctx.encoded[scene]
 
@@ -561,16 +542,18 @@ def decision_objectives(ctx):
     return objectives
 
 
-def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, average=None, turns=0, step=None):
+def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, average=None, turns=0,
+           step=None, text_mask=None):
     net, opt = arm.module, arm.opt
     critical = getattr(ctx, "decision_phase", False)
     objectives = decision_objectives(ctx)
-    masking = getattr(ctx, "mask_region_text", False)
+    masking = hasattr(ctx, "description_sampler")
+    if (text_mask is not None) != (masking and b.labels is not None):
+        raise ValueError("Only supervised map demonstrations may have a mask draw")
     if masking and (critical or not getattr(ctx, "supervised_only", False) or use_rl
                     or b.scene not in ctx.maps.allowed or b.scene in ctx.maps.unseen
                     or any(s.eid not in ctx.train_ids for s in b.starts)):
-        raise ValueError("Region masking requires verified supervised training data")
-    hidden = masking and b.labels is not None and mask_demonstration(seed)
+        raise ValueError("Map masking requires verified supervised training data")
     if t.human_data(ctx) and (
             use_rl or extra is not None or getattr(arm, "recover", False)
             or any(hasattr(ctx, key) for key in ("panorama", "spatial", "expansion"))):
@@ -601,7 +584,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     net.eval()
     encoded = training_map(ctx, net, b.scene, turns=turns)
     if masking and audit:
-        online_text = check_descriptions(ctx.maps.memories[b.scene], encoded.memory, False)
+        online_text = check_descriptions(ctx.maps.memories[b.scene], encoded.memory)
     geom = t.policy_pair.geometry(ctx, encoded.memory)
     reinforcement, trace = None, {}
     with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -786,7 +769,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
         # No human action targets. Decision-phase returns can still train the generator.
         supervised, evidence = feedback.new_zeros(()), {"decision": {"outcome_only": True}}
     else:
-        encoded = training_map(ctx, net, b.scene, turns=turns, hide_region_text=hidden)
+        encoded = training_map(ctx, net, b.scene, turns=turns, text_mask=text_mask)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             supervised, evidence = supervision(net, encoded, b, audit, frozen, words=words, geometry=geom)
         supervised.backward()
@@ -865,8 +848,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
             checks["map_view"] = teacher_view
         if ordered:
             if masking:
-                checks["region_text"] = dict(online=online_text, demonstration=(
-                    check_descriptions(ctx.maps.memories[b.scene], encoded.memory, hidden)
+                checks["map_text"] = dict(online=online_text, demonstration=(
+                    check_descriptions(ctx.maps.memories[b.scene], encoded.memory, text_mask)
                     if b.labels is not None else None))
             checks["policy_gradient"] = use_rl
             if decision_audit is not None:
@@ -931,7 +914,7 @@ def train_steps(ctx, arm, epoch, *, added=None):
     seen, points, batch_counts = Counter(), 0, Counter()
     added_counts, added_points = Counter(), 0
     view_counts = Counter()
-    masked = Counter()
+    masked, exposures = Counter(), Counter()
     average = None
     if added is not None:
         if len(added) != len(ctx.data):
@@ -975,15 +958,20 @@ def train_steps(ctx, arm, epoch, *, added=None):
         turns = random.Random(seed).randrange(4) if getattr(arm, "turn_maps", False) else 0
         view_counts[turns] += 1
         current = endpoint_ctx if b.labels is None else ctx
-        if getattr(ctx, "mask_region_text", False) and b.labels is not None:
-            hidden = mask_demonstration(seed)
-            key = src + ("/masked" if hidden else "/full")
+        text_mask = None
+        if hasattr(ctx, "description_sampler") and b.labels is not None:
+            sampler = ctx.description_sampler
+            text_mask = sampler.draw(b.scene, seed, step)
+            key = f"{src}/{text_mask.stage}/{text_mask.mode}"
             audit |= not masked[key]
             masked[key] += n
+            for kind, pool in sampler.pools[b.scene].items():
+                exposures[kind + "/total"] += n * len(pool)
+                exposures[kind + "/masked"] += n * len(getattr(text_mask, kind + "s"))
         if hasattr(arm, "lr_schedule"):
             arm.lr_schedule(arm.opt, (epoch - 1) * len(ctx.data) + step)
         values, checks = update(current, arm, b, seed, use_rl, deploy, audit, stats[src],
-                                extra=extra, average=average, turns=turns, step=step)
+                                extra=extra, average=average, turns=turns, step=step, text_mask=text_mask)
         total += values
         seen[src] += n
         points += int((b.labels >= 0).sum()) if b.labels is not None else 0
@@ -1030,12 +1018,11 @@ def train_steps(ctx, arm, epoch, *, added=None):
         if sum(s["own"]["paired"] for s in stats.values()) != len(ctx.walk_pairs):
             raise ValueError("Missing reciprocal instruction contrasts")
     t.check_frozen(ctx)
-    if getattr(ctx, "mask_region_text", False):
+    if hasattr(ctx, "description_sampler"):
         for src in ("r2r", "rxr"):
-            if (not 0 < masked[src+"/masked"] < seen[src]
-                    or masked[src+"/masked"] + masked[src+"/full"] != seen[src]):
+            if sum(n for k, n in masked.items() if k.startswith(src + "/")) != seen[src]:
                 raise ValueError("Incomplete demonstration masking schedule")
-        print("Region text on demonstrations", epoch, dict(masked), flush=True)
+        print("Map text on demonstrations", epoch, dict(masked), dict(exposures), flush=True)
     if critical:
         counts = sum((s["decisions"] for s in stats.values()), Counter())
         objectives.verify(counts)
@@ -1064,7 +1051,7 @@ def train_steps(ctx, arm, epoch, *, added=None):
                                             for s in stats.values()),
                 rates={g["name"]: g["lr"] for g in arm.opt.param_groups},
                 prefix_cache=caching,
-                batches_by_quarter_turn=view_counts, region_text=masked,
+                batches_by_quarter_turn=view_counts, map_text=masked, text_exposures=exposures,
                 spatial=spatial.finish() if spatial else None,
                 panorama=panorama.finish() if panorama is not None else None,
                 added=added_counts, added_points=added_points,

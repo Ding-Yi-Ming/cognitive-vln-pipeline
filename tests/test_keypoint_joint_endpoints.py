@@ -5,10 +5,11 @@ import pytest
 import torch
 
 import train_joint_endpoints as joint
+from keypoint_masking import DescriptionSampler, TextMask
 from keypoint_ranking import Proposal, targets
 
 
-def test_teacher_region_mask_is_applied_before_encoding_and_leaves_raw_map_intact():
+def test_teacher_map_mask_is_applied_before_encoding_and_leaves_raw_map_intact():
     from dataclasses import replace
     from keypoint_model import KeypointMaps, KeypointMap
 
@@ -23,36 +24,67 @@ def test_teacher_region_mask_is_applied_before_encoding_and_leaves_raw_map_intac
     maps.allowed, maps.unseen = {"train"}, {"val"}
     features = torch.arange(1., 13.).view(6, 2).requires_grad_()
     block = {key: None for key in KeypointMap.__dataclass_fields__}
-    block.update(scene="train", descriptions=features, kind=torch.tensor([0, 1, 2, 3, 4, 2]),
+    block.update(scene="train", descriptions=features, kind=torch.tensor([0, 1, 2, 1, 4, 2]),
                  rows=torch.tensor([0]), index=object())
     base = KeypointMap(**block)
     maps.memories = {"train": base, "val": replace(base, scene="val")}
     ctx = N(maps=maps, encoded=None)
     net = N(map_encoder=maps.model, encode=lambda x: x)
     original = features.detach().clone()
-    masked = joint.training_map(ctx, net, "train", hide_region_text=True)
-    assert joint.check_descriptions(base, masked, True) == dict(hidden=True, regions=2, objects=1)
-    assert masked.native[[2, 5]].count_nonzero() == 0
-    assert torch.equal(masked.local, original[[0, 1, 3, 4]].sum(0))
+    mask = TextMask("train", "mixed", (2,), (3,))
+    masked = joint.training_map(ctx, net, "train", text_mask=mask)
+    assert joint.check_descriptions(base, masked, mask) == dict(
+        stage="mixed", mode="mixed", region=dict(total=2, rows=[2]), object=dict(total=2, rows=[3]))
+    assert masked.native[[2, 3]].count_nonzero() == 0
+    assert torch.equal(masked.local, original[[0, 1, 4, 5]].sum(0))
     masked.local.sum().backward()
-    assert (features.grad[[0, 1, 3, 4]] == 1).all() and (features.grad[[2, 5]] == 0).all()
+    assert (features.grad[[0, 1, 4, 5]] == 1).all() and (features.grad[[2, 3]] == 0).all()
     assert torch.equal(joint.training_map(ctx, net, "train").descriptions, original)
+    with pytest.raises(ValueError, match="Unexpected description"):
+        joint.check_descriptions(base, masked)
+    with pytest.raises(ValueError, match="selection"):
+        joint.check_descriptions(base, masked, replace(mask, objects=(0,)))
+    with pytest.raises(ValueError, match="disagree"):
+        joint.training_map(ctx, net, "train", text_mask=replace(mask, scene="other"))
     with pytest.raises(ValueError):
-        joint.training_map(ctx, net, "val", hide_region_text=True)
+        joint.training_map(ctx, net, "val", text_mask=mask)
     with torch.no_grad(), pytest.raises(ValueError):
-        joint.training_map(ctx, net, "train", hide_region_text=True)
+        joint.training_map(ctx, net, "train", text_mask=mask)
     maps.eval()
     with pytest.raises(ValueError):
-        joint.training_map(ctx, net, "train", hide_region_text=True)
+        joint.training_map(ctx, net, "train", text_mask=mask)
 
 
 def test_mask_draws_are_independent_of_training_randomness():
     import random
     state, rng = random.getstate(), torch.get_rng_state()
-    decisions = [joint.mask_demonstration(seed) for seed in range(2124)]
-    assert 600 < sum(decisions) < 800
-    assert decisions == [joint.mask_demonstration(seed) for seed in range(2124)]
+    scene = N(kind=torch.tensor([0, 3, 4] + [2] * 100 + [1] * 100))
+    sampler = DescriptionSampler({"a": scene}, 2124)
+    decisions = [sampler.draw("a", i, i+1) for i in range(2124)]
+    assert decisions == [sampler.draw("a", i, i+1) for i in range(2124)]
+    assert {m.mode for m in decisions[:708]} == {"full", "region", "object"}
+    assert {m.mode for m in decisions[708:]} == {"full", "mixed"}
+    assert 600 < sum(m.mode == "full" for m in decisions) < 800
+    for i, m in enumerate(decisions):
+        assert m.stage == ("single" if i < 708 else "mixed")
+        assert not m.regions or (40 if i < 708 else 20) <= len(m.regions) <= (95 if i < 708 else 80)
+        assert not m.objects or (10 if i < 708 else 5) <= len(m.objects) <= (40 if i < 708 else 35)
+        assert set(m.regions) <= set(range(3, 103)) and set(m.objects) <= set(range(103, 203))
+        assert len(set(m.regions + m.objects)) == len(m.regions) + len(m.objects)
+    assert len({len(m.regions) for m in decisions}) > 40
+    assert len({len(m.objects) for m in decisions}) > 20
     assert random.getstate() == state and torch.equal(torch.get_rng_state(), rng)
+
+
+@pytest.mark.parametrize("kinds", ([0], [0, 2], [1, 2], [1, 1, 2], [1, 2, 2, 2]))
+def test_masking_keeps_evidence_in_tiny_scenes(kinds):
+    sampler = DescriptionSampler({"s": N(kind=torch.tensor(kinds))}, 48)
+    for i in range(48):
+        m = sampler.draw("s", i, i+1)
+        assert len(m.regions) <= max(0, kinds.count(2)-1)
+        assert len(m.objects) <= max(0, kinds.count(1)-1)
+    with pytest.raises(ValueError, match="schedule"):
+        sampler.draw("s", 1, 49)
 
 
 def test_ordered_checkpoints_share_one_file_and_survive_next_update(tmp_path):

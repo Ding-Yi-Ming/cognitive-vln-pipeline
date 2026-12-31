@@ -631,22 +631,73 @@ def test_policy_critic_checks_lineage_replay_and_actual_updates(tmp_path):
         put(folder/"best-eval/r2r/rollout.json", row["r2r"])
     with pytest.raises(ValueError, match="human supervision"):
         phase.selected_parent(policy/"B")
-    original, winner, source = phase.policy_critic_source(policy/"B")
+    original, winner, source = phase.continuation_source(policy/"B")
     assert not original["grpo"] and winner["training"]["draw_epoch"] == 2 and source == tmp_path
     with pytest.raises(ValueError, match="only to the choice critic"):
         phase.run(tmp_path, policy/"B", tmp_path/"trial", "dagger", from_supervised=True)
     put(policy/"roster.json", ["changed"])
     with pytest.raises(ValueError, match="input mismatch"):
-        phase.policy_critic_source(policy/"B")
+        phase.continuation_source(policy/"B")
     put(policy/"roster.json", ["same"])
     put(folder/"best-eval/r2r/rollout.json", dict(row["r2r"], counts={"success": 1}, success=1/1839))
     with pytest.raises(ValueError, match="replay"):
-        phase.policy_critic_source(policy/"B")
+        phase.continuation_source(policy/"B")
     put(folder/"best-eval/r2r/rollout.json", row["r2r"])
     row["training"]["policy_gradient_batches"] = 0
     put(folder/"epochs.jsonl", row)
     with pytest.raises(ValueError, match="policy updates"):
-        phase.policy_critic_source(policy/"B")
+        phase.continuation_source(policy/"B")
+
+
+def test_random_masks_resume_the_completed_specialist_even_if_it_did_not_win(tmp_path):
+    import json
+    import train_human_decisions as phase
+
+    def put(p, data):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data))
+
+    continuation = tmp_path/"decisions-masked"
+    for run in (tmp_path, continuation):
+        child = run == continuation
+        folder = run/"B/joint"
+        for s in ("runner", "preflight", "features", "fit", "verify", "B/verify", "select"):
+            put(run/f"{s}.exit", 0)
+        for name in ("roster.json", "B/trainable.json", "text-checks.json"):
+            put(run/name, ["same"])
+        cfg = dict(mode="human-supervised-ordered", grpo=False, dagger=False, expansion=False,
+                   unique_instructions=30554, batches=2124, scheduled={"r2r": 30554},
+                   action_targets=109802, ordered_read=phase.world.ARRIVAL_READ)
+        training = dict(examples=cfg["scheduled"], points=109802, batches=2124, added={},
+                        proposals={}, policy_gradient_batches=0)
+        if child:
+            (run/"decision-phase").write_text("masked")
+            cfg.update(mode="human-supervised-extension", objective="masked", critic_only=False,
+                       supervision_retained=True, roster_run=str(tmp_path), tag="joint-01",
+                       initialized_from=str(tmp_path/"B/joint/best.pt"),
+                       optimizer_from=str(tmp_path/"B/joint/best-state.pt"),
+                       draw_offset=1, end_epoch=1, rates=phase.RATES)
+            training.update(draw_epoch=2, rates=phase.RATES)
+        score = 900 - int(child)
+        row = dict(training=training, tag="joint-01",
+                   r2r=dict(split="val_unseen", episodes=1839, counts={"success": score},
+                            success=score/1839, spl=.4, ndtw=.3))
+        put(run/"config.json", cfg)
+        put(run/"winner.json", dict(winner="B", checkpoint=str(folder/"best.pt"), beats_parent=False))
+        put(folder/"selection.json", dict(stop=True, epochs=1, best="joint-01"))
+        for name in ("epochs.jsonl", "best.json", "summary.json"):
+            put(folder/name, row)
+        put(folder/"best-eval/checkpoint.json", dict(tag="joint-01"))
+        put(folder/"best-eval/r2r/rollout.json", row["r2r"])
+    _, summary, roster = phase.continuation_source(continuation/"B", masked=True)
+    assert roster == tmp_path and phase.draw_epoch(summary) == 2
+    assert summary["r2r"]["counts"]["success"] == 899
+    put(continuation/"config.json", dict(cfg, optimizer_from=str(tmp_path/"wrong")))
+    with pytest.raises(ValueError, match="descend"):
+        phase.continuation_source(continuation/"B", masked=True)
+    put(continuation/"config.json", dict(cfg, draw_offset=0))
+    with pytest.raises(ValueError, match="schedule"):
+        phase.continuation_source(continuation/"B", masked=True)
 
 
 def test_wrong_epoch_adam_moments_are_rejected(tmp_path):
@@ -722,21 +773,26 @@ def test_partial_probe_traces_are_complete_and_match_score_inputs(tmp_path):
         assert [json.loads(row)["episode"] for row in stream] == [1, 2]
 
 
-@pytest.mark.parametrize("objective", ["grpo", "grpo-stop", "grpo-peer", "supervised", "masked",
+@pytest.mark.parametrize("objective", ["grpo", "grpo-stop", "grpo-peer", "supervised", "masked", "masked-next",
                                       "dagger-selected", "critic-choice"])
 def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_path, monkeypatch, objective):
     import json
     import train_human_decisions as phase
 
     run = tmp_path/"human"
-    parent = run/"B"
+    next_mask = objective == "masked-next"
+    parent = run/"decisions-masked/B" if next_mask else run/"B"
     folder = parent/"joint"
-    out = run/f"decisions-{objective}"
+    out = parent.parent/"continuation-02" if next_mask else run/f"decisions-{objective}"
     (folder/"best-eval/r2r").mkdir(parents=True)
     (out/"B").mkdir(parents=True)
     (out/"B/baseline").symlink_to(tmp_path/"archive")
+    if next_mask:
+        objective = "masked"
+        (parent.parent/"decision-phase").write_text(objective)
     old = dict(unique_instructions=1, reference_metrics=str(tmp_path/"archive/joint/summary.json"))
     for path in (out, run):
+        (path/"B").mkdir(exist_ok=True)
         for file in ("config.json", "B/config.json", "text-checks.json", "B/trainable.json", "roster.json"):
             (path/file).write_text(json.dumps(old))
     model = torch.nn.Module()
@@ -751,13 +807,15 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
     opt.zero_grad(set_to_none=True)
     target = model.reader.weight.detach().clone()
     summary = dict(tag="joint-08", training=dict(draw_epoch=8), r2r=dict(counts=dict(success=1097)))
+    if next_mask:
+        summary.update(tag="joint-01", training=dict(draw_epoch=9))
     state = dict(tag=summary["tag"], weights=model.state_dict())
     torch.save(state, folder/"best.pt")
     torch.save(dict(**state, optimizer=opt.state_dict()), folder/"best-state.pt")
     with torch.no_grad():
         model.reader.weight.zero_()
     opt.state.clear()
-    ctx = N(net=model, out=out/"B", maps=N(training=False), supervised_only=True,
+    ctx = N(net=model, out=out/"B", maps=N(training=False, memories={}), supervised_only=True,
             data=[N(starts=[N(eid="a")])], end_epoch=None)
     arm = N(module=model, opt=opt, lr_schedule=True)
     if objective == "critic-choice":
@@ -767,17 +825,23 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
         assert p == parent and not archive
         return old, summary
     monkeypatch.setattr(phase, "selected_parent", selected)
+    if next_mask:
+        def next_epoch(p, *, masked):
+            assert p == parent and masked
+            return old, summary, run
+        monkeypatch.setattr(phase, "continuation_source", next_epoch)
     monkeypatch.setattr(phase.human, "make_training_arm", lambda *a, **kw: (ctx, arm))
     monkeypatch.setattr(phase.world, "audit", lambda *args: dict(success=1097))
     called = []
     def check_fit(root, reference, path, arms, epoch):
         assert reference == parent and path == out and epoch == 0
         assert arms[0][1] is arm and arms[0][0] is ctx
-        assert ctx.draw_offset == 8
+        assert ctx.draw_offset == (9 if next_mask else 8)
         if objective in ("supervised", "masked"):
             assert not ctx.decision_phase and ctx.supervised_only
             assert ctx.epoch_probes and ctx.end_epoch == (1 if objective == "masked" else 4)
-            assert ctx.mask_region_text == (objective == "masked") and ctx.objectives == d.SUPERVISED
+            assert hasattr(ctx, "description_sampler") == (objective == "masked")
+            assert ctx.objectives == d.SUPERVISED
         elif objective in phase.REFINEMENTS:
             assert ctx.end_epoch == 1 and ctx.decision_phase and not ctx.supervised_only
             assert ctx.objectives == d.OBJECTIVES[objective]
@@ -798,17 +862,19 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
     for name in ("critic", "joint", "controls"):
         with pytest.raises(ValueError, match="one tested"):
             phase.run(tmp_path, parent, out, name, from_supervised=True)
-    with pytest.raises(ValueError, match="Separate rosters"):
+    with pytest.raises(ValueError, match="only to the choice critic" if next_mask else "Separate rosters"):
         phase.run(tmp_path, parent, out, "grpo", from_supervised=True, roster_run=tmp_path)
     phase.run(tmp_path, parent, out, objective, from_supervised=True)
     assert called == [True]
     cfg = json.loads((out/"config.json").read_text())
-    assert cfg["optimizer_from"] == str(folder/"best-state.pt") and cfg["draw_offset"] == 8
+    assert cfg["optimizer_from"] == str(folder/"best-state.pt") and cfg["draw_offset"] == (9 if next_mask else 8)
     if objective == "masked":
-        assert cfg["region_mask"]["probability"] == 1 / 3
-        assert not any(cfg["region_mask"][key] for key in ("online", "calibration", "evaluation"))
+        assert cfg["description_mask"]["full_probability"] == 1 / 3
+        assert cfg["mask_round"] == (2 if next_mask else 1)
+        assert cfg["roster_run"] == str(run)
+        assert not any(cfg["description_mask"][key] for key in ("online", "calibration", "evaluation"))
     else:
-        assert "region_mask" not in cfg
+        assert "description_mask" not in cfg
     assert cfg["supervision_retained"] == (objective != "critic-choice")
     assert cfg["grpo"] == (cfg["online_policy_weight"] > 0) == objective.startswith("grpo")
     assert cfg["compare_omitted_stop"] == (objective == "grpo-stop")
