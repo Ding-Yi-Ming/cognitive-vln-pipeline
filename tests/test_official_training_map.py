@@ -297,7 +297,8 @@ class OfficialTrainingMap(unittest.TestCase):
             p = Path(tmp)/"fixture.house"
             p.write_text(HOUSE)
             house = read_house(p)
-        removed = [("wall", "wall"), ("ceiling", "ceiling"), ("roof", "ceiling"),
+        removed = [("wall", "wall"), ("wall behind door", "wall"),
+                   ("ceiling", "ceiling"), ("roof", "ceiling"),
                    ("floor", "floor"), ("shower wall", "shower"), ("tiled floor", "misc")]
         kept = [("ceiling fan", "objects"), ("ceiling light", "lighting"), ("wall art", "picture"),
                 ("wall clock", "objects"), ("floor lamp", "lighting"), ("rug", "floor"),

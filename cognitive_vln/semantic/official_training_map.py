@@ -408,7 +408,8 @@ def background_surface(raw, coarse):
     name, group = normalize_label(raw), normalize_label(coarse)
     # Check nouns, not substrings. MP3D also files rugs and mats under floor.
     head = name.replace("\\", "/").split("/", 1)[0].strip()
-    noun = head.rsplit(" ", 1)[-1]
+    # In "wall behind door" the door locates the annotated wall.
+    noun = head.partition(" behind ")[0].rsplit(" ", 1)[-1]
     if noun in {"rug", "carpet", "mat", "matt", "doormat", "runner", "lamp", "light",
                 "fan", "clock", "painting", "art", "window", "door", "mirror"}:
         return None
