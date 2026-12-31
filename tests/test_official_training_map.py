@@ -274,7 +274,7 @@ class OfficialTrainingMap(unittest.TestCase):
         with self.assertRaises(ValueError):
             training_scenes("val_unseen/val_unseen.json.gz")
 
-    def test_single_nearest_landing_and_region_geometry(self):
+    def test_landing_export_and_region_geometry(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)/"fixture.house"
             p.write_text(HOUSE)
@@ -282,8 +282,14 @@ class OfficialTrainingMap(unittest.TestCase):
         data, audit = convert(house, FlatPathfinder(), "mp3d/fixture/fixture.glb", split="test")
         self.assertFalse(data["source"]["official_training_only"])
         self.assertTrue(data["source"]["official_reference_only"])
-        self.assertEqual(audit["approach_candidates"], 1)
-        self.assertEqual(audit["exported_approaches"], 1)
+        self.assertEqual(audit["approach_candidates"], audit["exported_approaches"])
+        self.assertEqual(audit["exported_entities"], 1)
+        obj = data["semantic"]["entities"]["s00000"]
+        self.assertEqual(obj["anchor"], obj["targets"][0]["node"])
+        self.assertEqual([t["node"] for t in obj["targets"]],
+                         [q["node"] for q in audit["approach_stages"]["s00000"]["landings"]])
+        for t in obj["targets"]:
+            self.assertIn("s00000", data["geometry"]["nodes"][t["node"]]["entities"])
         self.assertEqual(audit["exported_approaches"], len(data["semantic"]["entities"]["s00000"]["targets"]))
         region = data["semantic"]["regions"]["mp3d_r0_f0"]
         np.testing.assert_allclose(region["position"], [1,0,1])
@@ -341,7 +347,8 @@ class OfficialTrainingMap(unittest.TestCase):
         floor.nav[floor.index([.95, 0, .55])[0], :] = False
         def bind():
             return object_targets(obj, nodes, nodes, floors, floor_y=0., walls=WallIndex([]))
-        self.assertEqual([t["node"] for t in bind()], ["near"])
+        self.assertEqual([t["node"] for t in bind()], ["near", "far"])
+        self.assertEqual([t["approach_role"] for t in bind()], ["primary", "alternative"])
         nodes["near"]["navigation_attributes"] = {"can_stop": False}
         self.assertEqual([t["node"] for t in bind()], ["far"])
         nodes["far"]["navigation_attributes"] = {"can_traverse": False}
@@ -363,9 +370,10 @@ class OfficialTrainingMap(unittest.TestCase):
         self.assertEqual(stats["wall_rejections"], ["near"])
         self.assertEqual([t["node"] for t in targets], ["far"])
         self.assertFalse(object_targets(obj, ["near"], nodes, floors, floor_y=0., walls=WallIndex(wall)))
-        for shift in [[0, 3, 0], [0, 0, .6], [.4, 0, 0]]:
-            t, = object_targets(obj, nodes, nodes, floors, floor_y=0., walls=WallIndex(wall + shift))
-            self.assertEqual(t["node"], "near")
+        for shift, expected in [([0, 3, 0], ["near", "far"]), ([0, 0, .6], ["near", "far"]),
+                                ([.4, 0, 0], ["near"])]:  # now on the far side
+            targets = object_targets(obj, nodes, nodes, floors, floor_y=0., walls=WallIndex(wall + shift))
+            self.assertEqual([t["node"] for t in targets], expected)
         self.assertTrue(WallIndex(wall).crosses([.85, 0., .1], [.85, 1.2]))
 
     def test_no_distant_landing_when_nearby_stop_is_across_a_wall(self):
@@ -383,6 +391,19 @@ class OfficialTrainingMap(unittest.TestCase):
         target, = object_targets(obj, nodes, nodes, [floor], floor_y=0., walls=wall)
         self.assertEqual(target["approach_quality"], "nearest")
         self.assertEqual(target["node"], "distant")
+        nodes["farther"] = dict(position=[3.5, 0., .5], floor=0, adjacent=["e"])
+        self.assertEqual(object_targets(obj, nodes, nodes, [floor], floor_y=0., walls=wall), [target])
+        # A long object can be approached from both ends. Do not keep distant
+        # fallbacks, blocked alternatives, or duplicate input points.
+        obj.update(center=np.array([4., 1., .5]), radii=np.array([1.5, .5, .1]))
+        nodes["end"] = dict(position=[6., 0., .5], floor=0, adjacent=["e"])
+        nodes["remote"] = dict(position=[7., 0., .5], floor=0, adjacent=["e"])
+        both = object_targets(obj, [*nodes, "end"], nodes, [floor], floor_y=0., walls=wall)
+        self.assertEqual([t["node"] for t in both], ["farther", "distant", "end"])
+        self.assertEqual([t["approach_role"] for t in both], ["primary", "alternative", "alternative"])
+        barrier = WallIndex([[[5.75, 0, 0], [5.75, 2, 0], [5.75, 0, 1]]])
+        same_side = object_targets(obj, nodes, nodes, [floor], floor_y=0., walls=barrier)
+        self.assertEqual(same_side, both[:2])
 
     def test_wall_mesh_uses_instance_id_and_converts_axes(self):
         import struct
@@ -466,8 +487,12 @@ class OfficialTrainingMap(unittest.TestCase):
                 sem = data["semantic"]
                 self.assertEqual(sem["regions"]["mp3d_r0_f0"]["entities"], ["s00000", "s00001"])
                 for eid, obj in sem["entities"].items():
-                    self.assertEqual(len(obj["targets"]), 1)
-                    self.assertIn(eid, data["geometry"]["nodes"][obj["anchor"]]["entities"])
+                    stops = [t["node"] for t in obj["targets"]]
+                    self.assertGreater(len(stops), 1)
+                    self.assertEqual(len(stops), len(set(stops)))
+                    self.assertEqual(stops[0], obj["anchor"])
+                    for n in stops:
+                        self.assertIn(eid, data["geometry"]["nodes"][n]["entities"])
                 if x == ".45":
                     self.assertEqual(sem["entities"]["s00000"]["anchor"], sem["entities"]["s00001"]["anchor"])
 
@@ -490,7 +515,8 @@ class OfficialTrainingMap(unittest.TestCase):
         room = dict(polygons=[(0., polygon), (3., polygon)])
         y = object_floor(obj, room)
         self.assertEqual(y, 0.)
-        target, = object_targets(obj, nodes, nodes, [floor], floor_y=y, walls=WallIndex([]))
+        target, alternative = object_targets(obj, nodes, nodes, [floor], floor_y=y, walls=WallIndex([]))
+        self.assertEqual(alternative["node"], "center")
         self.assertEqual(target["node"], "tip")
         self.assertFalse(target.get("geometry_verified"))
         self.assertAlmostEqual(target["approach_range_m"], .1)

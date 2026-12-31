@@ -37,7 +37,7 @@ from .navigation_protocol import NAVIGATION_POLICIES, NAVIGATION_PROTOCOL, OFFIC
 from .online_semantic_transfer import _attribute
 from .verified_instance_labeling import _category as physical_category
 
-SEMANTIC_POLICY = "mp3d_nearest_landing_v5"
+SEMANTIC_POLICY = "mp3d_footprint_landings_v6"
 ROOMS = dict(zip("abcdefghijklmnoprstuvwxyz", (
     "bathroom", "bedroom", "closet", "dining room", "entryway", "family room",
     "garage", "hallway", "library", "laundry room", "kitchen", "living room",
@@ -351,16 +351,16 @@ def object_floor(obj, room, positions=()):
 
 
 def object_targets(obj, candidates, nodes, floors, *, floor_y, walls, stats=None, blocked=None):
-    """Bind one existing safe stop. A binding never creates an extra movement."""
+    """Bind all safe near stops, falling back to just the closest local stop."""
     if blocked is None:
         blocked = {f.id: f.blocked for f in floors}
     stats = stats if stats is not None else {}
     stats.update(candidates=len(candidates), floor_y=floor_y, same_floor=0,
-                 safe=0, local=0, wall_rejections=[])
+                 safe=0, local=0, wall_rejections=[], landings=[])
     if floor_y is None:
         return []
     safe = []
-    for n in candidates:
+    for n in dict.fromkeys(candidates):
         row = nodes[n]
         floor = floors[row["floor"]]
         if abs(row["position"][1] - floor_y) > .45:
@@ -391,16 +391,24 @@ def object_targets(obj, candidates, nodes, floors, *, floor_y, walls, stats=None
     # After rejecting a wall do not attach an object to the far end of a hall.
     local = np.flatnonzero(gaps <= POINT_PREFERRED_M)
     stats["local"] = len(local)
+    targets = []
     for i in sorted(local, key=lambda i: (gaps[i], center[i], safe[i])):
+        if targets and gaps[i] > NEAR_M:
+            break
         n = safe[i]
         if walls.crosses(nodes[n]["position"], closest[i]):
             stats["wall_rejections"].append(n)
             continue
-        stats.update(node=n, gap_m=float(gaps[i]), contact_xz=closest[i].tolist())
-        return [approach_fact(nodes, obj["center"], n, status="official_nearest_landing",
-                approach_quality="near" if gaps[i] <= NEAR_M else "nearest",
-                approach_role="primary", approach_range_m=round(float(gaps[i]), 3))]
-    return []
+        landing = dict(node=n, gap_m=float(gaps[i]), contact_xz=closest[i].tolist())
+        if not targets:
+            stats.update(landing)
+        stats["landings"].append(landing)
+        targets.append(approach_fact(
+            nodes, obj["center"], n, status="official_footprint_landing",
+            approach_quality="near" if gaps[i] <= NEAR_M else "nearest",
+            approach_role="alternative" if targets else "primary",
+            approach_range_m=round(float(gaps[i]), 3)))
+    return targets
 
 
 def background_surface(raw, coarse):
@@ -807,7 +815,8 @@ def populate_map(house, pf, scene, native, cell, radius, episodes, split):
         if row["category"] == "area":
             row["category"] = None  # A geometric partition has no annotated room class.
     compact["source"]["region_geometry"] = "navmesh_raster_centroid_and_xz_bounds"
-    audit["approach_method"] = "nearest_safe_footprint_same_floor_wall_mesh"
+    audit["approach_method"] = "safe_footprint_landings_same_floor_wall_mesh"
+    audit["near_landing_range_m"] = NEAR_M
     audit["navigation_region_policy"] = compact["source"]["navigation_region_policy"]
     audit["approach_candidates"] = sum(len(o["targets"]) for o in entities.values())
     audit["exported_approaches"] = sum(len(o["targets"]) for o in final["entities"].values())
@@ -818,9 +827,9 @@ def populate_map(house, pf, scene, native, cell, radius, episodes, split):
         obj = final["entities"].get(eid)
         counts["exported"] = len(obj["targets"]) if obj else 0
         if counts.get("node") is not None:
-            if (counts["exported"] != 1 or obj["targets"][0]["node"] != counts["node"]
-                    or obj["anchor"] != counts["node"]):
-                raise ValueError(f"Lost nearest landing for {eid}")
+            if (not obj or obj["anchor"] != counts["node"]
+                    or [t["node"] for t in obj["targets"]] != [p["node"] for p in counts["landings"]]):
+                raise ValueError(f"Lost landing for {eid}")
             counts["result"] = "kept"
         else:
             counts["result"] = next((reason for stage, reason in (

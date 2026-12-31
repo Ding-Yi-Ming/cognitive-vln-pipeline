@@ -204,7 +204,7 @@ if [[ $7 == full || $7 == replan ]]; then
   trap 'rc=$?; printf "%s\n" "$rc" >"$out/surface.exit"; exit "$rc"' ERR
   test ! -e "$out/user-paused.json"
   "$root/.model/bin/python" "$out/code/keypoint_surface_evaluation.py" \
-    "$root/runs/v3_research/diffusion-landing-v7" "$4" "$out/joint/best.pt" "$out/complete-map"
+    "$root/runs/v3_research/diffusion-landing-v8" "$4" "$out/joint/best.pt" "$out/complete-map"
   printf '0\n' >"$out/surface.exit"
 fi
 date -u

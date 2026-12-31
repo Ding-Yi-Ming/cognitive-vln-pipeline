@@ -242,9 +242,13 @@ def compact_navigation_map(data, *, pruning_audit=None):
         entities = {eid: obj for eid, obj in entities.items() if obj["targets"]}
         bindings = {n: set() for n in nodes}
         for eid, obj in entities.items():
-            if len(obj["targets"]) != 1 or obj["anchor"] != obj["targets"][0]["node"]:
-                raise ValueError(f"Expected one official landing for {eid}")
-            bindings[obj["anchor"]].add(eid)
+            stops = {t["node"] for t in obj["targets"]}
+            if len(stops) != len(obj["targets"]):
+                raise ValueError(f"Duplicate official landing for {eid}")
+            if obj["anchor"] != obj["targets"][0]["node"]:
+                raise ValueError(f"Lost official anchor for {eid}")
+            for node in stops:
+                bindings[node].add(eid)
     else:
         bindings = _select_node_landmarks(entities, sem.get("entities", {}), data["decision_graph"], nodes, pruning_audit)
     # Finalize ownership only after filtering, same-name selection and pruning.
@@ -257,7 +261,10 @@ def compact_navigation_map(data, *, pruning_audit=None):
                 for rid, row in table.items()}
     regions = region_table(sem.get("regions", {}))
     groups = region_table(sem.get("region_groups", {}))
-    assigned = _bind_navigation_regions(entities, sem.get("entities", {}), nodes, regions, groups, already_bound)
+    # The official anchor fixes the room. Extra stops across an open
+    # threshold give access to the object without moving it to another room.
+    assigned = _bind_navigation_regions(entities, sem.get("entities", {}), nodes, regions, groups,
+                                        already_bound or official)
     # Run once on the final bindings. A discarded member can rule out a
     # transitive merge, and its evidence is absent on a second export.
     if official:

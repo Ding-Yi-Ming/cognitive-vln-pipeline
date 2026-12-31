@@ -10,10 +10,10 @@ from keypoint_candidate_sweep import read
 from keypoint_wait import exit_if_paused
 
 SOURCES = ("r2r", "rxr")
-COMPLETE = "diffusion-landing-v7"
-ROUTES = "landing-v7-aligned"
-STOPS = "landing-v7-stops"
-POOL = "human-landing-v7"
+COMPLETE = "diffusion-landing-v8"
+ROUTES = "landing-v8-aligned"
+STOPS = "landing-v8-stops"
+POOL = "human-landing-v8"
 
 
 def properties(path):
@@ -48,13 +48,16 @@ def check_landmarks(cfg, sc, record):
     rows = (d["node_kind"] == KINDS.index("object")).nonzero().flatten().tolist()
     ids = {d["node_ids"][i] for i in rows}
     portals = int((d["node_kind"] == KINDS.index("portal")).sum())
+    approaches = d["object_approach_index"]
     if (len(ids) != len(rows) or ids != expected.keys()
+            or approaches.shape[1] != audit["exported_approaches"]
+            or approaches[0].unique().numel() != audit["exported_entities"]
             or len(rows) != audit["exported_entities"] + audit["context_landmarks"]
             or not d["coordinate_valid"][rows].all()
             or not all(d["records"]["texts"][i].strip() for i in rows)):
         raise ValueError(f"Incomplete semantic map in {sc}: {sorted(expected.keys()-ids)[:8]}")
     return dict(raw=audit["official_objects"], kept=len(ids), geometry_only=len(surfaces),
-                approaches=audit["exported_entities"],
+                approaches=audit["exported_approaches"], bound_objects=audit["exported_entities"],
                 context=audit["context_landmarks"], unassigned=audit["context_without_region"],
                 portals=portals, versions=input_versions(cfg, sc))
 

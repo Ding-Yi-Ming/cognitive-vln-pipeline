@@ -66,19 +66,38 @@ def build(job):
         raise ValueError(f"Lost or repeated landmark in {scene}")
     landings = audit["approach_stages"]
     assigned = {eid for eid, row in landings.items() if row["result"] == "kept"}
-    if assigned != physical_ids or len(assigned) != audit["exported_approaches"]:
-        raise ValueError(f"Incomplete nearest landings in {scene}")
+    if assigned != physical_ids:
+        raise ValueError(f"Incomplete landing census in {scene}")
+    expected = set()
     for eid, obj in raw["semantic"]["entities"].items():
         node = obj["anchor"]
-        point = raw["geometry"]["nodes"][node]
         stage = landings[eid]
-        if (len(obj["targets"]) != 1 or obj["targets"][0]["node"] != node
-                or node != stage["node"] or eid not in point["entities"]
-                or obj["region"] not in point["regions"]
-                or abs(point["position"][1] - stage["floor_y"]) > .45
-                or node in stage["wall_rejections"]):
-            raise ValueError(f"Invalid nearest landing in {scene}/{eid}")
+        targets = obj["targets"]
+        if (not targets or len(targets) != stage["exported"] or targets[0]["node"] != node
+                or node != stage["node"] or obj["region"] not in raw["geometry"]["nodes"][node]["regions"]):
+            raise ValueError(f"Invalid primary landing in {scene}/{eid}")
+        for i, (t, proof) in enumerate(zip(targets, stage["landings"], strict=True)):
+            n = t["node"]
+            point = raw["geometry"]["nodes"][n]
+            gap = proof["gap_m"]
+            near = gap <= audit["near_landing_range_m"]
+            if (n != proof["node"] or (eid, n) in expected or eid not in point["entities"]
+                    or t["approach_role"] != ("primary" if i == 0 else "alternative")
+                    or t["approach_quality"] != ("near" if near else "nearest")
+                    or not 0 <= gap <= audit["max_landing_range_m"]
+                    or (not near and len(targets) != 1)
+                    or abs(point["position"][1] - stage["floor_y"]) > .45
+                    or n in stage["wall_rejections"]):
+                raise ValueError(f"Invalid landing in {scene}/{eid}/{n}")
+            expected.add((eid, n))
     idx = build_index(g)
+    paths = g["edge"][:, g["rel"] == RELATIONS.index("approach_geometry")]
+    to_node = dict(paths.T.tolist())
+    pairs = idx["object_approach_index"].T.tolist()
+    if (len(expected) != audit["exported_approaches"] or len(pairs) != len(expected)
+            or len(to_node) != paths.shape[1] or len(to_node) != len(pairs)
+            or {(g["ids"][o], g["ids"][to_node[p]]) for o, p in pairs} != expected):
+        raise ValueError(f"Lost or repeated landing in indexed map for {scene}")
     nodes = raw["geometry"]["nodes"]
     positions = g["x"][:, :3].contiguous()
     rows = (g["kind"] == KINDS.index("geometry")).nonzero().flatten().tolist()
