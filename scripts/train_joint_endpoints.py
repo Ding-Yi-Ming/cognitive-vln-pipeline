@@ -553,6 +553,7 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
     matched = getattr(arm, "matched_five", False)
     sources = None
     fork_pairs, captured, decision_audit, peer_audit = None, None, None, None
+    arrivals = None
     critic_step, choice_audit, pair_audit = True, None, None
     if critical:
         if (not ordered or not matched or not walking or b.scene not in ctx.maps.allowed
@@ -623,18 +624,28 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
                 fork_pairs, pair_audit = decisions.hard_pairs(
                     groups, [stops[s.eid] for s in b.starts],
                     decisions.observations_for(state), stats["decisions"], audit, likelihood)
-            if objectives.selected_only:
+            if objectives.selected_only or objectives.arrivals:
                 # Decide which mistake belongs to this policy before the
                 # verifier has been trained against this batch's answers.
                 with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
                     captured.append(net.critic.eval()(*examples[0][0]))
+                    if objectives.arrivals:
+                        arrival_scores = net.selection_scores(captured[0])
+                        arrival_pairs, arriving = decisions.arrival_pairs(
+                            state.index, b.starts, groups, stops, arrival_scores, net.budget)
+                        arrivals = decisions.arrival_columns(arrival_pairs, examples[0][0], state.index)
+                        stats["decisions"].update(arriving)
+                        if arrivals is not None and not torch.equal(
+                                hits[arrivals].bool().view(-1, 2),
+                                hits.new_tensor([[True, False]], dtype=torch.bool).expand(len(arrival_pairs), 2)):
+                            raise ValueError("Mismatched positive and negative STOP outcomes")
             if objectives.choice_only:
                 critic, critic_step, choice_audit = verifier.fit_choices(
                     net.critic.eval(), ctx.reference_critic, examples[0], net.selection_weights,
                     stats["decisions"], audit)
             else:
                 critic = verifier.verification_loss(net.critic.train(), examples, verification, True,
-                                                     fork_pairs=fork_pairs)
+                                                     fork_pairs=fork_pairs, arrivals=arrivals)
         elif retrain:
             items = replan.train_review(net, state, b, groups, examples, stops, geom, deploy, audit)
             reviewed, review_audit = replan.review_loss(net.critic.train(), items, audit)
@@ -686,7 +697,8 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
         with torch.autocast("cuda", dtype=torch.bfloat16):
             feedback = (verifier.verification_loss(net.critic, examples, verification, False,
                                                     fork_pairs=fork_pairs,
-                                                    capture=None if objectives.selected_only else captured)
+                                                    capture=None if objectives.selected_only or objectives.arrivals
+                                                    else captured, arrivals=arrivals)
                         if walking else score_loss(net.critic, examples, False, listwise=matched))
             loss = JOINT_WEIGHT * feedback
             if reinforcement is not None:
@@ -697,12 +709,25 @@ def update(ctx, arm, b, seed, use_rl, deploy, audit, stats, *, extra=None, avera
         if captured is not None:
             # Separate autocast cache from earlier no-grad proposal generation.
             with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
-                extra_loss, decision_audit = decisions.learn(
-                    net, state, b, groups, captured[0], seed, step, stats["decisions"], audit,
-                    objectives=objectives)
+                if objectives.arrivals:
+                    extra_loss, decision_audit = decisions.learn_arrivals(
+                        net, state, arrival_pairs, arriving, audit)
+                    if audit:
+                        decision_audit["scores"] = arrival_scores.tolist()
+                        if arrivals is not None:
+                            decision_audit["columns"] = arrivals[1].tolist()
+                else:
+                    extra_loss, decision_audit = decisions.learn(
+                        net, state, b, groups, captured[0], seed, step, stats["decisions"], audit,
+                        objectives=objectives)
                 loss = loss + extra_loss
             if audit:
                 decision_audit["hard_pairs"] = pair_audit if objectives.hard_pairs else []
+                if objectives.arrivals and arrivals is not None:
+                    grad, = torch.autograd.grad(extra_loss, net.halt.weight, retain_graph=True)
+                    decision_audit["arrival_grad_norm"] = float(grad.float().norm())
+                    if not 0 < decision_audit["arrival_grad_norm"] < float("inf"):
+                        raise ValueError("Missing arrival gradient")
                 if decision_audit["counts"].get("gradient_batches", 0):
                     # A group-centered loss can be numerically zero. Check
                     # the isolated derivative before supervised gradients mix in.
@@ -974,6 +999,8 @@ def train_steps(ctx, arm, epoch, *, added=None):
             raise ValueError("Incomplete selection supervision")
         if objectives.selected_only and counts["screened"] != sum(seen.values()):
             raise ValueError("Incomplete correction screening")
+        if objectives.arrivals and counts["arrival_seen"] != sum(seen.values()):
+            raise ValueError("Incomplete arrival screening")
         if objectives.peer and counts["peer_seen"] != sum(n for src, n in seen.items()
                                                         if not src.endswith("_endpoint")):
             raise ValueError("Incomplete peer supervision")

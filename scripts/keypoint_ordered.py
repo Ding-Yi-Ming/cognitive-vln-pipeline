@@ -282,12 +282,16 @@ class OrderedPolicy(LanguagePolicy):
         changed = (count > 0)[:, None] & state.valid[owner]
         return torch.where(changed[..., None], update + spatial, task), left, here
 
+    def arrival_evidence(self, state, owner, task):
+        """Learned change in STOP preference since departure, before the length prior."""
+        change = self.reader.norm(task[:, 0]) - self.reader.norm(state.task[owner, 0])
+        return self.halt(change).flatten().float()
+
     def distribution(self, state, owner, task, count, left, here):
         # The length head supplies a prior over total lengths. A learned STOP
         # residual is evaluated at every arrival, including those off the demo.
         logits = self.count_logits(state)[owner]
-        change = self.reader.norm(task[:, 0]) - self.reader.norm(state.task[owner, 0])
-        residual = self.halt(change).flatten().float()
+        residual = self.arrival_evidence(state, owner, task)
         depth = metric_depth(state.map_memory)[here]
         mobile = ((depth > 0) & (depth <= left[:, None])).any(1)
         return conditional_counts(logits, residual, count, left * mobile), depth

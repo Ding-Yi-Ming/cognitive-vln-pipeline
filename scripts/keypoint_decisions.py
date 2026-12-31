@@ -33,7 +33,7 @@ class Objectives:
     peer: bool = False
     selected_only: bool = False
     choice_only: bool = False
-    confirmed: bool = False
+    arrivals: bool = False
 
     def verify(self, counts):
         """Check what was actually trained rather than just reporting flags."""
@@ -53,9 +53,11 @@ class Objectives:
                 or (self.selected_only and (counts["failed_routes"] != counts["selected_wrong"]
                     or counts["screened"] != counts["protected"] + counts["failed_routes"]
                     + counts["without_demo"]))
-                or self.confirmed != bool(counts["consistent_actions"] + counts["split_actions"])
-                or (self.confirmed and (counts["consistent_actions"] + counts["split_actions"]
-                                        != counts["alternatives"] or not counts["informative"]))
+                or self.arrivals != bool(counts["arrival_seen"])
+                or (self.arrivals and (not self.dagger or not counts["dagger"]
+                    or counts["arrival_seen"] != counts["arrival_skipped"] + counts["dagger"]
+                    or counts["dagger"] != counts["arrival_fix"] + counts["arrival_protect"]
+                    or counts["arrival_passed"] > counts["dagger"]))
                 or self.peer != bool(counts["peer_used"])
                 or counts["peer_misses"] != counts["peer_no_donor"] + counts["peer_with_donor"]
                 or counts["peer_with_donor"] != (counts["peer_skipped"] + counts["peer_used"]
@@ -74,7 +76,7 @@ OBJECTIVES = {
     "critic": Objectives(hard_pairs=True, critic_only=True),
     "critic-choice": Objectives(critic_only=True, choice_only=True),
     "dagger-selected": Objectives(dagger=True, selected_only=True),
-    "grpo-confirmed": Objectives(grpo=True, peer=True, confirmed=True),
+    "dagger-arrival": Objectives(dagger=True, arrivals=True),
 }
 
 
@@ -399,6 +401,98 @@ def pack(state, tasks):
     return owners, pad_sequence(seqs, batch_first=True, padding_value=-1)
 
 
+@dataclass(frozen=True)
+class Arrival:
+    owner: int
+    slot: int
+    prefix: tuple
+    spent: int
+
+
+def arrival_pairs(index, starts, groups, stops, scores, budget):
+    """One verified STOP comparison per instruction, using pre-update choices.
+
+    A failed walk can supply both examples. Only committed keypoints are
+    eligible. No target for movement is inferred from a negative outcome.
+    """
+    if len(starts) != len(groups) or scores.shape != (len(groups), 5) or not scores.isfinite().all():
+        raise ValueError("Unmatched arrival scores")
+    ranks = scores.detach().argsort(dim=1, descending=True, stable=True).tolist()
+    counts = Counter(arrival_seen=len(groups))
+    pairs = []
+    for i, (start, group, rank) in enumerate(zip(starts, groups, ranks, strict=True)):
+        accepted = stops[start.eid]
+        if not accepted or len(group) != 5 or any(
+                not g.complete or g.route[0] != start.node or len(g.route)-1 > budget
+                or g.route[-1] != (g.points[-1] if g.points else start.node) for g in group):
+            raise ValueError("Unverified arrival group")
+        hit = [g.route[-1] in accepted for g in group]
+        good = next((j for j in rank if hit[j] and group[j].points), None)
+        for j in rank:
+            failed = group[j]
+            if hit[j] or not failed.points or len(failed.route)-1 == budget:
+                continue
+            # Prefer the last actual opportunity on the mistaken walk. Do
+            # not shorten any walk that eventually stops successfully.
+            k = next((n for n in range(len(failed.points)-1, 0, -1)
+                      if failed.points[n-1] in accepted), None)
+            if k is not None:
+                pos = Arrival(i, j, failed.points[:k], boundaries(index, failed)[k])
+                counts.update(arrival_passed=1)
+            elif good is not None:
+                pos = Arrival(i, good, group[good].points, len(group[good].route)-1)
+            else:
+                continue
+            neg = Arrival(i, j, failed.points, len(failed.route)-1)
+            pairs.append((pos, neg))
+            counts.update(dagger=1, arrival_protect=int(hit[rank[0]]), arrival_fix=int(not hit[rank[0]]),
+                          arrival_selected=int(j == rank[0]), arrival_single=int(sum(hit) == 1))
+            break
+        else:
+            counts.update(arrival_skipped=1)
+    return pairs, counts
+
+
+def arrival_columns(pairs, features, index):
+    """Locate each arrival by its physical edge depth in that candidate's trie."""
+    if not pairs:
+        return None
+    cols, ancestors, last = features[:3]
+    row, slot, depth, site = cols.new_tensor([
+        (p.owner, p.slot, p.spent, index.column[p.prefix[-1]]) for pair in pairs for p in pair
+    ]).T
+    branch = ancestors[row, last[row, slot]]
+    at_depth = branch & (branch.long().cumsum(1) == depth[:, None]+1)
+    pos = at_depth.long().argmax(1)
+    if not (at_depth.any(1) & (cols[row, pos] == site)).all():
+        raise ValueError("Wrong physical history for STOP supervision")
+    return row, pos
+
+
+def arrival_loss(evidence, batch_size):
+    """Contrast success with failure without labelling a particular continuation."""
+    positive, negative = evidence.float().view(-1, 2).unbind(1)
+    return F.softplus(negative - positive).sum() / batch_size
+
+
+def learn_arrivals(net, state, pairs, counts, audit):
+    proof = dict(counts=dict(counts))
+    if not pairs:
+        return state.task.new_zeros(()), proof
+    tasks = [p for pair in pairs for p in pair]
+    owner, prefix = pack(state, tasks)
+    task, left, here = net.progress(state, owner, prefix, (prefix >= 0).sum(1))
+    evidence = net.arrival_evidence(state, owner, task)
+    loss = arrival_loss(evidence, len(state.here))
+    if audit:
+        if (here.tolist() != [state.index.column[p.prefix[-1]] for p in tasks]
+                or left.tolist() != [net.budget-p.spent for p in tasks] or not torch.isfinite(loss)):
+            raise ValueError("Arrival state did not replay its committed prefix")
+        proof.update(arrivals=[asdict(p) for p in tasks], evidence=evidence.detach().tolist(),
+                     arrival_loss=float(loss.detach()))
+    return DAGGER_WEIGHT * loss, proof
+
+
 def local_policy(net, state, owners, prefix, nearby, gen, *, sample):
     """P(STOP) and P(GO) P(next | GO, draft) given only the committed prefix.
 
@@ -607,12 +701,7 @@ def branch_outcomes(choice, active, hits, informative, trusted, stop_here, gap=N
     return result
 
 
-def confirmed_actions(active, hits):
-    """A split pair has no reproducible sign. Only compare unanimous outcomes."""
-    return active & (hits.all(-1) | ~hits.any(-1))
-
-
-def branches(net, state, tasks, accepted, nearby, gen, counts, audit, *, compare_stop=False, confirmed=False):
+def branches(net, state, tasks, accepted, nearby, gen, counts, audit, *, compare_stop=False):
     owner, prefix = pack(state, tasks)
     logp, here, left = local_policy(net, state, owner, prefix, nearby, gen, sample=True)
     choice, active = different_actions(logp, gen)
@@ -622,11 +711,7 @@ def branches(net, state, tasks, accepted, nearby, gen, counts, audit, *, compare
     r, c = owner.new_tensor(valid).T
     allowed[r, c] = True
     hits = allowed[torch.arange(len(tasks), device=owner.device)[:, None, None], ends] & active[..., None]
-    credited = confirmed_actions(active, hits) if confirmed else active
-    loss, advantage, informative = group_loss(logp, choice, credited, hits)
-    if confirmed:
-        stable, split = torch.stack((credited.sum(), (active & ~credited).sum())).tolist()
-        counts.update(consistent_actions=stable, split_actions=split)
+    loss, advantage, informative = group_loss(logp, choice, active, hits)
     trusted = owner.new_tensor([t.trusted for t in tasks]).bool()
     stop_here = allowed.gather(1, here[:, None]).flatten()
     gap = None
@@ -646,8 +731,6 @@ def branches(net, state, tasks, accepted, nearby, gen, counts, audit, *, compare
                      here=here.tolist(), left=left.tolist(), action_columns=(choice-1).tolist(),
                      active=active.tolist(), terminal_columns=ends.tolist(), hits=hits.tolist(),
                      advantage=advantage.tolist(), suffix_grad=histories.requires_grad)
-        if confirmed:
-            proof["credited"] = credited.tolist()
         if compare_stop:
             proof.update(stop_gap=gap.tolist(), stop_probability=logp[:, 0].detach().exp().tolist())
         # Re-execute each sampled plan on the host, independently of tensor
@@ -761,8 +844,7 @@ def learn(net, state, batch, groups, scores, seed, step, stats, audit, *, object
         selected = later[:FORKS//2]
         selected += [t for t in candidates if t not in selected][:FORKS-len(selected)]
         pg_loss, trace = branches(net, state, selected, accepted, state.geometry[1],
-                                  gen, counts, audit, compare_stop=objectives.compare_stop,
-                                  confirmed=objectives.confirmed)
+                                  gen, counts, audit, compare_stop=objectives.compare_stop)
         result = result + GRPO_WEIGHT * pg_loss
         if audit:
             proof.update(branches=trace)

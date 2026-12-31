@@ -164,17 +164,75 @@ def test_selected_dagger_protects_correct_choices_and_ignores_endpoint_only_rows
     assert stats["without_demo"] == 2 and not loss
 
 
-def test_credit_requires_two_consistent_actions_with_opposite_results():
+def test_split_actions_still_supply_credit_when_other_outcomes_differ():
     z = torch.randn(3, 4, requires_grad=True)
     hits = torch.tensor([[[0,0],[1,1],[1,0],[0,0]], [[0,1],[1,0],[1,1],[1,1]], [[0,0]]*4]).bool()
     active = torch.ones_like(z).bool()
     active[0, 3] = False
-    credited = d.confirmed_actions(active, hits)
-    loss, adv, info = d.group_loss(z.log_softmax(1), torch.arange(4).expand(3,-1), credited, hits)
-    assert info.tolist() == [True, False, False] and not adv[~credited].any()
+    loss, adv, info = d.group_loss(z.log_softmax(1), torch.arange(4).expand(3,-1), active, hits)
+    assert info.tolist() == [True, True, False] and not adv[~active].any()
     loss.backward()
     assert z.grad[0, 1] < 0 < z.grad[0, 0]
-    assert not z.grad[1:].any() and torch.allclose(z.grad[0, 2:], torch.zeros(2), atol=1.e-7)
+    assert z.grad[1, 0] > 0 > z.grad[1, 3] and not z.grad[2].any()
+
+
+def test_arrival_pairs_respect_executed_keypoints_and_repeated_locations():
+    from keypoint_verifier import prefix_tree
+    index = fork()
+    starts = [N(eid=i, node=10) for i in range(4)]
+    def plans(*seqs):
+        return [expand(index, 10, seq, 12) for seq in seqs]
+    groups = [
+        plans((70, 30, 70, 60), (90,), (80,), (30,), ()),
+        plans((70,), (30, 90), (70,), (70,), (70,)),
+        plans(*[(70,)]*5),
+        plans(*[(90,)]*5),
+    ]
+    stops = {0: {70}, 1: {70}, 2: {70}, 3: {50}}
+    pairs, counts = d.arrival_pairs(index, starts, groups, stops, torch.zeros(4, 5), 12)
+    d.OBJECTIVES["dagger-arrival"].verify(counts)
+    assert counts["arrival_skipped"] == 2 and counts["arrival_protect"] == counts["arrival_fix"] == 1
+    assert counts["arrival_selected"] == counts["arrival_passed"] == 1
+    assert pairs[0] == (d.Arrival(0, 0, (70, 30, 70), 10), d.Arrival(0, 0, (70, 30, 70, 60), 11))
+    assert pairs[1] == (d.Arrival(1, 0, (70,), 4), d.Arrival(1, 1, (30, 90), 4))
+    cols, _, tree, last = prefix_tree(index, groups, starts, "cpu")
+    rows, nodes = d.arrival_columns(pairs, (cols, tree, last), index)
+    assert tree[rows, nodes].sum(1).tolist() == [11, 12, 5, 5]
+    assert rows.tolist() == [0, 0, 1, 1]
+    step = torch.zeros_like(cols, dtype=torch.float32, requires_grad=True)
+    d.arrival_loss(step[rows, nodes], len(starts)).backward()
+    assert step.grad[rows, nodes].tolist() == [-.125, .125, -.125, .125]
+    assert step.grad.count_nonzero() == 4
+    with pytest.raises(ValueError, match="physical history"):
+        d.arrival_columns(pairs, (cols+1, tree, last), index)
+
+
+def test_arrival_pairs_ignore_forced_or_missing_stops_and_keep_one_success():
+    index = fork()
+    starts = [N(eid=0, node=10)]
+    scores = torch.tensor([[.1, .2, .8, .9, .3]])
+    group = [expand(index, 10, seq, 4) for seq in [(70,), (), (90,), (90,), (70,)]]
+    assert not d.arrival_pairs(index, starts, [group], {0: {70}}, scores, 4)[0]
+    group[2] = expand(index, 10, (80,), 4)
+    pairs, _ = d.arrival_pairs(index, starts, [group], {0: {70}}, scores, 4)
+    assert [(p.slot, n.slot) for p, n in pairs] == [(4, 2)]
+    with pytest.raises(ValueError, match="Unverified"):
+        d.arrival_pairs(index, starts, [group], {0: set()}, scores, 4)
+    with pytest.raises(ValueError, match="Unmatched"):
+        d.arrival_pairs(index, starts, [group], {0: {70}}, scores * torch.nan, 4)
+
+
+def test_arrival_uses_same_halt_evidence_as_inference_without_length_prior_gradient():
+    net, m, state = toy()
+    net.eval()
+    group = [expand(m.index, 0, seq, 7) for seq in [(2, 4), (2,), (3,), (2,), (3,)]]
+    starts = [N(eid=0, node=0)]
+    pairs, counts = d.arrival_pairs(m.index, starts, [group], {0: {2}}, torch.zeros(1, 5), 7)
+    loss, audit = d.learn_arrivals(net, state, pairs, counts, True)
+    assert audit["evidence"] == [0., 0.]
+    loss.backward()
+    assert net.halt.weight.grad.norm() > 0 and net.navigation.count.weight.grad is None
+    assert not d.learn_arrivals(net, state, [], Counter(), True)[0]
 
 
 def test_choice_loss_accounts_for_prior_distinct_walks_and_homogeneous_rows():
@@ -665,7 +723,7 @@ def test_partial_probe_traces_are_complete_and_match_score_inputs(tmp_path):
 
 
 @pytest.mark.parametrize("objective", ["grpo", "grpo-stop", "grpo-peer", "supervised",
-                                      "dagger-selected", "critic-choice", "grpo-confirmed"])
+                                      "dagger-selected", "critic-choice"])
 def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_path, monkeypatch, objective):
     import json
     import train_human_decisions as phase
@@ -748,9 +806,8 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
     assert cfg["supervision_retained"] == (objective != "critic-choice")
     assert cfg["grpo"] == (cfg["online_policy_weight"] > 0) == objective.startswith("grpo")
     assert cfg["compare_omitted_stop"] == (objective == "grpo-stop")
-    assert cfg["peer_weight"] == (d.PEER_WEIGHT if objective in ("grpo-peer", "grpo-confirmed") else 0.)
+    assert cfg["peer_weight"] == (d.PEER_WEIGHT if objective == "grpo-peer" else 0.)
     assert cfg["dagger"] == cfg["selected_and_greedy_failed"] == (objective == "dagger-selected")
-    assert cfg["confirmed_actions_only"] == (objective == "grpo-confirmed")
     assert cfg["fixed_calibration"] == cfg["critic_only"] == (objective == "critic-choice")
     assert not cfg["hard_pairs"] and cfg["hard_pair_weight"] == 0
     assert cfg["dagger_weight"] == (d.DAGGER_WEIGHT if cfg["dagger"] else 0.)

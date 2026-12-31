@@ -327,7 +327,8 @@ def fit_choices(critic, original, example, weights, counts, audit):
     return loss, bool(n), proof
 
 
-def verification_loss(critic, examples, supervision, detach, *, fork_pairs=None, capture=None):
+def verification_loss(critic, examples, supervision, detach, *, fork_pairs=None, capture=None,
+                      arrivals=None):
     """Verify the deployed walk and learn a second reading of the same map.
 
     The real proposals and all their prefix STOP labels use the full input.
@@ -360,6 +361,9 @@ def verification_loss(critic, examples, supervision, detach, *, fork_pairs=None,
     # Normalize per instruction, so a long walk does not outweigh a short one.
     per_task = (losses * valid).sum(1) / valid.sum(1).clamp_min(1)
     loss = .5 * (own + shared) + .25 * per_task.mean()
+    if arrivals is not None:
+        from keypoint_decisions import HARD_WEIGHT, arrival_loss
+        loss = loss + HARD_WEIGHT * arrival_loss(steps[arrivals], len(hit))
     if extra is not None:
         contrast, _ = score(extra, use_parent=False)
         loss = loss + contrast * (len(extra[1]) / len(hit))

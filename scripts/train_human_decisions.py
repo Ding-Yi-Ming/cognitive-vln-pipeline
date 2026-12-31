@@ -19,16 +19,16 @@ from train_human_ordered import t, world
 RATES = dict(world.ORDERED_RATES, refine=1.e-5)
 ARCHIVE = "map_point_policy_joint_iteration_46_ordered"
 CONTROLS = ("dagger", "grpo", "critic")
-REFINEMENTS = ("critic-choice", "dagger-selected", "grpo-confirmed")
+REFINEMENTS = ("critic-choice", "dagger-selected", "dagger-arrival")
 CONTINUATIONS = ("supervised", "dagger", "grpo", "grpo-stop", "grpo-peer", *REFINEMENTS)
 EXTRA_SUPERVISED_EPOCHS = 4
 CONTROL_MEMORY_FRACTION = .175
 
 
-def selected_parent(parent, *, archive=False, policy=False):
+def selected_parent(parent, *, archive=False, policy=False, scored=False):
     """Must run before loading any training data, CUDA model or optimizer."""
     run = parent.parent
-    if archive and policy:
+    if sum((archive, policy, scored)) > 1:
         raise ValueError("Incompatible checkpoint sources")
     # A completed experiment can be read as a checkpoint archive while its
     # later, cancelled continuation stays paused. Never resume that worker.
@@ -44,6 +44,15 @@ def selected_parent(parent, *, archive=False, policy=False):
     if archive:
         if cfg["mode"] != world.ORDERED or cfg["arm"] != "B":
             raise ValueError("Expected ordered diffusion archive B")
+    elif scored:
+        if (cfg["mode"] != "human-decision-continuation" or cfg["objective"] != "critic-choice"
+                or cfg["grpo"] or cfg["dagger"] or not cfg["critic_only"] or not cfg["fixed_calibration"]
+                or cfg["supervision_retained"] or cfg["expansion"] or cfg["action_targets"]
+                or cfg["unique_instructions"] != 30554 or cfg["ordered_read"] != world.ARRIVAL_READ
+                or (run/"decision-phase").read_text().strip() != cfg["objective"]
+                or t.read(run/"fixed-candidates.exit") != 0
+                or t.read(parent/"critic-comparison.json")["identical_proposals"] != 1839):
+            raise ValueError("Expected verified frozen-policy critic training")
     elif policy:
         if (cfg["mode"] != "human-decision-continuation" or not cfg["grpo"] or cfg["dagger"]
                 or cfg["objective"] not in decisions.OBJECTIVES
@@ -70,7 +79,12 @@ def selected_parent(parent, *, archive=False, policy=False):
         if (train["examples"] != cfg["scheduled"] or train["points"] != cfg["action_targets"]
                 or train["batches"] != cfg["batches"] or train["added"]):
             raise ValueError("Incomplete epoch or extra data")
-        if policy:
+        if scored:
+            updates = sum(s["decisions"].get("choice_updates", 0) for s in train["proposals"].values())
+            if (not updates or train["policy_gradient_batches"] or not train["selection_fit"]["frozen"]
+                    or train["draw_epoch"] != cfg["draw_offset"] + i):
+                raise ValueError("Unverified critic updates")
+        elif policy:
             updates = sum(s["decisions"].get("gradient_batches", 0) for s in train["proposals"].values())
             if (not updates or train["policy_gradient_batches"] != updates
                     or train["draw_epoch"] != cfg["draw_offset"] + i):
@@ -79,7 +93,7 @@ def selected_parent(parent, *, archive=False, policy=False):
             raise ValueError("Unexpected non-supervised updates")
     selected = max(rows, key=lambda row: t.k.validation_rank(row["r2r"]))
     summary = t.read(folder/"summary.json")
-    if policy and t.k.validation_rank(t.read(folder/"best-eval/r2r/rollout.json")) != t.k.validation_rank(selected["r2r"]):
+    if (policy or scored) and t.k.validation_rank(t.read(folder/"best-eval/r2r/rollout.json")) != t.k.validation_rank(selected["r2r"]):
         raise ValueError("Policy replay disagrees with its selected epoch")
     if archive:
         replay = t.read(folder/"best-eval/r2r/rollout.json")
@@ -108,6 +122,27 @@ def policy_critic_source(parent):
     for name in ("roster.json", "text-checks.json", "B/trainable.json"):
         if t.read(roster/name) != t.read(run/name):
             raise ValueError(f"Policy input mismatch in {name}")
+    return old, summary, roster
+
+
+def arrival_source(parent):
+    """Resume the winning scorer together with the policy it actually scored."""
+    run = parent.parent
+    policy = run.parent / "B"
+    old, base, roster = policy_critic_source(policy)
+    cfg, summary = selected_parent(parent, scored=True)
+    winner = t.read(run/"winner.json")
+    if (Path(cfg["roster_run"]) != roster or cfg["scheduled"] != old["scheduled"]
+            or cfg["batches"] != old["batches"] or cfg["tag"] != base["tag"]
+            or Path(cfg["initialized_from"]) != policy/"joint/best.pt"
+            or Path(cfg["optimizer_from"]) != policy/"joint/best-state.pt"
+            or cfg["draw_offset"] != base["training"]["draw_epoch"]
+            or not winner["beats_parent"] or Path(winner["preferred_checkpoint"]) != parent/"joint/best.pt"
+            or t.k.validation_rank(summary["r2r"]) <= t.k.validation_rank(base["r2r"])):
+        raise ValueError("Expected the verified winning scorer on its own GRPO policy")
+    for name in ("roster.json", "text-checks.json"):
+        if t.read(roster/name) != t.read(run/name):
+            raise ValueError(f"Scorer input mismatch in {name}")
     return old, summary, roster
 
 
@@ -360,7 +395,9 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
         raise ValueError("Additional supervision requires the selected supervised optimizer")
     after_policy = (from_supervised and objectives.choice_only and roster_run == parent.parent.parent
                     and (parent.parent/"decision-phase").is_file())
-    if from_supervised and ((roster_run != parent.parent and not after_policy) or prior is not None
+    after_score = (from_supervised and objectives.arrivals and roster_run == parent.parent.parent.parent
+                   and (parent.parent/"decision-phase").is_file())
+    if from_supervised and ((roster_run != parent.parent and not (after_policy or after_score)) or prior is not None
                             or (objectives.critic_only and not objectives.choice_only)):
         raise ValueError("Continuation requires the selected policy's own data and optimizer")
     t.exit_if_paused(out)
@@ -403,7 +440,6 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
                        dagger=objectives.dagger, grpo=objectives.grpo, critic_only=objectives.critic_only,
                        compare_omitted_stop=objectives.compare_stop,
                        selected_and_greedy_failed=objectives.selected_only,
-                       confirmed_actions_only=objectives.confirmed,
                        fixed_calibration=objectives.choice_only,
                        peer_weight=decisions.PEER_WEIGHT if objectives.peer else 0.,
                        hard_pairs=objectives.hard_pairs, end_epoch=ctx.end_epoch,
@@ -423,15 +459,18 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
                        supervision_retained=not objectives.critic_only,
                        decision_source=(None if supervised else
                                         "online, train only, supervised demonstration or verified continuation"),
-                       reward=("unanimous success against unanimous failure at the same fork"
-                               if objectives.confirmed else
-                               "signed final success at fork plus the exact immediate STOP outcome "
+                       reward=("signed final success at fork plus the exact immediate STOP outcome "
                                "against mean movement return only when STOP was omitted"
                                if objectives.compare_stop else
                                "signed final success per independent continuation, credited only at fork"
                                if objectives.grpo else None))
             if supervised:
                 cfg.update(patience=None, epoch_train_probes=True)
+            if after_score:
+                cfg.update(navigation_initialization="verified GRPO plus selected critic and AdamW",
+                           decision_source="paired STOP evidence on own executed training keypoints",
+                           arrival_critic_weight=decisions.HARD_WEIGHT, arrival_policy_weight=decisions.DAGGER_WEIGHT)
+                ctx.supervised_checkpoint = roster_run/"B/joint/best.pt"
             if objectives.critic_only:
                 cfg.update(trainable_language="none", critic_feedback_weight=0., action_targets=0,
                            frozen_map=sum(p.numel() for p in arm.module.map_encoder.parameters()),
@@ -668,7 +707,11 @@ def run(root, parent, out, objective, roster_run=None, prior=None, from_supervis
         raise ValueError("Select one tested policy objective for supervised continuation")
     if not from_supervised and objective not in (*CONTROLS, "controls"):
         raise ValueError("Expected a named control or a single continuation objective")
-    if from_supervised and (parent.parent/"decision-phase").is_file():
+    if objective == "dagger-arrival":
+        if roster_run is not None:
+            raise ValueError("Arrival supervision must use the original roster")
+        old, summary, roster_run = arrival_source(parent)
+    elif from_supervised and (parent.parent/"decision-phase").is_file():
         if objective != "critic-choice" or roster_run is not None:
             raise ValueError("A policy continuation can provide its own candidates only to the choice critic")
         old, summary, roster_run = policy_critic_source(parent)
