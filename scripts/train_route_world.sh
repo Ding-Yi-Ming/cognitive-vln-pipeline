@@ -20,6 +20,8 @@ elif [[ ${2:-} == */decisions-dagger-arrival || ${2:-} == */decisions-dagger-arr
   msg="第47组从跨表述 GRPO 加独立评分器胜者恢复全模型训练，冻结语言前部。核对同指令的实际到达位置、评分器路径和停止证据，禁止用验证数据训练。与1124题父模型比较，保留原权重。$msg"
 elif [[ ${2:-} == */decisions-grpo*/decisions-critic-choice || ${2:-} == */decisions-grpo*/decisions-critic-choice/round-* ]]; then
   msg="第47组使用已复测的 GRPO 最佳权重与对应 AdamW，仅更新评分器。题序按父模型最佳轮接续。核对固定候选、误换、长路、英语 RxR 及训练集表现。保留原模型。"
+elif [[ ${2:-} == */decisions-masked/continuation-02-full || ${2:-} == */decisions-masked/continuation-02-full/round-* ]]; then
+  msg="第47组遮挡诊断，从专项首轮及匹配的AdamW开始，完整地图续训同一轮。与同起点随机遮挡 continuation-02 对齐题序、地图朝向、示范、候选得失和停止。$msg"
 elif [[ ${2:-} == */decisions-masked || ${2:-} == */decisions-masked/* ]]; then
   msg="第47组随机遮挡继续监督训练，核对本轮配置、抽样序号及训练数据。先分开遮区域或物体，再混合遮，实走、评分、校准和验证输入完整。与同题序纯监督、上一轮和第8轮比较，检查物体、方向、长路及训练泛化。$msg"
 elif [[ ${2:-} == */decisions-supervised || ${2:-} == */decisions-supervised/round-* ]]; then
@@ -60,10 +62,11 @@ case "$1" in
       [[ $(cat "$run/decision-phase") == critic-choice && $(cat "$run/../decision-phase") == grpo* ]]
       test "$(cat "$run/fixed-candidates.exit")" = 0
       roster=$(dirname "$(dirname "$run")")
-    elif [[ ${objective:-} == masked && -s "$run/decision-phase" ]]; then
+    elif [[ ( ${objective:-} == masked || ${objective:-} == supervised ) && -s "$run/decision-phase" ]]; then
       [[ $(cat "$run/decision-phase") == masked && $(basename "$run") == decisions-masked ]]
       roster=$(dirname "$run")
       out="$run/continuation-02"
+      if [[ $objective == supervised ]]; then out="$run/continuation-02-full"; fi
     elif test -s "$run/decision-phase"; then
       [[ $1 == --queue-decisions && $objective == critic-choice ]]
       [[ $(cat "$run/decision-phase") == grpo* ]]

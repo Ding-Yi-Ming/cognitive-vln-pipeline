@@ -774,13 +774,13 @@ def test_partial_probe_traces_are_complete_and_match_score_inputs(tmp_path):
 
 
 @pytest.mark.parametrize("objective", ["grpo", "grpo-stop", "grpo-peer", "supervised", "masked", "masked-next",
-                                      "dagger-selected", "critic-choice", "grpo-paired"])
+                                      "dagger-selected", "critic-choice", "grpo-paired", "full-next"])
 def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_path, monkeypatch, objective):
     import json
     import train_human_decisions as phase
 
     run = tmp_path/"human"
-    next_mask = objective == "masked-next"
+    next_mask = objective in ("masked-next", "full-next")
     parent = run/"decisions-masked/B" if next_mask else run/"B"
     folder = parent/"joint"
     out = parent.parent/"continuation-02" if next_mask else run/f"decisions-{objective}"
@@ -788,8 +788,8 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
     (out/"B").mkdir(parents=True)
     (out/"B/baseline").symlink_to(tmp_path/"archive")
     if next_mask:
-        objective = "masked"
-        (parent.parent/"decision-phase").write_text(objective)
+        objective = "masked" if objective == "masked-next" else "supervised"
+        (parent.parent/"decision-phase").write_text("masked")
     old = dict(unique_instructions=1, reference_metrics=str(tmp_path/"archive/joint/summary.json"))
     for path in (out, run):
         (path/"B").mkdir(exist_ok=True)
@@ -841,7 +841,7 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
         assert ctx.draw_offset == (9 if next_mask else 8)
         if objective in ("supervised", "masked"):
             assert not ctx.decision_phase and ctx.supervised_only
-            assert ctx.epoch_probes and ctx.end_epoch == (1 if objective == "masked" else 4)
+            assert ctx.epoch_probes and ctx.end_epoch == (1 if next_mask or objective == "masked" else 4)
             assert hasattr(ctx, "description_sampler") == (objective == "masked")
             assert ctx.objectives == d.SUPERVISED
         elif objective in phase.REFINEMENTS:
@@ -874,6 +874,9 @@ def test_continuation_reuses_selected_moments_and_only_requested_objective(tmp_p
     assert called == [True]
     cfg = json.loads((out/"config.json").read_text())
     assert cfg["optimizer_from"] == str(folder/"best-state.pt") and cfg["draw_offset"] == (9 if next_mask else 8)
+    if next_mask:
+        assert cfg["demonstration_input"] == ("random mask" if objective == "masked" else "full")
+        assert cfg["end_epoch"] == 1 and cfg["roster_run"] == str(run)
     if objective == "masked":
         assert cfg["description_mask"]["full_probability"] == 1 / 3
         assert cfg["mask_round"] == (2 if next_mask else 1)

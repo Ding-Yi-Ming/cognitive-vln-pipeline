@@ -416,7 +416,7 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
                     and (parent.parent/"decision-phase").is_file())
     after_score = (from_supervised and objectives.arrivals and roster_run == parent.parent.parent.parent
                    and (parent.parent/"decision-phase").is_file())
-    after_mask = (from_supervised and objective == "masked" and roster_run == parent.parent.parent
+    after_mask = (from_supervised and objective in SUPERVISED_RUNS and roster_run == parent.parent.parent
                   and (parent.parent/"decision-phase").is_file())
     if from_supervised and ((roster_run != parent.parent and not (after_policy or after_score or after_mask)) or prior is not None
                             or (objectives.critic_only and not objectives.choice_only)):
@@ -444,7 +444,7 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
         if trial or objective in REFINEMENTS:
             ctx.end_epoch = 1
         if supervised:
-            ctx.end_epoch = 1 if objective == "masked" else EXTRA_SUPERVISED_EPOCHS
+            ctx.end_epoch = 1 if after_mask or objective == "masked" else EXTRA_SUPERVISED_EPOCHS
             if objective == "masked":
                 ctx.description_sampler = DescriptionSampler(ctx.maps.memories, len(ctx.data))
         if objectives.paired:
@@ -503,8 +503,9 @@ def initialize_trial(root, parent, out, objective, roster_run, old, summary, ctx
                 if objective == "masked":
                     cfg["description_mask"] = ctx.description_sampler.cfg
                     cfg["mask_round"] = 2 if after_mask else 1
-                    if after_mask:
-                        cfg["navigation_initialization"] = "preceding masking epoch and matching AdamW"
+                if after_mask:
+                    cfg["navigation_initialization"] = "preceding masking epoch and matching AdamW"
+                    cfg["demonstration_input"] = "random mask" if objective == "masked" else "full"
             if after_score:
                 cfg.update(navigation_initialization="verified GRPO plus selected critic and AdamW",
                            decision_source="paired STOP evidence on own executed training keypoints",
@@ -750,7 +751,7 @@ def run(root, parent, out, objective, roster_run=None, prior=None, from_supervis
         if roster_run is not None:
             raise ValueError("Arrival supervision must use the original roster")
         old, summary, roster_run = arrival_source(parent)
-    elif from_supervised and objective == "masked" and (parent.parent/"decision-phase").is_file():
+    elif from_supervised and objective in SUPERVISED_RUNS and (parent.parent/"decision-phase").is_file():
         if roster_run is not None:
             raise ValueError("Masked supervision must use the original roster")
         old, summary, roster_run = continuation_source(parent, masked=True)
