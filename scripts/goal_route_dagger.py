@@ -15,6 +15,7 @@ import torch
 from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 
+from goal_route_room import contrast
 from keypoint_decisions import corrections, narrow_expert
 
 
@@ -243,6 +244,15 @@ def attach(maps, samples, records, training, slots, radius):
             raise ValueError("Wrong scene for learner history")
         plan = replay(index, row, r, slots)
         c = counts[row["source"]]
+        if "without_inventory" in r:
+            other = r["without_inventory"]
+            replay(index, row, other, slots)
+            departure(index, row, other, radius)
+            paired = contrast(r, other, row["stops"])
+            if paired is not None:
+                row["room_pair"] = paired
+                c["room_" + paired[0]] += 1
+            c["room_tested"] += 1
         c["total"] += 1
         c["success"] += int(r["success"])
         c["decisions"] += len(r["horizons"])

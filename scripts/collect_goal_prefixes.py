@@ -7,6 +7,7 @@ from pathlib import Path
 from time import perf_counter
 
 import torch
+from goal_route_room import contrast, departure_gaps, room_view, training_views
 from goal_route_trace import proposals
 from keypoint_ordered import reachable_sites
 from keypoint_plan import decision_geometry, destination_choice
@@ -115,17 +116,24 @@ def main():
         raise ValueError("Expected training buildings only")
 
     result = {}
+    views = training_views(cfg, maps, split) if args.decisions else {}
+    pairs = {source: Counter() for source in ("rxr", "r2r")}
+    if args.decisions:
+        write(w / "room-edits.json", {sc: rows for sc, (rows, _) in views.items()})
     counts = {source: Counter() for source in ("rxr", "r2r")}
     begin = perf_counter()
     for scene, ids in sorted(groups.items()):
         exit_if_paused(w)
         memory = maps[scene]
         encoded = encode(net, memory)
+        if args.decisions:
+            alternate = encode(net, room_view(memory, views[scene])) if views[scene][0] else None
+            nearby = decision_geometry(memory.index, memory.xyz.device, net.radius)[1]
         width = min(40, max(2, 75000 // len(memory.xyz)))
         for off in range(0, len(ids), width):
             exit_if_paused(w)
             batch = ids[off:off+width]
-            starts, _ = batch_inputs(net, tok, memory, samples, batch)
+            starts, labels = batch_inputs(net, tok, memory, samples, batch)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 state = net(encoded, starts)
                 planned = net.plan(state, trace=args.decisions)
@@ -133,6 +141,13 @@ def main():
                     plans, horizons, terminals = planned
                     prior = departure_choices(state, plans, horizons, net.radius)
                     candidates = initial_candidates(state, horizons, net.radius)
+                    # Same model, pose, text, graph and batch order. Keep all object nodes.
+                    if alternate is not None:
+                        alt_state = net(alternate, starts)
+                        paths, lengths, ends = net.plan(alt_state, trace=True)
+                        alt_picks = initial_candidates(alt_state, lengths, net.radius, limit=1)
+                        alt_gaps = departure_gaps(alt_state, labels[2], nearby)
+                    gaps = departure_gaps(state, labels[2], nearby)
                 else:
                     plans = planned
             for j, (eid, points) in enumerate(zip(batch, plans, strict=True)):
@@ -143,6 +158,21 @@ def main():
                     record = decision_trace(row, points, memory, horizons[j], terminals[j])
                     record["prior"] = prior[j]
                     record["departure_candidates"] = candidates[j]
+                    record["stop_gap"] = gaps[j]
+                    if alternate is not None:
+                        view = decision_trace(row, paths[j], memory, lengths[j], ends[j])
+                        view.update(departure_candidates=alt_picks[j], stop_gap=alt_gaps[j])
+                        if not view["moves"] and alt_picks[j][0] != view["end"]:
+                            raise ValueError("Direct room comparison disagrees with the policy")
+                        pair = contrast(record, view, row["stops"])
+                        counts_for_source = pairs[row["source"]]
+                        counts_for_source["tested"] += 1
+                        counts_for_source["success"] += view["success"]
+                        counts_for_source["won"] += view["success"] and not record["success"]
+                        counts_for_source["lost"] += record["success"] and not view["success"]
+                        if pair:
+                            counts_for_source[pair[0]] += 1
+                        record["without_inventory"] = view
                     if not record["moves"] and candidates[j][0] != record["end"]:
                         raise ValueError("Direct dispatch disagrees with the initial proposal")
                     result[eid] = record
@@ -166,12 +196,18 @@ def main():
                 c["steps"] += len(record["policy"])
         net.bank.rows.clear()
         del encoded
+        if args.decisions:
+            del alternate, nearby
+            write(w / f"room-{scene}.json", {i: result[i] for i in ids})
         print("prefixes", scene, len(result), round(perf_counter()-begin, 1),
               "peak GiB", round(torch.cuda.max_memory_allocated()/2**30, 2), flush=True)
     if result.keys() != samples.keys() or not result:
         raise ValueError("Training roster mismatch")
     write(w / ("decisions.json" if args.decisions else "prefixes.json"), result)
     write(w / "counts.json", counts)
+    if args.decisions:
+        write(w / "room-counts.json", pairs)
+        print("Room contrasts", pairs, flush=True)
     print("Training only", counts, flush=True)
 
 

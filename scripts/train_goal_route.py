@@ -439,7 +439,8 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
         del state, encoded, loss
         if reinforcement is not None:
             action = reinforcement.backward(model, memory, starts, labels[2], weight, policy_map,
-                                             audit=audit, source=rows[0]["source"], peers=groups)
+                                             audit=audit, source=rows[0]["source"], peers=groups,
+                                             rooms=[r.get("room_pair") for r in rows])
             if audit:
                 proof["departure_grpo"] = action
         if audit:
@@ -537,6 +538,11 @@ def fit(args, cfg, model, tokenizer):
             raise ValueError("Collect fresh training decisions from this exact optimizer checkpoint")
         counts = attach(maps, samples, read(args.decisions / "decisions.json"),
                         episodes(cfg, "train"), model.navigation.count.out_features, model.radius)
+        evidence = read(args.decisions / "room-counts.json")
+        for src, values in counts["by_source"].items():
+            for name in ("tested", "repair", "protect"):
+                if values.get("room_" + name, 0) != evidence[src].get(name, 0):
+                    raise ValueError("Room comparison counts differ from collected traces")
         write(out / "interventions.json", counts)
         print("Learner state corrections", counts, "seconds", round(perf_counter()-started, 1),
               flush=True)
@@ -650,6 +656,8 @@ def fit(args, cfg, model, tokenizer):
                     kinds = {x.kind for x in row["duels"]}
                     if row["departure"] is not None:
                         kinds.add("departure")
+                    if "room_pair" in row:
+                        kinds.add("room_" + row["room_pair"][0])
                     kinds.update("recovery" if x.recovery else "turn" for x in row["turns"])
                     if any(x.early for x in row["turns"]):
                         kinds.add("early")
@@ -706,6 +714,11 @@ def fit(args, cfg, model, tokenizer):
             report["grpo_sources"] = {s: reinforcement.stats(s) for s in seen}
             if any(report["grpo_sources"][s]["groups"] != n for s, n in seen.items()):
                 raise ValueError("Departure samples assigned to wrong source")
+            if args.decisions:
+                for src, details in report["grpo_sources"].items():
+                    if (details["room_repairs"] != evidence[src].get("repair", 0)
+                            or details["room_protected"] != evidence[src].get("protect", 0)):
+                        raise ValueError("Missing or repeated room comparisons during training")
             reinforcement = None
         if tasks is not None:
             report["extra_grpo"] = tasks.stats(final=True)

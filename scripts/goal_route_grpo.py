@@ -11,6 +11,7 @@ from math import comb, sqrt
 import numpy as np
 import torch
 
+from goal_route_room import room_preference
 from keypoint_grpo import MASS_TEMP, point_logits
 from keypoint_plan import destination_loss
 from keypoint_world import prepare_scene
@@ -92,7 +93,7 @@ def shared_departure(logits, policy, good, correct, peers, *, audit):
     return loss, stats, proof
 
 
-def goal_credit(scores, nearby, sites, *, audit, draws=DRAWS, peers=None):
+def goal_credit(scores, nearby, sites, *, audit, draws=DRAWS, peers=None, rooms=None):
     """One loss per pose. Use raw node mass for auxiliary localization tasks."""
     legal = scores.isfinite()
     if nearby is None:
@@ -132,6 +133,12 @@ def goal_credit(scores, nearby, sites, *, audit, draws=DRAWS, peers=None):
         shared, counts, proof = shared_departure(logits, policy, good, greedy_ok, peers, audit=audit)
         info["exchange"] = counts, proof
         loss = loss + WEIGHT * shared
+    if rooms is not None:
+        if nearby is None:
+            raise ValueError("Room comparisons require real departure stops")
+        extra, counts, proof = room_preference(logits, good, rooms, audit=audit)
+        info["rooms"] = counts, proof
+        loss = loss + WEIGHT * extra
     if audit:
         if not legal.any(1).all() or not torch.isfinite(loss).all():
             raise ValueError("Non-finite policy credit")
@@ -143,7 +150,7 @@ def goal_credit(scores, nearby, sites, *, audit, draws=DRAWS, peers=None):
     return loss, info
 
 
-def decision_credit(model, state, nearby, sites, *, audit, draws, peers=None):
+def decision_credit(model, state, nearby, sites, *, audit, draws, peers=None, rooms=None):
     """Balance departure and actual final dispatch, counting a direct action once."""
     if model.training:
         raise ValueError("Disable dropout before collecting the on-policy prefix")
@@ -157,8 +164,10 @@ def decision_credit(model, state, nearby, sites, *, audit, draws, peers=None):
             prefix, count = model.plan(state, intermediates_only=True)
     moved = count > 0
     owner = moved.nonzero(as_tuple=True)[0]
-    loss, initial = goal_credit(state.destination, nearby, sites, audit=audit, draws=draws, peers=peers)
+    loss, initial = goal_credit(state.destination, nearby, sites, audit=audit, draws=draws,
+                                peers=peers, rooms=rooms)
     shared_counts, shared_proof = initial.pop("exchange", ({}, {}))
+    room_counts, room_proof = initial.pop("rooms", ({}, {}))
     final = {k: x.clone() for k, x in initial.items()}
     here = state.here.clone()
     if len(owner):
@@ -183,6 +192,7 @@ def decision_credit(model, state, nearby, sites, *, audit, draws, peers=None):
         for key in ("p", "mixed", "recovery", "alternatives"):
             counters[name + "_" + key] = info[key]
     counters.update(shared_counts)
+    counters.update(room_counts)
     proof = {}
     if audit:
         if not torch.equal(here[owner], prefix[owner, count[owner]-1]):
@@ -194,6 +204,8 @@ def decision_credit(model, state, nearby, sites, *, audit, draws, peers=None):
                      final={k: x.tolist() for k, x in final.items()})
         if shared_proof:
             proof["exchange"] = shared_proof
+        if room_proof:
+            proof["rooms"] = room_proof
     return loss.mean(), {k: v.detach().sum() for k, v in counters.items()}, proof
 
 
@@ -219,7 +231,7 @@ class DepartureGRPO:
         return torch.from_numpy(mask).to(device=device, dtype=torch.float32)
 
     def backward(self, model, memory, starts, sites, weight, encode, *, audit, endpoint_only=False,
-                 source=None, peers=None):
+                 source=None, peers=None, rooms=None):
         device = sites.device
         nearby = None if endpoint_only else self._nearby(memory, device, model.radius)
         training = model.training
@@ -229,7 +241,7 @@ class DepartureGRPO:
             with torch.autocast(device.type, enabled=device.type == "cuda", dtype=torch.bfloat16):
                 state = model(encoded, starts)
             loss, counts, proof = decision_credit(model, state, nearby, sites,
-                                                   audit=audit, draws=self.draws, peers=peers)
+                                                   audit=audit, draws=self.draws, peers=peers, rooms=rooms)
             if audit:
                 idx = memory.index
                 proof["graph_rows"] = [int(x) for x in idx.rows]
