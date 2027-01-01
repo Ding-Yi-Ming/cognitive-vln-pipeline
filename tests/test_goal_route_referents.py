@@ -40,18 +40,43 @@ def test_only_word_aligned_targets_on_actual_map_categories():
 def test_candidates_preserve_multiple_answers_and_ignore_other_legal_stops():
     # 1,2 local sinks. 3 is visible from a different valid stop. 4 is a
     # plausible wrong sink. 5 is unreachable. 6 is the nearer cabinet.
-    index = SimpleNamespace(column={10: 0, 20: 1, 30: 2, 40: 3},
+    index = SimpleNamespace(column={10: 0, 20: 1, 30: 2, 40: 3}, rows=[10, 20, 30, 40],
                             tree=lambda _: ([0, 1, 3, float("inf")], None, None))
     index._route_observations = (None, torch.tensor([[6, 1, 2], [3, -1, -1],
                                                     [4, -1, -1], [5, -1, -1]]), None)
     m = SimpleNamespace(index=index, links=torch.tensor([[1, 2, 3, 4, 5, 6], [10, 10, 20, 30, 40, 10]]),
-                        link_features=torch.ones(6, 1))
-    row = dict(labels=[0], route=[30, 10], stops=[10, 20])
+                        link_features=torch.ones(6, 1), members=torch.ones(41, 1))
+    row = dict(labels=[0], route=[30, 10], stops=[10, 20], text="Wait at sinks.")
     descriptions = [""] + ["Category: sink."]*5 + ["Category: cabinet."]
-    rows = [("a", row, "sink", (8, 12)), ("b", row, "table", (8, 13))]
+    rows = [("a", row, "sink", (8, 13)), ("b", dict(row, text="Wait at table."), "table", (8, 13))]
     items = list(landmark_options(m, rows, descriptions))
     assert len(items) == 1
-    assert items[0][1] == dict(noun="sink", span=[8, 12], positive=[1, 2], local=[6], distant=[4])
+    assert items[0][1] == dict(noun="sink", span=[8, 13], positive=[1, 2], local=[6], distant=[4])
+    # The singular noun cannot establish which of two sinks to prefer.
+    specific = [("a", dict(row, text="Wait at sink."), "sink", (8, 12))]
+    assert not list(landmark_options(m, specific, descriptions))
+
+
+def test_dining_table_does_not_label_side_or_generic_tables_as_either_answer():
+    idx = SimpleNamespace(column={4: 0, 5: 1}, rows=[4, 5], tree=lambda _: ([0, 1], None, None))
+    idx._route_observations = (None, torch.tensor([[0, 1, 2, 3], [0, 2, 3, -1]]), None)
+    m = SimpleNamespace(index=idx, links=torch.tensor([[0, 1, 2, 3], [5, 4, 4, 4]]),
+                        link_features=torch.ones(4, 1), members=torch.ones(6, 1))
+    names = ["dining table", "side table", "table", "chair"]
+    descriptions = [f"Category: {x}." for x in names]
+    def get(text):
+        r = dict(labels=[0], route=[5, 4], stops=[4, 5], text=text)
+        return [x for _, x in landmark_options(m, [("a", r, *mention(text))], descriptions)]
+    assert get("Wait by the round dining table.")[0]["positive"] == [0]
+    assert get("Wait by the round dining table.")[0]["local"] == [3]
+    assert get("Wait behind the end table.")[0]["positive"] == [1]
+    assert not get("Wait at the first table.")
+    assert not get("Wait by the coffee table.")
+    m.members[0].zero_()
+    assert not get("Wait by the dining table.")
+    # A boundary anchor is still valid even with a different room identifier.
+    m.links[1, 0] = 4
+    assert get("Wait by the dining table.")[0]["positive"] == [0]
 
 
 def test_existing_attention_uses_both_views_and_preserves_unsupervised_tokens():
@@ -90,7 +115,8 @@ def test_existing_attention_uses_both_views_and_preserves_unsupervised_tokens():
 def test_only_identical_inputs_with_disjoint_goals_are_contrasted():
     maps = {"x": SimpleNamespace(index=SimpleNamespace(column={7: 2, 8: 3, 9: 4}))}
     def record(text, sites, heading=0):
-        return "x", dict(text=text, source="r2r", route=[5, sites[0]], stops=sites, rotation=[heading])
+        return "x", dict(text=text, source="r2r", route=[5, sites[0]], stops=sites,
+                         raw_start=(0, 1, 0), rotation=[heading])
     samples = {"a": record("stop at sink", [7]), "b": record("stop at couch", [8,9]),
                "c": record("stop at chair", [7, 8]), "d": record("other", [9], 1)}
     assert attach_pairs(maps, samples) == {"r2r": 2}
@@ -102,3 +128,6 @@ def test_only_identical_inputs_with_disjoint_goals_are_contrasted():
     assert not scores.grad[0, :2].count_nonzero()
     repeated = {"a": record("same", [7]), "b": record("SAME.", [8])}
     assert not attach_pairs(maps, repeated)
+    a, b = record("sink", [7]), record("sofa", [8])
+    b[1]["raw_start"] = (.1, 1, 0)
+    assert not attach_pairs(maps, {"a": a, "b": b})

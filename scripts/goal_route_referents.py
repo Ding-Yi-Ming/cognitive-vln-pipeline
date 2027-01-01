@@ -59,12 +59,39 @@ STOP = re.compile(
     r"that (?:is|will be|would be) (?:your |the )?(?:final )?(?:destination|end point)))?"
     r"[\s.,!]*$", re.I)
 CATEGORY = re.compile(r"^Category: ([^.]+)\.$", re.M)
+# These compounds change the kind of object. A map that only says
+# "table" gives no evidence for a particular type of table.
+SUBTYPES = {"dining table", "coffee table", "side table", "kitchen table", "bedside table",
+            "dining chair", "floor lamp", "armchair"}
+TYPE_ALIASES = {"end table": "side table", "coffe table": "coffee table"}
+PLURALS = {"sofas", "couches", "tables", "sinks", "beds", "chairs", "armchairs",
+           "desks", "toilets", "vases", "mirrors", "lamps", "plants", "bookshelves",
+           "benches", "cabinets", "stools", "windows", "paintings", "pictures"}
+
+
+def object_type(description):
+    match = CATEGORY.search(description)
+    if match:
+        name = match[1].strip().casefold()
+        return TYPE_ALIASES.get(name, name)
 
 
 def category(description):
-    match = CATEGORY.search(description)
-    if match:
-        return NOUN.get(match[1].lower().split()[-1])
+    name = object_type(description)
+    if name:
+        return NOUN.get(name.split()[-1])
+
+
+def requested_type(text, span):
+    start, end = span
+    word = text[start:end].casefold()
+    if word in ("armchair", "armchairs"):
+        return "armchair"
+    parts = text[:start].lower().split()
+    if parts:
+        phrase = parts[-1] + " " + NOUN[word]
+        if phrase in SUBTYPES or phrase in TYPE_ALIASES:
+            return TYPE_ALIASES.get(phrase, phrase)
 
 
 def mention(text):
@@ -84,7 +111,7 @@ def token_positions(offsets, span):
     return pos
 
 
-def landmark_options(memory, rows, descriptions):
+def landmark_options(memory, rows, descriptions, skipped=None):
     """Derive positives only from the training end and its actual local memory."""
     if not hasattr(memory.index, "_route_observations"):
         memory.index._route_observations = prepare_scene(memory)
@@ -94,26 +121,51 @@ def landmark_options(memory, rows, descriptions):
     for obj, node in zip(a, b, strict=True):
         links[obj].add(node)
     kinds = {i: category(descriptions[i]) for i in links}
+    types = {i: object_type(descriptions[i]) for i in links}
+    regions = memory.members.bool().cpu().numpy()
+    skipped = skipped if skipped is not None else Counter()
     by_type = defaultdict(set)
     for obj, name in kinds.items():
         if name:
             by_type[name].add(obj)
     for eid, row, name, span in rows:
-        # Multiple compatible instances form ONE set. Never break ties by distance.
         end = row["labels"][-1]
+        endpoint = int(memory.index.rows[end])
+        if endpoint != row["route"][-1] or endpoint not in row["stops"]:
+            raise ValueError("Landmark supervision needs the actual demonstration endpoint")
         nearby = {u for u in local[end] if kinds.get(u)}
-        positive = nearby & by_type[name]
+        same = by_type[name]
+        subtype = requested_type(row["text"], span)
+        compatible = {u for u in same if not subtype or types[u] == subtype}
+        positive = nearby & compatible
         if not positive:
+            skipped["unconfirmed_subtype" if nearby & same else "no_local_match"] += 1
+            continue
+        # A proximity shortlist is not an instance label. In particular,
+        # never pick the closest among several sinks or a chair in the next room.
+        word = row["text"][slice(*span)].casefold()
+        if len(positive) > 1 and (word not in PLURALS or
+                                 not all(endpoint in links[u] for u in positive)):
+            skipped["ambiguous"] += 1
+            continue
+        if not all(endpoint in links[u] or
+                   ((regions[endpoint] & regions[u]).any() and not links[u].isdisjoint(row["stops"]))
+                   for u in positive):
+            skipped["weak_location"] += 1
             continue
         # Never contrast against another instance visible from an acceptable stop.
         protected = {u for k in row["stops"] for u in local[memory.index.column[k]] if u >= 0}
         distance = memory.index.tree(row["route"][0])[0]
-        far = {u for u in by_type[name] - protected
+        far = {u for u in compatible - protected
                if any(distance[memory.index.column[p]] < float("inf") for p in links[u])}
-        others = nearby - positive
+        # A generic table in an underspecified map could be the dining table.
+        # Unconfirmed instances of the same class are not negative labels.
+        others = nearby - same
         if others or far:
             yield eid, dict(noun=name, span=list(span), positive=sorted(positive),
                             local=sorted(others), distant=sorted(far))
+        else:
+            skipped["no_rival"] += 1
 
 
 def attach_landmarks(maps, samples, text_index, tokenizer):
@@ -130,7 +182,7 @@ def attach_landmarks(maps, samples, text_index, tokenizer):
         if entry["ids"] != m.ids:
             raise ValueError("Landmark metadata does not match the map")
         descriptions = [text_index["texts"][i] for i in entry["text_index"].tolist()]
-        options = list(landmark_options(m, group, descriptions))
+        options = list(landmark_options(m, group, descriptions, counts))
         if not options:
             continue
         encoded = tokenizer([samples[i][1]["text"] for i,_ in options], add_special_tokens=True,
@@ -151,9 +203,9 @@ def attach_pairs(maps, samples):
     """Give actual commands at the same policy input competing destination sets."""
     poses = defaultdict(list)
     for eid, (scene, row) in samples.items():
-        poses[scene, row["route"][0], tuple(row["rotation"])].append(eid)
+        poses[scene, row["route"][0], tuple(row["raw_start"]), tuple(row["rotation"])].append(eid)
     counts = Counter()
-    for (scene, _, _), group in poses.items():
+    for (scene, _, _, _), group in poses.items():
         if len(group) < 2:
             continue
         index = maps[scene].index

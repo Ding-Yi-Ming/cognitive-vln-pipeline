@@ -214,6 +214,9 @@ def demonstrations(inputs, cfg, folder, roster, *, out):
                     or route[-1] not in row["stops"] or not y or len(route) < 2
                     or len(y) > cfg["policy"]["route_slots"]):
                 raise ValueError(f"Misaligned training instruction {scene}/{eid}")
+            # Audit-only pairing key. The policy still receives just the
+            # deployed graph node, heading and command.
+            row["raw_start"] = tuple(e["start"])
             walked = [route[0]]
             row["offsets"] = [0]
             for col, choices in zip(y, row["choices"], strict=True):
