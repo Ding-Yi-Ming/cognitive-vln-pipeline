@@ -8,17 +8,29 @@ from torch.nn.utils.rnn import pad_sequence
 from goal_route_decision import teacher_points, transfer_key
 
 
+_FULL_RATES = dict(policy=1.e-5, language=2.e-6, projection=1.e-4)
+
+
 def full_optimizer(model):
-    rates = dict(policy=1.e-5, language=2.e-6, projection=1.e-4)
-    groups = {k: [] for k in rates}
+    groups = {k: [] for k in _FULL_RATES}
     for k, p in model.named_parameters():
         if not p.requires_grad:
             raise ValueError(f"Frozen parameter: {k}")
         name = ("language" if k.startswith("qwen.") else "projection"
                 if k.startswith(("action", "readout.", "project.")) else "policy")
         groups[name].append(p)
-    return torch.optim.AdamW([dict(name=k, lr=rates[k], params=v) for k, v in groups.items()],
+    return torch.optim.AdamW([dict(name=k, lr=_FULL_RATES[k], params=v) for k, v in groups.items()],
                              weight_decay=.01, fused=True)
+
+
+def set_full_lr(opt, scale):
+    """Use absolute multiples of the original rates so restarts never compound a decay."""
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError("Expected a positive, finite learning rate scale")
+    if [g["name"] for g in opt.param_groups] != list(_FULL_RATES):
+        raise ValueError("Unexpected full Qwen optimizer groups")
+    for group in opt.param_groups:
+        group["lr"] = scale * _FULL_RATES[group["name"]]
 
 
 def restore_full(model, opt, saved):

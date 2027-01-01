@@ -441,8 +441,12 @@ def fit(args, cfg, model, tokenizer):
         if not args.qwen:
             model.load_state_dict(saved["weights"], strict=True)
         if hasattr(model, "qwen"):
-            from goal_route_full_train import restore_full
+            from goal_route_full_train import restore_full, set_full_lr
             restore_full(model, opt, saved)
+            if args.full_lr_scale is not None:
+                set_full_lr(opt, args.full_lr_scale)
+            print("Full Qwen learning rates", {g["name"]: g["lr"] for g in opt.param_groups},
+                  flush=True)
         else:
             opt.load_state_dict(saved["optimizer"])
         first = saved["epoch"] + 1
@@ -591,6 +595,9 @@ def main():
     parser.add_argument("--qwen", type=Path, help="Local Qwen3.5-0.8B model directory")
     parser.add_argument("--full-qwen", action="store_true",
                         help="Train the complete Qwen text model as the navigation decision network")
+    parser.add_argument("--full-lr-scale", type=float,
+                        help="Set full Qwen rates relative to their original values after restoring AdamW. "
+                             "Omit to keep the checkpoint rates.")
     parser.add_argument("--fork", action="store_true",
                         help="Start a comparison from a shared checkpoint, resetting model selection")
     parser.add_argument("--initialize-navigation", type=Path, help="Fused navigation checkpoint")
@@ -607,6 +614,10 @@ def main():
     parser.add_argument("--transfer-rxr-config", type=Path,
                         help="Score RxR-English and R2R seen during the final checkpoint write")
     args = parser.parse_args()
+    if args.full_lr_scale is not None and not (
+            args.full_qwen and args.epochs > 0 and math.isfinite(args.full_lr_scale)
+            and args.full_lr_scale > 0):
+        parser.error("--full-lr-scale requires full Qwen training and a positive finite value")
     if args.transfer_rxr_config and not (args.full_qwen and args.epochs and args.transfer_rxr_config.is_file()):
         parser.error("Transfer validation needs a full Qwen training run and an RxR scoring config")
     if args.fork and (not args.qwen or not args.epochs or not (args.out / "latest.pt").is_file()

@@ -11,9 +11,33 @@ import goal_route_decision as decision
 import qwen_map_prefix
 import train_goal_route as training
 from goal_route_decision import FullQwenPolicy, pack_steps, teacher_points, transfer_key
-from goal_route_full_train import update_probe
+from goal_route_full_train import full_optimizer, restore_full, set_full_lr, update_probe
 from qwen_map_prefix import checkpoint_map, from_map
 from test_keypoint_world import scene
+
+
+def test_resume_full_qwen_rates_preserves_moments_and_never_halves_twice():
+    model = nn.Module()
+    model.pose = nn.Linear(3, 1)
+    model.qwen = nn.Linear(3, 1)
+    model.project = nn.Linear(3, 1)
+    opt = full_optimizer(model)
+    sum(p.square().sum() for p in model.parameters()).backward()
+    opt.step()
+    for _ in range(2):
+        restored = full_optimizer(model)
+        restore_full(model, restored, {"full_qwen": True, "optimizer": opt.state_dict()})
+        assert [g["lr"] for g in restored.param_groups] == [g["lr"] for g in opt.param_groups]
+        set_full_lr(restored, .5)
+        assert {g["name"]: g["lr"] for g in restored.param_groups} == {
+            "policy": 5.e-6, "language": 1.e-6, "projection": 5.e-5}
+        for p in model.parameters():
+            for key in ("step", "exp_avg", "exp_avg_sq"):
+                torch.testing.assert_close(restored.state[p][key], opt.state[p][key])
+        opt = restored
+    for bad in (0., -1., float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            set_full_lr(opt, bad)
 
 
 def test_step_probe_tracks_only_active_positions_even_if_peak_rounds_away():
