@@ -154,9 +154,6 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
             prefix = points[owner, :step]
             d = self.decision(state, owner, prefix, owner.new_full(owner.shape, step))
             length = d.lengths.argmax(-1)
-            moving = length > step
-            if not moving.any():
-                break
             final = length == step + 1
             middle = length > step + 1
             if final.any():
@@ -167,7 +164,6 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
                 stop = destination_choice(logits, nearby)
                 go = stop != d.here[final]
                 points[owner[final][go], step] = stop[go]
-                moving[final] = go
             if middle.any():
                 group = owner[middle]
                 horizon = length[middle]
@@ -184,7 +180,9 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
                 if not logits.isfinite().any(1).all():
                     raise ValueError("No executable intermediate waypoint")
                 points[group, step] = logits.argmax(-1)
-            owner = owner[moving]
+            # A selected final leg completes that example even if it moves.
+            # Only intermediate arrivals need to read the map again.
+            owner = owner[middle]
             if not owner.numel():
                 break
         return [tuple(int(state.index.rows[col]) for col in row if col >= 0)

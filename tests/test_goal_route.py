@@ -153,6 +153,28 @@ def test_last_leg_does_not_force_a_detour_when_here_is_already_best():
     assert net.plan(s) == [(), (5,)]
 
 
+def test_final_leg_is_never_resubmitted_as_an_intermediate_arrival(monkeypatch):
+    net, s = make()
+    net.eval()
+    calls = []
+    original = net.decision
+
+    def mixed_lengths(state, owner, prefix, done):
+        calls.append(owner.tolist())
+        result = original(state, owner, prefix, done)
+        # Row 0 finishes immediately, row 1 has an intermediate decision.
+        result.lengths.fill_(-torch.inf)
+        result.lengths[torch.arange(len(owner)), owner + 1] = 0.
+        return result
+
+    monkeypatch.setattr(net, "decision", mixed_lengths)
+    s.destination = torch.full_like(s.destination, -20.)
+    s.destination[:, 4] = 20.
+    plans = net.plan(s)
+    assert plans[0] == (5,)
+    assert calls == [[0, 1], [1]]
+
+
 def test_soft_goal_guides_the_next_turn_before_the_terminal_slot():
     net, s = make()
     net.eval()
