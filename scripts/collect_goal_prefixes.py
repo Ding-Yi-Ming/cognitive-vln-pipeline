@@ -7,6 +7,7 @@ from pathlib import Path
 from time import perf_counter
 
 import torch
+from goal_route_trace import proposals
 from keypoint_ordered import reachable_sites
 from keypoint_plan import decision_geometry, destination_choice
 from train_goal_route import (read, write, load_parent, exit_if_paused, demonstrations,
@@ -46,6 +47,17 @@ def departure_choices(state, plans, horizons, radius):
     _, near = decision_geometry(index, here.device, radius)
     chosen = destination_choice(state.destination.masked_fill(~allowed, -torch.inf), near)
     return [int(index.rows[j]) for j in chosen.tolist()]
+
+
+def initial_candidates(state, horizons, radius, *, limit=5):
+    """Score at the start, then keep distinct competing stop neighbourhoods.
+
+    These are proposals for training. A multi-leg plan uses the whole initial
+    belief, so its top proposal need not be a waypoint or the executed stop.
+    """
+    scores = state.destination.masked_fill(~state.reachable, -torch.inf)
+    direct = scores.new_tensor([len(h) == 1 for h in horizons], dtype=torch.bool)
+    return proposals(state.index, scores, direct, radius, limit=limit)
 
 
 def decision_trace(row, points, memory, horizons, terminal):
@@ -120,6 +132,7 @@ def main():
                 if args.decisions:
                     plans, horizons, terminals = planned
                     prior = departure_choices(state, plans, horizons, net.radius)
+                    candidates = initial_candidates(state, horizons, net.radius)
                 else:
                     plans = planned
             for j, (eid, points) in enumerate(zip(batch, plans, strict=True)):
@@ -129,8 +142,13 @@ def main():
                         raise ValueError(f"Invalid training ID {scene}/{eid}")
                     record = decision_trace(row, points, memory, horizons[j], terminals[j])
                     record["prior"] = prior[j]
+                    record["departure_candidates"] = candidates[j]
+                    if not record["moves"] and candidates[j][0] != record["end"]:
+                        raise ValueError("Direct dispatch disagrees with the initial proposal")
                     result[eid] = record
                     c = counts[row["source"]]
+                    c["initial_hit"] += int(candidates[j][0] in row["stops"])
+                    c["covered"] += int(any(u in row["stops"] for u in candidates[j]))
                     c["all"] += 1
                     c["success"] += int(record["success"])
                     c["decisions"] += len(horizons[j])

@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from collect_goal_prefixes import decision_trace, departure_choices
-from goal_route_dagger import (Duel, Turn, attach, contrast_loss, duel, interventions,
+from goal_route_dagger import (Duel, Turn, attach, contrast_loss, departure, duel, interventions,
                                objective, opposite_goals, replay)
 from keypoint_paths import PointIndex
 from test_goal_route import make
@@ -24,11 +24,13 @@ def test_actual_dispatch_inside_leg_and_recovery_are_not_on_the_expert_prefix():
     m, row = fork()
     record = decision_trace(row, (4, 6), m, [3, 3, 3], m.index.column[6])
     record["prior"] = 6
+    record["departure_candidates"] = [6, 5]
     result = attach({"house": m}, {"a": ("house", row)}, {"a": record}, {}, 8, .5)
     counts = result["by_source"]["rxr"]
     assert counts["inside_leg"] == counts["recovery"] == 1
     assert row["turns"] == [Turn((), 3, (2,), False, 0, 1), Turn((3,), 3, (2,), True, 2, 1)]
     assert not row["duels"]  # no reverse edge from node 6
+    assert row["departure"].candidates == (6, 5)  # the expert was reachable at departure
 
 
 def test_no_intervention_after_terminal_or_penalty_for_a_valid_alternative():
@@ -135,3 +137,86 @@ def test_different_history_lengths_and_gradient_to_the_live_policy():
     loss.backward()
     for p in (net.revise.weight, net.navigation.query[-1].weight, net.reader.spatial[0].weight):
         assert torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0
+
+
+def test_departure_overlapping_rivals_exclude_every_valid_stop():
+    m, row = fork()
+    row["stops"] = [3, 5]
+    # Nodes 2 and 4 overlap, and 2 covers an acceptable alternate stop 3.
+    # The graph rows are [0, 2, 3, 4, 5, 6], not the policy columns.
+    record = dict(departure_candidates=[2, 4, 3])
+    initial = departure(m.index, row, record, 1.1)
+    assert initial.positive == (2, 4)
+    assert initial.negative == (1, 3, 5)
+    logits = torch.tensor([[.1, .1, .2, .2, .1, .3]]).log().requires_grad_()
+    state = SimpleNamespace(index=m.index, here=torch.tensor([0]), destination=logits)
+    loss, terms, proof = objective(None, state, [dict(row, departure=initial, turns=[], duels=[])],
+                                   audit=True)
+    torch.testing.assert_close(loss, .5 * torch.tensor(3.).log())
+    assert not terms["departure"].requires_grad
+    assert terms["terminal"] == 0
+    assert proof[0]["kind"] == "departure" and proof[0]["accepted"] == [3]
+    loss.backward()
+    assert logits.grad[0, 0] == 0
+    assert (logits.grad[0, [2, 4]] < 0).all() and (logits.grad[0, [1, 3, 5]] > 0).all()
+
+
+def test_history_correction_respects_verified_stops_in_both_neighbourhoods():
+    m, row = fork()
+    # Graph neighbours can disagree with the official success surface. Node
+    # 6 is close to both candidates but is never a good stop. Node 2 is valid.
+    links = m.index.graph.links
+    links[5][6] = SimpleNamespace(length=1.)
+    index = PointIndex(SimpleNamespace(links=links))
+    row["stops"] = [2, 5]
+    rec = dict(moves=[2], prior=5, end=4, success=False)
+    correction = duel(index, row, rec, 1.1)
+    assert correction.positive == (index.column[5],)
+    assert correction.negative == (index.column[4], index.column[6])
+
+
+def test_direct_all_missed_uses_one_expert_target_and_no_duplicate_terminal():
+    m, row = fork()
+    rec = decision_trace(row, (4,), m, [1], m.index.column[4])
+    rec.update(departure_candidates=[4, 6], prior=4)
+    with pytest.raises(ValueError, match="Direct stop"):
+        attach({"house": m}, {"a": ("house", row)},
+               {"a": dict(rec, departure_candidates=[6, 4])}, {}, 8, .5)
+    r = attach({"house": m}, {"a": ("house", row)}, {"a": rec}, {}, 8, .5)
+    c = r["by_source"]["rxr"]
+    assert c["departure_wrong"] == c["departure_missed"] == 1
+    assert c["departure_candidates"] == 2 and c["departure_covered"] == 0
+    assert row["departure"].positive == (m.index.column[5],)
+    assert not row["duels"] and not row["turns"]
+    net, state = make()
+    loss, _, _ = objective(net, state, [row, dict(turns=[], duels=[])])
+    loss.backward()
+    assert net.revise.weight.grad is None
+    assert net.navigation.query[-1].weight.grad.abs().sum() > 0
+
+
+def test_departure_and_last_choice_have_separate_credit():
+    m, row = fork()
+    recovered, lost = dict(row), dict(row)
+    a = decision_trace(row, (2, 5), m, [2, 2], m.index.column[5])
+    b = decision_trace(row, (2, 4), m, [2, 2], m.index.column[4])
+    a.update(departure_candidates=[4, 5], prior=4)
+    b.update(departure_candidates=[5, 4], prior=5)
+    stats = attach({"house": m}, {"a": ("house", recovered), "b": ("house", lost)},
+                   {"a": a, "b": b}, {}, 8, .5)["by_source"]["rxr"]
+    assert stats["departure_coverage"] == 1 and stats["departure_error_rate"] == .5
+    assert stats["departure_lost"] == stats["departure_recovered"] == 1
+    assert recovered["departure"] and recovered["duels"][0].kind == "retain"
+    assert lost["departure"] is None and lost["duels"][0].kind == "restore"
+    # A prior re-masked at a later pose cannot stand in for the original ranking.
+    assert departure(m.index, row, dict(a, prior=5), .5) == recovered["departure"]
+
+
+def test_departure_rejects_missing_repeated_wrong_or_unreachable_nodes():
+    m, row = fork()
+    for candidates in (None, [], [4, 4], [4, 1], [True], [4.0]):
+        with pytest.raises(ValueError, match="departure candidate"):
+            departure(m.index, row, dict(departure_candidates=candidates), .5)
+    row["route"] = [3, 5]
+    with pytest.raises(ValueError, match="Unreachable"):
+        departure(m.index, row, dict(departure_candidates=[5, 4]), .5)

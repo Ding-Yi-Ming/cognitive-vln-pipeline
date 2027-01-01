@@ -100,7 +100,9 @@ def evaluation_starts(model, tokenizer, scene, group, entries):
                   model.bank.rows[scene, e["id"]][0][0]) for e in group]
 
 
-def validation_scene(cfg, model, tokenizer, sc, group, entries):
+def validation_scene(cfg, model, tokenizer, sc, group, entries, *, record=None):
+    from goal_route_trace import capture_decisions, summarize
+
     graph, memory = read_map(cfg, sc)
     encoded = encode(model, memory)
     if entries is None:
@@ -112,16 +114,26 @@ def validation_scene(cfg, model, tokenizer, sc, group, entries):
     else:
         starts = evaluation_starts(model, tokenizer, sc, group, entries)
     rows = []
+    evidence = {}
     for batch in [starts[:1], starts[1:32], *(starts[i:i+32] for i in range(32, len(starts), 32))]:
         if not batch:
             continue
-        for site, run in zip(batch, run_plan(model, encoded, graph, batch), strict=True):
+        if record is None:
+            runs = run_plan(model, encoded, graph, batch)
+        else:
+            with capture_decisions(model) as decisions:
+                runs = run_plan(model, encoded, graph, batch)
+            evidence.update(summarize(memory, model.radius, runs, decisions))
+        for site, run in zip(batch, runs, strict=True):
             if ("ranking" in run or run.get("policy_calls", 0) > 1
                     or site.eid != run["episode"] or (not run["nodes"]) != (site.node is None)
                     or (run["nodes"] and graph.ids[site.node] != run["nodes"][0])):
                 raise ValueError("Expected one unranked plan from the verified start")
             rows.append(dict(scene=sc, **run))
     model.bank.rows.clear()
+    if record is not None:
+        record.mkdir(exist_ok=True, parents=True)
+        write(record / f"{sc}.json", evidence)
     return rows
 
 
@@ -138,7 +150,8 @@ def evaluate(cfg, model, tokenizer, out, *, split="val_unseen"):
     traces = []
     for sc, group in sorted(prompts.items()):
         exit_if_paused(out.parent if split == "val_unseen" else out.parent.parent)
-        traces.extend(validation_scene(cfg, model, tokenizer, sc, group, entries))
+        traces.extend(validation_scene(cfg, model, tokenizer, sc, group, entries,
+                                       record=out.parent / "observations" / out.name))
         if split == "val_unseen":
             print("R2R", sc, len(traces), round(perf_counter()-start, 1), flush=True)
     metrics = score_runs(cfg, traces, split, out)
@@ -167,7 +180,8 @@ def evaluate_transfer(cfg, model, tokenizer, out, rxr_config):
         raise ValueError("Incomplete RxR validation roster")
     for sc, group in sorted(prompts.items()):
         exit_if_paused(out)
-        rows = validation_scene(cfg, model, tokenizer, sc, group, None)
+        rows = validation_scene(cfg, model, tokenizer, sc, group, None,
+                                record=out / "observations" / "rxr")
         with gzip.open(dest / f"{sc}.jsonl.gz", "wt", compresslevel=2) as f:
             for r in rows:
                 print(json.dumps(r, allow_nan=False, separators=(",", ":")), file=f)
@@ -327,7 +341,7 @@ def language_update_audit(tail, before):
 
 
 def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None, step=0,
-           reinforcement=None):
+           reinforcement=None, tasks=None):
     opt.zero_grad(set_to_none=True)
     # Keep the original update batch. Microbatch only for large maps.
     width = max(1, 48000 // len(memory.xyz))
@@ -393,15 +407,17 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
         del state, encoded, loss
         if reinforcement is not None:
             action = reinforcement.backward(model, memory, starts, labels[2], weight, encode,
-                                             audit=audit)
+                                             audit=audit, source=rows[0]["source"])
             if audit:
-                proof["terminal"] = action
+                proof["departure_grpo"] = action
         if audit:
             proofs.append(dict(ids=batch, **proof))
         del labels
     model.bank.rows.clear()
     if grounding is not None:
         extra_proof = grounding.backward(model, tokenizer, step, register, encode, audit)
+    if tasks is not None:
+        task_proof = tasks.backward(model, tokenizer, step, register, encode, audit)
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
     if audit and any(p.grad is not None for p in model.lower.parameters()):
         raise ValueError("Unexpected gradient in frozen language prefix")
@@ -417,6 +433,8 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
                        language=language, reestimate_grad=float(model.revise.weight.grad.norm()))
         if grounding is not None:
             details["scale"] = extra_proof
+        if tasks is not None:
+            details["extra_grpo"] = task_proof
     return losses, details
 
 
@@ -487,6 +505,17 @@ def fit(args, cfg, model, tokenizer):
     if args.scale:
         from goal_route_scale import Grounding
         grounding = Grounding(args.scale, args.inputs, cfg, out, read_map, roster=args.scale_roster)
+    sources = {}
+    if args.scale_grpo:
+        from goal_route_scale import prepare
+        from goal_route_tasks import ordered_goals
+        rows, memories, _ = prepare(args.scale_grpo, args.inputs, cfg, out, read_map,
+                                    roster=args.scale_roster)
+        sources["scale"] = ordered_goals(rows), memories
+        del rows, memories
+    if args.reverie:
+        from goal_route_tasks import object_goals
+        sources["reverie"] = object_goals(args.reverie, maps, samples), maps
     if args.landmarks or args.paired_goals:
         checks = {}
         if args.landmarks:
@@ -523,9 +552,15 @@ def fit(args, cfg, model, tokenizer):
             if not pending:
                 break
         reinforcement = None
-        if args.terminal_grpo:
-            from goal_route_grpo import TerminalGRPO
-            reinforcement = TerminalGRPO(next(model.parameters()).device, cfg["seed"] + epoch)
+        if args.departure_grpo:
+            from goal_route_grpo import DepartureGRPO
+            reinforcement = DepartureGRPO(next(model.parameters()).device, cfg["seed"] + epoch)
+        tasks = None
+        if sources:
+            from goal_route_tasks import ExtraTasks
+            tasks = ExtraTasks(sources, len(order), len(samples), next(model.parameters()).device,
+                               cfg["seed"] + epoch, out / f"extra-grpo-{epoch:02}.json")
+            inspect.update(tasks.audit)
         probe = random.Random(cfg["seed"] + 5000 + epoch)
         inspect.update(probe.sample(range(1, len(order)+1), min(4, len(order))))
         if args.landmarks or args.paired_goals:
@@ -551,6 +586,8 @@ def fit(args, cfg, model, tokenizer):
                 for eid in batch["ids"]:
                     row = samples[eid][1]
                     kinds = {x.kind for x in row["duels"]}
+                    if row["departure"] is not None:
+                        kinds.add("departure")
                     kinds.update("recovery" if x.recovery else "turn" for x in row["turns"])
                     if any(x.early for x in row["turns"]):
                         kinds.add("early")
@@ -569,7 +606,8 @@ def fit(args, cfg, model, tokenizer):
             ids = batch["ids"]
             losses_row, check = update(model, tokenizer, opt, maps[batch["scene"]], samples,
                                        ids, audit=not seen[src] or step in inspect,
-                                       grounding=grounding, step=step, reinforcement=reinforcement)
+                                       grounding=grounding, step=step, reinforcement=reinforcement,
+                                       tasks=tasks)
             if check:
                 proofs.append(dict(source=src, step=step, **check))
                 write(out / f"checks-{epoch:02}.json", proofs)
@@ -580,7 +618,9 @@ def fit(args, cfg, model, tokenizer):
                 means = {k: round(float(x)/seen.total(), 5) for k, x in losses.items()}
                 extra = grounding.stats() if grounding is not None else {}
                 if reinforcement is not None:
-                    extra["terminal"] = reinforcement.stats()
+                    extra["departure_grpo"] = reinforcement.stats()
+                if tasks is not None:
+                    extra["extra_grpo"] = tasks.stats()
                 print("fit", epoch, step, "/", len(order), {**seen, **extra}, means, "s",
                       round(perf_counter()-started, 1), "max GiB",
                       round(torch.cuda.max_memory_allocated()/2**30, 2), flush=True)
@@ -597,12 +637,19 @@ def fit(args, cfg, model, tokenizer):
             counts = reinforcement.stats()
             if (counts["groups"] != seen.total() or sum(counts[k] for k in
                     ("mixed", "all_hit", "recover", "unreachable")) != seen.total()):
-                raise ValueError("Incomplete terminal policy groups")
-            report["terminal"] = counts
+                raise ValueError("Incomplete departure policy groups")
+            report["departure_grpo"] = counts
+            report["grpo_sources"] = {s: reinforcement.stats(s) for s in seen}
+            if any(report["grpo_sources"][s]["groups"] != n for s, n in seen.items()):
+                raise ValueError("Departure samples assigned to wrong source")
             reinforcement = None
+        if tasks is not None:
+            report["extra_grpo"] = tasks.stats(final=True)
+            tasks = None
         write(out / f"fit-{epoch:02}.json", report)
         if epoch == args.epochs:
             grounding = None
+            sources.clear()
             maps.clear()
             model.map_encoder._structure.clear()
             model.map_encoder._layouts.clear()
@@ -642,27 +689,32 @@ def main():
     parser.add_argument("--roster", type=Path)
     parser.add_argument("--prefixes", type=Path)
     parser.add_argument("--decisions", type=Path, help="Single-epoch training deployment traces")
-    parser.add_argument("--scale", type=Path, help="Additional train-only ScaleVLN grounding data")
+    scale = parser.add_mutually_exclusive_group()
+    scale.add_argument("--scale", type=Path, help="Additional train-only ScaleVLN grounding data")
+    scale.add_argument("--scale-grpo", type=Path, help="Run branches on audited ordered ScaleVLN tasks")
+    parser.add_argument("--reverie", type=Path, help="Verified training-only REVERIE object commands")
     parser.add_argument("--scale-roster", type=Path,
                         help="Verify an audited export against the independently saved training ID list")
     parser.add_argument("--landmarks", action="store_true",
                         help="Align explicit stop nouns with compatible training-map instances")
     parser.add_argument("--paired-goals", action="store_true",
                         help="Contrast disjoint training goals at the identical starting pose")
-    parser.add_argument("--terminal-grpo", action="store_true",
-                        help="Compare final actions after on-policy intermediate decisions")
+    parser.add_argument("--departure-grpo", action="store_true",
+                        help="Branch at departure and reward actual stops after subsequent decisions")
     parser.add_argument("--history", choices=("teacher", "policy"))
     parser.add_argument("--epochs", type=int, default=0)
     parser.add_argument("--transfer-rxr-config", type=Path,
                         help="Score RxR-English and R2R seen during the final checkpoint write")
     args = parser.parse_args()
-    if args.scale_roster and (not args.scale or not args.scale_roster.is_file()):
+    if args.scale_roster and (not (args.scale or args.scale_grpo) or not args.scale_roster.is_file()):
         parser.error("An approved ScaleVLN roster needs its training export and a readable file")
+    if (args.scale_grpo or args.reverie) and not args.departure_grpo:
+        parser.error("New on-policy tasks require departure GRPO")
     if args.transfer_rxr_config and not (args.epochs and args.transfer_rxr_config.is_file()):
         parser.error("Transfer validation needs training and an RxR scoring config")
     if bool(args.prefixes) != bool(args.history):
         parser.error("A matched prefix file and one source must be specified together")
-    if (args.decisions or args.scale or args.terminal_grpo or args.landmarks or args.paired_goals) and not args.epochs:
+    if (args.decisions or args.scale or args.departure_grpo or args.landmarks or args.paired_goals) and not args.epochs:
         parser.error("Additional supervision requires training")
     if args.epochs < 0 or (args.epochs and not (args.demonstrations and args.roster)):
         parser.error("Training requires verified human demonstrations and a batch roster")

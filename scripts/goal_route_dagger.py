@@ -39,6 +39,47 @@ class Duel:
     target: int
 
 
+@dataclass(frozen=True)
+class Departure:
+    candidates: tuple  # Graph rows, in the order sampled by the learner.
+    positive: tuple  # Model columns for the two disjoint sets below.
+    negative: tuple
+
+
+def departure(index, row, record, radius):
+    """Correct the learner's first destination, before any prefix is available.
+
+    The old trace's prior was masked at the *last* decision. On a directed map
+    it can differ from the initial choice, so require the actual start choices.
+    """
+    picks = record.get("departure_candidates")
+    if (not isinstance(picks, (list, tuple)) or not picks
+            or any(type(u) is not int or u not in index.column for u in picks)
+            or len(set(picks)) != len(picks)):
+        raise ValueError("Expected distinct departure candidate node IDs in policy order")
+    legal = np.isfinite(index.tree(row["route"][0])[0])
+    if any(not legal[index.column[u]] for u in picks):
+        raise ValueError("Unreachable departure candidate")
+    valid = set(row["stops"])
+    if row["route"][-1] not in valid or not legal[index.column[row["route"][-1]]]:
+        raise ValueError("No verified expert destination at departure")
+    if picks[0] in valid:
+        return None
+
+    # The expert supplies all reachable valid stops, even when the proposal
+    # set misses the goal. Merge repeated votes from overlapping wrong sites.
+    positive = tuple(sorted(index.column[u] for u in valid if legal[index.column[u]]))
+    rivals = np.zeros_like(legal)
+    for u in picks:
+        if u not in valid:
+            rivals |= index.tree(u)[0] < radius
+    rivals &= legal
+    rivals[list(positive)] = False
+    if not rivals.any():
+        raise ValueError("No distinct rival for a failed departure")
+    return Departure(tuple(picks), positive, tuple(np.flatnonzero(rivals).tolist()))
+
+
 def opposite_goals(samples, training, radius):
     """Keep disjoint destinations, not different descriptions of the same path."""
     groups = defaultdict(dict)
@@ -165,10 +206,14 @@ def duel(index, row, record, radius):
     # Avoid contradicting the demonstrated destination when the two distance
     # conventions (navigation surface vs decision graph) disagree.
     legal = np.isfinite(reachable)
-    positive &= legal
+    accepted = np.zeros_like(legal)
+    accepted[[index.column[u] for u in valid]] = True
+    positive &= legal & accepted
     negative &= legal
-    if (negative[index.column[good]] or negative[index.column[row["route"][-1]]]
-            or not np.any(negative & ~positive)):
+    if negative[index.column[good]] or negative[index.column[row["route"][-1]]]:
+        return None
+    negative &= ~accepted
+    if not negative.any():
         return None
     return Duel(tuple(index.column[u] for u in prefix), tuple(np.flatnonzero(positive).tolist()),
                 tuple(np.flatnonzero(negative).tolist()), rival, kind, good)
@@ -191,19 +236,37 @@ def attach(maps, samples, records, training, slots, radius):
         c["success"] += int(r["success"])
         c["decisions"] += len(r["horizons"])
         c["passed"] += int(not r["success"] and not set(plan.route).isdisjoint(row["stops"]))
+        first = departure(index, row, r, radius)
+        picks = r["departure_candidates"]
+        if not r["moves"] and picks[0] != r["end"]:
+            raise ValueError("Direct stop differs from the recorded departure choice")
+        row["departure"] = first
+        covered = not set(row["stops"]).isdisjoint(picks)
+        c["departure_candidates"] += len(picks)
+        c["departure_wrong"] += int(first is not None)
+        c["departure_covered"] += int(covered)
+        c["departure_missed"] += int(not covered)
+        c["departure_recovered"] += int(first is not None and r["success"])
+        c["departure_lost"] += int(first is None and not r["success"])
         turns = interventions(index, row, r, plan, slots=slots)
         c["correction"] += sum(not t.recovery for t in turns)
         c["inside_leg"] += sum(not t.recovery and t.split > t.dispatch for t in turns)
         c["recovery"] += sum(t.recovery for t in turns)
         c["early"] += sum(t.early for t in turns)
-        example = duel(index, row, r, radius)
+        # A direct stop has only one decision. Its loss already belongs to
+        # the departure, even if the demonstrator would have made more turns.
+        example = duel(index, row, r, radius) if r["moves"] else None
         duels = [example] if example else []
         if example:
             c[example.kind] += 1
-        c["extra_examples"] += int(bool(duels or turns))
+        c["extra_examples"] += int(bool(first or duels or turns))
         row["duels"], row["turns"] = duels, turns
+    for c in counts.values():
+        c["departure_error_rate"] = c["departure_wrong"] / c["total"]
+        c["departure_coverage"] = c["departure_covered"] / c["total"]
     return dict(start_pose_audit=dict(r2r_route_pairs=pairs, instructions=len(rivals)),
                 by_source=dict(counts))
+
 
 def _columns(rows, device):
     return pad_sequence([torch.tensor(r, dtype=torch.long) for r in rows],
@@ -229,8 +292,29 @@ def objective(model, state, rows, *, audit=False):
     duels = [(i, t) for i, row in enumerate(rows) for t in row["duels"]]
     records = turns + duels
     terms = {k: state.destination.new_zeros(()) for k in ("turn", "continue", "terminal")}
+    proof = []
+    starts = [(i, r["departure"]) for i, r in enumerate(rows) if r.get("departure")]
+    if starts:
+        # Train the original map read directly. Later revisions cannot take
+        # credit or blame for an error present before the first move.
+        scores = state.destination[[i for i, _ in starts]]
+        positive = _columns([x.positive for _, x in starts], device)
+        negative = _columns([x.negative for _, x in starts], device)
+        losses = contrast_loss(scores, positive, negative)
+        terms["departure"] = losses.sum()/len(rows)
+        if audit:
+            if not torch.isfinite(losses).all():
+                raise ValueError("Non-finite departure loss")
+            for (i, t), value in zip(starts, losses.detach().tolist()):
+                node = int(state.index.rows[state.here[i].item()])
+                if node != rows[i]["route"][0]:
+                    raise ValueError("Departure correction outside the initial pose")
+                proof.append(dict(row=i, prefix=[], at=node, kind="departure",
+                                  candidates=list(t.candidates), rival=t.candidates[0],
+                                  accepted=[u for u in t.candidates if u in rows[i]["stops"]],
+                                  positive=len(t.positive), negative=len(t.negative), loss=value))
     if not records:
-        return sum(terms.values()), terms, []
+        return .5 * sum(terms.values()), {k: v.detach() for k, v in terms.items()}, proof
     owner = torch.tensor([i for i, _ in records], device=device)
     prefixes = _columns([x.prefix for _, x in records], device)
     done = (prefixes >= 0).sum(1)
@@ -265,8 +349,8 @@ def objective(model, state, rows, *, audit=False):
         negative = _columns([t.negative for _, t in duels], device)
         mass = contrast_loss(d.goal[n:], positive, negative)
         terms["terminal"] = mass.sum()/len(rows)
-    extra = .25 * (terms["turn"] + terms["continue"]) + .5 * terms["terminal"]
-    proof = []
+    extra = (.25 * (terms["turn"] + terms["continue"])
+             + .5 * (terms["terminal"] + terms.get("departure", 0.)))
     if audit:
         if not torch.isfinite(extra):
             raise ValueError("Non-finite decision loss")

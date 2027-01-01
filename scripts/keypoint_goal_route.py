@@ -264,6 +264,8 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
             prefix = points[owner, :step]
             d = self.decision(state, owner, prefix, owner.new_full(owner.shape, step))
             length = d.lengths.argmax(-1) + 1
+            if hasattr(self, "recorded_decisions"):
+                self.recorded_decisions.append((owner, d.here, d.goal, length))
             if trace:
                 horizons[owner, step] = length
             final = length == step + 1
