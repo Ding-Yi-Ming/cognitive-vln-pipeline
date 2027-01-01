@@ -39,7 +39,60 @@ def exact_credit(p, q, draws):
         return gain
 
 
-def goal_credit(scores, nearby, sites, *, audit, draws=DRAWS):
+def shared_departure(logits, policy, good, correct, peers, *, audit):
+    """Cross-score verified proposals from alternative descriptions of this walk.
+
+    Adapted from CPC-GRPO's cross-prompt scoring (ACL Findings 2026,
+    https://aclanthology.org/2026.findings-acl.1486/). Here the walk verifies
+    success, so shared mistakes never earn a reward. For a missed departure,
+    draw a positive from a successful peer and a negative from the miss.
+    Score BOTH under the missed wording. The signed advantage is that of a
+    size-two group. Integrate the independent draws exactly with the old
+    probabilities held fixed. This is a cross-prompt surrogate, not an
+    additional on-policy draw. Later states differ and must never be pooled.
+    """
+    n = len(logits)
+    group_ids = [-1] * n
+    for i, group in enumerate(peers):
+        for j in group:
+            if not 0 <= j < n or group_ids[j] != -1:
+                raise ValueError("Overlapping or invalid route groups")
+            group_ids[j] = i
+    ids = torch.tensor(group_ids, device=logits.device)
+    with torch.no_grad():
+        same = (ids[:, None] == ids[None]) & (ids[:, None] >= 0)
+        transfer = same & ~correct[:, None] & correct[None]
+        donors = transfer.sum(1)
+        # Only stop sites supported by the other wording and physically valid
+        # under the receiving wording can be positives.
+        weights = transfer.float() / donors.clamp_min(1)[:, None]
+        pos = (weights @ policy.masked_fill(~good, 0.)).masked_fill(~good, 0.)
+        neg = policy.masked_fill(good, 0.)
+        p, q = pos.sum(1), neg.sum(1)
+        signed = pos * q[:, None] - neg * p[:, None]
+    # d(log pi_i(a+) - log pi_i(a-)) equals the difference of logit
+    # derivatives. No ratio between prompts, and no log(0) for masked nodes.
+    finite = logits.isfinite()
+    value = (signed * logits.masked_fill(~finite, 0.)).sum(1)
+    loss = -.5 * value / (sqrt(2.) + 2.e-4)
+    stats = dict(peer_rows=same.sum(1) > 1, peer_receivers=donors > 0,
+                 peer_pairs=donors, peer_mixed=p * q)
+    proof = {}
+    if audit:
+        receiver, donor = transfer.nonzero(as_tuple=True)
+        if (not torch.equal(good[receiver], good[donor])
+                or not torch.equal(finite[receiver], finite[donor])
+                or not torch.isfinite(loss).all() or signed[~finite].count_nonzero()
+                or (signed[good] < 0).any() or (signed[~good] > 0).any()):
+            raise ValueError("Invalid cross-instruction advantage")
+        torch.testing.assert_close(signed.sum(1), torch.zeros_like(p), rtol=0, atol=2e-6)
+        proof = dict(groups=peers, receiver=receiver.tolist(), donor=donor.tolist(),
+                     mixed=(p*q).tolist(), positive=pos.argmax(1).tolist(),
+                     negative=neg.argmax(1).tolist())
+    return loss, stats, proof
+
+
+def goal_credit(scores, nearby, sites, *, audit, draws=DRAWS, peers=None):
     """One loss per pose. Use raw node mass for auxiliary localization tasks."""
     legal = scores.isfinite()
     if nearby is None:
@@ -73,6 +126,12 @@ def goal_credit(scores, nearby, sites, *, audit, draws=DRAWS):
     info = dict(greedy=preferred, correct=greedy_ok, reachable=reachable,
                 p=p.detach(), mixed=mixed, recovery=all_wrong * reachable,
                 gain=gain, alternatives=legal.sum(1), valid=good.sum(1))
+    if peers is not None:
+        if nearby is None:
+            raise ValueError("Only departure poses can exchange proposals")
+        shared, counts, proof = shared_departure(logits, policy, good, greedy_ok, peers, audit=audit)
+        info["exchange"] = counts, proof
+        loss = loss + WEIGHT * shared
     if audit:
         if not legal.any(1).all() or not torch.isfinite(loss).all():
             raise ValueError("Non-finite policy credit")
@@ -84,7 +143,7 @@ def goal_credit(scores, nearby, sites, *, audit, draws=DRAWS):
     return loss, info
 
 
-def decision_credit(model, state, nearby, sites, *, audit, draws):
+def decision_credit(model, state, nearby, sites, *, audit, draws, peers=None):
     """Balance departure and actual final dispatch, counting a direct action once."""
     if model.training:
         raise ValueError("Disable dropout before collecting the on-policy prefix")
@@ -98,7 +157,8 @@ def decision_credit(model, state, nearby, sites, *, audit, draws):
             prefix, count = model.plan(state, intermediates_only=True)
     moved = count > 0
     owner = moved.nonzero(as_tuple=True)[0]
-    loss, initial = goal_credit(state.destination, nearby, sites, audit=audit, draws=draws)
+    loss, initial = goal_credit(state.destination, nearby, sites, audit=audit, draws=draws, peers=peers)
+    shared_counts, shared_proof = initial.pop("exchange", ({}, {}))
     final = {k: x.clone() for k, x in initial.items()}
     here = state.here.clone()
     if len(owner):
@@ -122,6 +182,7 @@ def decision_credit(model, state, nearby, sites, *, audit, draws):
     for name, info in (("initial", initial), ("final", final)):
         for key in ("p", "mixed", "recovery", "alternatives"):
             counters[name + "_" + key] = info[key]
+    counters.update(shared_counts)
     proof = {}
     if audit:
         if not torch.equal(here[owner], prefix[owner, count[owner]-1]):
@@ -131,6 +192,8 @@ def decision_credit(model, state, nearby, sites, *, audit, draws):
                      prefixes=[[v for v in line if v >= 0] for line in prefix.tolist()],
                      initial={k: x.tolist() for k, x in initial.items()},
                      final={k: x.tolist() for k, x in final.items()})
+        if shared_proof:
+            proof["exchange"] = shared_proof
     return loss.mean(), {k: v.detach().sum() for k, v in counters.items()}, proof
 
 
@@ -156,7 +219,7 @@ class DepartureGRPO:
         return torch.from_numpy(mask).to(device=device, dtype=torch.float32)
 
     def backward(self, model, memory, starts, sites, weight, encode, *, audit, endpoint_only=False,
-                 source=None):
+                 source=None, peers=None):
         device = sites.device
         nearby = None if endpoint_only else self._nearby(memory, device, model.radius)
         training = model.training
@@ -166,7 +229,7 @@ class DepartureGRPO:
             with torch.autocast(device.type, enabled=device.type == "cuda", dtype=torch.bfloat16):
                 state = model(encoded, starts)
             loss, counts, proof = decision_credit(model, state, nearby, sites,
-                                                   audit=audit, draws=self.draws)
+                                                   audit=audit, draws=self.draws, peers=peers)
             if audit:
                 idx = memory.index
                 proof["graph_rows"] = [int(x) for x in idx.rows]

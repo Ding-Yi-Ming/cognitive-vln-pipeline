@@ -14,11 +14,34 @@ def paraphrase_groups(rows):
     """Only group descriptions of the very same walk, start and facing in this scene."""
     groups = defaultdict(list)
     for i, row in enumerate(rows):
-        key = (row["source"], row["trajectory"], tuple(row["rotation"]), tuple(row["route"]),
-               tuple(row["labels"]), tuple(sorted(row["stops"])))
+        key = (row["source"], row["trajectory"], tuple(row.get("raw_start", ())),
+               tuple(row["rotation"]), tuple(row["route"]), tuple(row["labels"]),
+               tuple(sorted(row["stops"])))
         groups[key].append(i)
     return [ids for ids in groups.values()
             if len({rows[i]["text"].strip().casefold() for i in ids}) > 1]
+
+
+def route_batches(ids, samples, width):
+    """Round each memory split up to the end of a consecutive human route.
+
+    The verified roster contains 2-4 descriptions per route. The optimizer
+    batch and the order of every instruction stay exactly as scheduled.
+    """
+    if width < 1:
+        raise ValueError("Invalid activation budget")
+    boundaries = set()
+    for group in paraphrase_groups([samples[key][1] for key in ids]):
+        if group != list(range(group[0], group[-1] + 1)):
+            raise ValueError("Nonconsecutive descriptions in the train roster")
+        boundaries.update(group[1:])
+    start = 0
+    while start < len(ids):
+        end = min(len(ids), start + width)
+        while end in boundaries:
+            end += 1
+        yield ids[start:end]
+        start = end
 
 
 def wording_loss(values, groups):

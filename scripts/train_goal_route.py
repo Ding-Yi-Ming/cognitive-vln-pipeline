@@ -20,7 +20,7 @@ import torch
 from cognitive_vln.map_policy.ce_data import episodes
 from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.map_policy.rollout import Start, score_runs
-from goal_route_forks import attach_forks, paraphrase_groups
+from goal_route_forks import attach_forks, paraphrase_groups, route_batches
 from goal_route_referents import attach_landmarks, attach_pairs, map_read, pair_loss, referent_loss
 from keypoint_goal_route import GoalRoutePolicy
 from keypoint_language import InstructionBank, split_encoder
@@ -352,8 +352,7 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
     before = {name: p.detach().clone() for name, p in inspect.items()} if audit else {}
     if audit:
         language_before = {k: p.detach().clone() for k, p in model.tail.named_parameters()}
-    for start in range(0, len(ids), width):
-        batch = ids[start:start+width]
+    for batch in route_batches(ids, samples, width):
         starts, labels = batch_inputs(model, tokenizer, memory, samples, batch)
         history = None
         if "goal_prefix" in samples[batch[0]][1]:
@@ -407,7 +406,7 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
         del state, encoded, loss
         if reinforcement is not None:
             action = reinforcement.backward(model, memory, starts, labels[2], weight, encode,
-                                             audit=audit, source=rows[0]["source"])
+                                             audit=audit, source=rows[0]["source"], peers=groups)
             if audit:
                 proof["departure_grpo"] = action
         if audit:
