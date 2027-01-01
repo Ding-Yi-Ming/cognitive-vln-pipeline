@@ -1,167 +1,237 @@
-"""Fuse the grounded instruction and confirmed graph arrivals inside Qwen's final blocks."""
+"""Full Qwen text model as the graph decision network.
+
+Sequence: the static map, untruncated instruction, then (pose, action) pairs.
+Action i can see exactly i committed legs. The final site is never an input.
+"""
+
+from dataclasses import dataclass
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 
-from goal_route_qwen import QwenRoutePolicy, ridge
-from keypoint_ordered import poses
-from keypoint_wait import exit_if_paused
+from goal_route_qwen import load_backbone
+from keypoint_diffusion import NodeDiffusion
+from keypoint_goal_route import Decision, GoalRoutePolicy
+from keypoint_language import InstructionBank
+from keypoint_layers import FlatGraph, mlp
+from keypoint_ordered import metric_depth, poses
+from keypoint_plan import PlanContext, RoutePolicy, departure
+from keypoint_world import AlongRoute
 from keypoint_yaw import body_in_map
+from qwen_map_prefix import checkpoint_map, from_map
 
 
-def pack_decision(words, mask, history, count, query):
-    """Right pad after the action query, never between the words and route."""
-    batch, width, _ = words.shape
-    if mask.shape != (batch, width) or query.shape != words[:, 0].shape:
-        raise ValueError("Grounded command shape mismatch")
-    n = mask.sum(-1)
-    # History always starts with the departure pose.
-    end = n + 1 + count
-    slots = torch.arange(width + history.size(1) + 1, device=words.device)[None]
-    source = torch.cat((words, history, query[:, None]), 1)
-    ix = torch.where(slots < n[:, None], slots, width + slots - n[:, None])
-    ix = torch.where(slots >= end[:, None], source.size(1) - 1, ix)
-    gathered = source.gather(1, ix[..., None].expand(-1, -1, words.size(-1)))
-    valid = slots <= end[:, None]
-    return gathered.masked_fill(~valid[..., None], 0), valid, end
+def teacher_points(targets):
+    """Expose intermediate arrivals for causal parallel training, never the final label."""
+    slots = torch.arange(targets.size(1) - 1, device=targets.device)
+    return targets[:, :-1].masked_fill(slots >= (targets >= 0).sum(1)[:, None] - 1, -1)
 
 
-class DecisionProjection(nn.Module):
-    def __init__(self, width, hidden):
+def pack_steps(words, mask, locations, query):
+    """Pack each real instruction immediately followed by its start and arrivals."""
+    poses_and_actions = torch.stack((locations, query.expand_as(locations)), 2).flatten(1, 2)
+    width = words.size(1)
+    merged = torch.cat((words, poses_and_actions), 1)
+    columns = torch.arange(merged.size(1), device=words.device)[None]
+    n = mask.sum(1, keepdim=True)
+    indices = torch.where(columns < n, columns, columns - n + width)
+    selected = merged.gather(1, indices.clamp_max(merged.size(1)-1)[..., None].expand_as(merged))
+    ends = n + torch.arange(1, poses_and_actions.size(1), 2, device=words.device)
+    return selected.masked_fill((columns > ends[:, -1:])[..., None], 0), ends
+
+
+@dataclass
+class Scene:
+    memory: object
+    cache: object
+    sites: torch.Tensor
+
+
+@dataclass
+class Context(PlanContext):
+    map_memory: object
+    rotation: torch.Tensor
+    cache: object
+    words: torch.Tensor
+    actions: torch.Tensor
+    history: torch.Tensor | None
+
+
+class FullQwenPolicy(nn.Module):
+    """Qwen owns map-language-history interaction. The original route heads execute it."""
+
+    boundary_tokens = False
+    plan = GoalRoutePolicy.plan
+    objective = GoalRoutePolicy.objective
+    count_logits = GoalRoutePolicy.count_logits
+    select = RoutePolicy.select
+
+    def __init__(self, cfg, text):
         super().__init__()
-        self.context = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, hidden, bias=False))
-        self.output = nn.Linear(hidden, width)
+        self.budget = cfg["policy"]["edge_budget"]
+        self.radius = cfg["navigation"]["success_m"]
+        self.bank = InstructionBank()
+        self.qwen = text.float().requires_grad_(True)
+        self.map_encoder = FlatGraph(cfg)
+        d = cfg["model"]["hidden_dim"]
+        hidden = text.config.hidden_size
+        self.pose = mlp(10, d//2, d)
+        self.spatial = mlp(10, d//2, d)
+        self.norm = nn.LayerNorm(d)
+        self.project = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, hidden, bias=False))
+        self.action = nn.Parameter(torch.empty(hidden))
+        scale = float(text.embed_tokens.weight.detach().std())
+        nn.init.normal_(self.project[1].weight, std=scale / d**.5)
+        nn.init.normal_(self.action, std=scale)
+        self.readout = nn.Sequential(nn.LayerNorm(hidden, elementwise_affine=False), nn.Linear(hidden, d))
+        self.condition = nn.Linear(d, d, bias=False)
+        self.navigation = NodeDiffusion(cfg)
+        self.navigation.refine = AlongRoute(cfg, "B")
 
-    def read(self, tail, language, mask, grounded, history, count, query):
-        # One grounded vector for each original word, followed by ordered arrivals
-        # and a final action slot. The slot has no access to any future action.
-        scale = (language.float().square().mean(-1) * mask).sum(-1) / mask.sum(-1)
-        scale = scale.clamp_min(1.e-8).sqrt().to(language.dtype)[:, None, None]
-        inputs = self.context(torch.cat((grounded, history, query[:, None]), 1)) * scale
-        text, past, slot = inputs.split([grounded.size(1), history.size(1), 1], dim=1)
-        x, valid, end = pack_decision(language + text, mask, past, count, slot[:, 0])
-        hidden = tail(inputs_embeds=x, attention_mask=valid, use_cache=False).last_hidden_state
-        return hidden[torch.arange(len(end), device=x.device), end]
+    def encode(self, m):
+        # The full map includes geometry, landmarks and region tokens. Only
+        # physical rows are selectable. A fresh graph is made at each update.
+        with torch.autocast(m.xyz.device.type, dtype=torch.bfloat16, enabled=m.xyz.is_cuda):
+            values = self.project(m.local)[None]
+            if len(m.local) > 4800 and torch.is_grad_enabled():
+                hidden, cache = checkpoint_map(self.qwen, values)
+            else:
+                result = self.qwen(inputs_embeds=values, use_cache=True)
+                hidden, cache = result.last_hidden_state, result.past_key_values
+            sites = m.local[m.rows] + self.readout(hidden[0, m.rows])
+        return Scene(m, cache, sites)
 
+    def read_steps(self, m, cache, ids, mask, here, rotation, remaining, prefix):
+        columns = here[:, None]
+        frames = rotation.flatten(1)[:, None]
+        budgets = remaining[:, None]
+        if prefix.size(1):
+            frame, left = poses(m, here, rotation, prefix, remaining)
+            columns = torch.cat((columns, prefix.clamp_min(0)), 1)
+            frames = torch.cat((frames, frame), 1)
+            budgets = torch.cat((budgets, left), 1)
+        pose = self.pose(torch.cat((frames, budgets.clamp_min(0).float().log1p()[..., None]), -1))
+        locations = self.project(m.local[m.rows[columns]] + pose)
+        words = self.qwen.embed_tokens(ids).to(locations.dtype)
+        x, ends = pack_steps(words, mask, locations, self.action.to(words.dtype))
+        hidden = self.readout(from_map(self.qwen, cache, x))
+        command = hidden[:, :words.size(1)].masked_fill(~mask[..., None], 0)
+        actions = hidden[torch.arange(len(ids), device=x.device)[:, None], ends]
+        return command, actions
 
-class QwenDecisionPolicy(QwenRoutePolicy):
-    """The navigation heads receive the last action token at each simulated arrival."""
+    def predict(self, action, command, nodes, keys, reachable):
+        query = self.navigation.query(action)
+        goal = torch.bmm(keys, query[..., None]).squeeze(-1).float() / query.size(-1)**.5
+        goal = goal.masked_fill(~reachable, -torch.inf)
+        expected = torch.bmm(goal.softmax(-1)[:, None], nodes)
+        task = torch.cat((action[:, None] + self.condition(expected), command), 1)
+        return task, goal
 
-    def enable_decision(self):
-        if hasattr(self, "core") or len(self.lower.layers) != 22 or len(self.tail.layers) != 2:
-            raise ValueError("Expected a two-block encoder checkpoint")
-        # Preserve the original layer objects and indices, including rotary attention.
-        extra = self.lower.layers[-6:].float().requires_grad_(True)
-        self.lower.layers = self.lower.layers[:-6]
-        self.tail.layers = extra + self.tail.layers
-        self.core = DecisionProjection(self.condition.in_features, self.tail.config.hidden_size)
-        self.core.to(self.condition.weight.device)
-
-    def _inputs(self, encoded, starts):
+    def forward(self, encoded, starts, *, history=None):
         m = encoded.memory
-        frozen = self.frozen_inputs(encoded, starts)
-        here, distance, depth, ids, mask, rotation = frozen
-        with torch.no_grad():
-            text = self.lower(input_ids=ids, attention_mask=mask, use_cache=False).last_hidden_state
-        words = self.tail(inputs_embeds=text, attention_mask=mask, use_cache=False).last_hidden_state
-        inputs = (here, distance, depth, words.masked_fill(~mask[..., None], 0).bfloat16(),
-                  mask, body_in_map(m, rotation))
-        return text, inputs, self.departure_features(m, inputs)
+        here, distance, depth, _, mask, rotation = departure(
+            m.index, starts, m.xyz.device, self.budget, include_words=False)
+        rotation = body_in_map(m, rotation)
+        remaining = torch.full_like(here, self.budget)
+        ids = pad_sequence([self.bank.lookup(m.scene, e) for e in starts], batch_first=True).to(here.device)
+        if ids.shape != mask.shape or (history is not None and not self.training):
+            raise ValueError("Mismatched tokens or supplied evaluation history")
+        prefix = history if history is not None else here[:, None][:, :0]
+        command, actions = self.read_steps(m, encoded.cache, ids, mask, here, rotation, remaining, prefix)
 
-    def _start_query(self, text, inputs, features):
-        task, valid, nodes, remaining, intent = features
-        here, rotation = inputs[0], inputs[-1]
-        pose = self.reader.pose(torch.cat((rotation.flatten(1), remaining[:, None].float().log1p()), -1))
-        start = nodes[torch.arange(len(here), device=here.device), here] + pose
-        x = self.core.read(self.tail, text, valid[:, 1:], task[:, 1:], start[:, None],
-                           torch.zeros_like(here), intent[:, 0])
-        return x, start
+        # Preserve the action vocabulary's relative geometry and directed reachability.
+        xyz = m.xyz[m.rows]
+        delta = ((xyz[None] - xyz[here, None]) @ rotation).float()
+        radius = delta.norm(dim=-1, keepdim=True)
+        reachable = distance.isfinite()
+        visited = torch.zeros_like(distance).scatter_(1, here[:, None], 1.)
+        graph = torch.stack((distance.masked_fill(~reachable, 0).log1p(), reachable, visited.log1p()), -1)
+        features = torch.cat((delta / (1+radius), radius.log1p(), delta / radius.clamp_min(1.e-5), graph), -1)
+        nodes = self.norm(encoded.sites[None] + self.spatial(features))
+        keys = self.navigation.key(nodes)
+        task, goal = self.predict(actions[:, 0], command, nodes, keys, reachable)
+        return Context(m.index, task, F.pad(mask, (1, 0), value=True), nodes, here, depth,
+                       reachable, remaining, None, keys, goal, m, rotation, encoded.cache,
+                       ids, actions, history)
 
-    def _arrival_query(self, state, owner, prefix, done, task):
-        keep = torch.arange(prefix.size(1), device=prefix.device)[None] < done[:, None]
-        safe = prefix.masked_fill(~keep, -1)
-        frame, left = poses(state.map_memory, state.here[owner], state.rotation[owner],
-                            safe, state.remaining[owner])
-        pose = self.reader.pose(torch.cat((frame, left.clamp_min(0).float().log1p()[..., None]), -1))
-        visits = state.nodes[owner[:, None], safe.clamp_min(0)] + pose
-        history = torch.cat((state.initial_pose[owner, None], visits), 1)
-        return self.core.read(self.tail, state.instruction[owner], state.valid[owner, 1:],
-                              task[:, 1:], history, done, task[:, 0])
-
-    def _state(self, m, text, inputs, features, start, intent):
-        state = self.departure_context(m, inputs, *features[:-1], intent)
-        state.map_memory, state.rotation = m, inputs[-1]
-        state.instruction, state.initial_pose = text, start
-        return state
-
-    def forward(self, encoded, starts):
-        text, inputs, features = self._inputs(encoded, starts)
-        x, start = self._start_query(text, inputs, features)
-        return self._state(encoded.memory, text, inputs, features, start, self.core.output(x)[:, None])
-
-    def progress(self, state, owner, prefix, count):
-        task, left, here = super().progress(state, owner, prefix, count)
+    def decision(self, state, owner, prefix, done):
+        m = state.map_memory
+        start, remaining = state.here[owner], state.remaining[owner]
+        row = torch.arange(len(owner), device=owner.device)
+        if prefix.size(1):
+            slots = torch.arange(prefix.size(1), device=owner.device)
+            confirmed = prefix.masked_fill(slots >= done[:, None], -1)
+            _, budget = poses(m, start, state.rotation[owner], confirmed, remaining)
+            here = torch.cat((start[:, None], confirmed), 1)[row, done]
+            left = torch.cat((remaining[:, None], budget), 1)[row, done]
+        else:
+            here, left = start, remaining
+        costs = metric_depth(m)[here].long()
         if not prefix.size(1):
-            return task, left, here
-        x = self._arrival_query(state, owner, prefix, count, task)
-        intent = torch.where((count > 0)[:, None], self.core.output(x), task[:, 0])
-        return torch.cat((intent[:, None], task[:, 1:]), dim=1), left, here
+            task, goal = state.task[owner], state.destination[owner]
+        else:
+            if state.history is not None:
+                # The fast parallel path is valid only for the same confirmed
+                # teacher prefix. Reject unrelated histories, including recovery.
+                actual = F.pad(state.history[owner], (0, prefix.size(1)))[:, :prefix.size(1)]
+                if ((actual != confirmed) & (slots < done[:, None])).any():
+                    raise ValueError("Action requested for a different history")
+                action = state.actions[owner, done]
+            else:
+                _, actions = self.read_steps(
+                    m, state.cache, state.words[owner], state.valid[owner, 1:], start,
+                    state.rotation[owner], remaining, confirmed)
+                action = actions[row, done]
+            task, goal = self.predict(action, state.task[owner, 1:], state.nodes[owner],
+                                      state.keys[owner], costs != 255)
+        length = self.navigation.count(task[:, 0]).float()
+        mobile = ((costs > 0) & (costs <= left[:, None])).any(-1)
+        last = done + (left - 1).clamp_min(0) * mobile
+        slots = torch.arange(length.size(1), device=length.device)
+        feasible = (slots >= done[:, None]) & (slots <= last[:, None])
+        return Decision(goal, task, length.masked_fill(~feasible, -torch.inf), costs, left, here)
 
-    def alignment_pairs(self, encoded, starts, prefix):
-        """Existing navigation representations, with no next-point or goal targets."""
-        text, inputs, features = self._inputs(encoded, starts)
-        x, start = self._start_query(text, inputs, features)
-        y = features[-1][:, 0]
-        if not prefix.size(1):
-            return x, y
-        state = self._state(encoded.memory, text, inputs, features, start, features[-1])
-        owner = torch.arange(len(starts), device=x.device)
-        count = (prefix >= 0).sum(1)
-        task, _, _ = super().progress(state, owner, prefix, count)
-        other = self._arrival_query(state, owner, prefix, count, task)
-        return torch.cat((x, other[count > 0])), torch.cat((y, task[count > 0, 0]))
+
+def transfer_key(name):
+    """Names in the common encoder checkpoint that survive the architecture change."""
+    if name.startswith(("map_encoder.", "condition.", "navigation.")):
+        return name
+    if name.startswith(("reader.spatial.", "reader.pose.", "reader.norm.")):
+        return name.removeprefix("reader.")
+    if name.startswith("reader.language.adapter."):
+        return name.replace("reader.language.adapter.", "readout.", 1)
+    if name.startswith("tail.norm."):
+        return name.replace("tail.", "qwen.", 1)
+    if name.startswith("tail.layers."):
+        _, _, layer, rest = name.split(".", 3)
+        if layer not in ("0", "1"):
+            raise ValueError("Expected the common encoder weights")
+        return f"qwen.layers.{22 + int(layer)}.{rest}"
+    return None
 
 
-@torch.no_grad()
-def initialize_readout(model, tokenizer, maps, samples, batches, out, encode, batch_inputs):
-    """Preserve the decoder's input scale with train-only least squares before updating."""
-    model.eval()
-    pairs, checks = [], []
-    seen = set()
-    for i, b in enumerate(batches):
-        exit_if_paused(out)
-        m, ids = maps[b["scene"]], b["ids"]
-        if set(ids) & seen:
-            raise ValueError("Repeated training ID in decision alignment")
-        seen.update(ids)
-        encoded = encode(model, m)
-        width = max(1, 48000 // len(m.xyz))
-        for k in range(0, len(ids), width):
-            part = ids[k:k+width]
-            starts, _ = batch_inputs(model, tokenizer, m, samples, part)
-            history = pad_sequence([torch.tensor(samples[s][1]["goal_prefix"], dtype=torch.long)
-                                    for s in part], batch_first=True, padding_value=-1)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                x, y = model.alignment_pairs(encoded, starts, history.to(m.xyz.device))
-            (checks if i % 9 == 0 else pairs).append((x.float(), y.float()))
-        if i % 50 == 0:
-            print("Decision initialization", i, len(seen), flush=True)
-        if len(seen) >= 3072:
-            break
-    model.bank.rows.clear()
-    x, y = (torch.cat(items) for items in zip(*pairs, strict=True))
-    a, b = (torch.cat(items) for items in zip(*checks, strict=True))
-    layer = model.core.output
-    initial = (layer(a)-b).square().mean()
-    weight, bias = ridge(x, y)
-    layer.weight.copy_(weight)
-    layer.bias.copy_(bias)
-    check = layer(a)
-    final = (check-b).square().mean()
-    const = (b-y.mean(0)).square().mean()
-    if not torch.isfinite(final) or final >= const or final >= initial:
-        raise ValueError(f"Failed to initialize the action projection {initial}, {const}, {final}")
-    return dict(training_ids=len(seen), fit_states=len(x), check_states=len(a),
-                initial=float(initial), constant=float(const), fitted=float(final),
-                cosine=float(nn.functional.cosine_similarity(check, b).mean()))
+def load_full(cfg, path, *, checkpoint):
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
+    if saved.get("backbone") != "Qwen3.5-0.8B":
+        raise ValueError("Expected a Qwen checkpoint")
+    tok, text = load_backbone(path)
+    if len(text.layers) != 24 or text.config.hidden_size != 1024:
+        raise ValueError("Expected Qwen3.5-0.8B")
+    model = FullQwenPolicy(cfg, text).cuda()
+    if saved.get("full_qwen"):
+        model.load_state_dict(saved["weights"], strict=True)
+    else:
+        transferred = {transfer_key(k): v for k, v in saved["weights"].items() if transfer_key(k)}
+        expected = {k for k in model.state_dict() if not k.startswith(("qwen.", "project.", "action"))
+                    or k.startswith(("qwen.layers.22.", "qwen.layers.23.", "qwen.norm."))}
+        if set(transferred) != expected:
+            raise ValueError(f"Invalid transfer: {sorted(set(transferred) ^ expected)}")
+        model.load_state_dict(transferred, strict=False)
+    if any(not p.requires_grad for p in model.parameters()):
+        raise ValueError("The entire decision model must be trainable")
+    print("Full Qwen", sum(p.numel() for p in model.qwen.parameters()),
+          "total trainable", sum(p.numel() for p in model.parameters()),
+          "source", checkpoint, saved["epoch"], flush=True)
+    return model, tok

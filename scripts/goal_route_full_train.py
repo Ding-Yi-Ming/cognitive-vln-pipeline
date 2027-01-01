@@ -1,0 +1,117 @@
+"""Training and weight migration for the full Qwen decision policy."""
+
+import math
+
+import torch
+from torch.nn.utils.rnn import pad_sequence
+
+from goal_route_decision import teacher_points, transfer_key
+
+
+def full_optimizer(model):
+    rates = dict(policy=1.e-5, language=2.e-6, projection=1.e-4)
+    groups = {k: [] for k in rates}
+    for k, p in model.named_parameters():
+        if not p.requires_grad:
+            raise ValueError(f"Frozen parameter: {k}")
+        name = ("language" if k.startswith("qwen.") else "projection"
+                if k.startswith(("action", "readout.", "project.")) else "policy")
+        groups[name].append(p)
+    return torch.optim.AdamW([dict(name=k, lr=rates[k], params=v) for k, v in groups.items()],
+                             weight_decay=.01, fused=True)
+
+
+def restore_full(model, opt, saved):
+    if saved.get("full_qwen"):
+        opt.load_state_dict(saved["optimizer"])
+        return
+    # The common checkpoint uses parameter order within each optimizer group.
+    # Reject any unsaved parameter or changed shape before reusing a moment.
+    source = saved["optimizer"]
+    old = {}
+    for name in saved["weights"]:
+        group = ("language" if name.startswith("tail.") else "projection"
+                 if name.startswith("reader.language.adapter.") else "reestimate"
+                 if name.startswith("revise.") else "policy")
+        old.setdefault(group, []).append(name)
+    if old.keys() != {g["name"] for g in source["param_groups"]}:
+        raise ValueError("Unexpected common checkpoint optimizer")
+    previous = {}
+    for group in source["param_groups"]:
+        for key, number in zip(old[group["name"]], group["params"], strict=True):
+            if transfer_key(key) and number in source["state"]:
+                previous[transfer_key(key)] = source["state"][number]
+    current = opt.state_dict()
+    names = {id(p): k for k, p in model.named_parameters()}
+    for group, saved_group in zip(opt.param_groups, current["param_groups"], strict=True):
+        for p, number in zip(group["params"], saved_group["params"], strict=True):
+            key = names[id(p)]
+            if key in previous:
+                item = previous.pop(key)
+                if any(item[k].shape != p.shape for k in ("exp_avg", "exp_avg_sq")):
+                    raise ValueError(f"Bad optimizer transfer for {key}")
+                current["state"][number] = item
+    if previous:
+        raise ValueError("Missing parameters in decision optimizer")
+    opt.load_state_dict(current)
+
+
+def audit_parameters(model, ids):
+    """Sample the highest-gradient element of each block before the actual step."""
+    q = model.qwen
+    probes = {f"layers.{i}": b.mlp.down_proj.weight for i, b in enumerate(q.layers)}
+    probes["norm"] = q.norm.weight
+    probes["embed_tokens"] = q.embed_tokens.weight
+    other = dict(map=model.map_encoder.geometry.weight, reader=model.spatial[0].weight,
+                 pose=model.pose[0].weight, route=model.navigation.query[-1].weight,
+                 goal=model.condition.weight, length=model.navigation.count.weight,
+                 projection=model.readout[1].weight, input=model.project[1].weight,
+                 action=model.action)
+    samples = {}
+    for name, p in {**probes, **other}.items():
+        if p.grad is None:
+            raise ValueError(f"Missing gradient for {name}")
+        if name == "embed_tokens":
+            rows = ids.flatten()
+            local = p.grad[rows].abs().argmax()
+            i = rows[local // p.size(1)] * p.size(1) + local % p.size(1)
+        else:
+            i = p.grad.abs().argmax()
+        samples[name] = (p, i, p.detach().flatten()[i].clone(), p.grad.flatten()[i].abs())
+
+    def check():
+        lang, delta = {}, {}
+        for name, (p, index, before, grad) in samples.items():
+            change = float((p.detach().flatten()[index] - before).abs())
+            if not (0 < change < math.inf and 0 < float(grad) < math.inf):
+                raise ValueError(f"Invalid update for {name}: {change}, {grad}")
+            if name in probes:
+                lang[name] = dict(delta=change, gradient=float(grad))
+            else:
+                delta[name] = change
+        delta["language"] = max(v["delta"] for v in lang.values())
+        return lang, delta
+    return check
+
+
+def full_update(model, tokenizer, opt, memory, samples, ids, *, audit, batch_inputs, encode):
+    opt.zero_grad(set_to_none=True)
+    starts, labels = batch_inputs(model, tokenizer, memory, samples, ids)
+    history = pad_sequence([torch.tensor(samples[i][1]["goal_prefix"], dtype=torch.long)
+                            for i in ids], batch_first=True, padding_value=-1).to(memory.xyz.device)
+    encoded = encode(model, memory)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        state = model(encoded, starts, history=teacher_points(labels[0]))
+        loss, terms, proof = model.objective(state, *labels, audit=audit, goal_prefix=history)
+    loss.backward()
+    model.bank.rows.clear()
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+    if audit:
+        check = audit_parameters(model, state.words)
+    opt.step()
+    if not audit:
+        return terms, {}
+    language, delta = check()
+    return terms, dict(scene=memory.scene, batches=[dict(ids=ids, **proof)], delta=delta,
+                       language=language, norm=float(norm), map_tokens=len(memory.xyz),
+                       text_tokens=state.valid[:, 1:].sum(1).tolist())
