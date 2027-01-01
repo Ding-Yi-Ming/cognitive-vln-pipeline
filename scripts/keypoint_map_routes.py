@@ -144,20 +144,20 @@ def short_move(index, surface, start, e, trace):
         return [start, min(options)[1]]
 
 
-def exact_walk(index, surface, trace, start, goal, budget):
+def exact_walk(index, surface, trace, start, goal):
     """Exhaust the directed edge and trace product for unresolved trajectories."""
     from cognitive_vln.map_policy.action_alignment import ordered_actions
     g = index.graph
 
     def moves(u):
-        # Every executor path decomposes into these budgeted single edges.
+        # Every executor path decomposes into these directed single edges.
         return {v: SimpleNamespace(hops=(v,)) for v in g.links[u] if index.path(u, v) == [v]}
 
     graph = SimpleNamespace(xyz=g.xyz, edge=g.edge, waypoints=moves)
-    return ordered_actions(graph, surface, trace, start, goal, 1.5, budget, 3.)
+    return ordered_actions(graph, surface, trace, start, goal, 1.5, None, 3.)
 
 
-def align(index, surface, tree, start, e, budget):
+def align(index, surface, tree, start, e):
     g = index.graph
     trace = track(e)
     points = np.asarray(trace, dtype=np.float32)
@@ -179,7 +179,7 @@ def align(index, surface, tree, start, e, budget):
 
     def record(walk, limit, method):
         error = surface.distance(g.xyz[walk[-1]], e["goal"])
-        if (walk[0] != start or not 1 <= len(walk)-1 <= budget or not error < 3.
+        if (walk[0] != start or len(walk) < 2 or not error < 3.
                 or expand(index, walk) != walk):
             raise ValueError("Execution or goal and ordered trace disagree")
         return dict(status="aligned", route=walk, corridor_m=limit, method=method, error_m=error)
@@ -197,7 +197,7 @@ def align(index, surface, tree, start, e, budget):
         proposed.append(v)
     else:
         anchored = expand(index, proposed)
-        if 1 < len(anchored) <= budget+1 and certificate(g, anchored, trace, surface, 1.):
+        if len(anchored) > 1 and certificate(g, anchored, trace, surface, 1.):
             return record(anchored, 1., "anchors")
     reason = "no_corridor"
     for limit in (1., 1.5):
@@ -206,11 +206,6 @@ def align(index, surface, tree, start, e, budget):
         if nodes is None:
             continue
         walk = expand(index, nodes)
-        if len(walk) > budget+1:
-            walk = expand(index, fit(g.links, start, layers, shortest=True))
-        if len(walk) > budget+1:
-            reason = "budget"
-            continue
         if len(walk) < 2:
             step = short_move(index, surface, start, e, trace)
             if step is not None:
@@ -222,7 +217,7 @@ def align(index, surface, tree, start, e, budget):
             continue
         return record(walk, limit, "dense")
     if reason != "no_movement":
-        exact = exact_walk(index, surface, trace, start, e["goal"], budget)
+        exact = exact_walk(index, surface, trace, start, e["goal"])
         if exact:
             if not certificate(g, exact, trace, surface, 1.5):
                 raise ValueError("Failed to verify exact alignment")
@@ -236,13 +231,12 @@ def align(index, surface, tree, start, e, budget):
         error = surface.distance(g.xyz[u], e["goal"])
         if error < 3.:
             path = [start] if u == start else [start] + index.path(start, u)
-            if len(path) <= budget+1:
-                loc = e["locations"]
-                gaps = [surface.distance(a, b) for a, b in zip(loc, loc[1:])]
-                k = int(np.argmax(gaps))
-                return dict(status=reason, witness=path, error_m=error, worst_step=k,
-                            raw_step_m=math.dist(loc[k], loc[k+1]),
-                            surface_step_m=gaps[k] if math.isfinite(gaps[k]) else None)
+            loc = e["locations"]
+            gaps = [surface.distance(a, b) for a, b in zip(loc, loc[1:])]
+            k = int(np.argmax(gaps))
+            return dict(status=reason, witness=path, error_m=error, worst_step=k,
+                        raw_step_m=math.dist(loc[k], loc[k+1]),
+                        surface_step_m=gaps[k] if math.isfinite(gaps[k]) else None)
     raise ValueError(f"No executable witness for {e['id']}")
 
 
@@ -269,7 +263,7 @@ def scene_job(args):
         key = (split, node, tuple(map(tuple, e["anchors"])), tuple(map(tuple, e["locations"])))
         if key not in cache:
             if connected:
-                row = align(index, surface, tree, node, e, cfg["policy"]["edge_budget"])
+                row = align(index, surface, tree, node, e)
             else:
                 loc = e["locations"]
                 jump = next((i for i, (a, b) in enumerate(zip(loc, loc[1:]))
@@ -286,7 +280,7 @@ def rebuild(folder, out, workers):
     info = read(folder / "graphs.json")
     labels = read(Path("runs/map_point_policy_joint_c8/data/config.json"))["labels"]
     if (Path(cfg["run"]) != folder or cfg["navigation"]["success_m"] != 3
-            or cfg["policy"]["edge_budget"] != 117 or labels["anchor_attachment_m"] != .85
+            or labels["anchor_attachment_m"] != .85
             or info["protocol"] != cfg["data"]["surface_protocol"]):
         raise ValueError("Unexpected navigation settings")
     diag = read(folder / "attachment.json")["entries"]

@@ -42,9 +42,17 @@ def metric_depth(memory):
     return index._metric_edges
 
 
-def poses(memory, here, rotation, prefix, remaining):
+def reachable_sites(memory, here):
+    """The metric tree records a predecessor even for paths longer than 255 edges."""
+    if not hasattr(memory.index, "_route_observations"):
+        memory.index._route_observations = prepare_scene(memory)
+    return memory.index._route_observations[0][here, :, 3] >= 0
+
+
+def poses(memory, here, rotation, prefix, remaining=None):
     """Pose after each confirmed leg. Use the *last edge*, never the chord."""
-    depth = metric_depth(memory)
+    if not hasattr(memory.index, "_route_observations"):
+        memory.index._route_observations = prepare_scene(memory)
     paths = memory.index._route_observations[0]
     ends = prefix.clamp_min(0)
     sources = torch.cat((here[:, None], ends[:, :-1]), 1)
@@ -59,7 +67,9 @@ def poses(memory, here, rotation, prefix, remaining):
     dx, dz = F.normalize(headings.gather(1, last[..., None].expand(-1, -1, 2)), dim=-1).unbind(-1)
     zero = torch.zeros_like(dx)
     frame = torch.stack((-dz, zero, -dx, zero, zero+1, zero, dx, zero, -dz), -1)
-    spent = depth[sources, ends].long().masked_fill(~valid, 0).cumsum(1)
+    if remaining is None:
+        return frame, None
+    spent = metric_depth(memory)[sources, ends].long().masked_fill(~valid, 0).cumsum(1)
     return frame, remaining[:, None] - spent
 
 
@@ -176,7 +186,7 @@ class ArrivalReader:
         objects = layer.object(m.native[ids.clamp_min(0)]) + layer.side(
             frame_vector(delta.float(), heading[:, None]))
         memory = torch.cat((places, objects), 1)
-        reachable = metric_depth(m)[here] <= left[:, None]
+        reachable = (reachable_sites(m, here) if left is None else metric_depth(m)[here] <= left[:, None])
         visible = torch.cat((reachable, ids >= 0), 1)
         words = layer.text(task)
         read = layer.read.attend(layer.read.norm(words), memory, visible[:, None])
@@ -185,15 +195,18 @@ class ArrivalReader:
     def progress(self, state, owner, prefix, count):
         """Read language against the ordered arrival history, excluding every draft."""
         task = state.task[owner]
+        remaining = None if state.remaining is None else state.remaining[owner]
         if not prefix.size(1):
-            return task, state.remaining[owner], state.here[owner]
+            return task, remaining, state.here[owner]
         pos = torch.arange(prefix.size(1), device=prefix.device)
         past = pos < count[:, None]
         prefix = prefix.masked_fill(~past, -1)
         frame, budget = poses(state.map_memory, state.here[owner], state.rotation[owner],
-                              prefix, state.remaining[owner])
+                              prefix, remaining)
         relative_pose = relative_frames(state.rotation[owner], frame)
-        pose_input = torch.cat((relative_pose, budget.clamp_min(0).float().log1p()[..., None]), -1)
+        pose_input = relative_pose
+        if budget is not None:
+            pose_input = torch.cat((relative_pose, budget.clamp_min(0).float().log1p()[..., None]), -1)
         pose = self.reader.pose(pose_input)
         history = state.nodes[owner[:, None], prefix.clamp_min(0)] + pose + self.navigation.position(pos)
         # Last confirmed arrival queries both the language and the preceding arrivals.
@@ -201,7 +214,7 @@ class ArrivalReader:
         last = (count-1).clamp_min(0)
         query = task[:, :1] + self.reader.norm(history[row, last])[:, None]
         visible = torch.cat((state.valid[owner], past), 1)
-        left = torch.where(count > 0, budget[row, last], state.remaining[owner])
+        left = None if budget is None else torch.where(count > 0, budget[row, last], remaining)
         here = torch.where(count > 0, prefix[row, last], state.here[owner])
         evidence = torch.cat((task, history), 1)
         # Each observed landmark keeps the arrival's own frame and order. The

@@ -22,7 +22,7 @@ def fork():
 
 def test_actual_dispatch_inside_leg_and_recovery_are_not_on_the_expert_prefix():
     m, row = fork()
-    record = decision_trace(row, (4, 6), m, [3, 3, 3], m.index.column[6], 8)
+    record = decision_trace(row, (4, 6), m, [3, 3, 3], m.index.column[6])
     result = attach({"house": m}, {"a": ("house", row)}, {"a": record}, {}, 8, .5)
     counts = result["by_source"]["rxr"]
     assert counts["inside_leg"] == counts["recovery"] == 1
@@ -32,14 +32,14 @@ def test_actual_dispatch_inside_leg_and_recovery_are_not_on_the_expert_prefix():
 
 def test_no_intervention_after_terminal_or_penalty_for_a_valid_alternative():
     m, row = fork()
-    r = decision_trace(row, (4,), m, [1], 3, 8)
-    assert not interventions(m.index, row, r, replay(m.index, row, r, 8), 8)
-    assert duel(m.index, row, r, 4, .5, 8, at_start=False).prefix == ()
+    r = decision_trace(row, (4,), m, [1], 3)
+    assert not interventions(m.index, row, r, replay(m.index, row, r, 8))
+    assert duel(m.index, row, r, 4, .5, at_start=False).prefix == ()
     row["stops"].append(4)
-    r = decision_trace(row, (4,), m, [1], 3, 8)
-    assert not interventions(m.index, row, r, replay(m.index, row, r, 8), 8)
+    r = decision_trace(row, (4,), m, [1], 3)
+    assert not interventions(m.index, row, r, replay(m.index, row, r, 8))
     with pytest.raises(ValueError, match="valid stop"):
-        duel(m.index, row, r, 4, .5, 8, at_start=False)
+        duel(m.index, row, r, 4, .5, at_start=False)
     with pytest.raises(ValueError, match="extra"):
         attach({}, {}, {"val": r}, {}, 8, .5)
     with pytest.raises(ValueError, match="scene"):
@@ -60,7 +60,7 @@ def test_replay_preserves_stationary_terminal_without_fake_motion():
     assert points == net.plan(state) == [(), (5,)]
     assert horizons == [[1], [1]] and terminals == [0, 4]
     m, row = fork()
-    rec = decision_trace(row, (4,), m, [2, 2], 3, 8)
+    rec = decision_trace(row, (4,), m, [2, 2], 3)
     assert rec["moves"] == [4] and rec["end"] == 4
     assert replay(m.index, row, rec, 8).route == (0, 2, 4)
     with pytest.raises(ValueError, match="trace"):

@@ -69,12 +69,12 @@ def test_full_graph_direct_walk_and_reversed_segment_never_share_action_labels()
     for a, b in [(0, 2), (2, 4), (4, 2), (2, 6), (0, 6)]:
         links[a][b] = N(length=1.)
     index = PointIndex(N(links=links))
-    targets = segment(index, [0, 2, 4, 2, 6], [4, 6], 117)
+    targets = segment(index, [0, 2, 4, 2, 6], [4, 6])
     assert targets["labels"] == [2, 3]
     assert targets["choices"][-1] == [3]
     assert targets["stops"] == [4, 6]
     with pytest.raises(ValueError, match="Unverified"):
-        segment(index, [0, 2, 4, 2, 6], [6], 3)
+        segment(index, [0, 2, 4, 2, 6], [4])
 
 
 def test_map_alignment_preserves_visits_and_rejects_a_wall():

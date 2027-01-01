@@ -16,24 +16,23 @@ def test_prefix_and_final_action_match_one_pass_inference(middle):
         model.navigation.count.weight.zero_()
         model.navigation.count.bias.fill_(-20)
         model.navigation.count.bias[middle] = 20
-        s.remaining[1] = 0
     plans, horizons, ends = model.plan(s, trace=True)
     prefix, count = model.plan(s, intermediates_only=True)
     assert count.tolist() == [len(h) - 1 for h in horizons]
     for row, n, plan in zip(prefix, count, plans, strict=True):
         assert [int(s.index.rows[i]) for i in row[:n]] == list(plan[:n])
         assert (row[n:] == -1).all()
-    assert count[1] == 0 and not plans[1]
+    assert (count <= middle).all()
     d = model.decision(s, torch.arange(2), prefix, count)
     nearby = decision_geometry(s.index, s.here.device, model.radius)[1]
-    scores = d.goal.masked_fill(d.depth > d.left[:, None], -torch.inf)
+    scores = d.goal
     assert destination_choice(scores, nearby).tolist() == ends
     assert scores.requires_grad
 
 
 def test_rewards_gradients_and_only_executable_expert_correction():
     # One mixed, one all good, one all bad with a reachable correction and
-    # one where even the correct goal is outside the remaining edge budget.
+    # one where even the correct goal is unreachable on the directed graph.
     scores = torch.tensor([[0., 0., -torch.inf], [0., -torch.inf, -torch.inf],
                            [0., -12., -torch.inf], [0., -torch.inf, -torch.inf]],
                           requires_grad=True)

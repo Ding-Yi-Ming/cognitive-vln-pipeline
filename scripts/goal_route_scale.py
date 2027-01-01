@@ -25,14 +25,14 @@ from keypoint_wait import exit_if_paused
 SCALE_WEIGHT = .25
 
 
-def verify(record, scene, kind, bits, index, budget):
+def verify(record, scene, kind, bits, index):
     route, points, stops = record["route"], record["points"], record["stops"]
     tier = "ordered" if bits & 8 else "endpoint_only"
     rotation = record["rotation"]
     if (record["scene"] != scene or record["source"] != kind or not record["text"].strip()
             or not bits & 1 or not bits & 16 or record["tier"] != tier
             or len(rotation) != 4 or not math.isclose(math.hypot(*rotation), 1., abs_tol=1.e-5)
-            or not 1 < len(route) <= budget + 1 or not points
+            or len(route) < 2 or not points
             or bool(bits & 32) != (len(points) > 1) or points[-1] != route[-1]
             or len(set(stops)) != len(stops) or route[0] in stops or route[-1] not in stops
             or not all(u in index.column for u in stops)):
@@ -123,7 +123,7 @@ def prepare(base, human, cfg, out, read_map):
             if key in seen:
                 raise ValueError("Repeated ScaleVLN training ID")
             seen.add(key)
-            verify(r, sc, source, flags[key], memory.index, cfg["policy"]["edge_budget"])
+            verify(r, sc, source, flags[key], memory.index)
         selected = {r["row"]: r for r in unambiguous(rows)}
         if selected:
             scenes[sc], memories[sc] = selected, memory

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import torch
 from keypoint_layers import Block, mlp
+from keypoint_diffusion import route_slots
 from keypoint_policy import relative
 from torch import nn
 from torch.nn import functional as F
@@ -186,7 +187,7 @@ class AlongRoute(nn.Module):
         self.object = nn.Linear(d, DIM)
         self.motion = mlp(8, DIM, DIM)
         self.side = mlp(4, DIM, DIM)
-        self.slot = nn.Embedding(config["policy"]["edge_budget"], DIM)
+        self.slot = nn.Embedding(route_slots(config), DIM)
         self.site = nn.Parameter(torch.randn(SITES, DIM) / DIM**0.5)
         self.text = nn.Linear(d, DIM)
         self.read = Block(DIM, 4, 0.0)

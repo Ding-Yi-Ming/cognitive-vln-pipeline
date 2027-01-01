@@ -21,9 +21,9 @@ class RouteContext:
     valid: torch.Tensor
     nodes: torch.Tensor
     here: torch.Tensor
-    depth: torch.Tensor
+    depth: torch.Tensor | None
     reachable: torch.Tensor
-    remaining: torch.Tensor
+    remaining: torch.Tensor | None
     stop: torch.Tensor | None
 
 
@@ -109,6 +109,14 @@ class Proposals:
     routes: tuple
 
 
+def route_slots(config):
+    """Decoder positions count predicted waypoints, never physical path edges."""
+    policy = config["policy"]
+    if "route_slots" in policy:
+        return policy["route_slots"]
+    return policy["edge_budget"]
+
+
 class NodeDiffusion(nn.Module):
     """Denoise all future positions together with a map-dependent pointer head."""
 
@@ -116,10 +124,10 @@ class NodeDiffusion(nn.Module):
         super().__init__()
         cfg = config["model"]
         d, h, p = cfg["hidden_dim"], cfg["attention_heads"], cfg["dropout"]
-        budget = config["policy"]["edge_budget"]
-        self.count = nn.Linear(d, budget)
-        self.position = nn.Embedding(budget, d)
-        self.to_end = nn.Embedding(budget, d)
+        slots = route_slots(config)
+        self.count = nn.Linear(d, slots)
+        self.position = nn.Embedding(slots, d)
+        self.to_end = nn.Embedding(slots, d)
         self.mask = nn.Parameter(torch.randn(d) * d**-.5)
         self.mix = nn.ModuleList(nn.ModuleList((Block(d, h, p), Block(d, h, p)))
                                  for _ in range(cfg["interaction_rounds"]))
@@ -129,6 +137,8 @@ class NodeDiffusion(nn.Module):
     def lengths(self, state):
         # A positive length is conditional on GO. Never use a zero length as STOP.
         counts = self.count(state.task[:, 0]).float()
+        if state.remaining is None:
+            return counts
         slots = torch.arange(counts.size(1), device=counts.device)
         return counts.masked_fill(slots[None] >= state.remaining[:, None], -torch.inf)
 
@@ -161,9 +171,12 @@ class NodeDiffusion(nn.Module):
         # Only physical nodes ever have columns. Reachability from the start
         # is necessary for every slot. For the first leg we know exact depths.
         scores = scores.masked_fill(~state.reachable[owner, None], -torch.inf)
-        depth = state.depth[owner]
-        too_far = depth + lengths[:, None] - 1 > state.remaining[owner, None]
-        scores[:, 0].masked_fill_((depth == 0) | too_far, -torch.inf)
+        if state.remaining is None:
+            scores[:, 0].scatter_(1, state.here[owner, None], -torch.inf)
+        else:
+            depth = state.depth[owner]
+            too_far = depth + lengths[:, None] - 1 > state.remaining[owner, None]
+            scores[:, 0].masked_fill_((depth == 0) | too_far, -torch.inf)
         if goal is not None:
             # The hypothetical walk must follow the same goal belief that
             # conditions its intermediate points. Its last slot has no vote.

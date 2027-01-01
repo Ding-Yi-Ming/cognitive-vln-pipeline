@@ -11,13 +11,13 @@ def make():
     torch.manual_seed(17)
     cfg = {"model": {"hidden_dim": 16, "attention_heads": 4, "dropout": 0.,
                      "text_dim": 16, "interaction_rounds": 1, "language_ffn_dim": 32},
-           "policy": {"edge_budget": 7}, "navigation": {"success_m": .5}}
+           "policy": {"route_slots": 7}, "navigation": {"success_m": .5}}
     net = GoalRoutePolicy(cfg)
     m = scene()
     here = torch.tensor([0, 1])
     depth = metric_depth(m)[here].long()
     state = net.read_departure(m, (here, depth.float().masked_fill(depth == 255, torch.inf),
-                                   depth, torch.randn(2, 3, 16), torch.ones(2, 3).bool(),
+                                   None, torch.randn(2, 3, 16), torch.ones(2, 3).bool(),
                                    torch.eye(3).repeat(2, 1, 1)))
     return net, state
 
@@ -46,10 +46,10 @@ def test_read_goal_only_from_ordered_past_and_prevent_one_way_reversal():
     a = net.decision(s, owner, prefix, torch.ones_like(owner))
     prefix[:, 1] = 6
     b = net.decision(s, owner, prefix, torch.ones_like(owner))
-    for key in ("task", "goal", "lengths", "left", "here"):
+    for key in ("task", "goal", "lengths", "here"):
         torch.testing.assert_close(getattr(a, key), getattr(b, key))
     assert a.here.tolist() == [1, 2]
-    assert a.left.tolist() == [6, 6]
+    assert s.remaining is None and net.reader.pose[0].in_features == 9
     assert torch.isneginf(a.goal[0, 0])
     torch.testing.assert_close(a.goal[0, 1:5], s.destination[0, 1:5])
     assert not torch.allclose(a.task, s.task)
@@ -68,10 +68,8 @@ def test_intermediate_points_cannot_end_a_route_without_the_terminal_decision():
     step = net.decision(s, owner, torch.tensor([[1], [2]]), torch.ones_like(owner))
     assert step.lengths.argmax(1).tolist() == [1, 1]
     assert torch.isneginf(step.lengths[:, 0]).all()
-    s.remaining.fill_(1)
-    exhausted = net.decision(s, owner, torch.tensor([[1], [2]]), torch.ones_like(owner))
-    assert exhausted.lengths.argmax(1).tolist() == [1, 1]
-    assert not exhausted.possible().any()
+    assert step.possible().any(1).all()
+    assert not step.possible()[torch.arange(2), step.here].any()
 
 
 def test_complete_teacher_route_is_not_an_extra_stop_example(monkeypatch):
@@ -117,15 +115,14 @@ def test_single_draft_can_move_then_stop_and_cannot_leave_connected_graph():
         net.navigation.count.weight.zero_()
         net.navigation.count.bias.fill_(-20)
         net.navigation.count.bias[1] = 20
-        s.remaining[1] = 0
     a = net.plan(s)
-    assert a == net.plan(s) and a[0] and not a[1]
+    assert a == net.plan(s) and a[0] and a[1]
     prev = s.index.rows[0]
     spent = 0
     for target in a[0]:
         spent += len(s.index.path(prev, target))
         prev = target
-    assert spent <= net.budget
+    assert spent > 0 and net.budget is None
 
 
 def test_joint_gradients_reach_both_goal_and_route_without_future_tokens():
@@ -212,17 +209,17 @@ def test_prefix_training_pairs_only_same_scene_id_and_step():
     samples = {"id": ("train", row)}
     histories = {"id": dict(scene="train", source="rxr", teacher=[1, 2], policy=[1, 3],
                             planned=3)}
-    counts = attach_prefixes(maps, samples, histories, "policy", 7)
+    counts = attach_prefixes(maps, samples, histories, "policy")
     assert counts == dict(eligible=1, different=1)
     assert row["goal_prefix"] == [1, 3]
-    attach_prefixes(maps, samples, histories, "teacher", 7)
+    attach_prefixes(maps, samples, histories, "teacher")
     assert row["goal_prefix"] == [1, 2]
     for bad in (dict(scene="other"), dict(teacher=[2, 3]), dict(policy=[1]),
                 dict(policy=[1, 6]), dict(policy=[1, 3], planned=2)):
         with pytest.raises(ValueError):
-            attach_prefixes(maps, samples, {"id": {**histories["id"], **bad}}, "teacher", 7)
+            attach_prefixes(maps, samples, {"id": {**histories["id"], **bad}}, "teacher")
     with pytest.raises(ValueError):
-        attach_prefixes(maps, samples, {**histories, "val_id": {}}, "policy", 7)
+        attach_prefixes(maps, samples, {**histories, "val_id": {}}, "policy")
 
 
 def test_no_history_available_for_whole_batch_is_well_defined():
@@ -304,3 +301,63 @@ def test_soft_goal_guides_the_next_turn_before_the_terminal_slot():
     grad, = torch.autograd.grad(score[0, 0, 1], goal)
     assert grad[0].abs().sum() > 0 and torch.isfinite(grad).all()
     assert grad[1].abs().sum() == 0
+
+
+def test_long_directed_path_can_be_one_leg_without_any_move_count():
+    from types import SimpleNamespace
+    from cognitive_vln.map_policy.rollout import initialize, Start
+    from keypoint_paths import PointIndex
+    from keypoint_endpoint_data import reachable
+    from keypoint_rollout import execute
+    from keypoint_plan import departure
+    from keypoint_human_pool import segment
+    from keypoint_ordered import reachable_sites
+    from keypoint_plan_audit import verify_plan
+
+    n = 301
+    xyz = torch.zeros(n, 3)
+    xyz[:, 0] = torch.arange(n)
+    links = {i: {} for i in range(n)}
+    for i in range(n - 1):
+        links[i][i + 1] = SimpleNamespace(length=1., path=xyz[i:i+2].tolist())
+    graph = SimpleNamespace(links=links, ids=list(range(n)), xyz=xyz.numpy(),
+                            edge=lambda u, v: links[u][v])
+    index = PointIndex(graph)
+    assert reachable(links, 0, {300}) and not reachable(links, 300, {0})
+    assert segment(index, list(range(n)), [300])["labels"] == [300]
+    net, _ = make()
+    m = SimpleNamespace(index=index, rows=torch.arange(n), xyz=xyz,
+                        members=torch.ones(n, 1), kind=torch.zeros(n), valid=torch.ones(n).bool(),
+                        descriptions=torch.randn(n, 16), links=torch.tensor([[0], [0]]),
+                        link_features=torch.ones(1, 1), native=torch.randn(n, 16), local=torch.randn(n, 16))
+    start = Start("long", 0, [0., 0., 0., 1.], torch.randn(3, 16))
+    inputs = departure(index, [start], "cpu")
+    assert inputs[2] is None
+    net.eval()
+    with torch.no_grad():
+        state = net.read_departure(m, inputs)
+        assert state.depth is None and state.remaining is None
+        assert reachable_sites(m, torch.tensor([0, 300]))[:, [0, 300]].tolist() == [[True, True], [False, True]]
+        net.navigation.count.weight.zero_()
+        net.navigation.count.bias.fill_(-10.)
+        net.navigation.count.bias[0] = 10.
+        state.destination.fill_(-10.)
+        state.destination[:, -1] = 10.
+        assert net.plan(state) == [(300,)]
+        owner = torch.tensor([0])
+        d = net.decision(state, owner, torch.tensor([[1]]), torch.tensor([1]))
+        assert d.possible()[0, 300] and not d.possible()[0, 0]
+        # With no path back from a dead end, only the current stop is legal.
+        final = net.decision(state, owner, torch.tensor([[300]]), torch.tensor([1]))
+        assert not final.possible().any()
+        assert final.lengths.isfinite().sum() == 1 and final.goal.isfinite().sum() == 1
+    agent, run = initialize(graph, start)
+    events, _ = execute(graph, index, agent, run, 300)
+    execute(graph, index, agent, run, None)
+    assert len(events) == 300 and run["nodes"] == list(range(n)) and run["status"] == "STOP"
+    run.update(policy_calls=1, departure_plan=[300], decisions=[
+        dict(node=0, selected=300, decision="GO_TO", edge_index=0, plan=[300],
+             executed_edges=300, predicted_at_departure=True),
+        dict(node=300, selected=None, decision="STOP", edge_index=300, plan=[],
+             executed_edges=0, predicted_at_departure=True)])
+    verify_plan(run)

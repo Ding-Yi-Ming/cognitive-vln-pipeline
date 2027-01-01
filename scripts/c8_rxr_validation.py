@@ -40,7 +40,6 @@ def validate(c, net, maps, evaluator, epoch, dest):
         or meta["weights"]
         != read(Path(c["run"]) / "data/words/metadata.json")["weights"]
         or c["navigation"]["success_m"] != 3
-        or evaluator.roster.max_moves != 117
     ):
         raise ValueError("Unexpected RxR evaluation setup")
     dest.mkdir(exist_ok=False)
@@ -70,7 +69,7 @@ def validate(c, net, maps, evaluator, epoch, dest):
                         continue
                     for start, run in zip(
                         part,
-                        evaluator.rollout(net, memory, graph, part, 117),
+                        evaluator.rollout(net, memory, graph, part, getattr(net, "budget", None)),
                         strict=True,
                     ):
                         if (
@@ -126,8 +125,7 @@ def measure(dest, cfg):
                     eid in rows
                     or r["scene"] != scene
                     or scene != info[eid]["scene"]
-                    or len(r["nodes"]) > 118
-                    or r["status"] not in ("NO_ATTACHMENT", "STOP", "MOVE_LIMIT")
+                    or r["status"] not in ("NO_ATTACHMENT", "STOP")
                 ):
                     raise ValueError("Invalid RxR trajectory")
                 if cfg.get("policy", {}).get("actions") == "execute_departure_plan":

@@ -13,14 +13,14 @@ from c8_equal_routes import C8, read
 from rxr_fit_pool import POOL, jobs
 
 
-def reachable(links, start, stops, budget):
+def reachable(links, start, stops, budget=None):
     queue = deque([(start, 0)])
     seen = {start}
     while queue:
         u, step = queue.popleft()
         if u in stops:
             return True
-        if step < budget:
+        if budget is None or step < budget:
             for v in links[u]:
                 if v not in seen:
                     seen.add(v)

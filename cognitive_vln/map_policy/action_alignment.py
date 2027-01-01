@@ -93,10 +93,10 @@ def ordered_actions(graph, surface, reference, start, goal, limit, budget, radiu
                 proposal = (gap, count, path)
                 if best is None or proposal < best:
                     best = proposal
-        if count >= budget:
+        if budget is not None and count >= budget:
             continue
         for v, hops in moves(u):
-            if count + len(hops) > budget:
+            if budget is not None and count + len(hops) > budget:
                 continue
             active = bits
             for a, b in zip((u, *hops), hops):

@@ -90,12 +90,12 @@ def partition(info, attachment):
     return tasks, disconnected
 
 
-def segment(index, nodes, stops, budget):
+def segment(index, nodes, stops):
     """Use an exact minimum-leg decomposition of the reprojected walk."""
     from keypoint_paths import teaching_plan
     from keypoint_plan_train import waypoint_sets
     route, end, cost = teaching_plan(index.graph, tuple(nodes))
-    if (list(route) != nodes or not 1 <= len(nodes)-1 <= budget or route[-1] not in stops
+    if (list(route) != nodes or len(nodes) < 2 or route[-1] not in stops
             or not set(stops) <= index.column.keys()):
         raise ValueError("Unverified walk or endpoints")
     positions = [0]
@@ -107,7 +107,7 @@ def segment(index, nodes, stops, budget):
         positions.append(j)
     # A site merely passing the 3 m scorer need not follow the instruction.
     # Keep those sites for scoring, not as alternative final turns.
-    choices = waypoint_sets(SimpleNamespace(route=route, end=end), positions, index, [route[-1]], budget)
+    choices = waypoint_sets(SimpleNamespace(route=route, end=end), positions, index, [route[-1]], None)
     labels = [index.column[route[j]] for j in positions[1:]]
     if len(labels) != cost[0] or any(y not in group for y, group in zip(labels, choices, strict=True)):
         raise ValueError("Missing action choices")
@@ -142,7 +142,7 @@ def scene_labels(args):
             raise ValueError(f"Start or dataset changed in {sc}/{i}")
         key = tuple(row["route"]), tuple(stops[i])
         if key not in cache:
-            cache[key] = segment(index, row["route"], stops[i], cfg["policy"]["edge_budget"])
+            cache[key] = segment(index, row["route"], stops[i])
         result[i] = dict(source=src, text=e["text"], rotation=e["rotation"],
                          trajectory=str(e["trajectory"]), **cache[key])
     if result.keys() | excluded.keys() != tasks.keys():
@@ -160,7 +160,7 @@ def build(research, roster, out, workers=4):
     info = read(roster / "english.json")
     meta = read(complete / "graphs.json")
     if (meta["protocol"] != OFFICIAL_PROTOCOL or cfg["data"]["surface_protocol"] != OFFICIAL_PROTOCOL
-            or Path(cfg["run"]) != complete or cfg["policy"]["edge_budget"] != 117
+            or Path(cfg["run"]) != complete
             or cfg["navigation"]["success_m"] != 3
             or set(info["train"]) != set(meta["splits"]["train"])
             or set(info["unseen"]) != set(meta["splits"]["val_unseen"])):

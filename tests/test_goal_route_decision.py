@@ -52,11 +52,12 @@ def test_history_is_causal_and_training_matches_rollout(monkeypatch):
     monkeypatch.setattr(decision, "from_map", lambda q, cache, x: x.cumsum(1) + cache)
     cfg = {"model": {"hidden_dim": 16, "attention_heads": 4, "dropout": 0.,
                      "text_dim": 16, "interaction_rounds": 1},
-           "map_architecture": {"layers": 1}, "policy": {"edge_budget": 7},
+           "map_architecture": {"layers": 1}, "policy": {"route_slots": 7},
            "navigation": {"success_m": .5}}
     net = FullQwenPolicy(cfg, TinyText())
     m = scene()
     m.scene = "tiny"
+    assert net.pose[0].in_features == 9
     encoded = net.encode(m)
     assert not any(hasattr(net, k) for k in ("reader", "lower", "tail", "intent", "revise"))
     starts = []
@@ -87,7 +88,7 @@ def test_history_is_causal_and_training_matches_rollout(monkeypatch):
     b = net.decision(blind, owner, teacher, count)
     assert a.here.tolist() == [1, 3]
     assert torch.isneginf(a.goal[:, 0]).all()
-    for key in ("task", "goal", "lengths", "left", "here"):
+    for key in ("task", "goal", "lengths", "here"):
         torch.testing.assert_close(getattr(a, key), getattr(b, key))
     assert not torch.allclose(a.goal.softmax(1), blind.destination.softmax(1))
 

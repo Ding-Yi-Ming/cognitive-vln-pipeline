@@ -15,7 +15,7 @@ from cognitive_vln.map_policy.policy import Timer
 from cognitive_vln.map_policy.rollout import initialize
 
 
-def execute(graph, index, state, run, target, budget):
+def execute(graph, index, state, run, target, budget=None):
     if target is None:
         run["status"] = "STOP"
         return [], 0.0
@@ -28,7 +28,7 @@ def execute(graph, index, state, run, target, budget):
         previous = v
     events = []
     for v in path:
-        if len(run["nodes"]) - 1 >= budget:
+        if budget is not None and len(run["nodes"]) - 1 >= budget:
             run["status"] = "MOVE_LIMIT"
             break
         edge = graph.edge(state.node, v)

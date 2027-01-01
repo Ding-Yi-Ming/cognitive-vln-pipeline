@@ -77,7 +77,7 @@ def evaluation_roster(cfg, split):
         raise ValueError("Incomplete or duplicated rollout roster")
     if any(entries[e["id"]]["scene"] != sc for sc, group in prompts.items() for e in group):
         raise ValueError("Mismatched validation scene")
-    return prompts, entries, read(directory / "budget.json")["max_moves"]
+    return prompts, entries
 
 
 def evaluation_starts(model, tokenizer, scene, group, entries):
@@ -90,7 +90,7 @@ def evaluation_starts(model, tokenizer, scene, group, entries):
 def evaluate(cfg, model, tokenizer, out):
     model.eval()
     start = perf_counter()
-    prompts, entries, max_moves = evaluation_roster(cfg, "val_unseen")
+    prompts, entries = evaluation_roster(cfg, "val_unseen")
     traces = []
     for sc, group in sorted(prompts.items()):
         exit_if_paused(out.parent)
@@ -100,7 +100,7 @@ def evaluate(cfg, model, tokenizer, out):
         for batch in [starts[:1], starts[1:32], *(starts[i:i+32] for i in range(32, len(starts), 32))]:
             if not batch:
                 continue
-            runs = run_plan(model, encoded, graph, batch, max_moves)
+            runs = run_plan(model, encoded, graph, batch)
             for run in runs:
                 if "ranking" in run or run.get("policy_calls", 0) > 1:
                     raise ValueError("Expected one plan without candidate ranking")
@@ -148,7 +148,7 @@ def demonstrations(inputs, cfg, folder, roster, *, out):
                     or str(e["trajectory"]) != row["trajectory"]
                     or starts[src][eid] != dict(scene=scene, start=route[0])
                     or route[-1] not in row["stops"] or not y or len(route) < 2
-                    or len(route)-1 > cfg["policy"]["edge_budget"]):
+                    or len(y) > cfg["policy"]["route_slots"]):
                 raise ValueError(f"Misaligned training instruction {scene}/{eid}")
             walked = [route[0]]
             for col, choices in zip(y, row["choices"], strict=True):
@@ -192,7 +192,7 @@ def batch_inputs(model, tokenizer, memory, samples, ids):
     return starts, tuple(x.to(memory.xyz.device) for x in (y, choices, sites))
 
 
-def attach_prefixes(maps, samples, records, source, budget):
+def attach_prefixes(maps, samples, records, source):
     """Assign the same eligible decisions to both training conditions."""
     if records.keys() != samples.keys() or source not in ("teacher", "policy"):
         raise ValueError("Expected exactly the matched training roster")
@@ -206,14 +206,11 @@ def attach_prefixes(maps, samples, records, source, budget):
             raise ValueError(f"Misaligned history for {eid}")
         index = maps[scene].index
         prev = index.column[row["route"][0]]
-        remaining = budget
         for point in rollout:
             if not 0 <= point < len(index.rows):
                 raise ValueError(f"Invalid history point in {eid}")
-            depth = len(index.path(int(index.rows[prev]), int(index.rows[point])))
-            if depth >= remaining:
-                raise ValueError(f"Infeasible history for {eid}")
-            remaining -= depth
+            # Validate directed connectivity, without limiting the expanded route.
+            index.path(int(index.rows[prev]), int(index.rows[point]))
             prev = point
         if rollout and not math.isfinite(index.tree(int(index.rows[prev]))[0][row["labels"][-1]]):
             raise ValueError(f"Unreachable supervised goal for {eid}")
@@ -362,8 +359,7 @@ def fit(args, cfg, model, tokenizer):
     started = perf_counter()
     maps, samples, schedule = demonstrations(args.inputs, cfg, args.demonstrations, args.roster, out=out)
     if args.prefixes:
-        counts = attach_prefixes(maps, samples, read(args.prefixes), args.history,
-                                 cfg["policy"]["edge_budget"])
+        counts = attach_prefixes(maps, samples, read(args.prefixes), args.history)
         write(out / "history.json", dict(source=args.history, **counts))
         print("Re-estimation histories", args.history, counts, flush=True)
     print("Validated", len(maps), "buildings,", len(samples), "commands,", len(schedule),
@@ -402,7 +398,7 @@ def fit(args, cfg, model, tokenizer):
                 or not path.samefile(meta["checkpoint"]) or read(args.decisions / "done.exit") != 0):
             raise ValueError("Collect fresh training decisions from this exact optimizer checkpoint")
         counts = attach(maps, samples, read(args.decisions / "decisions.json"),
-                        episodes(cfg, "train"), model.budget, model.radius)
+                        episodes(cfg, "train"), model.navigation.count.out_features, model.radius)
         write(out / "interventions.json", counts)
         print("Learner state corrections", counts, "seconds", round(perf_counter()-started, 1),
               flush=True)

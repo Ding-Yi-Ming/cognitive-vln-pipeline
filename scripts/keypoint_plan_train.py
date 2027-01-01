@@ -42,7 +42,7 @@ def waypoint_sets(demo, boundaries, index, stops, budget):
     distance = index.tree(prev)[0]
     valid = [index.column[u] for u in sorted(stops)
              if u != prev and math.isfinite(distance[index.column[u]])
-             and len(index.path(prev, u)) <= budget - last]
+             and (budget is None or len(index.path(prev, u)) <= budget - last)]
     if index.column[route[-1]] not in valid:
         raise ValueError("Reference endpoint missing from feasible training goals")
     return [*sets, valid]

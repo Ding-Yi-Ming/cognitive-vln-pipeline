@@ -20,15 +20,15 @@ def test_clean_evidence_replays_only_on_its_own_directed_map():
         links[u][v] = SimpleNamespace(length=1.)
     index = PointIndex(SimpleNamespace(links=links))
     bits = 1 | 8 | 16
-    verify(example(), "train", "auto", bits, index, 2)
+    verify(example(), "train", "auto", bits, index)
     for changed in [dict(scene="val"), dict(source="manual"), dict(stops=[0, 3]),
                     dict(route=[0, 2, 3]), dict(rotation=[0]*4), dict(tier="weak_ordered"),
                     dict(points=[1, 3]), dict(stops=[2])]:
         with pytest.raises(ValueError):
-            verify(dict(example(), **changed), "train", "auto", bits, index, 2)
+            verify(dict(example(), **changed), "train", "auto", bits, index)
     for bad in [bits & ~1, bits & ~16, bits & ~8, bits | 32]:
         with pytest.raises(ValueError):
-            verify(example(), "train", "auto", bad, index, 2)
+            verify(example(), "train", "auto", bad, index)
 
 
 def test_contradictory_commands_at_same_pose_removed_together():

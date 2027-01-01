@@ -77,12 +77,12 @@ class TerminalGRPO:
             with torch.autocast(device.type, enabled=device.type == "cuda", dtype=torch.bfloat16):
                 owner = torch.arange(len(starts), device=device)
                 d = model.decision(state, owner, prefix, count)
-                scores = d.goal.masked_fill(d.depth > d.left[:, None], -torch.inf)
+                scores = d.goal
             loss, counts, proof = terminal_loss(scores, self.nearby[memory.index], sites,
                                                  self.rng, audit=audit)
             if audit:
-                proof.update(prefix=prefix.tolist(), here=d.here.tolist(), left=d.left.tolist())
-                if (d.left < 0).any() or not d.goal.requires_grad:
+                proof.update(prefix=prefix.tolist(), here=d.here.tolist())
+                if not d.goal.requires_grad:
                     raise ValueError("Invalid terminal state")
             (weight * loss).backward()
             for k, value in counts.items():

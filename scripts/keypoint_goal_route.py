@@ -12,7 +12,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from keypoint_language import LanguagePolicy
-from keypoint_ordered import ArrivalReader, metric_depth, poses
+from keypoint_ordered import ArrivalReader, reachable_sites
 from keypoint_plan import decision_geometry, destination_choice, destination_loss, plan_losses
 from keypoint_world import AlongRoute
 from keypoint_yaw import align_building, body_in_map
@@ -23,12 +23,22 @@ class Decision:
     goal: torch.Tensor
     task: torch.Tensor
     lengths: torch.Tensor
-    depth: torch.Tensor
-    left: torch.Tensor
+    reachable: torch.Tensor
     here: torch.Tensor
 
     def possible(self):
-        return (self.depth > 0) & (self.depth <= self.left[:, None])
+        return self.reachable & (torch.arange(self.reachable.size(1), device=self.here.device)
+                                 != self.here[:, None])
+
+
+def route_decision(goal, task, lengths, reachable, here, done):
+    """Only directed reachability constrains a leg, irrespective of its length."""
+    decision = Decision(goal.masked_fill(~reachable, -torch.inf), task, lengths, reachable, here)
+    mobile = decision.possible().any(-1)
+    slots = torch.arange(lengths.size(1), device=lengths.device)
+    feasible = (slots == done[:, None]) | ((slots > done[:, None]) & mobile[:, None])
+    decision.lengths = lengths.masked_fill(~feasible, -torch.inf)
+    return decision
 
 
 class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
@@ -37,6 +47,8 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
     prepare_frame = staticmethod(align_building)
 
     def __init__(self, config):
+        if "edge_budget" in config["policy"]:
+            raise ValueError("Goal routes require decoder slots independent of physical movement")
         super().__init__(config, predict_empty=False)
         self.navigation.refine = AlongRoute(config, "B")
         width = config["model"]["hidden_dim"]
@@ -66,9 +78,8 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
     def decision(self, state, owner, prefix, done):
         """The same posterior supplies the next draft and the eventual stopping site."""
         m = state.map_memory
-        depth = metric_depth(m)
-        task, left, here = self.progress(state, owner, prefix, done)
-        costs = depth[here].long()
+        task, _, here = self.progress(state, owner, prefix, done)
+        reachable = reachable_sites(m, here)
         initial = state.task[owner]
         prior = state.destination[owner]
         # Score every node again from the complete prefix, without repeatedly
@@ -77,21 +88,15 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         query = self.revise(change)
         update = torch.bmm(state.keys[owner], query[..., None]).squeeze(-1)
         goal = prior + update.float() / query.size(-1)**.5
-        goal = goal.masked_fill(costs == 255, -torch.inf)
+        goal = goal.masked_fill(~reachable, -torch.inf)
         # The departure task already contains the initial expected goal. Update
         # it by the change in expectation, so the prior is never counted twice.
         shift = torch.bmm((goal.softmax(-1) - prior.softmax(-1))[:, None], state.nodes[owner])
         offset = self.condition(shift)
         conditioned = torch.cat((task[:, :1] + offset, task[:, 1:]), 1)
-        # Class k means k intermediate points in total, followed by a terminal
-        # site. Even with zero movement budget the current site is a valid goal.
+        # Class k means k intermediate waypoints followed by a terminal site.
         length = self.navigation.count((initial[:, :1] + offset)[:, 0]).float()
-        mobile = ((costs > 0) & (costs <= left[:, None])).any(-1)
-        slots = torch.arange(length.size(1), device=length.device)
-        last = done + (left - 1).clamp_min(0) * mobile
-        feasible = (slots >= done[:, None]) & (slots <= last[:, None])
-        length = length.masked_fill(~feasible, -torch.inf)
-        return Decision(goal, conditioned, length, costs, left, here)
+        return route_decision(goal, conditioned, length, reachable, here, done)
 
     def count_logits(self, state):
         return self.navigation.lengths(state)
@@ -145,18 +150,18 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
             self.navigation, state, targets, choices, audit)
         loss = goal_loss + count_loss + route_loss + aux
         if audit:
-            _, budget = poses(state.map_memory, state.here, state.rotation,
-                              targets, state.remaining)
-            remaining = budget[owner, lengths - 1]
+            starts = torch.cat((state.here[:, None], targets[:, :-1].clamp_min(0)), 1)
+            paths = state.map_memory.index._route_observations[0]
+            invalid = paths[starts, targets.clamp_min(0), 3] < 0
             if (not valid[:, 0].all() or not (sites == end[:, None]).any(1).all()
-                    or (remaining < 0).any() or not current.goal[owner, end].isfinite().all()
+                    or (invalid & valid).any() or not current.goal[owner, end].isfinite().all()
                     or not revised.goal[owner, end].isfinite().all()
                     or not current.lengths[owner, lengths - 1].isfinite().all()
                     or not current.possible()[owner, targets[owner, count]].all()
                     or not torch.isfinite(loss)):
                 raise ValueError("Invalid ordered route supervision")
             proof.update(prefix=count.tolist(), here=current.here.tolist(), goal=end.tolist(),
-                         supervised_points=int(valid.sum()), remaining=remaining.tolist())
+                         supervised_points=int(valid.sum()))
             if goal_prefix is not None:
                 proof.update(goal_prefix=goal_prefix.tolist(), goal_here=revised.here.tolist())
         stats = dict(goal=goal_loss.detach(), length=count_loss.detach(),
@@ -175,11 +180,12 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
             nearby = decision_geometry(state.index, device, self.radius)[1]
         n = len(state.here)
         owner = torch.arange(n, device=device)
-        points = owner.new_full((n, self.budget), -1)
+        slots = self.navigation.count.out_features
+        points = owner.new_full((n, slots), -1)
         if trace:
             horizons = torch.zeros_like(points)
             terminals = owner.new_full((n,), -1)
-        for step in range(self.budget):
+        for step in range(slots):
             prefix = points[owner, :step]
             d = self.decision(state, owner, prefix, owner.new_full(owner.shape, step))
             length = d.lengths.argmax(-1) + 1
@@ -190,9 +196,7 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
             if not intermediates_only and final.any():
                 # Finishing here is a valid outcome. Forcing a nonzero last
                 # leg would turn an already optimal stop into a detour.
-                legal = d.depth[final] <= d.left[final, None]
-                logits = d.goal[final].masked_fill(~legal, -torch.inf)
-                stop = destination_choice(logits, nearby)
+                stop = destination_choice(d.goal[final], nearby)
                 if trace:
                     terminals[owner[final]] = stop
                 go = stop != d.here[final]
@@ -205,10 +209,6 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
                                          conditioned_task=d.task[middle], goal=d.goal[middle],
                                          output_slot=step)[:, 0]
                 allowed = d.possible()[middle]
-                # Reserve one edge per future leg while the forecast is feasible.
-                room = d.left[middle] - (horizon - step - 1)
-                fit = allowed & (d.depth[middle] <= room[:, None])
-                allowed = torch.where(fit.any(-1, keepdim=True), fit, allowed)
                 logits = logits.masked_fill(~allowed, -torch.inf)
                 if not logits.isfinite().any(1).all():
                     raise ValueError("No executable intermediate waypoint")

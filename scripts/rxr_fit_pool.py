@@ -196,7 +196,7 @@ def measure(dest, folder, cfg):
         for r in items:
             i = r["episode"]
             src = by_scene[s].pop(i)
-            if len(r["nodes"]) > 118 or r["status"] not in ("STOP", "MOVE_LIMIT"):
+            if r["status"] != "STOP":
                 raise ValueError("Unexpected diagnostic path")
             results[src][i] = score(
                 surface, records[i], r, cfg["navigation"]["success_m"]

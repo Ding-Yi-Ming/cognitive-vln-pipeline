@@ -62,7 +62,6 @@ def attach(folder, base):
     label = read(old / "config.json")["labels"]
     if (
         label["anchor_attachment_m"] != 0.85
-        or c["policy"]["edge_budget"] != 117
         or c["navigation"]["success_m"] != 3
     ):
         raise ValueError("Invalid study configuration")
@@ -118,7 +117,7 @@ def attach(folder, base):
             u, d, projected = start_at(tuple(e["start"]))
             result[split][key] = {"scene": sc, "start": u}
             stops = targets(tuple(e["goal"]))
-            ok = bool(stops) and reachable(graph.links, u, stops, 117)
+            ok = bool(stops) and reachable(graph.links, u, stops)
             # Compare against the raw task on the native mesh, independent
             # of the exported graph. Never correct either endpoint from this.
             native = math.isfinite(surface.distance(e["start"], e["goal"]))
@@ -186,7 +185,9 @@ def attach(folder, base):
             link.symlink_to(origin.resolve(strict=True))
         if not link.samefile(origin):
             raise ValueError("Invalid word features")
-    write(data / "budget.json", read(base / "data/budget.json"))
+    c["navigation"].pop("recovery_factor", None)
+    c["navigation"].pop("max_moves", None)
+    c["policy"].pop("edge_budget", None)
     write(folder / "split_manifest.json", sets)
     write(folder / "attachment.json", {"counts": totals, "entries": diagnostics})
     write(data / "config.json", c)

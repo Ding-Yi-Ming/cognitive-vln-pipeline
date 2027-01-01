@@ -21,16 +21,18 @@ from keypoint_plan_audit import plan_outcomes, verify_plan
 from keypoint_rollout import Evaluation, execute
 
 
-def departure(index, starts, device, budget, *, include_words=True):
+def departure(index, starts, device, budget=None, *, include_words=True):
     """Build the exact executor depth from each start without generating future histories."""
     current = [e.node for e in starts]
     distance, _, parents = index.routes(current)
     here = np.array([index.column[u] for u in current])
-    depth = (np.arange(len(index.rows))[None] != here[:, None]).astype(np.int64)
-    for _ in range(budget.bit_length()):
-        depth += np.take_along_axis(depth, parents, axis=1)
-        parents = np.take_along_axis(parents, parents, axis=1)
-    depth[~np.isfinite(distance)] = budget + 1
+    depth = None
+    if budget is not None:
+        depth = (np.arange(len(index.rows))[None] != here[:, None]).astype(np.int64)
+        for _ in range(budget.bit_length()):
+            depth += np.take_along_axis(depth, parents, axis=1)
+            parents = np.take_along_axis(parents, parents, axis=1)
+        depth[~np.isfinite(distance)] = budget + 1
     sizes = [len(e.words) for e in starts]
     words = pad_sequence([e.words for e in starts], batch_first=True) if include_words else None
     mask = torch.arange(max(sizes)) < torch.tensor(sizes)[:, None]
@@ -134,9 +136,9 @@ class RoutePolicy(nn.Module):
 
     def __init__(self, config, *, predict_empty=True):
         super().__init__()
-        self.reader = FullReader(config["model"])
+        self.budget = config["policy"].get("edge_budget")
+        self.reader = FullReader(config["model"], pose_dim=9 if self.budget is None else 10)
         self.navigation = NodeDiffusion(config)
-        self.budget = config["policy"]["edge_budget"]
         self.radius = config["navigation"]["success_m"]
         m = config["model"]
         d = m["hidden_dim"]
@@ -171,7 +173,7 @@ class RoutePolicy(nn.Module):
         empty = words[:, :0]
         visits = torch.zeros_like(distance).scatter_(1, here[:, None], 1.)
         current = m.rows[here]
-        remaining = torch.full_like(here, self.budget)
+        remaining = None if self.budget is None else torch.full_like(here, self.budget)
         task, valid, nodes = self.reader(
             m, words, mask, empty, mask[:, :0], current, m.xyz[current], rotation,
             distance, visits, remaining)
@@ -292,10 +294,10 @@ class RoutePolicy(nn.Module):
 
 
 @torch.inference_mode()
-def run_plan(net, encoded, graph, starts, budget, wait=None):
+def run_plan(net, encoded, graph, starts, budget=None, wait=None):
     m = encoded.memory
     # The expansion stores extra semantic-only rows after the physical IDs.
-    if (net.training or graph.ids != m.ids[:len(graph.ids)] or budget != net.budget
+    if (net.training or graph.ids != m.ids[:len(graph.ids)] or budget != getattr(net, 'budget', None)
             or set(graph.links) != m.index.column.keys()):
         raise ValueError("Wrong model, graph or evaluation budget")
     states, runs = zip(*(initialize(graph, s) for s in starts), strict=True)

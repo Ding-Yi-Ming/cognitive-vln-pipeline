@@ -15,11 +15,8 @@ def verify_plan(run):
         raise ValueError("Expected exactly one departure plan")
     points = [u for u, _ in groupby(run["departure_plan"])]
     cursor = 0
-    if run["status"] == "STOP":
-        if len(decisions) != len(points)+1:
-            raise ValueError("STOP must follow the entire departure plan")
-    elif run["status"] != "MOVE_LIMIT" or len(decisions) > len(points) or len(nodes) != 118:
-        raise ValueError("Unexpected termination of a departure plan")
+    if run["status"] != "STOP" or len(decisions) != len(points)+1:
+        raise ValueError("STOP must follow the entire departure plan")
     for j, d in enumerate(decisions):
         suffix = points[j:]
         target = suffix[0] if suffix else None
@@ -33,9 +30,8 @@ def verify_plan(run):
             if d["decision"] != "GO_TO":
                 raise ValueError("Unexpected action")
             cursor += d["executed_edges"]
-            if not (run["status"] == "MOVE_LIMIT" and j == len(decisions)-1):
-                if d["executed_edges"] <= 0 or nodes[cursor] != target:
-                    raise ValueError("Skipped a committed waypoint")
+            if d["executed_edges"] <= 0 or cursor >= len(nodes) or nodes[cursor] != target:
+                raise ValueError("Skipped a committed waypoint")
     if cursor != len(nodes)-1:
         raise ValueError("Unaccounted physical motion")
 

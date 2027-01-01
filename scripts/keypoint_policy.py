@@ -103,12 +103,12 @@ class RouteHistory(nn.Module):
 
 
 class FullReader(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, *, pose_dim=10):
         super().__init__()
         self.language = Language(config)
         d, h, p = config["hidden_dim"], config["attention_heads"], config["dropout"]
         self.spatial = mlp(10, d//2, d)
-        self.pose = mlp(10, d//2, d)
+        self.pose = mlp(pose_dim, d//2, d)
         self.rounds = nn.ModuleList(nn.ModuleList([Block(d, h, p), Block(d, h, p)])
                                     for _ in range(config["interaction_rounds"]))
         self.norm = nn.LayerNorm(d)
@@ -146,7 +146,9 @@ class FullReader(nn.Module):
         location = self.spatial(space)
         graph = m.local[None] + location
         native = m.native[None] + location
-        pose_input = torch.cat((rotation.flatten(1), budget_left[:, None].float().log1p()), 1)
+        pose_input = rotation.flatten(1)
+        if budget_left is not None:
+            pose_input = torch.cat((pose_input, budget_left[:, None].float().log1p()), 1)
         pose = (self.pose(pose_input) if pose_projection is None
                 else pose_projection(self.pose, pose_input))
         state = (pose + m.local[current])[:, None]

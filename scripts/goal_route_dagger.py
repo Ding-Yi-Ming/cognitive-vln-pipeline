@@ -70,31 +70,29 @@ def opposite_goals(samples, training, radius):
     return rivals, count
 
 
-def replay(index, row, record, budget):
+def replay(index, row, record, slots):
     moves = tuple(record["moves"])
     end = record["end"]
     path = [row["route"][0]]
     hs = record["horizons"]
     if (record["start"] != path[0] or row["source"] != record["source"]
             or len(hs) != len(moves)+1 or hs[-1] != len(hs)
-            or any(not i+1 < h <= budget for i, h in enumerate(hs[:-1]))
+            or any(not i+1 < h <= slots for i, h in enumerate(hs[:-1]))
             or (end in row["stops"]) != record["success"]):
         raise ValueError("Stale or malformed policy trace")
     points = moves if end == (moves or path)[-1] else moves + (end,)
-    for j, node in enumerate(points):
+    for node in points:
         path.extend(index.path(path[-1], node))
-        if len(path)-1 + hs[j]-j-1 > budget:
-            raise ValueError("Infeasible policy forecast")
     if len(path)-1 != record["edges"] or path[-1] != end:
         raise ValueError("Invalid trace execution")
     return SimpleNamespace(complete=True, route=tuple(path), points=points)
 
 
-def interventions(index, row, record, plan, budget):
+def interventions(index, row, record, plan):
     """Assign errors to a real intermediate action, never to a virtual junction."""
     if record["success"]:
         return []
-    candidates = corrections(index, 0, plan, [], row["route"], set(row["stops"]), budget)
+    candidates = corrections(index, 0, plan, [], row["route"], set(row["stops"]), float("inf"))
     anchors = {int(index.rows[c]) for options in row["choices"] for c in options}
     accepted = narrow_expert(candidates, plan, [], anchors)
     turns = []
@@ -107,11 +105,9 @@ def interventions(index, row, record, plan, budget):
         if list(t.prefix) != record["moves"][:k] or t.at != (t.prefix or row["route"][:1])[-1]:
             raise ValueError("Correction outside the learner history")
         h = record["horizons"][k]
-        left = budget - t.spent - (h-k-1)
         # A point within the evaluation radius is not a direction label.
         # Only teach movement via demonstrated nonterminal anchors.
-        good = tuple(index.column[u] for u in t.targets if u != row["route"][-1]
-                     and len(index.path(t.at, u)) <= left)
+        good = tuple(index.column[u] for u in t.targets if u != row["route"][-1])
         if good:
             if index.column[record["moves"][k]] in good:
                 raise ValueError("Already compatible with the reference")
@@ -120,7 +116,7 @@ def interventions(index, row, record, plan, budget):
     return turns
 
 
-def duel(index, row, record, rival, radius, budget, *, at_start):
+def duel(index, row, record, rival, radius, *, at_start):
     """Compare the same two 3 m neighbourhood masses used at deployment.
 
     A terminal example is conditioned on the entire *learner* history. A
@@ -131,13 +127,8 @@ def duel(index, row, record, rival, radius, budget, *, at_start):
     prefix = () if at_start else tuple(record["moves"])
     here = (prefix or row["route"][:1])[-1]
     good = row["route"][-1]
-    remaining = budget
-    if not at_start:
-        remaining -= record["edges"] - (0 if here == rival else len(index.path(here, rival)))
     reachable = index.tree(here)[0]
-    if any(not isfinite(reachable[index.column[u]]) or (
-            not at_start and u != here and len(index.path(here, u)) > remaining)
-            for u in (good, rival)):
+    if any(not isfinite(reachable[index.column[u]]) for u in (good, rival)):
         return None
     positive = index.tree(good)[0] < radius
     negative = index.tree(rival)[0] < radius
@@ -149,7 +140,7 @@ def duel(index, row, record, rival, radius, budget, *, at_start):
                 tuple(np.flatnonzero(negative).tolist()), rival, "pair" if at_start else "terminal")
 
 
-def attach(maps, samples, records, training, budget, radius):
+def attach(maps, samples, records, training, slots, radius):
     if records.keys() != samples.keys():
         raise ValueError("Missing or extra training rollouts")
     rivals, pairs = opposite_goals(samples, training, radius)
@@ -159,26 +150,26 @@ def attach(maps, samples, records, training, budget, radius):
         r = records[eid]
         if r["scene"] != sc:
             raise ValueError("Wrong scene for learner history")
-        plan = replay(index, row, r, budget)
+        plan = replay(index, row, r, slots)
         c = counts[row["source"]]
         c["total"] += 1
         c["success"] += int(r["success"])
         c["decisions"] += len(r["horizons"])
         c["passed"] += int(not r["success"] and not set(plan.route).isdisjoint(row["stops"]))
-        turns = interventions(index, row, r, plan, budget)
+        turns = interventions(index, row, r, plan)
         c["correction"] += sum(not t.recovery for t in turns)
         c["inside_leg"] += sum(not t.recovery and t.split > t.dispatch for t in turns)
         c["recovery"] += sum(t.recovery for t in turns)
         duels = []
         if not r["success"]:
-            example = duel(index, row, r, r["end"], radius, budget, at_start=False)
+            example = duel(index, row, r, r["end"], radius, at_start=False)
             if example:
                 duels.append(example)
                 c["terminal"] += 1
         for node in sorted(rivals.get(eid, ())):
             if not r["moves"] and r["end"] == node:
                 continue
-            example = duel(index, row, r, node, radius, budget, at_start=True)
+            example = duel(index, row, r, node, radius, at_start=True)
             if example:
                 duels.append(example)
                 c["pair"] += 1
@@ -226,8 +217,7 @@ def objective(model, state, rows, *, audit=False):
                                   conditioned_task=d.task[:n], goal=d.goal[:n])
         step = done[:n]
         logits = logits[torch.arange(n, device=device), step]
-        remaining = d.left[:n] - (length-step-1)
-        allowed = d.possible()[:n] & (d.depth[:n] <= remaining[:, None])
+        allowed = d.possible()[:n]
         choices = _columns([t.choices for _, t in turns], device)
         out = logits.masked_fill(~allowed, -torch.inf).log_softmax(1)
         loss = -_mass(out, choices)
@@ -237,8 +227,7 @@ def objective(model, state, rows, *, audit=False):
         positive = _columns([t.positive for _, t in duels], device)
         negative = _columns([t.negative for _, t in duels], device)
         terminal = torch.tensor([t.kind == "terminal" for _, t in duels], device=device)
-        legal = (d.depth[n:] <= d.left[n:, None]) | ~terminal[:, None]
-        mass = contrast_loss(d.goal[n:].masked_fill(~legal, -torch.inf), positive, negative)
+        mass = contrast_loss(d.goal[n:], positive, negative)
         # A start may have many alternative goals. Cap its total weight at one.
         peers = ~terminal
         frequency = mass.new_zeros(len(rows)).scatter_add_(0, owner[n:], peers.float())
@@ -249,14 +238,14 @@ def objective(model, state, rows, *, audit=False):
     if audit:
         if not torch.isfinite(extra):
             raise ValueError("Non-finite decision loss")
-        for (i, t), node, budget in zip(records, d.here.tolist(), d.left.tolist(), strict=True):
+        for (i, t), node in zip(records, d.here.tolist(), strict=True):
             index = state.index
             path = [rows[i]["route"][0]]
             for point in t.prefix:
                 path.extend(index.path(path[-1], int(index.rows[point])))
-            if path[-1] != index.rows[node] or len(path)-1 + budget != model.budget:
+            if path[-1] != index.rows[node]:
                 raise ValueError("Action supervision and actual position disagree")
-            row = dict(row=i, prefix=list(t.prefix), at=node, remaining=budget)
+            row = dict(row=i, prefix=list(t.prefix), at=node)
             if isinstance(t, Turn):
                 row.update(kind="recovery" if t.recovery else "turn", horizon=t.horizon,
                            choices=list(t.choices), dispatch=t.dispatch, split=t.split)

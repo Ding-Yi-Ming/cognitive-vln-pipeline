@@ -1,5 +1,6 @@
 """Generate matched teacher and policy prefixes, on the training split only."""
 import argparse
+import math
 import random
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -14,25 +15,25 @@ def matched_prefix(row, points, memory, rng):
     index = memory.index
     predicted = [index.column[p] for p in points]
     start = row["route"][0]
-    budget = 0
+    edges = 0
     for node in points:
         step = index.path(start, node)
         if node == start or not step or step[-1] != node:
             raise ValueError("Invalid training rollout")
-        budget += len(step)
+        edges += len(step)
         start = node
     teacher = row["labels"]
     common = min(len(predicted), len(teacher)) - 1
     depth = rng.randint(1, common) if common > 0 else 0
     reason = "eligible" if depth else "no_common_intermediate"
-    if depth and int(index.metric_depth[predicted[depth-1], teacher[-1]]) == 255:
+    if depth and not math.isfinite(index.tree(points[depth-1])[0][teacher[-1]]):
         depth, reason = 0, "unreachable"
     record = dict(scene=memory.scene, source=row['source'], teacher=teacher[:depth],
                   policy=predicted[:depth], planned=len(points), reason=reason)
-    return record, budget
+    return record, edges
 
 
-def decision_trace(row, points, memory, horizons, terminal, budget):
+def decision_trace(row, points, memory, horizons, terminal):
     """Record the deployed plan before consulting the training stop set."""
     index = memory.index
     count = len(horizons) - 1
@@ -48,7 +49,7 @@ def decision_trace(row, points, memory, horizons, terminal, budget):
             raise ValueError("Invalid rollout leg")
         spent += len(part)
         here = node
-    if index.column[here] != terminal or spent > budget:
+    if index.column[here] != terminal:
         raise ValueError("Training rollout and decision trace disagree")
     return dict(scene=memory.scene, source=row["source"], start=row["route"][0],
                 moves=list(points[:count]), end=here, horizons=horizons, edges=spent,
@@ -109,7 +110,7 @@ def main():
                 if args.decisions:
                     if eid in result or recorded_scene != scene:
                         raise ValueError(f"Invalid training ID {scene}/{eid}")
-                    record = decision_trace(row, points, memory, horizons[j], terminals[j], net.budget)
+                    record = decision_trace(row, points, memory, horizons[j], terminals[j])
                     result[eid] = record
                     c = counts[row["source"]]
                     c["all"] += 1
@@ -119,7 +120,7 @@ def main():
                     c["finish_here"] += int(len(points) < len(horizons[j]))
                     continue
                 record, spent = matched_prefix(row, points, memory, rng)
-                if eid in result or recorded_scene != scene or spent > net.budget:
+                if eid in result or recorded_scene != scene:
                     raise ValueError(f"Invalid training rollout {scene}/{eid}")
                 result[eid] = record
                 c = counts[row["source"]]

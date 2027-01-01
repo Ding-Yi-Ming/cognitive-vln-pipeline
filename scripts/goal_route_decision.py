@@ -13,10 +13,10 @@ from torch.nn.utils.rnn import pad_sequence
 
 from goal_route_qwen import load_backbone
 from keypoint_diffusion import NodeDiffusion
-from keypoint_goal_route import Decision, GoalRoutePolicy
+from keypoint_goal_route import GoalRoutePolicy, route_decision
 from keypoint_language import InstructionBank
 from keypoint_layers import FlatGraph, mlp
-from keypoint_ordered import metric_depth, poses
+from keypoint_ordered import poses, reachable_sites
 from keypoint_plan import PlanContext, RoutePolicy, departure
 from keypoint_world import AlongRoute
 from keypoint_yaw import body_in_map
@@ -70,14 +70,15 @@ class FullQwenPolicy(nn.Module):
 
     def __init__(self, cfg, text):
         super().__init__()
-        self.budget = cfg["policy"]["edge_budget"]
+        if "edge_budget" in cfg["policy"]:
+            raise ValueError("Qwen decisions take no physical movement budget")
         self.radius = cfg["navigation"]["success_m"]
         self.bank = InstructionBank()
         self.qwen = text.float().requires_grad_(True)
         self.map_encoder = FlatGraph(cfg)
         d = cfg["model"]["hidden_dim"]
         hidden = text.config.hidden_size
-        self.pose = mlp(10, d//2, d)
+        self.pose = mlp(9, d//2, d)
         self.spatial = mlp(10, d//2, d)
         self.norm = nn.LayerNorm(d)
         self.project = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, hidden, bias=False))
@@ -103,16 +104,14 @@ class FullQwenPolicy(nn.Module):
             sites = m.local[m.rows] + self.readout(hidden[0, m.rows])
         return Scene(m, cache, sites)
 
-    def read_steps(self, m, cache, ids, mask, here, rotation, remaining, prefix):
+    def read_steps(self, m, cache, ids, mask, here, rotation, prefix):
         columns = here[:, None]
         frames = rotation.flatten(1)[:, None]
-        budgets = remaining[:, None]
         if prefix.size(1):
-            frame, left = poses(m, here, rotation, prefix, remaining)
+            frame, _ = poses(m, here, rotation, prefix)
             columns = torch.cat((columns, prefix.clamp_min(0)), 1)
             frames = torch.cat((frames, frame), 1)
-            budgets = torch.cat((budgets, left), 1)
-        pose = self.pose(torch.cat((frames, budgets.clamp_min(0).float().log1p()[..., None]), -1))
+        pose = self.pose(frames)
         locations = self.project(m.local[m.rows[columns]] + pose)
         words = self.qwen.embed_tokens(ids).to(locations.dtype)
         x, ends = pack_steps(words, mask, locations, self.action.to(words.dtype))
@@ -132,14 +131,13 @@ class FullQwenPolicy(nn.Module):
     def forward(self, encoded, starts, *, history=None):
         m = encoded.memory
         here, distance, depth, _, mask, rotation = departure(
-            m.index, starts, m.xyz.device, self.budget, include_words=False)
+            m.index, starts, m.xyz.device, include_words=False)
         rotation = body_in_map(m, rotation)
-        remaining = torch.full_like(here, self.budget)
         ids = pad_sequence([self.bank.lookup(m.scene, e) for e in starts], batch_first=True).to(here.device)
         if ids.shape != mask.shape or (history is not None and not self.training):
             raise ValueError("Mismatched tokens or supplied evaluation history")
         prefix = history if history is not None else here[:, None][:, :0]
-        command, actions = self.read_steps(m, encoded.cache, ids, mask, here, rotation, remaining, prefix)
+        command, actions = self.read_steps(m, encoded.cache, ids, mask, here, rotation, prefix)
 
         # Preserve the action vocabulary's relative geometry and directed reachability.
         xyz = m.xyz[m.rows]
@@ -153,22 +151,20 @@ class FullQwenPolicy(nn.Module):
         keys = self.navigation.key(nodes)
         task, goal = self.predict(actions[:, 0], command, nodes, keys, reachable)
         return Context(m.index, task, F.pad(mask, (1, 0), value=True), nodes, here, depth,
-                       reachable, remaining, None, keys, goal, m, rotation, encoded.cache,
+                       reachable, None, None, keys, goal, m, rotation, encoded.cache,
                        ids, actions, history)
 
     def decision(self, state, owner, prefix, done):
         m = state.map_memory
-        start, remaining = state.here[owner], state.remaining[owner]
+        start = state.here[owner]
         row = torch.arange(len(owner), device=owner.device)
         if prefix.size(1):
             slots = torch.arange(prefix.size(1), device=owner.device)
             confirmed = prefix.masked_fill(slots >= done[:, None], -1)
-            _, budget = poses(m, start, state.rotation[owner], confirmed, remaining)
             here = torch.cat((start[:, None], confirmed), 1)[row, done]
-            left = torch.cat((remaining[:, None], budget), 1)[row, done]
         else:
-            here, left = start, remaining
-        costs = metric_depth(m)[here].long()
+            here = start
+        reachable = reachable_sites(m, here)
         if not prefix.size(1):
             task, goal = state.task[owner], state.destination[owner]
         else:
@@ -182,16 +178,12 @@ class FullQwenPolicy(nn.Module):
             else:
                 _, actions = self.read_steps(
                     m, state.cache, state.words[owner], state.valid[owner, 1:], start,
-                    state.rotation[owner], remaining, confirmed)
+                    state.rotation[owner], confirmed)
                 action = actions[row, done]
             task, goal = self.predict(action, state.task[owner, 1:], state.nodes[owner],
-                                      state.keys[owner], costs != 255)
+                                      state.keys[owner], reachable)
         length = self.navigation.count(task[:, 0]).float()
-        mobile = ((costs > 0) & (costs <= left[:, None])).any(-1)
-        last = done + (left - 1).clamp_min(0) * mobile
-        slots = torch.arange(length.size(1), device=length.device)
-        feasible = (slots >= done[:, None]) & (slots <= last[:, None])
-        return Decision(goal, task, length.masked_fill(~feasible, -torch.inf), costs, left, here)
+        return route_decision(goal, task, length, reachable, here, done)
 
 
 def transfer_key(name):
