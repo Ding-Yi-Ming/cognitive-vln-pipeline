@@ -13,7 +13,7 @@ import torch
 
 from cognitive_vln.map_policy.ce_data import episodes
 from cognitive_vln.map_policy.config import read, write
-from cognitive_vln.map_policy.rollout import Start, ValidationRollout, score_runs
+from cognitive_vln.map_policy.rollout import Start, score_runs
 from keypoint_goal_route import GoalRoutePolicy
 from keypoint_language import InstructionBank, split_encoder
 from keypoint_model import FlatGraph, GeometryGraph, GraphInputs
@@ -56,30 +56,51 @@ def encode(model, memory):
 def register(model, tokenizer, scene, entries):
     bank = model.bank.rows
     bank.clear()
-    ids = tokenizer([text for _, text in entries], add_special_tokens=True)["input_ids"]
+    boundary = getattr(model, "boundary_tokens", True)
+    ids = tokenizer([text for _, text in entries], add_special_tokens=boundary,
+                    truncation=False)["input_ids"]
     for (eid, _), row in zip(entries, ids, strict=True):
         tokens = torch.tensor(row, dtype=torch.long)
-        if len(tokens) <= 2 or (scene, eid) in bank:
+        words = tokens[1:-1] if boundary else tokens
+        if not len(words) or (scene, eid) in bank:
             raise ValueError("Missing or duplicate instruction")
-        bank[scene, eid].append((tokens[1:-1], tokens))
+        bank[scene, eid].append((words, tokens))
+
+
+def evaluation_roster(cfg, split):
+    """Use original instructions and verified start nodes, independent of the tokenizer."""
+    directory = Path(cfg["run"]) / "data"
+    prompts = episodes(cfg, split)
+    entries = read(directory / f"{split}-episodes.json")
+    ids = [e["id"] for group in prompts.values() for e in group]
+    if len(ids) != len(entries) or set(ids) != entries.keys():
+        raise ValueError("Incomplete or duplicated rollout roster")
+    if any(entries[e["id"]]["scene"] != sc for sc, group in prompts.items() for e in group):
+        raise ValueError("Mismatched validation scene")
+    return prompts, entries, read(directory / "budget.json")["max_moves"]
+
+
+def evaluation_starts(model, tokenizer, scene, group, entries):
+    register(model, tokenizer, scene, [(e["id"], e["text"]) for e in group])
+    return [Start(e["id"], entries[e["id"]]["start"], e["rotation"],
+                  model.bank.rows[scene, e["id"]][0][0]) for e in group]
 
 
 @torch.inference_mode()
 def evaluate(cfg, model, tokenizer, out):
     model.eval()
     start = perf_counter()
-    evaluation = ValidationRollout(cfg)
-    prompts = episodes(cfg, "val_unseen")
+    prompts, entries, max_moves = evaluation_roster(cfg, "val_unseen")
     traces = []
-    for sc, starts in sorted(evaluation.scenes.items()):
+    for sc, group in sorted(prompts.items()):
         exit_if_paused(out.parent)
         graph, memory = read_map(cfg, sc)
         encoded = encode(model, memory)
-        register(model, tokenizer, sc, [(e["id"], e["text"]) for e in prompts[sc]])
+        starts = evaluation_starts(model, tokenizer, sc, group, entries)
         for batch in [starts[:1], starts[1:32], *(starts[i:i+32] for i in range(32, len(starts), 32))]:
             if not batch:
                 continue
-            runs = run_plan(model, encoded, graph, batch, evaluation.max_moves)
+            runs = run_plan(model, encoded, graph, batch, max_moves)
             for run in runs:
                 if "ranking" in run or run.get("policy_calls", 0) > 1:
                     raise ValueError("Expected one plan without candidate ranking")
@@ -203,15 +224,19 @@ def attach_prefixes(maps, samples, records, source, budget):
 
 
 def optimizer(model):
-    groups = {"policy": [], "language": [], "reestimate": []}
+    rates = {"policy": 2.e-6, "language": 3.e-7, "reestimate": 1.e-4}
+    if not getattr(model, "boundary_tokens", True):
+        rates.update(policy=1.e-5, language=2.e-6, projection=1.e-4)
+    groups = {k: [] for k in rates}
     for name, param in model.named_parameters():
         if name.startswith("lower.") != (not param.requires_grad):
             raise ValueError(f"Unexpected frozen parameter {name}")
         if param.requires_grad:
             group = ("language" if name.startswith("tail.") else "reestimate"
                      if name.startswith("revise.") else "policy")
+            if "projection" in rates and name.startswith("reader.language.adapter."):
+                group = "projection"
             groups[group].append(param)
-    rates = {"policy": 2.e-6, "language": 3.e-7, "reestimate": 1.e-4}
     return torch.optim.AdamW([dict(name=k, lr=rates[k], params=v) for k, v in groups.items()],
                              weight_decay=.01, fused=True)
 
@@ -224,7 +249,8 @@ def language_update_audit(tail, before):
     """
     parameters = dict(tail.named_parameters())
     report = {}
-    for name in [*(f"blocks.{i}" for i in range(len(tail.blocks))), "norm"]:
+    stack = "blocks" if hasattr(tail, "blocks") else "layers"
+    for name in [*(f"{stack}.{i}" for i in range(len(getattr(tail, stack)))), "norm"]:
         keys = [key for key in before if key.startswith(name + ".")]
         if not keys or any(parameters[key].grad is None for key in keys):
             raise ValueError(f"Missing language gradient in {name}")
@@ -248,6 +274,8 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
     inspect = dict(map=model.map_encoder.geometry.weight,
                    reader=model.reader.spatial[0].weight, route=model.navigation.query[-1].weight,
                    goal=model.condition.weight, length=model.navigation.count.weight)
+    if not getattr(model, "boundary_tokens", True):
+        inspect["projection"] = model.reader.language.adapter[1].weight
     before = {name: p.detach().clone() for name, p in inspect.items()} if audit else {}
     if audit:
         language_before = {k: p.detach().clone() for k, p in model.tail.named_parameters()}
@@ -338,13 +366,20 @@ def fit(args, cfg, model, tokenizer):
     path = out / "latest.pt"
     if path.exists():
         saved = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        model.load_state_dict(saved["weights"], strict=True)
+        if not args.qwen:
+            model.load_state_dict(saved["weights"], strict=True)
         opt.load_state_dict(saved["optimizer"])
         first = saved["epoch"] + 1
         best = tuple(saved["best"])
         print("Restored epoch", first-1, "parameters with optimizer state", len(opt.state),
               "previous best", best, flush=True)
         del saved
+    elif args.qwen:
+        from goal_route_qwen import calibrate
+        stats = calibrate(model, tokenizer, samples, args.align_targets, model.source_epoch)
+        write(out / "alignment.json", stats)
+        print("Training-only projection", stats, flush=True)
+        torch.cuda.empty_cache()
     if first > args.epochs:
         raise ValueError("No new training epochs requested")
     if args.decisions:
@@ -372,7 +407,7 @@ def fit(args, cfg, model, tokenizer):
         if args.terminal_grpo:
             from goal_route_grpo import TerminalGRPO
             reinforcement = TerminalGRPO(next(model.parameters()).device, cfg["seed"] + epoch)
-        if args.decisions or grounding is not None or reinforcement is not None:
+        if args.qwen or args.decisions or grounding is not None or reinforcement is not None:
             probe = random.Random(cfg["seed"] + 5000 + epoch)
             # Recheck each intervention type as well as randomly sampled later batches.
             inspect.update(probe.sample(range(1, len(order)+1), min(4, len(order))))
@@ -446,8 +481,12 @@ def fit(args, cfg, model, tokenizer):
         improved = best is None or rank > best
         if improved:
             best = rank
-        save_checkpoint(path, dict(epoch=epoch, weights=model.state_dict(),
-                                   optimizer=opt.state_dict(), best=best), improved)
+        snapshot = dict(epoch=epoch, weights=model.state_dict(), optimizer=opt.state_dict(), best=best)
+        if args.qwen:
+            snapshot["backbone"] = "Qwen3.5-0.8B"
+            snapshot["weights"] = {k: v for k, v in snapshot["weights"].items()
+                                   if not k.startswith("lower.")}
+        save_checkpoint(path, snapshot, improved)
         report.update(rank=rank, best=best)
         write(out / f"epoch-{epoch:02}" / "training.json", report)
 
@@ -458,6 +497,9 @@ def main():
     parser.add_argument("parent", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--gpu-fraction", type=float, default=1.)
+    parser.add_argument("--qwen", type=Path, help="Local Qwen3.5-0.8B model directory")
+    parser.add_argument("--initialize-navigation", type=Path, help="Fused navigation checkpoint")
+    parser.add_argument("--align-targets", type=Path, help="Training-only text alignment targets")
     parser.add_argument("--demonstrations", type=Path)
     parser.add_argument("--roster", type=Path)
     parser.add_argument("--prefixes", type=Path)
@@ -480,7 +522,19 @@ def main():
     if Path(cfg["run"]) != args.inputs.resolve() or cfg["navigation"]["success_m"] != 3:
         raise ValueError("Unexpected evaluation config")
     torch.manual_seed(cfg["seed"])
-    model, tokenizer = load_parent(cfg, args.parent)
+    if args.qwen:
+        from goal_route_qwen import load_qwen
+        path = args.out / "latest.pt"
+        if path.exists():
+            model, tokenizer = load_qwen(cfg, args.qwen, checkpoint=path)
+        elif args.epochs and args.initialize_navigation and args.align_targets:
+            model, tokenizer = load_qwen(cfg, args.qwen, teacher=args.initialize_navigation)
+        else:
+            parser.error("New Qwen runs require a navigation checkpoint and aligned training targets")
+    else:
+        if args.initialize_navigation or args.align_targets:
+            parser.error("Only Qwen transfer needs an initial navigation checkpoint and targets")
+        model, tokenizer = load_parent(cfg, args.parent)
     if args.epochs:
         fit(args, cfg, model, tokenizer)
     else:
