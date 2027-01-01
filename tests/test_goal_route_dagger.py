@@ -175,6 +175,22 @@ def test_history_correction_respects_verified_stops_in_both_neighbourhoods():
     assert correction.negative == (index.column[4], index.column[6])
 
 
+def test_final_dispatch_can_stay_when_expert_point_is_unreachable_and_neighbourhoods_overlap():
+    m, row = fork()
+    row["stops"] = [2, 5]
+    rec = dict(moves=[2], end=4, prior=4, success=False)
+    result = duel(m.index, row, rec, 1.5)
+    assert result.kind == "leave_valid" and result.target == 2 and result.rival == 4
+    assert set(result.positive) == {m.index.column[2], m.index.column[5]}
+    assert m.index.column[2] not in result.negative
+    # From the new terminal pose, the original expert and its room are now unreachable.
+    m.index.graph.links[2].pop(3)
+    index = PointIndex(m.index.graph)
+    result = duel(index, row, rec, 1.5)
+    assert result.positive == (index.column[2],)
+    assert duel(index, row, dict(rec, success=True, end=2, prior=2), 1.5) is None
+
+
 def test_direct_all_missed_uses_one_expert_target_and_no_duplicate_terminal():
     m, row = fork()
     rec = decision_trace(row, (4,), m, [1], m.index.column[4])

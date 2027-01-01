@@ -196,6 +196,11 @@ def duel(index, row, record, radius):
         good, rival, kind = end, prior, "retain"
     elif prior in valid:
         good, rival, kind = prior, end, "restore"
+    elif prefix and here in valid:
+        # This is a real last dispatch, not a point traversed inside a leg.
+        # A successful location is already available even when the exact
+        # demonstration endpoint cannot be reached from the learner's pose.
+        good, rival, kind = here, end, "leave_valid"
     else:
         good, rival, kind = row["route"][-1], end, "terminal"
     reachable = index.tree(here)[0]
@@ -208,9 +213,15 @@ def duel(index, row, record, radius):
     legal = np.isfinite(reachable)
     accepted = np.zeros_like(legal)
     accepted[[index.column[u] for u in valid]] = True
-    positive &= legal & accepted
+    if kind == "leave_valid":
+        # Include staying here as well as every other legal success. Do not
+        # force a stop, invent an earlier decision or teach the route length.
+        positive = legal & accepted
+    else:
+        positive &= legal & accepted
     negative &= legal
-    if negative[index.column[good]] or negative[index.column[row["route"][-1]]]:
+    if kind != "leave_valid" and (
+            negative[index.column[good]] or negative[index.column[row["route"][-1]]]):
         return None
     negative &= ~accepted
     if not negative.any():

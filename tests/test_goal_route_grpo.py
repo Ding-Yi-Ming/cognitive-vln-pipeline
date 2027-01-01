@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from goal_route_grpo import DRAWS, terminal_loss
+from goal_route_grpo import goal_credit
 from keypoint_plan import decision_geometry, destination_choice
 from test_goal_route import make
 
@@ -37,12 +37,11 @@ def test_rewards_gradients_and_only_executable_expert_correction():
                            [0., -12., -torch.inf], [0., -torch.inf, -torch.inf]],
                           requires_grad=True)
     sites = torch.tensor([[1, -1], [0, -1], [1, 2], [2, -1]])
-    loss, stats, proof = terminal_loss(scores, torch.eye(3), sites,
-                                       torch.Generator().manual_seed(7), audit=True)
-    assert [int(stats[k]) for k in ("mixed", "all_hit", "recover", "unreachable")] == [1]*4
-    assert proof["recover"] == [False, False, True, False]
-    assert all(len(g) == DRAWS and 2 not in g for g in proof["picks"])
-    loss.backward()
+    loss, stats = goal_credit(scores, torch.eye(3), sites, audit=True)
+    assert stats["reachable"].tolist() == [True, True, True, False]
+    assert stats["recovery"][2] > .999 and stats["recovery"][3] == 0
+    assert abs(stats["mixed"][0].item() - .875) < 1e-6
+    loss.mean().backward()
     grad = scores.grad
     assert grad.isfinite().all() and not grad[[1, 3]].count_nonzero()
     assert (grad[[0, 2], 1] < 0).all() and (grad[[0, 2], 0] > 0).all()
@@ -55,9 +54,8 @@ def test_stop_sampling_uses_covered_mass_before_reading_training_outcomes():
     nearby = torch.eye(3)
     nearby[0] = 1
     def sample(goal):
-        return terminal_loss(scores, nearby, torch.tensor([[goal]]),
-                             torch.Generator().manual_seed(32), audit=True)[2]
+        return goal_credit(scores, nearby, torch.tensor([[goal]]), audit=True)[1]
     left, right = sample(0), sample(1)
-    assert left["greedy"] == right["greedy"] == [0]
-    assert left["picks"] == right["picks"]
-    assert left["hits"] != right["hits"]
+    assert left["greedy"].item() == right["greedy"].item() == 0
+    assert torch.equal(left["best"], right["best"])
+    assert left["correct"].item() and not right["correct"].item()

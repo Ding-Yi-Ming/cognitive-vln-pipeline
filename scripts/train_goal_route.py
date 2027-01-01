@@ -554,11 +554,11 @@ def fit(args, cfg, model, tokenizer):
         reinforcement = None
         if args.departure_grpo:
             from goal_route_grpo import DepartureGRPO
-            reinforcement = DepartureGRPO(next(model.parameters()).device, cfg["seed"] + epoch)
+            reinforcement = DepartureGRPO()
         tasks = None
         if sources:
             from goal_route_tasks import ExtraTasks
-            tasks = ExtraTasks(sources, len(order), len(samples), next(model.parameters()).device,
+            tasks = ExtraTasks(sources, len(order), len(samples),
                                cfg["seed"] + epoch, out / f"extra-grpo-{epoch:02}.json")
             inspect.update(tasks.audit)
         probe = random.Random(cfg["seed"] + 5000 + epoch)
@@ -635,8 +635,8 @@ def fit(args, cfg, model, tokenizer):
             report.update(grounding.stats())
         if reinforcement is not None:
             counts = reinforcement.stats()
-            if (counts["groups"] != seen.total() or sum(counts[k] for k in
-                    ("mixed", "all_hit", "recover", "unreachable")) != seen.total()):
+            if (counts["groups"] != seen.total() or counts["poses"] != seen.total()+counts["multi"]
+                    or counts["direct_object"] or counts["unreachable"]):
                 raise ValueError("Incomplete departure policy groups")
             report["departure_grpo"] = counts
             report["grpo_sources"] = {s: reinforcement.stats(s) for s in seen}
@@ -700,7 +700,7 @@ def main():
     parser.add_argument("--paired-goals", action="store_true",
                         help="Contrast disjoint training goals at the identical starting pose")
     parser.add_argument("--departure-grpo", action="store_true",
-                        help="Branch at departure and reward actual stops after subsequent decisions")
+                        help="Integrate GRPO credit at departure and at the policy's actual last pose")
     parser.add_argument("--history", choices=("teacher", "policy"))
     parser.add_argument("--epochs", type=int, default=0)
     parser.add_argument("--transfer-rxr-config", type=Path,

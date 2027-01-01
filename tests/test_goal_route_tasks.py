@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from collect_goal_prefixes import initial_candidates
-from goal_route_grpo import terminal_loss
+from goal_route_grpo import goal_credit
 from goal_route_tasks import ExtraTasks, object_goals, ordered_goals
 from goal_route_trace import capture_decisions, summarize
 from keypoint_paths import PointIndex
@@ -39,22 +39,6 @@ def test_read_only_evidence_follows_executed_revisions_without_changing_the_plan
             assert row[-1]["goals"][0] == ids[path[-1]]
 
 
-def test_mixed_outcomes_and_collapsed_branches_are_counted_separately():
-    x = torch.zeros(2, 2, requires_grad=True)
-    def branch(picks):
-        first = torch.zeros_like(picks)
-        ends = 1 - picks
-        ends[0] = 1
-        return first, ends, first[..., None]
-
-    _, stats, _ = terminal_loss(x, torch.eye(2), torch.zeros(2, 1, dtype=torch.long),
-                                torch.Generator().manual_seed(9), audit=True, draws=40,
-                                rollout=branch)
-    assert int(stats["all_miss_despite_initial"]) == 1
-    assert int(stats["mixed_penalizes_valid"]) == int(stats["mixed_credits_invalid"]) == 1
-    assert int(stats["different_goals_same_first"]) == 2
-
-
 def test_departure_proposals_match_direct_dispatch_and_separate_neighbourhoods():
     model, state = make()
     model.eval()
@@ -77,9 +61,8 @@ def test_departure_proposals_match_direct_dispatch_and_separate_neighbourhoods()
 def test_raw_instance_sampling_is_sensitive_to_neighbouring_objects():
     x = torch.tensor([[0., 1., -torch.inf]], requires_grad=True)
     sites = torch.tensor([[0]])
-    loss, _, proof = terminal_loss(x, None, sites, torch.Generator().manual_seed(9),
-                                   audit=True, draws=40)
-    assert proof["greedy"] == [1] and set(proof["picks"][0]) == {0, 1}
+    loss, proof = goal_credit(x, None, sites, audit=True)
+    assert proof["greedy"].item() == 1 and proof["alternatives"].item() == 2
     grad, = torch.autograd.grad(loss, x)
     assert grad[0, 0] < 0 < grad[0, 1] and not grad[0, 2]
 
@@ -120,7 +103,7 @@ def test_new_task_schedule_keeps_all_and_only_approved_commands(tmp_path):
     selected = ordered_goals(scenes)
     assert list(selected["sc"]) == list(range(1, 111, 2))
     mem = {"sc": SimpleNamespace(xyz=torch.zeros(2200, 3))}
-    tasks = ExtraTasks({"scale": (selected, mem)}, 4, 64, "cpu", 11, tmp_path / "schedule")
+    tasks = ExtraTasks({"scale": (selected, mem)}, 4, 64, 11, tmp_path / "schedule")
     by_scene = defaultdict(list)
     for parts in tasks.plans["scale"]:
         for sc, ids in parts:

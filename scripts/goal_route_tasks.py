@@ -81,7 +81,7 @@ def ordered_goals(scenes):
 class ExtraTasks:
     """One pass over each source alongside, never in place of, the human batches."""
 
-    def __init__(self, sources, steps, human_count, device, seed, out):
+    def __init__(self, sources, steps, human_count, seed, out):
         self.sources = sources
         self.plans, self.policies, self.expected = {}, {}, {}
         self.audit = set()
@@ -93,7 +93,7 @@ class ExtraTasks:
             stream = seed + offset * 100003
             plan = schedule(scenes, sizes, steps, stream)
             self.plans[name] = plan
-            self.policies[name] = DepartureGRPO(device, stream)
+            self.policies[name] = DepartureGRPO()
             # Avoid giving a small object batch the weight of an entire step.
             count = sum(map(len, scenes.values()))
             self.expected[name] = max(human_count, count) / steps
@@ -149,9 +149,8 @@ class ExtraTasks:
             result = policy.stats()
             if final:
                 expected = sum(map(len, self.sources[name][0].values()))
-                if (result["groups"] != expected or sum(result[k] for k in
-                        ("mixed", "all_hit", "recover", "unreachable")) != expected
-                        or result["endpoint_only"] != (expected if name == "reverie" else 0)
+                if (result["groups"] != expected or result["poses"] != expected + result["multi"]
+                        or result["direct_object"] != (expected if name == "reverie" else 0)
                         or any(self.pending.values()) or result["unreachable"]):
                     raise ValueError("Incomplete or unreachable extra policy groups")
             stats[name] = dict(**result, extra_weight=SCALE_WEIGHT, normalizer=self.expected[name])
