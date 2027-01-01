@@ -341,7 +341,7 @@ def language_update_audit(tail, before):
 
 
 def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None, step=0,
-           reinforcement=None, tasks=None):
+           reinforcement=None, tasks=None, directions=None):
     opt.zero_grad(set_to_none=True)
     # Keep the original update batch. Microbatch only for large maps.
     width = max(1, 48000 // len(memory.xyz))
@@ -413,6 +413,9 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
             proofs.append(dict(ids=batch, **proof))
         del labels
     model.bank.rows.clear()
+    if directions is not None:
+        direction_proof = directions.backward(model, tokenizer, memory, ids, register, encode,
+                                               reinforcement, audit=audit)
     if grounding is not None:
         extra_proof = grounding.backward(model, tokenizer, step, register, encode, audit)
     if tasks is not None:
@@ -434,6 +437,8 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
             details["scale"] = extra_proof
         if tasks is not None:
             details["extra_grpo"] = task_proof
+        if directions is not None:
+            details["directions"] = direction_proof
     return losses, details
 
 
@@ -557,6 +562,20 @@ def fit(args, cfg, model, tokenizer):
         if args.departure_grpo:
             from goal_route_grpo import DepartureGRPO
             reinforcement = DepartureGRPO()
+        directions = None
+        if args.opening_actions:
+            from goal_route_direction import DirectionTasks
+            directions = DirectionTasks(maps, samples, cfg["seed"] + epoch)
+            write(out / f"openings-{epoch:02}.json", directions.manifest)
+            print("Opening actions", directions.manifest["counts"], flush=True)
+            pending = set(directions.manifest["counts"]) & {"paired", "reversed", "full"}
+            for step, batch in enumerate(order, 1):
+                kinds = {r.kind for i in batch["ids"] for r in directions.rows.get(i, ())}
+                if pending & kinds:
+                    inspect.add(step)
+                    pending -= kinds
+                if not pending:
+                    break
         tasks = None
         if sources:
             from goal_route_tasks import ExtraTasks
@@ -609,7 +628,7 @@ def fit(args, cfg, model, tokenizer):
             losses_row, check = update(model, tokenizer, opt, maps[batch["scene"]], samples,
                                        ids, audit=not seen[src] or step in inspect,
                                        grounding=grounding, step=step, reinforcement=reinforcement,
-                                       tasks=tasks)
+                                       tasks=tasks, directions=directions)
             if check:
                 proofs.append(dict(source=src, step=step, **check))
                 write(out / f"checks-{epoch:02}.json", proofs)
@@ -623,6 +642,8 @@ def fit(args, cfg, model, tokenizer):
                     extra["departure_grpo"] = reinforcement.stats()
                 if tasks is not None:
                     extra["extra_grpo"] = tasks.stats()
+                if directions is not None:
+                    extra["directions"] = directions.stats()
                 print("fit", epoch, step, "/", len(order), {**seen, **extra}, means, "s",
                       round(perf_counter()-started, 1), "max GiB",
                       round(torch.cuda.max_memory_allocated()/2**30, 2), flush=True)
@@ -648,6 +669,9 @@ def fit(args, cfg, model, tokenizer):
         if tasks is not None:
             report["extra_grpo"] = tasks.stats(final=True)
             tasks = None
+        if directions is not None:
+            report["directions"] = directions.stats(final=True)
+            directions = None
         write(out / f"fit-{epoch:02}.json", report)
         if epoch == args.epochs:
             grounding = None
@@ -704,6 +728,8 @@ def main():
                         help="Contrast disjoint training goals at the identical starting pose")
     parser.add_argument("--departure-grpo", action="store_true",
                         help="Integrate GRPO credit at departure and at the policy's actual last pose")
+    parser.add_argument("--opening-actions", action="store_true",
+                        help="Teach first movements at verified two-sided training poses")
     parser.add_argument("--history", choices=("teacher", "policy"))
     parser.add_argument("--epochs", type=int, default=0)
     parser.add_argument("--transfer-rxr-config", type=Path,
@@ -711,7 +737,7 @@ def main():
     args = parser.parse_args()
     if args.scale_roster and (not (args.scale or args.scale_grpo) or not args.scale_roster.is_file()):
         parser.error("An approved ScaleVLN roster needs its training export and a readable file")
-    if (args.scale_grpo or args.reverie or args.segments) and not args.departure_grpo:
+    if (args.scale_grpo or args.reverie or args.segments or args.opening_actions) and not args.departure_grpo:
         parser.error("New on-policy tasks require departure GRPO")
     if args.transfer_rxr_config and not (args.epochs and args.transfer_rxr_config.is_file()):
         parser.error("Transfer validation needs training and an RxR scoring config")
