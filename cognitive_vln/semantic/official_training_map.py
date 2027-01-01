@@ -346,6 +346,7 @@ class GroundSurface:
                               else np.full(len(cells), floor.y))
         self.tree = cKDTree(np.vstack(xz) if xz else np.empty((0, 2)))
         self.y = np.concatenate(elevations) if elevations else np.empty(0)
+        self.lowest = float(self.y.min(initial=np.inf))
 
     def support(self, xyz, surface, walls):
         """Find the ground of the instance before testing any approach node.
@@ -364,7 +365,7 @@ class GroundSurface:
         # hanging fixture to an upper storey above the measured instance.
         ceiling = bottom + LANDING_LAYER_M
         margin = NEAR_M
-        if self.y.min() > ceiling+1e-8:
+        if self.lowest > ceiling+1e-8:
             return None
         while True:
             ids = np.asarray(self.tree.query_ball_point(center, radius+margin), dtype=int)
@@ -438,8 +439,23 @@ def object_targets(obj, xyz, candidates, nodes, floors, *, walls, stats=None, bl
     if ground is None:
         ground = GroundSurface(floors)
     xyz = np.asarray(xyz, dtype=float)
+    # Stairs and other structures can start below the lowest mapped floor.
+    # If the base is below *every* possible landing, use the measured part
+    # intersecting that floor. Never move up a storey to evade a wall.
+    bottom = float(xyz[:, 1].min())
+    original = None
+    if bottom < ground.lowest and not any(
+            row['position'][1] <= bottom + LANDING_LAYER_M + 1e-8 for row in nodes.values()):
+        at_floor = np.flatnonzero(np.abs(xyz[:, 1] - ground.lowest) <= LANDING_LAYER_M)
+        if at_floor.size:
+            original = at_floor
+            xyz = xyz[original]
+            stats['lowest_floor_contacts'] = len(original)
     tree = cKDTree(xyz[:, ::2])
-    support = ground.support(xyz, tree, walls)
+    if original is None:
+        support = ground.support(xyz, tree, walls)
+    else:
+        support = (ground.lowest, ground.lowest-LANDING_LAYER_M, ground.lowest+LANDING_LAYER_M)
     if support is not None:
         floor_y, low, high = support
         stats.update(support_y=floor_y, support_range=[low, high])
@@ -486,7 +502,8 @@ def object_targets(obj, xyz, candidates, nodes, floors, *, walls, stats=None, bl
                 stats['wall_rejections'].remove(n)
             contact = xyz[idx]
             landings.append(dict(node=n, gap_m=gap, contact_xz=contact[::2].tolist(),
-                                 contact_xyz=contact.tolist(), node_y=float(point[1]), vertex=idx,
+                                 contact_xyz=contact.tolist(), node_y=float(point[1]),
+                                 vertex=idx if original is None else int(original[idx]),
                                  floor=nodes[n]['floor'], support_y=floor_y,
                                  visual_visibility_verified=False, method=OFFICIAL_LANDING_METHOD))
         if landings:

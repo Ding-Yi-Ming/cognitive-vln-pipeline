@@ -786,3 +786,21 @@ class OfficialTrainingMap(unittest.TestCase):
         wall = WallIndex([[[5.8, 0., 0.], [5.8, 2., 0.], [5.8, 2., 2.]]])
         targets = self.bind_surface([[2.5, .5, 1.], [5.5, .5, 1.]], nodes, walls=wall)
         self.assertEqual({t['node'] for t in targets}, {'left', 'far_left'})
+
+    def test_stair_base_below_map_uses_real_lowest_landing_surface_only(self):
+        floor = np.ones((40, 20), dtype=bool)
+        floors = [Floor(i, y, .1, (0, 0), floor, ~floor, floor.astype(float), floor.copy())
+                  for i, y in enumerate((0., 3.))]
+        nodes = {'bottom': dict(position=[.5, 0., .5], floor=0, adjacent=['e']),
+                 'top': dict(position=[.5, 3., .5], floor=1, adjacent=['e'])}
+        xyz = np.array([[.5, -1.5, .5], [.9, .1, .5], [.5, 3., .5]])
+        stats = {}
+        targets = object_targets(dict(center=xyz.mean(axis=0)), xyz, nodes, nodes, floors,
+                                 walls=WallIndex([]), stats=stats)
+        self.assertEqual([t['node'] for t in targets], ['bottom'])
+        self.assertEqual(stats['vertex'], 1)
+        self.assertEqual(stats['contact_xyz'], xyz[1].tolist())
+        self.assertEqual(stats['gap_m'], .4)
+        wall = WallIndex([[[.7, 0., 0.], [.7, 2., 0.], [.7, 0., 1.]]])
+        self.assertFalse(self.bind_surface(xyz, nodes, floors=floors, walls=wall))
+        self.assertFalse(self.bind_surface(xyz[[0, 2]], nodes, floors=floors))
