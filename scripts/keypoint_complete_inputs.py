@@ -6,6 +6,7 @@ The original snapshots remain immutable for paired historical replay.
 
 import argparse
 import json
+from math import dist, isclose
 import pickle
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
@@ -14,7 +15,9 @@ from pathlib import Path
 import torch
 
 from cognitive_vln.map_policy.geometry_graph import Edge, GeometryGraph
-from cognitive_vln.semantic.navigation_protocol import OFFICIAL_PROTOCOL
+from cognitive_vln.semantic.navigation_protocol import (
+    NAVIGATION_POLICIES, OFFICIAL_LANDING_METHOD, OFFICIAL_PROTOCOL, OFFICIAL_SEMANTIC_POLICY,
+)
 from cognitive_vln.static_map.common import dump, file_info, load, read, save
 from cognitive_vln.static_map.data import (
     KINDS,
@@ -27,6 +30,49 @@ from cognitive_vln.static_map.data import (
 from cognitive_vln.static_map.map_index import build_index
 
 
+def validated_bindings(raw, audit, scene):
+    """Check the primary region and each physical binding before indexing."""
+    physical_ids = set(raw["semantic"]["entities"])
+    landings = audit["approach_stages"]
+    assigned = {eid for eid, row in landings.items() if row["result"] == "kept"}
+    if assigned != physical_ids:
+        raise ValueError(f"Incomplete landing census in {scene}")
+    expected = set()
+    for eid, obj in raw["semantic"]["entities"].items():
+        node = obj["anchor"]
+        stage = landings[eid]
+        targets = obj["targets"]
+        low, high = stage["support_range"]
+        if (not low <= stage["support_y"] <= high
+                or not targets or len(targets) != stage["exported"] or targets[0]["node"] != node
+                or node != stage["node"] or obj["region"] not in raw["geometry"]["nodes"][node]["regions"]
+                or eid not in raw["semantic"]["regions"][obj["region"]]["entities"]
+                or stage["floor_y"] != raw["geometry"]["nodes"][node]["position"][1]):
+            raise ValueError(f"Invalid primary landing in {scene}/{eid}")
+        for i, (t, proof) in enumerate(zip(targets, stage["landings"], strict=True)):
+            n = t["node"]
+            point = raw["geometry"]["nodes"][n]
+            gap = proof["gap_m"]
+            near = gap <= audit["near_landing_range_m"]
+            if (n != proof["node"] or (eid, n) in expected or eid not in point["entities"]
+                    or t["approach_role"] != ("primary" if i == 0 else "alternative")
+                    or t["approach_quality"] != ("near" if near else "nearest")
+                    or not point["regions"] or proof["method"] != OFFICIAL_LANDING_METHOD
+                    or proof["floor"] != point["floor"] or proof["node_y"] != point["position"][1]
+                    or proof["support_y"] != stage["support_y"]
+                    or proof["contact_xyz"][::2] != proof["contact_xz"]
+                    or not isclose(dist(point["position"][::2], proof["contact_xz"]), gap, abs_tol=1e-7)
+                    or round(gap, 3) != t["approach_range_m"]
+                    or not 0 <= gap <= audit["max_landing_range_m"]
+                    or (not near and len(targets) != 1)
+                    or not low-1e-8 <= point["position"][1] <= high+1e-8
+                    or n in stage["floor_rejections"]
+                    or n in stage["wall_rejections"]):
+                raise ValueError(f"Invalid landing in {scene}/{eid}/{n}")
+            expected.add((eid, n))
+    return expected
+
+
 def build(job):
     path, revision, scene, split, folder, candidates = job
     raw = json.loads(
@@ -36,13 +82,14 @@ def build(job):
         parse_float=finite,
     )
     audit = read(path.with_name("conversion-audit.json"))
-    from cognitive_vln.semantic.navigation_protocol import NAVIGATION_POLICIES
 
     src = raw["source"]
     owners = audit["island_by_floor"]
     if (
         src.get("training_map_protocol") != OFFICIAL_PROTOCOL
         or audit["protocol"] != OFFICIAL_PROTOCOL
+        or src.get("training_semantic_policy") != OFFICIAL_SEMANTIC_POLICY
+        or audit.get("training_semantic_policy") != OFFICIAL_SEMANTIC_POLICY
         or any(src.get(k) != v for k, v in NAVIGATION_POLICIES.items())
         or src["dataset_split"] != split
         or audit["split"] != split
@@ -64,35 +111,7 @@ def build(job):
             or len(context_ids) != audit["context_landmarks"]
             or len(physical_ids) != audit["exported_entities"]):
         raise ValueError(f"Lost or repeated landmark in {scene}")
-    landings = audit["approach_stages"]
-    assigned = {eid for eid, row in landings.items() if row["result"] == "kept"}
-    if assigned != physical_ids:
-        raise ValueError(f"Incomplete landing census in {scene}")
-    expected = set()
-    for eid, obj in raw["semantic"]["entities"].items():
-        node = obj["anchor"]
-        stage = landings[eid]
-        targets = obj["targets"]
-        if (not targets or len(targets) != stage["exported"] or targets[0]["node"] != node
-                or node != stage["node"] or obj["region"] not in raw["geometry"]["nodes"][node]["regions"]):
-            raise ValueError(f"Invalid primary landing in {scene}/{eid}")
-        for i, (t, proof) in enumerate(zip(targets, stage["landings"], strict=True)):
-            n = t["node"]
-            point = raw["geometry"]["nodes"][n]
-            gap = proof["gap_m"]
-            near = gap <= audit["near_landing_range_m"] + 1e-8
-            if (n != proof["node"] or (eid, n) in expected or eid not in point["entities"]
-                    or t["approach_role"] != ("primary" if i == 0 else "alternative")
-                    or t["approach_quality"] != ("near" if near else "nearest")
-                    or obj["region"] not in point["regions"]
-                    or (len(targets) > 1 and proof["method"] != "measured_surface_same_layer_no_wall")
-                    or round(gap, 3) != t["approach_range_m"]
-                    or not 0 <= gap <= audit["max_landing_range_m"]
-                    or (not near and len(targets) != 1)
-                    or abs(point["position"][1] - stage["floor_y"]) > .45
-                    or n in stage["wall_rejections"]):
-                raise ValueError(f"Invalid landing in {scene}/{eid}/{n}")
-            expected.add((eid, n))
+    expected = validated_bindings(raw, audit, scene)
     idx = build_index(g)
     paths = g["edge"][:, g["rel"] == RELATIONS.index("approach_geometry")]
     to_node = dict(paths.T.tolist())

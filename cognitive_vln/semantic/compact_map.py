@@ -268,6 +268,11 @@ def compact_navigation_map(data, *, pruning_audit=None):
         # The offline reader stores the surviving primary first.
         for obj in entities.values():
             obj["targets"].sort(key=lambda t: t["node"] != obj["anchor"])
+            # A primary can change during same-name and direction pruning.
+            # An alternative across an open room boundary keeps its own room.
+            rooms = nodes[obj["anchor"]].get("regions", [])
+            if len(rooms) == 1:
+                obj["region"] = rooms[0]
     # Finalize ownership only after filtering, same-name selection and pruning.
     # Keep the upstream physical partition intact for approach generation.
     region_fields = REGION_FIELDS
@@ -278,7 +283,6 @@ def compact_navigation_map(data, *, pruning_audit=None):
                 for rid, row in table.items()}
     regions = region_table(sem.get("regions", {}))
     groups = region_table(sem.get("region_groups", {}))
-    # All measured alternatives of an official object use the anchor room.
     assigned = _bind_navigation_regions(entities, sem.get("entities", {}), nodes, regions, groups,
                                         already_bound or official)
     # Run once on the final bindings. A discarded member can rule out a

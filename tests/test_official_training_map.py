@@ -1,6 +1,8 @@
 import gzip
 import json
 import tempfile
+import struct
+from itertools import product
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -11,7 +13,8 @@ from cognitive_vln.semantic.official_surface import bridge_components
 from cognitive_vln.semantic.official_walls import WallIndex, instance_surfaces
 from cognitive_vln.semantic.official_training_map import (
     habitat_xyz, read_house, room_at, raster_navmesh, verified_cell_links,
-    connected_parts, make_floors, object_targets, object_floor, training_scenes, convert, main,
+    connected_parts, make_floors, object_targets, GroundSurface, wall_clear_contacts,
+    training_scenes, convert, main,
     landmark_facts, sample_by_area, door_intersection, annotated_doorways, context_landmarks,
 )
 
@@ -48,10 +51,82 @@ C 0 3 chair 3 chair 0 0 0 0 0
 O 0 0 0 1 -1 .5 1 0 0 0 1 0 .2 .2 .5 0 0 0 0 0 0 0 0
 P 0 0 -1 p 0 -1 0 0 0 2 0 0 0 0
 P abc 0 0 0 1 -1 1 0 0 0 0 0
+C 9000 3 floor 3 floor 0 0 0 0 0
+O 9000 0 9000 1 -1 0 1 0 0 0 1 0 1 1 0 0 0 0 0 0 0 0 0
+C 9001 3 ceiling 3 ceiling 0 0 0 0 0
+O 9001 0 9001 1 -1 3 1 0 0 0 1 0 1 1 0 0 0 0 0 0 0 0 0
 """
 
 
+def write_mesh(path, house):
+    xyz, faces = [], []
+    signs = np.asarray(list(product((-1, 1), repeat=3)))
+    triangles = [(0, 1, 3), (0, 3, 2), (4, 6, 7), (4, 7, 5),
+                 (0, 4, 5), (0, 5, 1), (2, 3, 7), (2, 7, 6),
+                 (0, 2, 6), (0, 6, 4), (1, 5, 7), (1, 7, 3)]
+    for label, obj in house['objects'].items():
+        first = len(xyz)
+        points = obj['center'] + (signs * obj['radii']) @ obj['axes']
+        xyz.extend(points[:, [0, 2, 1]] * [1, -1, 1])
+        faces.extend((a+first, b+first, c+first, label) for a, b, c in triangles)
+    header = ('ply\nformat binary_little_endian 1.0\nelement vertex '+str(len(xyz))+'\n'
+              'property float x\nproperty float y\nproperty float z\nproperty uchar red\n'
+              'property uchar green\nproperty uchar blue\nelement face '+str(len(faces))+'\n'
+              'property list uchar int vertex_indices\nproperty int object_id\nend_header\n')
+    with path.open('wb') as f:
+        f.write(header.encode())
+        for point in xyz:
+            f.write(struct.pack('<fffBBB', *point, 0, 0, 0))
+        for face in faces:
+            f.write(struct.pack('<Biiii', 3, *face))
+    return np.asarray(xyz)[np.asarray([f[:3] for f in faces])][..., [0, 2, 1]] * [1, 1, -1]
+
+
+def write_triangles(path, triangles, labels):
+    triangles = np.asarray(triangles).reshape(-1, 3, 3)
+    xyz = triangles.reshape(-1, 3)[:, [0, 2, 1]] * [1, -1, 1]
+    header = ('ply\nformat binary_little_endian 1.0\nelement vertex '+str(len(xyz))+'\n'
+              'property float x\nproperty float y\nproperty float z\nproperty uchar red\n'
+              'property uchar green\nproperty uchar blue\nelement face '+str(len(triangles))+'\n'
+              'property list uchar int vertex_indices\nproperty int object_id\nend_header\n')
+    with Path(path).open('wb') as f:
+        f.write(header.encode())
+        for point in xyz:
+            f.write(struct.pack('<fffBBB', *point, 0, 0, 0))
+        for i, label in enumerate(labels):
+            f.write(struct.pack('<Biiii', 3, 3*i, 3*i+1, 3*i+2, int(label)))
+
+
 class OfficialTrainingMap(unittest.TestCase):
+    def setUp(self):
+        self.mesh_root = tempfile.TemporaryDirectory()
+        self.addCleanup(self.mesh_root.cleanup)
+
+    def fixture_house(self, path):
+        house = read_house(path)
+        mesh = Path(self.mesh_root.name) / 'fixture_semantic.ply'
+        write_mesh(mesh, house)
+        house['wall_mesh'] = mesh
+        return house
+
+    def bind_surface(self, xyz, nodes, *, walls=None, floors=None, stats=None, ground=None):
+        nav = np.ones((120, 40), dtype=bool)
+        if floors is None:
+            floors = [Floor(i, float(np.median([n['position'][1] for n in nodes.values()
+                                               if n['floor'] == i])), .1, (0, 0),
+                            nav.copy(), np.zeros_like(nav), nav.astype(float), nav.copy(), links=set())
+                      for i in sorted({n['floor'] for n in nodes.values()})]
+        obj = dict(center=np.asarray(xyz).mean(axis=0))
+        path = Path(self.mesh_root.name) / 'surface_semantic.ply'
+        house = dict(objects={i: dict(center=np.asarray(point), radii=np.full(3, 1e-5), axes=np.eye(3))
+                              for i, point in enumerate(xyz)})
+        target = write_mesh(path, house)
+        write_triangles(path, target, [0]*len(target))
+        xyz = dict(instance_surfaces(path, {0}))[0]
+        return object_targets(obj, xyz, nodes, nodes, floors,
+                              walls=walls if walls is not None else WallIndex([]), stats=stats,
+                              ground=ground)
+
     def test_surface_bridge_requires_a_short_reciprocal_path_inside_one_island(self):
         from types import SimpleNamespace
         nodes = {str(i): dict(position=[x, 0, 0], cell=[i, 0], adjacent=[], floor=f)
@@ -125,7 +200,7 @@ class OfficialTrainingMap(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             p = Path(root)/"fixture.house"
             p.write_text(HOUSE.replace("3 chair 3 chair", "3 tv#stand 36 furniture"))
-            data, audit = convert(read_house(p), FlatPathfinder(), "mp3d/fixture/fixture.glb")
+            data, audit = convert(self.fixture_house(p), FlatPathfinder(), "mp3d/fixture/fixture.glb")
         self.assertEqual(audit["retained_outside_detector_vocabulary"], {"tv stand":1})
         sem = data["semantic"]
         self.assertEqual(sem["regions"]["mp3d_r0_f0"]["features"], ["tv stand"])
@@ -140,6 +215,7 @@ class OfficialTrainingMap(unittest.TestCase):
             base.with_suffix(".navmesh").touch()
             house = base.with_suffix(".house")
             house.write_text(HOUSE.replace("H fixture", "H - -"))
+            write_mesh(base.with_name("fixture_semantic.ply"), read_house(house))
             train = root / "train" / "train.json.gz"
             train.parent.mkdir()
             with gzip.open(train, "wt") as handle:
@@ -155,7 +231,7 @@ class OfficialTrainingMap(unittest.TestCase):
             audit = json.loads((output / files["audit"]).read_text())
             self.assertEqual(audit["navigation_map_protocol"], data["source"]["navigation_map_protocol"])
             self.assertNotIn("official_conversion_audit", data)
-            self.assertEqual(audit["official_objects"], 1)
+            self.assertEqual(audit["official_objects"], 3)
             floor = Floor.load(data["floor_maps"][0])
             self.assertEqual(len(floor.links), 2 * 20 * 19 + 2 * 19 * 19)
             self.assertTrue(data["source"]["official_training_only"])
@@ -167,14 +243,14 @@ class OfficialTrainingMap(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "fixture.house"
             path.write_text(HOUSE.replace("H fixture", "H - -"))
-            self.assertEqual(read_house(path)["name"], "-")
+            self.assertEqual(self.fixture_house(path)["name"], "-")
 
     def test_house_coordinate_and_portal(self):
         np.testing.assert_allclose(habitat_xyz([1,2,3]), [1,3,-2])
         with tempfile.TemporaryDirectory() as root:
             p = Path(root)/"fixture.house"
             p.write_text(HOUSE)
-            h = read_house(p)
+            h = self.fixture_house(p)
         self.assertEqual(list(h["portals"]), [0])
         np.testing.assert_allclose(h["objects"][0]["center"], [1,.5,1])
         self.assertEqual(room_at(np.array([1.,0.,1.]), h["rooms"]), 0)
@@ -204,7 +280,7 @@ class OfficialTrainingMap(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             p = Path(root)/"fixture.house"
             p.write_text(HOUSE)
-            h = read_house(p)
+            h = self.fixture_house(p)
         data, audit = convert(h, FlatPathfinder(), "mp3d/fixture/fixture.glb")
         self.assertTrue(data["source"]["uses_reference_geometry"])
         self.assertTrue(data["source"]["official_training_only"])
@@ -213,7 +289,7 @@ class OfficialTrainingMap(unittest.TestCase):
         self.assertFalse(audit["visual_visibility_verified"])
         self.assertNotIn("frames", data)
         self.assertEqual(data["source"]["navigation_map_protocol"], "navigation_only_geometry_semantics_v1")
-        self.assertEqual(audit["official_objects"], 1)
+        self.assertEqual(audit["official_objects"], 3)
         obj = data["semantic"]["entities"]["s00000"]
         self.assertTrue(obj["targets"])
         self.assertEqual(set(obj["landmark_extent"]), {"bounds_xyz", "size_xyz_m", "footprint_xz"})
@@ -234,8 +310,9 @@ class OfficialTrainingMap(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "fixture.house"
             p.write_text(HOUSE)
-            house = read_house(p)
-        with patch.object(WallIndex, "crosses", return_value=True):
+            house = self.fixture_house(p)
+        with patch('cognitive_vln.semantic.official_training_map.wall_clear_contacts',
+                   side_effect=lambda point, contacts, walls, **kwargs: np.zeros(len(contacts), dtype=bool)):
             data, audit = convert(house, FlatPathfinder(), "mp3d/fixture/fixture.glb")
         self.assertEqual(audit["approach_outcomes"], {"wall_separated": 1})
         self.assertEqual(audit["entities"], 1)
@@ -259,7 +336,7 @@ class OfficialTrainingMap(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "fixture.house"
             p.write_text(HOUSE.replace("3 chair 3 chair", "3 door 3 door"))
-            data, audit = convert(read_house(p), Islands(), "mp3d/fixture/fixture.glb")
+            data, audit = convert(self.fixture_house(p), Islands(), "mp3d/fixture/fixture.glb")
         self.assertEqual(len(audit["region_connectivity"]["islands"]), 2)
         self.assertFalse(audit["region_connectivity"]["connected"])
         door = data["semantic"]["entities"]["s00000"]
@@ -280,11 +357,12 @@ class OfficialTrainingMap(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)/"fixture.house"
             p.write_text(HOUSE)
-            house = read_house(p)
+            house = self.fixture_house(p)
         data, audit = convert(house, FlatPathfinder(), "mp3d/fixture/fixture.glb", split="test")
         self.assertFalse(data["source"]["official_training_only"])
         self.assertTrue(data["source"]["official_reference_only"])
-        self.assertEqual(audit["approach_candidates"], audit["exported_approaches"])
+        self.assertGreaterEqual(audit["approach_candidates"], audit["exported_approaches"])
+        self.assertEqual(audit["approach_stages"]["s00000"]["before_selection"], audit["approach_candidates"])
         self.assertEqual(audit["exported_entities"], 1)
         obj = data["semantic"]["entities"]["s00000"]
         self.assertEqual(obj["anchor"], obj["targets"][0]["node"])
@@ -304,7 +382,7 @@ class OfficialTrainingMap(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)/"fixture.house"
             p.write_text(HOUSE)
-            house = read_house(p)
+            house = self.fixture_house(p)
         removed = [("wall", "wall"), ("wall behind door", "wall"),
                    ("ceiling", "ceiling"), ("roof", "ceiling"),
                    ("floor", "floor"), ("shower wall", "shower"), ("tiled floor", "misc")]
@@ -324,7 +402,7 @@ class OfficialTrainingMap(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)/"fixture.house"
             p.write_text(HOUSE)
-            house = read_house(p)
+            house = self.fixture_house(p)
         # A staircase spanning several levels can own an item on a landing
         # which the floor raster assigns to an adjacent room.
         house["rooms"][1] = dict(house["rooms"][0], label="s", polygons=[],
@@ -337,112 +415,85 @@ class OfficialTrainingMap(unittest.TestCase):
         self.assertEqual(stage["floor_y"], 0.)
         self.assertEqual(stage["node"], data["semantic"]["entities"]["s00000"]["anchor"])
 
-    def test_nearest_uses_existing_safe_nodes_not_contact_raster(self):
-        pf = FlatPathfinder()
-        points = raster_navmesh(pf, 0, .1)
-        floors = make_floors(points, verified_cell_links(pf, points), set(points), .1)
-        floor = floors[0]
-        obj = dict(center=np.array([1.45, .5, .55]), axes=np.eye(3), radii=np.array([.1, .5, .1]))
-        nodes = {n: dict(position=[x, y, .55], floor=0, adjacent=["e"])
-                 for n, x, y in (("near", .75, 0), ("far", .55, 0), ("upstairs", 1.45, 3))}
-        # Missing travel cells in front of a sink do not invalidate the stop.
-        floor.nav[floor.index([.95, 0, .55])[0], :] = False
-        def bind():
-            return object_targets(obj, nodes, nodes, floors, floor_y=0., walls=WallIndex([]))
-        self.assertEqual([t["node"] for t in bind()], ["near"])
-        self.assertEqual([t["approach_role"] for t in bind()], ["primary"])
-        nodes["near"]["navigation_attributes"] = {"can_stop": False}
-        self.assertEqual([t["node"] for t in bind()], ["far"])
-        nodes["far"]["navigation_attributes"] = {"can_traverse": False}
-        self.assertFalse(bind())
-        nodes["far"]["navigation_attributes"] = {}
-        floor.occupied[floor.index(nodes["far"]["position"])] = True
-        self.assertFalse(bind())
+    def test_binding_requires_safe_existing_nodes_not_contact_raster(self):
+        nodes = {'near': dict(position=[.75, 0., .55], floor=0, adjacent=['e']),
+                 'far': dict(position=[.55, 0., .55], floor=0, adjacent=['e'])}
+        xyz = np.array([[1.35, .5, .55], [1.55, .5, .55]])
+        self.assertEqual({t['node'] for t in self.bind_surface(xyz, nodes)}, {'near', 'far'})
+        nodes['near']['navigation_attributes'] = {'can_stop': False}
+        self.assertEqual([t['node'] for t in self.bind_surface(xyz, nodes)], ['far'])
+        nodes['far']['navigation_attributes'] = {'can_traverse': False}
+        self.assertFalse(self.bind_surface(xyz, nodes))
+        nodes['far']['navigation_attributes'] = {}
+        nodes['far']['generated_for_approach'] = True
+        self.assertFalse(self.bind_surface(xyz, nodes))
 
-    def test_wall_blocks_nearest_but_not_other_side_or_another_storey(self):
-        pf = FlatPathfinder()
-        points = raster_navmesh(pf, 0, .1)
-        floors = make_floors(points, verified_cell_links(pf, points), set(points), .1)
-        obj = dict(center=np.array([1.05, .5, .55]), axes=np.eye(3), radii=np.array([.1, .5, .1]))
-        nodes = {n: dict(position=[x, 0, .55], floor=0, adjacent=["e"])
-                 for n, x in (("near", .75), ("far", 1.75))}
-        wall = np.array([[[.85, 0., .35], [.85, 2., .35], [.85, 0., .75]]])
+    def test_wall_checks_each_real_contact_and_not_an_obb(self):
+        nodes = {'here': dict(position=[.5, 0., .5], floor=0, adjacent=['e'])}
+        wall = WallIndex([[[.95, 0., 0.], [.95, 2., 0.], [.95, 0., 1.]]])
+        blocked = np.array([[1., .8, .5], [1., 1., .6], [1., 1.2, .4]])
+        self.assertFalse(self.bind_surface(blocked, nodes, walls=wall))
+        exposed = np.vstack([blocked, [.9, 1., .5]])
+        self.assertEqual([t['node'] for t in self.bind_surface(exposed, nodes, walls=wall)], ['here'])
+
+    def test_surface_search_continues_past_a_blocked_contact_batch(self):
+        nodes = {'here': dict(position=[.5, 0., .5], floor=0, adjacent=['e'])}
+        wall = WallIndex([[[.95, 0., 0.], [.95, 2., 0.], [.95, 0., 1.]]])
+        blocked = np.column_stack((np.ones(300), np.ones(300), np.linspace(.49, .51, 300)))
+        xyz = np.vstack((blocked, [.8, 1., 1.]))
         stats = {}
-        targets = object_targets(obj, nodes, nodes, floors, floor_y=0., walls=WallIndex(wall), stats=stats)
-        self.assertEqual(stats["wall_rejections"], ["near"])
-        self.assertEqual([t["node"] for t in targets], ["far"])
-        self.assertFalse(object_targets(obj, ["near"], nodes, floors, floor_y=0., walls=WallIndex(wall)))
-        for shift in [[0, 3, 0], [0, 0, .6], [.4, 0, 0]]:
-            targets = object_targets(obj, nodes, nodes, floors, floor_y=0., walls=WallIndex(wall + shift))
-            self.assertEqual([t["node"] for t in targets], ["near"])
-        self.assertTrue(WallIndex(wall).crosses([.85, 0., .1], [.85, 1.2]))
+        self.assertTrue(self.bind_surface(xyz, nodes, walls=wall, stats=stats))
+        np.testing.assert_allclose(stats['contact_xyz'], [.8, 1., 1.], atol=2e-5)
 
-    def test_distant_reference_never_turns_into_a_near_landing(self):
-        nav = np.ones((160, 20), dtype=bool)
-        floor = Floor(0, 0, .1, (0, 0), nav.copy(), ~nav, nav.astype(float), nav, links=set())
-        obj = dict(center=np.array([1., 1., .5]), axes=np.eye(3), radii=np.array([.1, .5, .1]))
-        nodes = {n: dict(position=[x, 0., .5], floor=0, adjacent=["e"])
-                 for n, x in (("behind", .5), ("distant", 13.49))}
-        wall = WallIndex([[[.75, 0, 0], [.75, 2, 0], [.75, 0, 1]]])
+    def test_reference_range_is_not_promoted_to_a_near_binding(self):
+        xyz = np.array([[1., 1., .5]])
+        nodes = {'reference': dict(position=[3., 0., .5], floor=0, adjacent=['e'])}
+        target, = self.bind_surface(xyz, nodes)
+        self.assertEqual(target['approach_quality'], 'nearest')
+        self.assertEqual(target['approach_range_m'], 2.)
+        nodes['reference']['position'][0] = 5.
+        target, = self.bind_surface(xyz, nodes)
+        self.assertEqual(target['approach_quality'], 'nearest')
+        self.assertEqual(target['approach_range_m'], 4.)
+
+    def test_overlapping_floor_nodes_are_checked_before_primary_selection(self):
+        xyz = np.array([[1., 1.8, .5]])
+        nodes = {'wrong': dict(position=[1., 3., .5], floor=1, adjacent=['e']),
+                 'correct': dict(position=[1.5, 0., .5], floor=0, adjacent=['e'])}
         stats = {}
-        remote, = object_targets(obj, nodes, nodes, [floor], floor_y=0., walls=wall, stats=stats)
-        self.assertEqual((remote["node"], remote["approach_quality"]), ("distant", "nearest"))
-        self.assertGreater(remote["approach_range_m"], 3.)
-        self.assertEqual(stats["wall_rejections"], ["behind"])
-        self.assertEqual(stats["local"], 1)
-        nodes["distant"]["position"][0] = 3.
-        target, = object_targets(obj, nodes, nodes, [floor], floor_y=0., walls=wall)
-        self.assertEqual(target["approach_quality"], "nearest")
-        self.assertEqual(target["node"], "distant")
-        nodes["farther"] = dict(position=[3.5, 0., .5], floor=0, adjacent=["e"])
-        self.assertEqual(object_targets(obj, nodes, nodes, [floor], floor_y=0., walls=wall), [target])
+        targets = self.bind_surface(xyz, nodes, stats=stats)
+        self.assertEqual([t['node'] for t in targets], ['correct'])
+        self.assertEqual(stats['rejections']['wrong'], 'floor_separated')
+        self.assertEqual(stats['floor_y'], 0.)
 
-    def test_official_surface_binding_checks_walls_not_ground_and_selects_directions(self):
-        from cognitive_vln.semantic.official_training_map import bind_measured_surfaces
-        from cognitive_vln.semantic.compact_map import _select_node_landmarks
-        nav = np.ones((90, 30), dtype=bool)
-        floor = Floor(0, 0, .1, (0, 0), nav.copy(), ~nav, nav.astype(float), nav, links=set())
-        nodes = {key: dict(position=[x, y, 1.05], floor=0, adjacent=["e"], regions=[region],
-                           cell=[int(x * 10), 10]) for key, x, y, region in (
-            ("left", 1.95, 0, "a"), ("also_left", 1.65, 0, "a"), ("right", 6.05, 0, "a"),
-            ("remote", 7.25, 0, "a"), ("upstairs", 6.15, 3, "a"), ("other_room", 6.25, 0, "b"))}
-        region = {"a": dict(floor=0, nodes=list(nodes))}
-        points = np.array([[x, y, 1.05] for x in (2.5, 5.5) for y in (.5, .6, .7)])
-        def collect(walls):
-            obj = dict(official_object_id=0, position=[4., .5, 1.05], region="a", status="confirmed",
-                       anchor="left", category="bed", bounds_xyz=[[2.5, 0, 1], [5.5, 1, 1.1]], targets=[])
-            stats = dict(floor_y=0, wall_rejections=[])
-            with patch("cognitive_vln.semantic.official_training_map.instance_surfaces", return_value=[(0, points)]):
-                bind_measured_surfaces({"wall_mesh": Path(__file__)}, {"bed": obj}, {"bed": stats},
-                                       nodes, region, [floor], walls)
-            first = {t["node"] for t in obj["targets"]}
-            _select_node_landmarks({"bed": obj}, {}, {}, nodes)
-            return first, {t["node"] for t in obj["targets"]}
-        self.assertEqual(collect(WallIndex([])), ({"left", "also_left", "right"}, {"left", "right"}))
-        wall = WallIndex([[[5.75, 0, .6], [5.75, 2, .6], [5.75, 0, 1.5]]])
-        self.assertEqual(collect(wall)[1], {"left"})
-        floor.free[57, :] = False
-        floor.occupied[57, :] = True
-        self.assertEqual(collect(WallIndex([]))[1], {"left", "right"})
-        floor.occupied[60, :] = True
-        self.assertEqual(collect(WallIndex([]))[1], {"left"})
+    def test_upper_rug_rejects_lower_floor_despite_zero_horizontal_gap(self):
+        xyz = np.array([[1., 3.02, .5]])
+        nodes = {'lower': dict(position=[1., 0., .5], floor=0, adjacent=['e']),
+                 'upper': dict(position=[1.5, 3., .5], floor=1, adjacent=['e'])}
+        stats = {}
+        targets = self.bind_surface(xyz, nodes, stats=stats)
+        self.assertEqual([t['node'] for t in targets], ['upper'])
+        self.assertEqual(stats['rejections']['lower'], 'floor_separated')
 
-    def test_room_side_fixture_vertex_can_be_bound_but_not_through_a_wall(self):
-        from cognitive_vln.semantic.official_training_map import exposed_surface_seed
+    def test_hanging_landmark_allows_multiple_stair_heights(self):
+        xyz = np.array([[.5, 2., .4], [1.1, 2., .4], [1.1, 2., 1.1], [.5, 2., 1.1]])
+        nodes = {str(i): dict(position=[.55+i*.2, y, .5], floor=0, adjacent=['e'])
+                 for i, y in enumerate((0., .65, 1.))}
+        nav = np.ones((30, 20), dtype=bool)
+        heights = np.repeat(np.clip((np.arange(30)*.1-.55)*2.5, 0., 1.)[:, None], 20, axis=1)
+        floor = Floor(0, 50., .1, (0, 0), nav.copy(), np.zeros_like(nav), nav.astype(float),
+                      nav.copy(), heights=heights)
+        targets = self.bind_surface(xyz, nodes, floors=[floor])
+        self.assertEqual({t['node'] for t in targets}, set(nodes))
+
+    def test_missing_instance_surface_does_not_use_the_box_or_room(self):
+        nodes = {'here': dict(position=[1., 0., .5], floor=0, adjacent=['e'])}
         nav = np.ones((20, 20), dtype=bool)
-        floor = Floor(0, 0, .1, (0, 0), nav, ~nav, nav.astype(float), nav)
-        obj = dict(position=[1., 1., .5], region="room", anchor=None)
-        regions = {"room": {"official_room_id": 1}}
-        stats = dict(instance="window", floor_y=0., wall_rejections=["here"])
-        nodes = {"here": dict(position=[.5, 0., .5], floor=0, regions=["room"], adjacent=["e"]),
-                 "upstairs": dict(position=[.8, 3., .5], floor=0, regions=["room"], adjacent=["e"])}
-        wall = WallIndex([[[.95, 0, 0], [.95, 2, 0], [.95, 0, 1]]])
-        for x in [1., .9]:
-            surface = np.array([[x, .8, .5], [x, 1., .6], [x, 1.2, .4]])
-            exposed_surface_seed(obj, surface, stats, nodes, regions, [floor], wall)
-            self.assertEqual(obj["anchor"], "here" if x < .95 else None)
-        self.assertEqual(stats["landings"][0]["method"], "exposed_mesh_vertex")
-        self.assertEqual(stats["wall_rejections"], [])
+        floor = Floor(0, 0., .1, (0, 0), nav, ~nav, nav.astype(float), nav)
+        stats = {}
+        self.assertFalse(object_targets(dict(center=np.array([1., 1., .5])), None,
+                                        nodes, nodes, [floor], walls=WallIndex([]), stats=stats))
+        self.assertTrue(stats['missing_surface'])
 
     def test_wall_mesh_uses_instance_id_and_converts_axes(self):
         import struct
@@ -487,32 +538,41 @@ class OfficialTrainingMap(unittest.TestCase):
             with self.assertRaises(ValueError):
                 full_splits(root, scenes[1:62], val_path)
 
-    def test_vertical_translation_preserves_bindings_only_inside_the_same_storey(self):
+    def test_hanging_height_does_not_guess_a_room_floor(self):
         with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp)/"fixture.house"
+            p = Path(tmp)/'fixture.house'
             p.write_text(HOUSE)
-            house = read_house(p)
-        obj = house["objects"][0]
-        def bindings():
-            data, audit = convert(house, FlatPathfinder(), "mp3d/fixture/fixture.glb")
-            self.assertEqual(audit["approach_outcomes"], {"kept": 1})
-            stats = audit["approach_stages"]["s00000"]
-            self.assertEqual(stats["node"], data["semantic"]["entities"]["s00000"]["anchor"])
-            self.assertEqual(stats["exported"], audit["exported_approaches"])
-            return data["semantic"]["entities"]["s00000"]["targets"]
-        expected = bindings()
-        for shift in (1.8, -1.8):
-            for k in ("center", "lo", "hi"):
-                obj[k][1] += shift
-            self.assertEqual(bindings(), expected)
-        # An object entirely beyond the annotated room cannot be assigned
-        # to its old floor solely on the strength of that room number.
-        for shift in (4., -8.):
-            for k in ("center", "lo", "hi"):
-                obj[k][1] += shift
-            data, audit = convert(house, FlatPathfinder(), "mp3d/fixture/fixture.glb")
-            self.assertEqual(audit["approach_outcomes"], {"no_floor_node": 1})
-            self.assertIn("s00000", data["context_landmarks"])
+            house = self.fixture_house(p)
+        obj = house['objects'][0]
+        original = {k: obj[k].copy() for k in ('center', 'lo', 'hi')}
+        for shift, expected in ((0., True), (1.8, True), (4., True), (-4., False)):
+            for k in original:
+                obj[k] = original[k] + [0., shift, 0.]
+            write_mesh(house['wall_mesh'], house)
+            data, audit = convert(house, FlatPathfinder(), 'mp3d/fixture/fixture.glb')
+            self.assertEqual('s00000' in data['semantic']['entities'], expected)
+            if not expected:
+                self.assertEqual(audit['approach_stages']['s00000']['result'], 'floor_separated')
+                self.assertIn('s00000', data['context_landmarks'])
+
+    def test_final_landing_height_follows_reselected_primary_on_a_slope(self):
+        class SlopePathfinder(FlatPathfinder):
+            def build_navmesh_vertices(self, island):
+                return [[0, 0, 0], [2, 1, 0], [2, 1.6, 2], [0, .6, 2]]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'fixture.house'
+            path.write_text(HOUSE.replace('O 0 0 0 1 -1', 'O 0 0 0 .45 -1')
+                            + 'O 1 0 0 .55 -1 .5 1 0 0 0 1 0 .2 .2 .5 0 0 0 0 0 0 0 0\n')
+            data, audit = convert(self.fixture_house(path), SlopePathfinder(), 'mp3d/fixture/fixture.glb')
+        moved = audit['approach_stages']['s00001']
+        self.assertNotEqual(moved['seed'], moved['node'])
+        nodes = data['geometry']['nodes']
+        self.assertGreater(abs(nodes[moved['seed']]['position'][1]-nodes[moved['node']]['position'][1]), .01)
+        for eid, obj in data['semantic']['entities'].items():
+            stage = audit['approach_stages'][eid]
+            self.assertEqual(stage['floor_y'], nodes[obj['anchor']]['position'][1])
+            self.assertEqual(stage['node_y'], stage['floor_y'])
 
     def test_same_name_instances_preserve_their_last_landing(self):
         from cognitive_vln.semantic.compact_map import compact_navigation_map
@@ -522,7 +582,7 @@ class OfficialTrainingMap(unittest.TestCase):
             base = HOUSE.replace("O 0 0 0 1 -1", "O 0 0 0 .45 -1")
             for x in (".45", ".55"):
                 p.write_text(base + f"O 1 0 0 {x} -1 .5 1 0 0 0 1 0 .2 .2 .5 0 0 0 0 0 0 0 0\n")
-                data, audit = convert(read_house(p), FlatPathfinder(), "mp3d/fixture/fixture.glb")
+                data, audit = convert(self.fixture_house(p), FlatPathfinder(), "mp3d/fixture/fixture.glb")
                 self.assertEqual(data, compact_navigation_map(data))
                 self.assertTrue(NAVIGATION_POLICIES.items() <= data["source"].items())
                 sem = data["semantic"]
@@ -531,7 +591,7 @@ class OfficialTrainingMap(unittest.TestCase):
                 used = set()
                 for eid, obj in sem["entities"].items():
                     stops = [t["node"] for t in obj["targets"]]
-                    self.assertEqual(len(stops), 1)  # no surface in this fixture
+                    self.assertTrue(stops)
                     used.update(stops)
                     self.assertEqual(stops[0], obj["anchor"])
                     for n in stops:
@@ -539,31 +599,190 @@ class OfficialTrainingMap(unittest.TestCase):
                 if x == ".45":
                     self.assertEqual(audit["approach_outcomes"], {"kept": 2})
                     self.assertEqual(len(data["context_landmarks"]), 0)
-                    self.assertEqual(len(used), 1)
+                    self.assertGreaterEqual(len(used), 1)
 
-    def test_stair_object_uses_local_tread_without_binding_to_another_flight(self):
-        room = dict(label="s", polygons=[(0., None)])
-        obj = dict(center=np.array([0., 2.35, 0.]), lo=np.array([-.1, 1.76, -.1]))
-        steps = [[.1, 3.2, 0.], [.3, .78, 0.], [.9, 0., 0.]]
-        self.assertEqual(object_floor(obj, room, steps), .78)
-        self.assertIsNone(object_floor(obj, room, [[0., 4., 0.], [0., -2., 0.]]))
-        self.assertEqual(object_floor(obj, dict(room, label="b"), steps), 0.)
-        self.assertFalse(object_targets(obj, [], {}, [], floor_y=None, walls=WallIndex([])))
+    def test_wrong_room_label_does_not_change_geometric_binding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'fixture.house'
+            path.write_text(HOUSE)
+            house = self.fixture_house(path)
+        first, _ = convert(house, FlatPathfinder(), 'mp3d/fixture/fixture.glb')
+        house['objects'][0]['region'] = 123456
+        second, audit = convert(house, FlatPathfinder(), 'mp3d/fixture/fixture.glb')
+        self.assertEqual(first['semantic']['entities']['s00000']['targets'],
+                         second['semantic']['entities']['s00000']['targets'])
+        self.assertEqual(audit['approach_stages']['s00000']['annotated_room'], 123456)
+        self.assertEqual(audit['approach_stages']['s00000']['landing_room'], 0)
+        self.assertEqual(first['geometry'], second['geometry'])
 
-    def test_nearest_footprint_beats_nearest_center_and_floor_is_room_relative(self):
-        nav = np.ones((22, 22), dtype=bool)
-        floor = Floor(0, 0, .1, (0, 0), nav.copy(), ~nav, nav.astype(float), nav, links=set())
-        obj = dict(center=np.array([1.05, 2.5, 1.05]), axes=np.eye(3), radii=np.array([.6, .1, .1]))
-        nodes = {k: dict(position=floor.xyz(cell), floor=0, adjacent=["e"])
-                 for k, cell in [("tip", (3, 10)), ("center", (10, 6))]}
-        polygon = np.array([[0., 0.], [2., 0.], [2., 2.], [0., 2.]])
-        room = dict(polygons=[(0., polygon), (3., polygon)])
-        y = object_floor(obj, room)
-        self.assertEqual(y, 0.)
-        target, = object_targets(obj, nodes, nodes, [floor], floor_y=y, walls=WallIndex([]))
-        self.assertEqual(target["node"], "tip")
-        self.assertFalse(target.get("geometry_verified"))
-        self.assertAlmostEqual(target["approach_range_m"], .1)
-        obj["center"][1] += 3.
-        self.assertEqual(object_floor(obj, room), 3.)
-        self.assertFalse(object_targets(obj, nodes, nodes, [floor], floor_y=3., walls=WallIndex([])))
+    def test_occupied_landing_is_rejected_without_requiring_free_contact_cells(self):
+        nav = np.ones((30, 20), dtype=bool)
+        floor = Floor(0, 0., .1, (0, 0), nav.copy(), np.zeros_like(nav), nav.astype(float), nav.copy())
+        nodes = {'here': dict(position=[.5, 0., .5], floor=0, adjacent=['e'])}
+        xyz = np.array([[1., 1., .5]])
+        floor.free[7, :] = False
+        self.assertTrue(self.bind_surface(xyz, nodes, floors=[floor]))
+        floor.occupied[floor.index(nodes['here']['position'])] = True
+        self.assertFalse(self.bind_surface(xyz, nodes, floors=[floor]))
+
+    def test_batched_wall_contacts_match_scalar_wall_index(self):
+        rng = np.random.default_rng(20261231)
+        faces = rng.uniform(-4., 4., (80, 3, 3))
+        faces[:40, :, 0] = faces[:40, :1, 0]
+        faces[40:, :, 2] = faces[40:, :1, 2]
+        walls = WallIndex(faces)
+        for point in rng.uniform(-3., 3., (8, 3)):
+            contacts = rng.uniform(-5., 5., (260, 2))
+            contacts[0] = point[::2]
+            contacts[1] = point[::2] + 1e-8
+            expected = [not walls.crosses(point, contact) for contact in contacts]
+            np.testing.assert_array_equal(wall_clear_contacts(point, contacts, walls), expected)
+            origins = np.tile(point, (len(contacts), 1))
+            np.testing.assert_array_equal(wall_clear_contacts(origins, contacts, walls), expected)
+        np.testing.assert_array_equal(wall_clear_contacts(point, contacts, WallIndex([])), True)
+        self.assertEqual(len(wall_clear_contacts(point, np.empty((0, 2)), walls)), 0)
+
+    def test_wall_face_chunks_preserve_clear_contacts_and_open_endpoints(self):
+        faces = np.array([[[x, 0., -2.], [x, 2., -2.], [x, 0., 2.]]
+                          for x in np.linspace(0., 2., 1024)])
+        walls = WallIndex(faces)
+        point = np.array([-.5, 0., 0.])
+        contacts = np.tile([[2.5, 0.], [-1., 0.], [-.1, 0.], [0., 0.], [-.5, 0.]], (60, 1))
+        expected = [not walls.crosses(point, contact) for contact in contacts]
+        np.testing.assert_array_equal(wall_clear_contacts(point, contacts, walls), expected)
+
+
+    def test_no_glb_or_front_face_is_required(self):
+        nav = np.ones((30, 30), dtype=bool)
+        floor = Floor(0, 0., .1, (0, 0), nav, np.zeros_like(nav), nav.astype(float), nav.copy())
+        nodes = {'here': dict(position=[.5, 0., 1.], floor=0, adjacent=['e'])}
+        triangle = np.array([[[1., .5, .8], [1., 1.5, .8], [1., 1., 1.2]]])
+        results = []
+        for winding in (triangle, triangle[:, ::-1]):
+            path = Path(self.mesh_root.name)/'winding_semantic.ply'
+            write_triangles(path, winding, [0])
+            xyz = dict(instance_surfaces(path, {0}))[0]
+            stats = {}
+            results.append(object_targets(dict(center=xyz.mean(axis=0)), xyz, nodes, nodes,
+                                          [floor], walls=WallIndex([]), stats=stats))
+            self.assertFalse(stats['visual_visibility_verified'])
+            self.assertNotIn('physical_face', stats)
+            self.assertFalse(path.with_suffix('.glb').exists())
+        self.assertTrue(results[0])
+        self.assertEqual(results[0], results[1])
+
+    def test_rug_below_navmesh_retains_original_layer_tolerance(self):
+        nodes = {'lower': dict(position=[1., 0., .5], floor=0, adjacent=['e']),
+                 'upper': dict(position=[1.5, 3.1, .5], floor=1, adjacent=['e'])}
+        targets = self.bind_surface([[1., 2.9, .5]], nodes)
+        self.assertEqual([t['node'] for t in targets], ['upper'])
+
+    def test_cached_ground_and_equal_height_components(self):
+        nav = np.ones((30, 30), dtype=bool)
+        floors = [Floor(i, 50., .1, (0, 0), nav.copy(), np.zeros_like(nav), nav.astype(float),
+                        nav.copy(), heights=np.zeros(nav.shape)) for i in (0, 1)]
+        nodes = {str(i): dict(position=[.5+i*.1, 0., .5], floor=i, adjacent=['e']) for i in (0, 1)}
+        first, second = {}, {}
+        xyz = [[1., 1., .5]]
+        a = self.bind_surface(xyz, nodes, floors=floors, stats=first)
+        b = self.bind_surface(xyz, nodes, floors=floors, stats=second,
+                              ground=GroundSurface(floors))
+        self.assertEqual(a, b)
+        self.assertEqual(first, second)
+        self.assertEqual({t['node'] for t in a}, set(nodes))
+
+    def test_unsafe_or_empty_nodes_do_not_index_empty_ground(self):
+        nodes = {'here': dict(position=[20., 0., .5], floor=0, adjacent=['e'])}
+        self.assertFalse(self.bind_surface([[1., 1., .5]], nodes))
+        self.assertFalse(self.bind_surface([[1., 1., .5]], {}))
+
+    def test_platform_edge_missing_direct_column_rejects_lower_floor(self):
+        nav = np.ones((30, 20), dtype=bool)
+        upper = nav.copy()
+        upper[:13] = False
+        floors = [Floor(0, 0., .1, (0, 0), nav.copy(), np.zeros_like(nav), nav.astype(float), nav.copy()),
+                  Floor(1, 3., .1, (0, 0), upper.copy(), np.zeros_like(nav), upper.astype(float), upper)]
+        nodes = {'lower': dict(position=[1., 0., .5], floor=0, adjacent=['e']),
+                 'upper': dict(position=[1.4, 3., .5], floor=1, adjacent=['e'])}
+        stats = {}
+        targets = self.bind_surface([[1., 3.3, .4], [1.6, 3.3, .4], [1.6, 3.3, .8]],
+                                    nodes, floors=floors, stats=stats)
+        self.assertEqual([t['node'] for t in targets], ['upper'])
+        self.assertEqual(stats['rejections']['lower'], 'floor_separated')
+
+    def test_lower_candidate_cannot_certify_itself_under_an_upper_navmesh_hole(self):
+        nav = np.ones((50, 30), dtype=bool)
+        upper = nav.copy()
+        upper[:24] = False
+        floors = [Floor(i, y, .1, (0, 0), mask, ~mask, mask.astype(float), mask.copy())
+                  for i, (y, mask) in enumerate(((0., nav), (3., upper)))]
+        nodes = {'below': dict(position=[1., 0., 1.], floor=0, adjacent=['e']),
+                 'above': dict(position=[2.55, 3., 1.], floor=1, adjacent=['e'])}
+        xyz = [[1., 3.1, 1.]]
+        for names in (['below'], ['above', 'below'], ['below', 'above']):
+            stats = {}
+            chosen = self.bind_surface(xyz, {n: nodes[n] for n in names}, floors=floors, stats=stats)
+            self.assertEqual(stats['support_y'], 3.)
+            self.assertEqual(stats['rejections']['below'], 'floor_separated')
+            self.assertEqual([t['node'] for t in chosen], ['above'] if 'above' in names else [])
+
+    def test_ground_search_keeps_looking_on_same_storey_through_a_door(self):
+        # Directly under the object is another storey. The nearest upper
+        # sample is behind a wall. The door opening is farther than 1.10 m.
+        nav = np.ones((40, 30), dtype=bool)
+        upper = np.zeros_like(nav)
+        upper[17:20, 9:11] = True
+        upper[9:11, 24:26] = True
+        floors = [Floor(i, y, .1, (0, 0), mask, ~mask, mask.astype(float), mask.copy())
+                  for i, (y, mask) in enumerate(((0., nav), (3., upper)))]
+        nodes = {'below': dict(position=[1., 0., 1.], floor=0, adjacent=['e']),
+                 'behind': dict(position=[1.8, 3., 1.], floor=1, adjacent=['e']),
+                 'door': dict(position=[1., 3., 2.5], floor=1, adjacent=['e'])}
+        walls = WallIndex([[[1.4, 3., .5], [1.4, 5., .5], [1.4, 3., 1.5]]])
+        stats = {}
+        chosen = self.bind_surface([[1., 2.8, 1.]], nodes, walls=walls, floors=floors, stats=stats)
+        self.assertEqual([t['node'] for t in chosen], ['door'])
+        self.assertEqual(stats['rejections'], {'below': 'floor_separated', 'behind': 'wall_separated'})
+
+    def test_hanging_object_above_lower_floor_next_to_stairs_behind_wall(self):
+        nav = np.ones((40, 30), dtype=bool)
+        stair = nav.copy()
+        stair[:16] = False
+        floors = [Floor(i, y, .1, (0, 0), mask, ~mask, mask.astype(float), mask.copy())
+                  for i, (y, mask) in enumerate(((0., nav), (2., stair)))]
+        wall = WallIndex([[[1.4, 2., -1.], [1.4, 4., -1.], [1.4, 2., 5.]]])
+        nodes = {'ground': dict(position=[1., 0., 1.], floor=0, adjacent=['e']),
+                 'tread': dict(position=[1.8, 2., 1.], floor=1, adjacent=['e'])}
+        chosen = self.bind_surface([[1., 2.2, 1.]], nodes, floors=floors, walls=wall)
+        self.assertEqual([t['node'] for t in chosen], ['ground'])
+
+    def test_export_expands_beyond_the_preferred_search_radius(self):
+        from cognitive_vln.semantic.official_training_map import build_entities
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)/'fixture.house'
+            p.write_text(HOUSE)
+            house = self.fixture_house(p)
+        nav = np.ones((70, 30), dtype=bool)
+        floor = Floor(0, 0., .1, (0, 0), nav, ~nav, nav.astype(float), nav.copy())
+        nodes = {'far': dict(position=[5., 0., 1.], floor=0, adjacent=['e'], entities=[], regions=['r'])}
+        regions = {'r': dict(official_room_id=123, entities=[])}
+        entities, _, stages = build_entities(house, regions, nodes, [floor])
+        self.assertTrue(stages['s00000']['expanded'])
+        self.assertGreater(stages['s00000']['gap_m'], 3.)
+        self.assertEqual(entities['s00000']['anchor'], 'far')
+        self.assertEqual(nodes['far']['entities'], ['s00000'])
+
+    def test_large_object_retains_distinct_directions_across_an_open_boundary(self):
+        from cognitive_vln.semantic.compact_map import _select_node_landmarks
+        nodes = {n: dict(position=[x, y, 1.], floor=int(y == 3.), adjacent=['e'], regions=[room])
+                 for n, x, y, room in (('left', 1.95, 0., 'a'), ('far_left', 1.65, 0., 'a'),
+                                       ('right', 6.05, 0., 'b'), ('upstairs', 6.15, 3., 'c'))}
+        targets = self.bind_surface([[2.5, .5, 1.], [5.5, .5, 1.]], nodes)
+        self.assertEqual({t['node'] for t in targets}, {'left', 'far_left', 'right'})
+        obj = dict(official_object_id=0, position=[4., .5, 1.], region='a', status='confirmed',
+                   anchor='left', category='bed', targets=targets)
+        _select_node_landmarks({'bed': obj}, {}, {}, nodes)
+        self.assertEqual({t['node'] for t in obj['targets']}, {'left', 'right'})
+        wall = WallIndex([[[5.8, 0., 0.], [5.8, 2., 0.], [5.8, 2., 2.]]])
+        targets = self.bind_surface([[2.5, .5, 1.], [5.5, .5, 1.]], nodes, walls=wall)
+        self.assertEqual({t['node'] for t in targets}, {'left', 'far_left'})
