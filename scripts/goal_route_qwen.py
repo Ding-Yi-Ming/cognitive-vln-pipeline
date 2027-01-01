@@ -62,34 +62,47 @@ def load_backbone(path):
     return tokenizer, model.cuda().eval()
 
 
-def load_qwen(cfg, path, *, teacher=None, checkpoint=None):
+def load_qwen(cfg, path, *, teacher=None, checkpoint=None, as_decision=False):
     """Initialize navigation from the fused model or restore a text-only Qwen run."""
     if (teacher is None) == (checkpoint is None):
         raise ValueError("Specify exactly one source of navigation weights")
+    use = teacher if teacher is not None else checkpoint
+    saved = torch.load(use, map_location="cpu", weights_only=True, mmap=True)
+    if checkpoint is not None and saved.get("backbone") != "Qwen3.5-0.8B":
+        raise ValueError("Expected a Qwen navigation checkpoint")
+    depth = saved.get("qwen_depth", 2)
+    if depth not in (2, 8) or (as_decision and teacher is not None):
+        raise ValueError("The decision model requires an aligned Qwen checkpoint")
     tok, text = load_backbone(path)
-    model = QwenRoutePolicy(cfg)
+    if as_decision or depth == 8:
+        from goal_route_decision import QwenDecisionPolicy
+        model = QwenDecisionPolicy(cfg)
+    else:
+        model = QwenRoutePolicy(cfg)
     model.map_encoder = FlatGraph(cfg)
     model.bank = InstructionBank()
     model.lower, model.tail = split_qwen(text)
     model.reader.language.adapter = nn.Sequential(
         nn.LayerNorm(1024, elementwise_affine=False), nn.Linear(1024, cfg["model"]["hidden_dim"]))
     model.cuda()
-    use = teacher if teacher is not None else checkpoint
-    saved = torch.load(use, map_location="cpu", weights_only=True, mmap=True)
-    if checkpoint is not None and saved.get("backbone") != "Qwen3.5-0.8B":
-        raise ValueError("Expected a Qwen navigation checkpoint")
+    if depth == 8:
+        model.enable_decision()
     skip = ("lower.", "tail.", "reader.language.adapter.") if teacher is not None else ("lower.",)
     state = {k: v for k, v in saved["weights"].items() if not k.startswith(skip)}
     keys = set(model.state_dict())
     if set(state) != {k for k in keys if not k.startswith(skip)}:
         raise ValueError("Incomplete navigation transfer")
     model.load_state_dict(state, strict=False)
+    model.initialize_core = as_decision and depth == 2
+    if model.initialize_core:
+        model.enable_decision()
     model.source_epoch = saved["epoch"]
     print("Loaded", len(state), "navigation tensors from", use, "epoch", saved["epoch"],
           "parameters", sum(p.numel() for p in model.parameters()),
           "trainable", sum(p.numel() for p in model.parameters() if p.requires_grad),
           "text", sum(p.numel() for m in (model.lower, model.tail) for p in m.parameters()),
-          "last two", sum(p.numel() for p in model.tail.parameters()), flush=True)
+          "text blocks", len(model.tail.layers), "text trainable",
+          sum(p.numel() for p in model.tail.parameters()), flush=True)
     return model, tok
 
 

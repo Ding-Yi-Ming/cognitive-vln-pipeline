@@ -165,6 +165,9 @@ class RoutePolicy(nn.Module):
         return self.read_departure(m, departure(m.index, starts, m.xyz.device, self.budget))
 
     def read_departure(self, m, inputs):
+        return self.departure_context(m, inputs, *self.departure_features(m, inputs))
+
+    def departure_features(self, m, inputs):
         here, distance, depth, text, mask, rotation = inputs
         words, _ = self.reader.language(text, mask)
         # The deployment input contains no history, terminal pose or reference path.
@@ -175,10 +178,14 @@ class RoutePolicy(nn.Module):
         task, valid, nodes = self.reader(
             m, words, mask, empty, mask[:, :0], current, m.xyz[current], rotation,
             distance, visits, remaining)
+        intent = self.intent(task[:, :1], task, valid[:, None])
+        return task, valid, nodes, remaining, intent
+
+    def departure_context(self, m, inputs, task, valid, nodes, remaining, intent):
+        here, distance, depth = inputs[:3]
         # Read the goal before choosing a length. Both denoising views reuse these keys.
         reachable = distance.isfinite()
         keys = self.navigation.key(nodes)
-        intent = self.intent(task[:, :1], task, valid[:, None])
         query = self.navigation.query(intent)
         scores = torch.bmm(query, keys.transpose(1, 2)).squeeze(1).float() / query.size(-1)**.5
         # A segmented route can use fewer edges than the distance-shortest
