@@ -598,15 +598,17 @@ def fit(args, cfg, model, tokenizer):
             from goal_route_grpo import DepartureGRPO
             reinforcement = DepartureGRPO()
         directions = None
+        practice_log = None
         if args.opening_actions:
             from goal_route_direction import DirectionTasks
-            from goal_route_practice import practice
             directions = DirectionTasks(maps, samples, cfg["seed"] + epoch)
             write(out / f"openings-{epoch:02}.json", directions.manifest)
             print("Opening actions", directions.manifest["counts"], flush=True)
-            practice_log = practice(model, tokenizer, opt, maps, samples, directions, reinforcement,
-                                    register, encode, cfg["seed"] + epoch, out)
-            write(out / f"practice-{epoch:02}.json", practice_log)
+            if "segment" in sources:
+                from goal_route_practice import practice
+                practice_log = practice(model, tokenizer, opt, maps, samples, sources["segment"][0],
+                                        reinforcement, register, encode, cfg["seed"] + epoch, out)
+                write(out / f"practice-{epoch:02}.json", practice_log)
             pending = set(directions.manifest["counts"]) & {"paired", "reversed", "full"}
             for step, batch in enumerate(order, 1):
                 kinds = {r.kind for i in batch["ids"] for r in directions.rows.get(i, ())}
@@ -710,8 +712,9 @@ def fit(args, cfg, model, tokenizer):
             tasks = None
         if directions is not None:
             report["directions"] = directions.stats(final=True)
-            report["practice"] = {k: v for k, v in practice_log.items() if k != "schedule"}
             directions = None
+        if practice_log is not None:
+            report["practice"] = {k: v for k, v in practice_log.items() if k != "schedule"}
         write(out / f"fit-{epoch:02}.json", report)
         if epoch == args.epochs:
             grounding = None
