@@ -22,10 +22,10 @@ def make():
     return net, state
 
 
-def test_exact_transfer_except_critic_and_new_corrections():
+def test_exact_transfer_except_critic():
     net, _ = make()
     assert not hasattr(net, "critic")
-    weights = {k: x for k, x in net.state_dict().items() if k not in ("revise.weight", "halt.weight")}
+    weights = net.state_dict()
     assert net.inherit({**weights, "critic.example": torch.zeros(1)}) == len(weights)
     weights.pop("condition.weight")
     with pytest.raises(ValueError, match="condition.weight"):
@@ -41,8 +41,6 @@ def test_read_goal_only_from_ordered_past_and_prevent_one_way_reversal():
     torch.testing.assert_close(start.task, s.task)
     torch.testing.assert_close(start.lengths, net.count_logits(s))
     prefix = torch.tensor([[1, 2], [2, 4]])
-    with torch.no_grad():
-        net.revise.weight.copy_(torch.eye(16))
     a = net.decision(s, owner, prefix, torch.ones_like(owner))
     prefix[:, 1] = 6
     b = net.decision(s, owner, prefix, torch.ones_like(owner))
@@ -51,7 +49,44 @@ def test_read_goal_only_from_ordered_past_and_prevent_one_way_reversal():
     assert a.here.tolist() == [1, 2]
     assert a.left.tolist() == [6, 6]
     assert torch.isneginf(a.goal[0, 0])
-    assert not torch.allclose(a.goal[0, 1:5].softmax(0), s.destination[0, 1:5].softmax(0))
+    torch.testing.assert_close(a.goal[0, 1:5], s.destination[0, 1:5])
+    assert not torch.allclose(a.task, s.task)
+
+
+def test_intermediate_points_cannot_end_a_route_without_the_terminal_decision():
+    net, s = make()
+    net.eval()
+    owner = torch.arange(2)
+    # Even when the forecast now favours one point, the terminal decision
+    # must compare this intermediate point with all feasible destinations.
+    with torch.no_grad():
+        net.navigation.count.weight.zero_()
+        net.navigation.count.bias.fill_(-20)
+        net.navigation.count.bias[:2] = torch.tensor([30., 20.])
+        s.stop.fill_(50.)
+    step = net.decision(s, owner, torch.tensor([[1], [2]]), torch.ones_like(owner))
+    assert step.lengths.argmax(1).tolist() == [2, 2]
+    assert torch.isneginf(step.lengths[:, :2]).all()
+    s.remaining.fill_(1)
+    exhausted = net.decision(s, owner, torch.tensor([[1], [2]]), torch.ones_like(owner))
+    assert exhausted.lengths.argmax(1).tolist() == [1, 1]
+    assert not exhausted.possible().any()
+
+
+def test_complete_teacher_route_is_not_an_extra_stop_example(monkeypatch):
+    net, s = make()
+    targets = torch.tensor([[1, 2, 4], [3, 4, -1]])
+    evaluated = []
+    original = net.decision
+
+    def capture(state, owner, prefix, done):
+        evaluated.append(done)
+        return original(state, owner, prefix, done)
+
+    monkeypatch.setattr(net, "decision", capture)
+    net.objective(s, targets, targets[..., None], torch.tensor([[4], [4]]), audit=True)
+    assert len(evaluated) == 1
+    assert (evaluated[0] < (targets >= 0).sum(1)).all()
 
 
 def test_no_draws_or_reranking_and_complete_leg_uses_goal():
@@ -98,7 +133,7 @@ def test_joint_gradients_reach_both_goal_and_route_without_future_tokens():
     assert all(torch.isfinite(value) for value in metrics.values())
     assert proof["goal"] == [4, 4]
     loss.backward()
-    for p in (net.revise.weight, net.halt.weight, net.navigation.count.weight,
+    for p in (net.navigation.count.weight,
               net.navigation.key.weight, net.condition.weight, net.navigation.mask,
               net.reader.spatial[0].weight):
         assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0

@@ -170,15 +170,14 @@ def batch_inputs(model, tokenizer, memory, samples, ids):
 
 
 def optimizer(model):
-    groups = {"policy": [], "language": [], "update": []}
+    groups = {"policy": [], "language": []}
     for name, param in model.named_parameters():
         if name.startswith("lower.") != (not param.requires_grad):
             raise ValueError(f"Unexpected frozen parameter {name}")
         if param.requires_grad:
-            group = ("language" if name.startswith("tail.") else "update"
-                     if name.startswith(("revise.", "halt.")) else "policy")
+            group = "language" if name.startswith("tail.") else "policy"
             groups[group].append(param)
-    rates = {"policy": 2.e-6, "language": 3.e-7, "update": 1.e-4}
+    rates = {"policy": 2.e-6, "language": 3.e-7}
     return torch.optim.AdamW([dict(name=k, lr=rates[k], params=v) for k, v in groups.items()],
                              weight_decay=.01, fused=True)
 
@@ -190,7 +189,7 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit):
     losses, proofs = {}, []
     inspect = dict(map=model.map_encoder.geometry.weight, language=model.tail.norm.weight,
                    reader=model.reader.spatial[0].weight, route=model.navigation.query[-1].weight,
-                   update=model.revise.weight, halt=model.halt.weight)
+                   goal=model.condition.weight, length=model.navigation.count.weight)
     before = {name: p.detach().clone() for name, p in inspect.items()} if audit else {}
     for start in range(0, len(ids), width):
         batch = ids[start:start+width]
@@ -236,6 +235,8 @@ def fit(args, cfg, model, tokenizer):
         opt.load_state_dict(saved["optimizer"])
         first = saved["epoch"] + 1
         best = tuple(saved["best"])
+        print("Restored epoch", first-1, "parameters with optimizer state", len(opt.state),
+              "previous best", best, flush=True)
         del saved
     if first > args.epochs:
         raise ValueError("No new training epochs requested")
