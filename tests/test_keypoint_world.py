@@ -99,6 +99,26 @@ def test_side_depends_on_arrival_and_stationary_slots_do_not_reset_pose():
     assert not r.seen.any() and event_targets(m, r)[..., 8:].count_nonzero() == 0
 
 
+def test_motion_supervision_is_independent_of_the_first_visible_landmark():
+    from keypoint_world import reconstruction
+    m = scene()
+    target = torch.tensor([[1, 2, 5]])
+    r = trace(m, torch.tensor([0]), torch.eye(3)[None], target, target >= 0)
+    assert r.seen.any()
+    labels = event_targets(m, r)
+    assert torch.equal(labels[..., :8], r.motion)
+    assert not labels[..., 8:].count_nonzero()
+    m.descriptions.normal_()
+    r.offsets.normal_()
+    assert torch.equal(labels, event_targets(m, r))
+    output = torch.randn_like(labels, requires_grad=True)
+    loss = reconstruction(output, labels, r, r.active)
+    loss.backward()
+    assert output.grad[..., :8].norm() > 0
+    assert not output.grad[..., 8:].count_nonzero()
+    assert reconstruction(output, labels, r, torch.zeros_like(r.active)) == 0
+
+
 @pytest.mark.parametrize("mode", ["A", "B"])
 def test_warm_start_training_and_inference(mode):
     from keypoint_diffusion import NodeDiffusion
@@ -168,6 +188,9 @@ def test_warm_start_training_and_inference(mode):
     )
     if mode == "B":
         assert refine.predict[-1].weight.grad.norm() > 0
+        assert not refine.predict[-1].weight.grad[8:].count_nonzero()
+        assert not refine.observe.weight.grad[:, 8:].count_nonzero()
+        assert refine.object.weight.grad.norm() > 0
     torch.optim.AdamW(refine.parameters(), lr=0.01).step()
     generator.eval()
     with torch.inference_mode():

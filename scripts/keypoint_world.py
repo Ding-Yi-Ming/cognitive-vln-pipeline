@@ -55,8 +55,8 @@ def prepare_scene(m, *, tables=None):
         ids = objects[order].masked_fill(~cost.isfinite(), -1)
         if not n:
             ids = ids.new_full((len(m.rows), 1), -1)
-        # Use a fixed, centred description as an auxiliary semantic target.
-        # Neither coordinates nor instance indices enter the inverse condition.
+        # Shared scene statistic for the map readers. The nearest object
+        # need not be the referent of a phrase in the instruction.
         center = (
             m.descriptions[objects].float().mean(0)
             if n
@@ -152,25 +152,15 @@ def trace(m, here, rotation, draft, active):
 
 
 def event_targets(m, facts):
-    """The nearest local landmark has a signed offset. Missing instances are unknown."""
-    known = facts.seen[..., 0]
-    raw = m.descriptions[facts.landmarks[..., 0]].float() - facts.center
-    identity = F.normalize(raw, dim=-1).masked_fill(~known[..., None], 0.0)
-    offset = facts.offsets[..., 0, :].masked_fill(~known[..., None], 0.0)
-    return torch.cat((facts.motion, offset, identity), -1)
+    """Teach the inverse task motion only, retaining the checkpoint's input width."""
+    return F.pad(facts.motion, (0, 4 + m.descriptions.size(-1)))
 
 
 def reconstruction(output, label, facts, hidden):
-    """Normalize over observable targets, including scenes without landmarks."""
+    """Only movement has an unambiguous target at every active site."""
     valid = hidden & facts.active
-    objects = valid & facts.seen[..., 0]
-    y = output.float()
-    geometry = F.smooth_l1_loss(y[..., :8], label[..., :8], reduction="none").mean(-1)
-    side = F.smooth_l1_loss(y[..., 8:12], label[..., 8:12], reduction="none").mean(-1)
-    name = 1 - F.cosine_similarity(y[..., 12:], label[..., 12:], dim=-1)
-    return (geometry * valid).sum() / valid.sum().clamp_min(1) + (
-        (side + name) * objects
-    ).sum() / objects.sum().clamp_min(1)
+    geometry = F.smooth_l1_loss(output[..., :8].float(), label[..., :8], reduction="none").mean(-1)
+    return (geometry * valid).sum() / valid.sum().clamp_min(1)
 
 
 class AlongRoute(nn.Module):
@@ -332,7 +322,8 @@ class AlongRoute(nn.Module):
             for k in (0, 1)
         )
         noisy, hidden = corrupt(targets, lengths)
-        # Independent noise for the state stream. Only relative and semantic facts.
+        # Independent noise for the state stream. Keep map evidence in the
+        # reader, but never supply a proximity-selected object to the inverse task.
         hide = torch.rand_like(expected.active, dtype=torch.float) < torch.rand(
             (len(targets), 1, 1), device=targets.device
         )
@@ -357,7 +348,10 @@ class AlongRoute(nn.Module):
         )
         total = AUX_WEIGHT * (joint + masked + inverse + direct + off) / 5
         if audit:
+            if label[..., 8:].count_nonzero():
+                raise ValueError("Unexpected object target in motion supervision")
             evidence.update(
+                event_targets="motion",
                 hidden_events=int((hide & expected.active).sum()),
                 observed_events=int((~hide & expected.active).sum()),
                 losses=[
