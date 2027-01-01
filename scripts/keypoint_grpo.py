@@ -16,14 +16,14 @@ MASS_TEMP = .35
 EXPLORATION_TEMP = .7
 
 
-def success_loss(logp, active, hits, *, credit=None):
+def success_loss(logp, active, hits, *, credit=None, draws=DRAWS):
     """One on-policy update with binary group advantages and BNPO reduction.
 
     Keep the same all-decision denominator as the supervised comparison.
     Restricting credit to the stop must not also amplify it by route length.
     Uniform groups have zero advantage and count towards the denominator.
     """
-    if (hits.ndim != 2 or hits.size(1) != DRAWS or hits.dtype != torch.bool
+    if (hits.ndim != 2 or draws < 2 or hits.size(1) != draws or hits.dtype != torch.bool
             or logp.ndim != 2 or logp.shape != active.shape or active.dtype != torch.bool
             or logp.size(0) != hits.numel()):
         raise ValueError("Expected a binary outcome for each sampled full route")

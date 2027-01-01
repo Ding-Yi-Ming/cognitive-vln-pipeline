@@ -239,7 +239,8 @@ def language_update_audit(tail, before):
     return report
 
 
-def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None, step=0):
+def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None, step=0,
+           reinforcement=None):
     opt.zero_grad(set_to_none=True)
     # Keep the original update batch. Microbatch only for large maps.
     width = max(1, 48000 // len(memory.xyz))
@@ -277,9 +278,15 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
         (loss * weight).backward()
         for key, value in stats.items():
             losses[key] = losses.get(key, 0.) + value * weight
+        del state, encoded, loss
+        if reinforcement is not None:
+            action = reinforcement.backward(model, memory, starts, labels[2], weight, encode,
+                                             audit=audit)
+            if audit:
+                proof["terminal"] = action
         if audit:
             proofs.append(dict(ids=batch, **proof))
-        del state, encoded, loss, labels
+        del labels
     model.bank.rows.clear()
     if grounding is not None:
         extra_proof = grounding.backward(model, tokenizer, step, register, encode, audit)
@@ -361,7 +368,11 @@ def fit(args, cfg, model, tokenizer):
         torch.manual_seed(cfg["seed"] + epoch)
         order = rng.sample(schedule, len(schedule))
         inspect = set()
-        if args.decisions or grounding is not None:
+        reinforcement = None
+        if args.terminal_grpo:
+            from goal_route_grpo import TerminalGRPO
+            reinforcement = TerminalGRPO(next(model.parameters()).device, cfg["seed"] + epoch)
+        if args.decisions or grounding is not None or reinforcement is not None:
             probe = random.Random(cfg["seed"] + 5000 + epoch)
             # Recheck each intervention type as well as randomly sampled later batches.
             inspect.update(probe.sample(range(1, len(order)+1), min(4, len(order))))
@@ -390,7 +401,7 @@ def fit(args, cfg, model, tokenizer):
             ids = batch["ids"]
             losses_row, check = update(model, tokenizer, opt, maps[batch["scene"]], samples,
                                        ids, audit=not seen[src] or step in inspect,
-                                       grounding=grounding, step=step)
+                                       grounding=grounding, step=step, reinforcement=reinforcement)
             if check:
                 proofs.append(dict(source=src, step=step, **check))
                 write(out / f"checks-{epoch:02}.json", proofs)
@@ -400,6 +411,8 @@ def fit(args, cfg, model, tokenizer):
             if step == 1 or step % 100 == 0 or step == len(order):
                 means = {k: round(float(x)/seen.total(), 5) for k, x in losses.items()}
                 extra = grounding.stats() if grounding is not None else {}
+                if reinforcement is not None:
+                    extra["terminal"] = reinforcement.stats()
                 print("fit", epoch, step, "/", len(order), {**seen, **extra}, means, "s",
                       round(perf_counter()-started, 1), "max GiB",
                       round(torch.cuda.max_memory_allocated()/2**30, 2), flush=True)
@@ -412,6 +425,13 @@ def fit(args, cfg, model, tokenizer):
             if grounding.seen != grounding.size:
                 raise ValueError("Missing ScaleVLN locations")
             report.update(grounding.stats())
+        if reinforcement is not None:
+            counts = reinforcement.stats()
+            if (counts["groups"] != seen.total() or sum(counts[k] for k in
+                    ("mixed", "all_hit", "recover", "unreachable")) != seen.total()):
+                raise ValueError("Incomplete terminal policy groups")
+            report["terminal"] = counts
+            reinforcement = None
         write(out / f"fit-{epoch:02}.json", report)
         if epoch == args.epochs:
             grounding = None
@@ -443,13 +463,15 @@ def main():
     parser.add_argument("--prefixes", type=Path)
     parser.add_argument("--decisions", type=Path, help="Single-epoch training deployment traces")
     parser.add_argument("--scale", type=Path, help="Additional train-only ScaleVLN grounding data")
+    parser.add_argument("--terminal-grpo", action="store_true",
+                        help="Compare final actions after on-policy intermediate decisions")
     parser.add_argument("--history", choices=("teacher", "policy"))
     parser.add_argument("--epochs", type=int, default=0)
     args = parser.parse_args()
     if bool(args.prefixes) != bool(args.history):
         parser.error("A matched prefix file and one source must be specified together")
-    if (args.decisions or args.scale) and not args.epochs:
-        parser.error("Learner traces and ScaleVLN examples are training-only")
+    if (args.decisions or args.scale or args.terminal_grpo) and not args.epochs:
+        parser.error("Learner traces, reinforcement and ScaleVLN examples are training-only")
     if args.epochs < 0 or (args.epochs and not (args.demonstrations and args.roster)):
         parser.error("Training requires verified human demonstrations and a batch roster")
     args.out.mkdir(parents=True, exist_ok=True)

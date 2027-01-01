@@ -164,12 +164,15 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         return loss, stats, proof
 
     @torch.no_grad()
-    def plan(self, state, *, trace=False):
-        """One deterministic trajectory. No repeated map encodings or reranking."""
+    def plan(self, state, *, trace=False, intermediates_only=False):
+        """Run one policy, optionally handing off just before the final action."""
         if self.training:
             raise ValueError("Disable dropout before planning")
+        if trace and intermediates_only:
+            raise ValueError("A full trace requires the terminal action")
         device = state.here.device
-        nearby = decision_geometry(state.index, device, self.radius)[1]
+        if not intermediates_only:
+            nearby = decision_geometry(state.index, device, self.radius)[1]
         n = len(state.here)
         owner = torch.arange(n, device=device)
         points = owner.new_full((n, self.budget), -1)
@@ -184,7 +187,7 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
                 horizons[owner, step] = length
             final = length == step + 1
             middle = length > step + 1
-            if final.any():
+            if not intermediates_only and final.any():
                 # Finishing here is a valid outcome. Forcing a nonzero last
                 # leg would turn an already optimal stop into a detour.
                 legal = d.depth[final] <= d.left[final, None]
@@ -215,6 +218,10 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
             owner = owner[middle]
             if not owner.numel():
                 break
+        if intermediates_only:
+            # The last iteration has no intermediate decisions. No stop,
+            # including a no-movement stop, belongs in its own context.
+            return points[:, :step], (points >= 0).sum(1)
         plans = [tuple(int(state.index.rows[col]) for col in row if col >= 0)
                  for row in points.tolist()]
         if trace:
