@@ -133,12 +133,17 @@ class NodeDiffusion(nn.Module):
         return counts.masked_fill(slots[None] >= state.remaining[:, None], -torch.inf)
 
     def forward(self, state, tokens, lengths, owner, *, keys=None, draws=1, conditioned_task=None,
-                teaching=None, projected_task=None, output_slot=None):
+                teaching=None, projected_task=None, output_slot=None, goal=None):
         """Each row is one noisy route. Several routes may share one map read."""
         slots = torch.arange(tokens.size(1), device=tokens.device)
         left = lengths[:, None] - 1 - slots
         known = state.nodes[owner[:, None], tokens.clamp_min(0)]
         x = torch.where((tokens >= 0)[..., None], known, self.mask)
+        if goal is not None:
+            # Represent the last slot by the full predicted distribution in
+            # node-feature space, never by a target ID or an irrevocable stop.
+            expected = torch.bmm(goal.float().softmax(-1)[:, None], state.nodes[owner])
+            x = torch.where((left == 0)[..., None], expected, x)
         x = x + self.position(slots) + self.to_end(left.clamp_min(0))
         task = state.task[owner] if conditioned_task is None else conditioned_task
         active = left >= 0
@@ -159,6 +164,10 @@ class NodeDiffusion(nn.Module):
         depth = state.depth[owner]
         too_far = depth + lengths[:, None] - 1 > state.remaining[owner, None]
         scores[:, 0].masked_fill_((depth == 0) | too_far, -torch.inf)
+        if goal is not None:
+            # The hypothetical walk must follow the same goal belief that
+            # conditions its intermediate points. Its last slot has no vote.
+            scores = torch.where((left == 0)[..., None], goal[:, None], scores)
         if hasattr(self, "refine"):
             scores = self.refine(state, x, scores, tokens, active, owner, keys, draws, task, teaching,
                                  output_slot=output_slot)

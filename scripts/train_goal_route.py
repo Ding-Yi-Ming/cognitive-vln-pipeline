@@ -1,0 +1,321 @@
+"""Adapt the B navigation weights to one ordered route on verified maps."""
+
+import argparse
+import random
+from collections import Counter
+from dataclasses import replace
+from pathlib import Path
+from time import perf_counter
+
+import torch
+
+from cognitive_vln.map_policy.ce_data import episodes
+from cognitive_vln.map_policy.config import read, write
+from cognitive_vln.map_policy.rollout import Start, ValidationRollout, score_runs
+from keypoint_goal_route import GoalRoutePolicy
+from keypoint_language import InstructionBank, split_encoder
+from keypoint_model import FlatGraph, GeometryGraph, GraphInputs
+from keypoint_plan import run_plan
+from keypoint_plan_audit import plan_outcomes
+from keypoint_wait import exit_if_paused
+
+
+def load_parent(cfg, parent):
+    model = GoalRoutePolicy(cfg)
+    tokenizer, model.lower, model.tail = split_encoder(Path(cfg["data"]["text_root"]))
+    model.map_encoder = FlatGraph(cfg)
+    model.bank = InstructionBank()
+    model.cuda()
+    checkpoint = torch.load(parent / "best.pt", map_location="cpu", weights_only=True, mmap=True)
+    best = read(parent / "best.json")
+    if checkpoint["tag"] != best["tag"] or best["tag"] != read(parent / "selection.json")["best"]:
+        raise ValueError("The selected checkpoint and evaluation disagree")
+    count = model.inherit(checkpoint["weights"])
+    print("Inherited", parent, best["tag"], count, "tensors. Trainable",
+          sum(p.numel() for p in model.parameters() if p.requires_grad), flush=True)
+    return model, tokenizer
+
+
+def read_map(cfg, scene):
+    graph = GeometryGraph.load(cfg, scene)
+    raw = GraphInputs(cfg, scene).memory(graph, "cuda")
+    if raw.ids != graph.ids:
+        raise ValueError("Inconsistent graph IDs")
+    frame, axes = GoalRoutePolicy.prepare_frame(raw)
+    return graph, replace(frame, axes=axes)
+
+
+def encode(model, memory):
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        native, local = model.map_encoder(memory)
+    return model.encode(replace(memory, native=native, local=local))
+
+
+def register(model, tokenizer, scene, entries):
+    bank = model.bank.rows
+    bank.clear()
+    ids = tokenizer([text for _, text in entries], add_special_tokens=True)["input_ids"]
+    for (eid, _), row in zip(entries, ids, strict=True):
+        tokens = torch.tensor(row, dtype=torch.long)
+        if len(tokens) <= 2 or (scene, eid) in bank:
+            raise ValueError("Missing or duplicate instruction")
+        bank[scene, eid].append((tokens[1:-1], tokens))
+
+
+@torch.inference_mode()
+def evaluate(cfg, model, tokenizer, out):
+    model.eval()
+    start = perf_counter()
+    evaluation = ValidationRollout(cfg)
+    prompts = episodes(cfg, "val_unseen")
+    traces = []
+    for sc, starts in sorted(evaluation.scenes.items()):
+        exit_if_paused(out.parent)
+        graph, memory = read_map(cfg, sc)
+        encoded = encode(model, memory)
+        register(model, tokenizer, sc, [(e["id"], e["text"]) for e in prompts[sc]])
+        for batch in [starts[:1], starts[1:32], *(starts[i:i+32] for i in range(32, len(starts), 32))]:
+            if not batch:
+                continue
+            runs = run_plan(model, encoded, graph, batch, evaluation.max_moves)
+            for run in runs:
+                if "ranking" in run or run.get("policy_calls", 0) > 1:
+                    raise ValueError("Expected one plan without candidate ranking")
+                traces.append(dict(scene=sc, **run))
+        model.bank.rows.clear()
+        del graph, memory, encoded
+        print("R2R", sc, len(traces), round(perf_counter()-start, 1), flush=True)
+    metrics = score_runs(cfg, traces, "val_unseen", out)
+    if len(plan_outcomes(out)) != metrics["episodes"] or len(traces) != 1839:
+        raise ValueError("Expected the full unseen validation roster")
+    write(out / "metrics.json", metrics)
+    print("Validation", metrics["counts"], metrics["spl"], metrics["ndtw"],
+          "waypoints", metrics["waypoint_commands"], "max GiB",
+          round(torch.cuda.max_memory_allocated() / 2**30, 3), flush=True)
+    return metrics
+
+
+def demonstrations(inputs, cfg, folder, roster, *, out):
+    """Join only training IDs. Reconstruct every segment on this exact graph."""
+    from rxr_fit_pool import jobs
+
+    split = read(inputs / "graphs.json")["splits"]
+    records = read(folder / "coverage.json")
+    rejected = set(records["held_out"]) | set(records["disconnected"]) | set(records["excluded"])
+    train = set(split["train"])
+    if train & set(split["val_unseen"]) or set(records["labels"]) != train:
+        raise ValueError("Validation building in training split")
+    starts = {src: read(inputs / "data" / name) for src, name in (
+        ("r2r", "train-episodes.json"), ("rxr", "rxr_train-episodes.json"))}
+    samples, maps = {}, {}
+    for scene in sorted(train):
+        exit_if_paused(out)
+        _, memory = read_map(cfg, scene)
+        maps[scene] = memory
+        labels = read(folder / "labels" / f"{scene}.json")
+        index = memory.index
+        for src, e in jobs(scene):
+            eid = e["id"]
+            if eid in rejected:
+                continue
+            row = labels.pop(eid)
+            route, y = row["route"], row["labels"]
+            if (eid in samples or e["text"] != row["text"] or e["scene"] != scene
+                    or src != row["source"] or e["rotation"] != row["rotation"]
+                    or str(e["trajectory"]) != row["trajectory"]
+                    or starts[src][eid] != dict(scene=scene, start=route[0])
+                    or route[-1] not in row["stops"] or not y or len(route) < 2
+                    or len(route)-1 > cfg["policy"]["edge_budget"]):
+                raise ValueError(f"Misaligned training instruction {scene}/{eid}")
+            walked = [route[0]]
+            for col, choices in zip(y, row["choices"], strict=True):
+                if col not in choices or not all(0 <= c < len(memory.rows) for c in choices):
+                    raise ValueError(f"Invalid choices in {eid}")
+                walked.extend(index.path(walked[-1], int(index.rows[col])))
+            if walked != route:
+                raise ValueError(f"Incorrect directed demonstration in {eid}")
+            samples[eid] = scene, row
+        if labels:
+            raise ValueError(f"Unmatched labels for {scene}")
+    if set(samples) | rejected != set(starts["r2r"]) | set(starts["rxr"]) | set(records["held_out"]):
+        raise ValueError("Unaccounted training episodes")
+    schedule = read(roster)
+    ids = [eid for b in schedule for eid in b["ids"]]
+    if (len(ids) != len(samples) or set(ids) != samples.keys() or len(ids) != records["used"]
+            or sum(len(x["labels"]) for _, x in samples.values()) != records["points"]
+            or any(samples[i][0] != b["scene"] or samples[i][1]["source"] != b["source"]
+                   for b in schedule for i in b["ids"])):
+        raise ValueError("Missing, repeated or misplaced demonstration in schedule")
+    return maps, samples, schedule
+
+
+def batch_inputs(model, tokenizer, memory, samples, ids):
+    rows = [samples[i][1] for i in ids]
+    register(model, tokenizer, memory.scene, [(i, samples[i][1]["text"]) for i in ids])
+    starts = [Start(i, r["route"][0], r["rotation"], model.bank.rows[memory.scene, i][0][0])
+              for i, r in zip(ids, rows, strict=True)]
+
+    def padded(seq):
+        return torch.nn.utils.rnn.pad_sequence([torch.tensor(x) for x in seq],
+                                              batch_first=True, padding_value=-1)
+
+    y = padded(r["labels"] for r in rows)
+    sites = padded([memory.index.column[u] for u in r["stops"]] for r in rows)
+    choices = [padded(r["choices"]) for r in rows]
+    width = max(x.size(1) for x in choices)
+    choices = torch.nn.utils.rnn.pad_sequence(
+        [torch.nn.functional.pad(x, (0, width-x.size(1)), value=-1) for x in choices],
+        batch_first=True, padding_value=-1)
+    return starts, tuple(x.to(memory.xyz.device) for x in (y, choices, sites))
+
+
+def optimizer(model):
+    groups = {"policy": [], "language": [], "update": []}
+    for name, param in model.named_parameters():
+        if name.startswith("lower.") != (not param.requires_grad):
+            raise ValueError(f"Unexpected frozen parameter {name}")
+        if param.requires_grad:
+            group = ("language" if name.startswith("tail.") else "update"
+                     if name.startswith(("revise.", "halt.")) else "policy")
+            groups[group].append(param)
+    rates = {"policy": 2.e-6, "language": 3.e-7, "update": 1.e-4}
+    return torch.optim.AdamW([dict(name=k, lr=rates[k], params=v) for k, v in groups.items()],
+                             weight_decay=.01, fused=True)
+
+
+def update(model, tokenizer, opt, memory, samples, ids, *, audit):
+    opt.zero_grad(set_to_none=True)
+    # Keep the original update batch. Microbatch only for large maps.
+    width = max(1, 48000 // len(memory.xyz))
+    losses, proofs = {}, []
+    inspect = dict(map=model.map_encoder.geometry.weight, language=model.tail.norm.weight,
+                   reader=model.reader.spatial[0].weight, route=model.navigation.query[-1].weight,
+                   update=model.revise.weight, halt=model.halt.weight)
+    before = {name: p.detach().clone() for name, p in inspect.items()} if audit else {}
+    for start in range(0, len(ids), width):
+        batch = ids[start:start+width]
+        starts, labels = batch_inputs(model, tokenizer, memory, samples, batch)
+        encoded = encode(model, memory)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            state = model(encoded, starts)
+            loss, stats, proof = model.objective(state, *labels, audit=audit)
+        weight = len(batch) / len(ids)
+        (loss * weight).backward()
+        for key, value in stats.items():
+            losses[key] = losses.get(key, 0.) + value * weight
+        if audit:
+            proofs.append(dict(ids=batch, **proof))
+        del state, encoded, loss, labels
+    model.bank.rows.clear()
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+    if audit and any(p.grad is not None for p in model.lower.parameters()):
+        raise ValueError("Unexpected gradient in frozen language prefix")
+    opt.step()
+    details = {}
+    if audit:
+        delta = {k: float((p.detach()-before[k]).abs().max()) for k, p in inspect.items()}
+        if not all(v > 0 for v in delta.values()):
+            raise ValueError(f"Missing parameter update {delta}")
+        details = dict(scene=memory.scene, batches=proofs, delta=delta, norm=float(norm))
+    return losses, details
+
+
+def fit(args, cfg, model, tokenizer):
+    out = args.out
+    opt = optimizer(model)
+    started = perf_counter()
+    maps, samples, schedule = demonstrations(args.inputs, cfg, args.demonstrations, args.roster, out=out)
+    print("Validated", len(maps), "buildings,", len(samples), "commands,", len(schedule),
+          "batches, seconds", round(perf_counter()-started, 1), flush=True)
+    first = 1
+    best = None
+    path = out / "latest.pt"
+    if path.exists():
+        saved = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        model.load_state_dict(saved["weights"], strict=True)
+        opt.load_state_dict(saved["optimizer"])
+        first = saved["epoch"] + 1
+        best = tuple(saved["best"])
+        del saved
+    if first > args.epochs:
+        raise ValueError("No new training epochs requested")
+    for epoch in range(first, args.epochs + 1):
+        rng = random.Random(cfg["seed"] + epoch)
+        torch.manual_seed(cfg["seed"] + epoch)
+        order = rng.sample(schedule, len(schedule))
+        model.train()
+        model.lower.eval()
+        torch.cuda.reset_peak_memory_stats()
+        started = perf_counter()
+        losses, seen, proofs = {}, Counter(), []
+        write(out / f"schedule-{epoch:02}.json", order)
+        for step, batch in enumerate(order, 1):
+            exit_if_paused(out)
+            src = batch["source"]
+            ids = batch["ids"]
+            losses_row, check = update(model, tokenizer, opt, maps[batch["scene"]], samples,
+                                       ids, audit=not seen[src])
+            if check:
+                proofs.append(dict(source=src, step=step, **check))
+                write(out / f"checks-{epoch:02}.json", proofs)
+            seen[src] += len(ids)
+            for k, value in losses_row.items():
+                losses[k] = losses.get(k, 0.) + len(ids)*value
+            if step == 1 or step % 100 == 0 or step == len(order):
+                means = {k: round(float(x)/seen.total(), 5) for k, x in losses.items()}
+                print("fit", epoch, step, "/", len(order), dict(seen), means, "s",
+                      round(perf_counter()-started, 1), "max GiB",
+                      round(torch.cuda.max_memory_allocated()/2**30, 2), flush=True)
+        if seen.total() != len(samples):
+            raise ValueError("Epoch coverage mismatch")
+        report = dict(epoch=epoch, seen=dict(seen), losses=means, seconds=perf_counter()-started,
+                      batches=len(order), peak_gib=torch.cuda.max_memory_allocated()/2**30,
+                      rates={g["name"]: g["lr"] for g in opt.param_groups})
+        write(out / f"fit-{epoch:02}.json", report)
+        if epoch == args.epochs:
+            maps.clear()
+            model.map_encoder._structure.clear()
+            model.map_encoder._layouts.clear()
+            torch.cuda.empty_cache()
+        validation_start = perf_counter()
+        metrics = evaluate(cfg, model, tokenizer, out / f"epoch-{epoch:02}")
+        report["validation_seconds"] = perf_counter() - validation_start
+        rank = (metrics["counts"]["success"], metrics["spl"], metrics["ndtw"])
+        if best is None or rank > best:
+            best = rank
+            torch.save(dict(epoch=epoch, weights=model.state_dict()), out / "best.tmp")
+            (out / "best.tmp").replace(out / "best.pt")
+        report.update(rank=rank, best=best)
+        write(out / f"epoch-{epoch:02}" / "training.json", report)
+        torch.save(dict(epoch=epoch, weights=model.state_dict(), optimizer=opt.state_dict(),
+                        best=best), path.with_suffix(".tmp"))
+        path.with_suffix(".tmp").replace(path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("inputs", type=Path)
+    parser.add_argument("parent", type=Path)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--gpu-fraction", type=float, default=1.)
+    parser.add_argument("--demonstrations", type=Path)
+    parser.add_argument("--roster", type=Path)
+    parser.add_argument("--epochs", type=int, default=0)
+    args = parser.parse_args()
+    if args.epochs < 0 or (args.epochs and not (args.demonstrations and args.roster)):
+        parser.error("Training requires verified human demonstrations and a batch roster")
+    args.out.mkdir(parents=True, exist_ok=True)
+    torch.cuda.set_per_process_memory_fraction(args.gpu_fraction)
+    cfg = read(args.inputs / "data/config.json")
+    if Path(cfg["run"]) != args.inputs.resolve() or cfg["navigation"]["success_m"] != 3:
+        raise ValueError("Unexpected evaluation config")
+    torch.manual_seed(cfg["seed"])
+    model, tokenizer = load_parent(cfg, args.parent)
+    if args.epochs:
+        fit(args, cfg, model, tokenizer)
+    else:
+        evaluate(cfg, model, tokenizer, args.out / "r2r")
+
+
+if __name__ == "__main__":
+    main()

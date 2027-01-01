@@ -162,55 +162,8 @@ def branch_contrast(m, logits, here, left, choices, target, sites, terminal, exi
     return loss.mean(), rival.masked_fill(~valid, -1)
 
 
-class OrderedPolicy(LanguagePolicy):
-    ordered = True
-    _version = 2
-
-    def __init__(self, config):
-        super().__init__(config)
-        # No projection from a predicted goal into the plan.
-        del self.condition
-        # The inherited empty-plan logit was only ever trained at departure.
-        # Begin at the inherited length hazard and learn its arrival correction.
-        self.halt = torch.nn.Linear(config["model"]["hidden_dim"], 1, bias=False)
-        torch.nn.init.zeros_(self.halt.weight)
-        # Two statistics fitted on training tasks before validation. Restored
-        # along with the winning weights, never refitted on replay.
-        self.register_buffer("selection_weights", torch.tensor([1., 0.]))
-
-    def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
-        key = prefix + "selection_weights"
-        if local_metadata.get("version", 1) < 2 and key not in state_dict:
-            # Earlier ordered rounds used the unmodified STOP score.
-            state_dict[key] = self.selection_weights.new_tensor([1., 0.])
-        super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
-
-    def selection_scores(self, logits):
-        scale, greedy = self.selection_weights.unbind()
-        is_greedy = torch.arange(logits.size(1), device=logits.device) == 0
-        return (scale * logits.float() + greedy * is_greedy).sigmoid()
-
-    def groups(self):
-        return {name: (module,) for name, module in self.named_children()}
-
-    # A single building frame for graph features. All physical poses remain distinct.
-    prepare_frame = staticmethod(align_building)
-
-    def read_departure(self, m, inputs):
-        here, distance, depth, text, mask, rotation = inputs
-        rotation = body_in_map(m, rotation)
-        words, _ = self.reader.language(text, mask)
-        visits = torch.zeros_like(distance).scatter_(1, here[:, None], 1.)
-        current = m.rows[here]
-        remaining = torch.full_like(here, self.budget)
-        task, valid, nodes = self.reader(
-            m, words, mask, words[:, :0], mask[:, :0], current, m.xyz[current],
-            rotation, distance, visits, remaining)
-        intent = self.intent(task[:, :1], task, valid[:, None])
-        return OrderedContext(
-            m.index, torch.cat((intent, task[:, 1:]), 1), valid, nodes, here, depth,
-            distance.isfinite(), remaining, self.empty(intent[:, 0]).flatten().float(),
-            self.navigation.key(nodes), m, text, rotation)
+class ArrivalReader:
+    """Read confirmed route prefixes in the actual arrival frames."""
 
     def reread(self, m, task, here, heading, left):
         """Use the existing route reader in the actual arrival frame for every word."""
@@ -264,7 +217,7 @@ class OrderedPolicy(LanguagePolicy):
         objects = objects + self.navigation.position(pos)[None, :, None]
         evidence = torch.cat((evidence, objects.flatten(1, 2)), 1)
         visible = torch.cat((visible, seen.flatten(1)), 1)
-        # No inferred goal, future draft or reference waypoint enters this read.
+        # Only confirmed arrivals can supply new observations.
         update = self.intent(torch.cat((query, task[:, 1:]), 1), evidence, visible[:, None])
         # X/Z of the final column of a flattened 3x3 rotation (offsets 2, 8).
         heading = -frame[row, last][:, 2:9:6].contiguous()
@@ -279,6 +232,57 @@ class OrderedPolicy(LanguagePolicy):
             spatial = self.reread(*args)
         changed = (count > 0)[:, None] & state.valid[owner]
         return torch.where(changed[..., None], update + spatial, task), left, here
+
+
+class OrderedPolicy(ArrivalReader, LanguagePolicy):
+    ordered = True
+    _version = 2
+
+    def __init__(self, config):
+        super().__init__(config)
+        # No projection from a predicted goal into the plan.
+        del self.condition
+        # The inherited empty-plan logit was only ever trained at departure.
+        # Begin at the inherited length hazard and learn its arrival correction.
+        self.halt = torch.nn.Linear(config["model"]["hidden_dim"], 1, bias=False)
+        torch.nn.init.zeros_(self.halt.weight)
+        # Two statistics fitted on training tasks before validation. Restored
+        # along with the winning weights, never refitted on replay.
+        self.register_buffer("selection_weights", torch.tensor([1., 0.]))
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
+        key = prefix + "selection_weights"
+        if local_metadata.get("version", 1) < 2 and key not in state_dict:
+            # Earlier ordered rounds used the unmodified STOP score.
+            state_dict[key] = self.selection_weights.new_tensor([1., 0.])
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
+
+    def selection_scores(self, logits):
+        scale, greedy = self.selection_weights.unbind()
+        is_greedy = torch.arange(logits.size(1), device=logits.device) == 0
+        return (scale * logits.float() + greedy * is_greedy).sigmoid()
+
+    def groups(self):
+        return {name: (module,) for name, module in self.named_children()}
+
+    # A single building frame for graph features. All physical poses remain distinct.
+    prepare_frame = staticmethod(align_building)
+
+    def read_departure(self, m, inputs):
+        here, distance, depth, text, mask, rotation = inputs
+        rotation = body_in_map(m, rotation)
+        words, _ = self.reader.language(text, mask)
+        visits = torch.zeros_like(distance).scatter_(1, here[:, None], 1.)
+        current = m.rows[here]
+        remaining = torch.full_like(here, self.budget)
+        task, valid, nodes = self.reader(
+            m, words, mask, words[:, :0], mask[:, :0], current, m.xyz[current],
+            rotation, distance, visits, remaining)
+        intent = self.intent(task[:, :1], task, valid[:, None])
+        return OrderedContext(
+            m.index, torch.cat((intent, task[:, 1:]), 1), valid, nodes, here, depth,
+            distance.isfinite(), remaining, self.empty(intent[:, 0]).flatten().float(),
+            self.navigation.key(nodes), m, text, rotation)
 
     def arrival_evidence(self, state, owner, task):
         """Learned change in STOP preference since departure, before the length prior."""
