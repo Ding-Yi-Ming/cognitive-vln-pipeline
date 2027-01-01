@@ -486,7 +486,7 @@ def fit(args, cfg, model, tokenizer):
     grounding = None
     if args.scale:
         from goal_route_scale import Grounding
-        grounding = Grounding(args.scale, args.inputs, cfg, out, read_map)
+        grounding = Grounding(args.scale, args.inputs, cfg, out, read_map, roster=args.scale_roster)
     if args.landmarks or args.paired_goals:
         checks = {}
         if args.landmarks:
@@ -643,6 +643,8 @@ def main():
     parser.add_argument("--prefixes", type=Path)
     parser.add_argument("--decisions", type=Path, help="Single-epoch training deployment traces")
     parser.add_argument("--scale", type=Path, help="Additional train-only ScaleVLN grounding data")
+    parser.add_argument("--scale-roster", type=Path,
+                        help="Verify an audited export against the independently saved training ID list")
     parser.add_argument("--landmarks", action="store_true",
                         help="Align explicit stop nouns with compatible training-map instances")
     parser.add_argument("--paired-goals", action="store_true",
@@ -654,6 +656,8 @@ def main():
     parser.add_argument("--transfer-rxr-config", type=Path,
                         help="Score RxR-English and R2R seen during the final checkpoint write")
     args = parser.parse_args()
+    if args.scale_roster and (not args.scale or not args.scale_roster.is_file()):
+        parser.error("An approved ScaleVLN roster needs its training export and a readable file")
     if args.transfer_rxr_config and not (args.epochs and args.transfer_rxr_config.is_file()):
         parser.error("Transfer validation needs training and an RxR scoring config")
     if bool(args.prefixes) != bool(args.history):

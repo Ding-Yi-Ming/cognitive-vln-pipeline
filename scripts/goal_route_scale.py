@@ -25,15 +25,37 @@ from keypoint_wait import exit_if_paused
 SCALE_WEIGHT = .25
 
 
-def verify(record, scene, kind, bits, index):
+def approved_rows(batches):
+    """Index an independently saved, audited training roster, ignoring its order."""
+    by_scene = defaultdict(set)
+    seen = set()
+    for step in batches:
+        for scene, ids in step:
+            for row in ids:
+                if type(row) is not int or row < 0 or row in seen:
+                    raise ValueError("Invalid or repeated ScaleVLN roster ID")
+                seen.add(row)
+                by_scene[scene].add(row)
+    if not seen:
+        raise ValueError("Empty ScaleVLN roster")
+    return dict(by_scene)
+
+
+def verify(record, scene, kind, bits, index, *, approved=None):
     route, points, stops = record["route"], record["points"], record["stops"]
-    tier = "ordered" if bits & 8 else "endpoint_only"
+    if approved is None:
+        if (bits is None or not bits & 1 or not bits & 16
+                or record["tier"] != ("ordered" if bits & 8 else "endpoint_only")
+                or bool(bits & 32) != (len(points) > 1)):
+            raise ValueError("Unverified ScaleVLN flags")
+    elif bits is not None or record["row"] not in approved:
+        raise ValueError("Record outside the approved ScaleVLN roster")
     rotation = record["rotation"]
     if (record["scene"] != scene or record["source"] != kind or not record["text"].strip()
-            or not bits & 1 or not bits & 16 or record["tier"] != tier
+            or record["tier"] not in {"ordered", "endpoint_only"}
             or len(rotation) != 4 or not math.isclose(math.hypot(*rotation), 1., abs_tol=1.e-5)
-            or len(route) < 2 or not points
-            or bool(bits & 32) != (len(points) > 1) or points[-1] != route[-1]
+            or len(route) < 2 or not points or points[-1] != route[-1]
+            or any(u not in index.column for u in route)
             or len(set(stops)) != len(stops) or route[0] in stops or route[-1] not in stops
             or not all(u in index.column for u in stops)):
         raise ValueError(f"Unverified ScaleVLN location {scene}/{record['row']}")
@@ -79,12 +101,13 @@ def schedule(scenes, widths, steps, seed):
     return plans
 
 
-def prepare(base, human, cfg, out, read_map):
+def prepare(base, human, cfg, out, read_map, *, roster=None):
     folder = base / "expanded"
     for name in ("expanded", "candidates", "replay", "confirm"):
         if read(base / name / "done.exit") != 0:
             raise ValueError("Incomplete ScaleVLN audit")
     inventory = read(base / "candidates/inventory.json")
+    approved = approved_rows(read(roster)) if roster is not None else None
     c = read(folder / "data/config.json")
     graphs = read(folder / "graphs.json")
     checks = read(folder / "reader.json")
@@ -111,19 +134,24 @@ def prepare(base, human, cfg, out, read_map):
         with (base / "candidates" / source / (sc + ".jsonl")).open() as stream:
             rows = list(map(json.loads, stream))
         stats = inventory["buildings"][sc]
-        if (len(rows) != stats.get("ordered", 0) + stats.get("endpoint_only", 0)
+        if (Counter(r["tier"] for r in rows) != Counter({
+                tier: stats.get(tier, 0) for tier in ("ordered", "endpoint_only")})
                 or sum(len(r["points"]) > 1 for r in rows) != stats.get("multi", 0)):
             raise ValueError("Wrong ScaleVLN candidate inventory")
+        allowed = None if approved is None else approved.pop(sc, set())
+        if allowed is not None and {r["row"] for r in rows} != allowed:
+            raise ValueError(f"ScaleVLN roster and approved export differ for {sc}")
         if not rows:
             continue
         _, memory = read_map(c, sc)
-        flags = dict(np.load(base / "replay/ids" / (sc + ".npy"), allow_pickle=False).tolist())
+        flags = (dict(np.load(base / "replay/ids" / (sc + ".npy"), allow_pickle=False).tolist())
+                 if allowed is None else {})
         for r in rows:
             key = r["row"]
             if key in seen:
                 raise ValueError("Repeated ScaleVLN training ID")
             seen.add(key)
-            verify(r, sc, source, flags[key], memory.index)
+            verify(r, sc, source, flags.get(key), memory.index, approved=allowed)
         selected = {r["row"]: r for r in unambiguous(rows)}
         if selected:
             scenes[sc], memories[sc] = selected, memory
@@ -136,9 +164,12 @@ def prepare(base, human, cfg, out, read_map):
                 examples.setdefault((source, r["tier"], len(r["points"]) > 1), r)
     counts["selected"] = sum(map(len, scenes.values()))
     counts["excluded"] = len(seen) - counts["selected"]
+    if approved or (roster is not None and counts["excluded"]):
+        raise ValueError("ScaleVLN roster coverage changed")
     if not counts["selected"]:
         raise ValueError("No usable ScaleVLN targets")
-    write(out / "scale-inventory.json", dict(counts=counts, examples=list(examples.values())))
+    write(out / "scale-inventory.json", dict(counts=counts, examples=list(examples.values()),
+                                             roster=str(roster) if roster else None))
     print("ScaleVLN verified", counts, flush=True)
     return scenes, memories, widths
 
@@ -209,8 +240,8 @@ def accumulate(model, tokenizer, pool, parts, register, encode, *, expected, aud
 class Grounding:
     """Mix one pass of the audited pool into one full human epoch."""
 
-    def __init__(self, base, inputs, cfg, out, read_map):
-        self.pool = prepare(base, inputs, cfg, out, read_map)
+    def __init__(self, base, inputs, cfg, out, read_map, *, roster=None):
+        self.pool = prepare(base, inputs, cfg, out, read_map, roster=roster)
         self.size = sum(len(rows) for rows in self.pool[0].values())
 
     def begin(self, seed, steps, out):

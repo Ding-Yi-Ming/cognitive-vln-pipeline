@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from goal_route_scale import location_loss, schedule, unambiguous, verify
+from goal_route_scale import approved_rows, location_loss, schedule, unambiguous, verify
 from keypoint_paths import PointIndex
 from train_goal_route import save_checkpoint
 
@@ -37,6 +37,19 @@ def test_contradictory_commands_at_same_pose_removed_together():
     other = dict(r, rotation=[0, 0, 0, 1])
     assert list(unambiguous([r, ambiguous, other])) == [other]
     assert list(unambiguous([r, dict(r, row=54)])) == [r]
+
+
+def test_export_must_match_independent_roster_and_live_graph():
+    choices = approved_rows([[["train", [1, 2]]], [["train", [3]]]])
+    assert choices == {"train": {1, 2, 3}}
+    for bad in [[], [[["train", [1]], ["other", [1]]]]]:
+        with pytest.raises(ValueError):
+            approved_rows(bad)
+    index = SimpleNamespace(column=dict.fromkeys([0, 1, 2, 3]), path=lambda u, v: [1, 3])
+    verify(example(), "train", "auto", None, index, approved=choices["train"])
+    for update in ({"row": 4}, {"tier": "weak_ordered"}, {"route": [0, 2, 3]}):
+        with pytest.raises(ValueError):
+            verify(dict(example(), **update), "train", "auto", None, index, approved=choices["train"])
 
 
 def test_extra_batches_keep_all_samples_once_without_replacing_human_steps():
