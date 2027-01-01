@@ -26,6 +26,7 @@ class Turn:
     recovery: bool
     dispatch: int
     split: int
+    early: bool = False
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,7 @@ class Duel:
     negative: tuple
     rival: int
     kind: str
+    target: int
 
 
 def opposite_goals(samples, training, radius):
@@ -88,7 +90,7 @@ def replay(index, row, record, slots):
     return SimpleNamespace(complete=True, route=tuple(path), points=points)
 
 
-def interventions(index, row, record, plan):
+def interventions(index, row, record, plan, *, slots):
     """Assign errors to a real intermediate action, never to a virtual junction."""
     if record["success"]:
         return []
@@ -98,35 +100,63 @@ def interventions(index, row, record, plan):
     turns = []
     for t in accepted:
         k = len(t.prefix)
-        if k >= len(record["moves"]):
-            # Re-choosing the terminal dispatch is addressed by the stop duel.
-            # There is no model decision after the final leg.
+        if k > len(record["moves"]) or t.stop:
+            # The executor has no decision after the terminal dispatch.
             continue
         if list(t.prefix) != record["moves"][:k] or t.at != (t.prefix or row["route"][:1])[-1]:
             raise ValueError("Correction outside the learner history")
+        early = k == len(record["moves"])
+        end = row["route"][-1]
+        good = tuple(index.column[u] for u in t.targets if u != end)
+        if not good:
+            continue
         h = record["horizons"][k]
-        # A point within the evaluation radius is not a direction label.
-        # Only teach movement via demonstrated nonterminal anchors.
-        good = tuple(index.column[u] for u in t.targets if u != row["route"][-1])
-        if good:
-            if index.column[record["moves"][k]] in good:
-                raise ValueError("Already compatible with the reference")
-            turns.append(Turn(tuple(index.column[u] for u in t.prefix), h, good,
-                              t.recovery, t.spent, t.split))
+        if early:
+            # A direct leg that can reproduce the demonstration needs only
+            # endpoint supervision. Never manufacture an intermediate move.
+            if end in t.targets or t.at in row["stops"]:
+                continue
+            # Only use an unambiguous, executable rejoin. A candidate may be
+            # an equivalent boundary. The rest of that demonstration must
+            # still fit after this particular learner prefix.
+            anchors = [(j, tuple(c for c in good if c in opts))
+                       for j, opts in enumerate(row["choices"][:-1]) if set(opts).intersection(good)]
+            if len(anchors) != 1:
+                continue
+            j, good = anchors[0]
+            h = k + len(row["choices"]) - j
+            if h > slots:
+                continue
+        elif index.column[record["moves"][k]] in good:
+            raise ValueError("Already compatible with the reference")
+        turns.append(Turn(tuple(index.column[u] for u in t.prefix), h, good,
+                          t.recovery, t.spent, t.split, early))
     return turns
 
 
-def duel(index, row, record, rival, radius, *, at_start):
+def duel(index, row, record, radius):
     """Compare the same two 3 m neighbourhood masses used at deployment.
 
-    A terminal example is conditioned on the entire *learner* history. A
-    paired-instruction example is anchored at the shared initial pose.
+    When history rescued a mistake, retain the verified successful choice.
+    When it overturned a success, contrast those same choices in reverse.
+    No unrelated start-pose comparisons are mixed into this intervention.
     """
-    if rival in row["stops"] or row["route"][-1] not in row["stops"]:
-        raise ValueError("A valid stop cannot be used as a negative")
-    prefix = () if at_start else tuple(record["moves"])
+    prefix = tuple(record["moves"])
     here = (prefix or row["route"][:1])[-1]
-    good = row["route"][-1]
+    prior, end = record["prior"], record["end"]
+    valid = set(row["stops"])
+    if prior not in index.column or not isfinite(index.tree(here)[0][index.column[prior]]):
+        raise ValueError("Departure choice is unreachable from the terminal dispatch")
+    if (end in valid) != record["success"] or row["route"][-1] not in valid:
+        raise ValueError("Invalid training stop set")
+    if end in valid:
+        if not prefix or prior in valid:
+            return None
+        good, rival, kind = end, prior, "retain"
+    elif prior in valid:
+        good, rival, kind = prior, end, "restore"
+    else:
+        good, rival, kind = row["route"][-1], end, "terminal"
     reachable = index.tree(here)[0]
     if any(not isfinite(reachable[index.column[u]]) for u in (good, rival)):
         return None
@@ -134,15 +164,20 @@ def duel(index, row, record, rival, radius, *, at_start):
     negative = index.tree(rival)[0] < radius
     # Avoid contradicting the demonstrated destination when the two distance
     # conventions (navigation surface vs decision graph) disagree.
-    if negative[index.column[good]] or not np.any(negative & ~positive):
+    legal = np.isfinite(reachable)
+    positive &= legal
+    negative &= legal
+    if (negative[index.column[good]] or negative[index.column[row["route"][-1]]]
+            or not np.any(negative & ~positive)):
         return None
     return Duel(tuple(index.column[u] for u in prefix), tuple(np.flatnonzero(positive).tolist()),
-                tuple(np.flatnonzero(negative).tolist()), rival, "pair" if at_start else "terminal")
+                tuple(np.flatnonzero(negative).tolist()), rival, kind, good)
 
 
 def attach(maps, samples, records, training, slots, radius):
     if records.keys() != samples.keys():
         raise ValueError("Missing or extra training rollouts")
+    # Audit language contrast coverage without adding static pairs to DAgger.
     rivals, pairs = opposite_goals(samples, training, radius)
     counts = defaultdict(Counter)
     for eid, (sc, row) in samples.items():
@@ -156,26 +191,19 @@ def attach(maps, samples, records, training, slots, radius):
         c["success"] += int(r["success"])
         c["decisions"] += len(r["horizons"])
         c["passed"] += int(not r["success"] and not set(plan.route).isdisjoint(row["stops"]))
-        turns = interventions(index, row, r, plan)
+        turns = interventions(index, row, r, plan, slots=slots)
         c["correction"] += sum(not t.recovery for t in turns)
         c["inside_leg"] += sum(not t.recovery and t.split > t.dispatch for t in turns)
         c["recovery"] += sum(t.recovery for t in turns)
-        duels = []
-        if not r["success"]:
-            example = duel(index, row, r, r["end"], radius, at_start=False)
-            if example:
-                duels.append(example)
-                c["terminal"] += 1
-        for node in sorted(rivals.get(eid, ())):
-            if not r["moves"] and r["end"] == node:
-                continue
-            example = duel(index, row, r, node, radius, at_start=True)
-            if example:
-                duels.append(example)
-                c["pair"] += 1
+        c["early"] += sum(t.early for t in turns)
+        example = duel(index, row, r, radius)
+        duels = [example] if example else []
+        if example:
+            c[example.kind] += 1
         c["extra_examples"] += int(bool(duels or turns))
         row["duels"], row["turns"] = duels, turns
-    return dict(pairs=pairs, by_source=dict(counts))
+    return dict(start_pose_audit=dict(r2r_route_pairs=pairs, instructions=len(rivals)),
+                by_source=dict(counts))
 
 def _columns(rows, device):
     return pad_sequence([torch.tensor(r, dtype=torch.long) for r in rows],
@@ -200,7 +228,7 @@ def objective(model, state, rows, *, audit=False):
     turns = [(i, t) for i, row in enumerate(rows) for t in row["turns"]]
     duels = [(i, t) for i, row in enumerate(rows) for t in row["duels"]]
     records = turns + duels
-    terms = {k: state.destination.new_zeros(()) for k in ("turn", "terminal", "pair")}
+    terms = {k: state.destination.new_zeros(()) for k in ("turn", "continue", "terminal")}
     if not records:
         return sum(terms.values()), terms, []
     owner = torch.tensor([i for i, _ in records], device=device)
@@ -223,17 +251,21 @@ def objective(model, state, rows, *, audit=False):
         loss = -_mass(out, choices)
         weights = loss.new_tensor([.5 if t.recovery else 1. for _, t in turns])
         terms["turn"] = (weights * loss).sum()/len(rows)
+        early = [j for j, (_, t) in enumerate(turns) if t.early]
+        if early:
+            # Only require at least one further intermediate. How many to
+            # use remains the policy's choice at each subsequent arrival.
+            lengths = d.lengths[early].float()
+            later = torch.arange(lengths.size(1), device=device) > step[early, None]
+            more = lengths.masked_fill(~later, -torch.inf)
+            nll = lengths.logsumexp(-1) - more.logsumexp(-1)
+            terms["continue"] = (weights[early] * nll).sum()/len(rows)
     if duels:
         positive = _columns([t.positive for _, t in duels], device)
         negative = _columns([t.negative for _, t in duels], device)
-        terminal = torch.tensor([t.kind == "terminal" for _, t in duels], device=device)
         mass = contrast_loss(d.goal[n:], positive, negative)
-        # A start may have many alternative goals. Cap its total weight at one.
-        peers = ~terminal
-        frequency = mass.new_zeros(len(rows)).scatter_add_(0, owner[n:], peers.float())
-        terms["terminal"] = mass.masked_fill(peers, 0.).sum()/len(rows)
-        terms["pair"] = (mass.masked_fill(terminal, 0.) / frequency[owner[n:]].clamp_min(1)).sum()/len(rows)
-    extra = .25 * terms["turn"] + .5 * (terms["terminal"] + terms["pair"])
+        terms["terminal"] = mass.sum()/len(rows)
+    extra = .25 * (terms["turn"] + terms["continue"]) + .5 * terms["terminal"]
     proof = []
     if audit:
         if not torch.isfinite(extra):
@@ -247,10 +279,10 @@ def objective(model, state, rows, *, audit=False):
                 raise ValueError("Action supervision and actual position disagree")
             row = dict(row=i, prefix=list(t.prefix), at=node)
             if isinstance(t, Turn):
-                row.update(kind="recovery" if t.recovery else "turn", horizon=t.horizon,
+                row.update(kind="recovery" if t.recovery else "turn", horizon=t.horizon, early=t.early,
                            choices=list(t.choices), dispatch=t.dispatch, split=t.split)
             else:
-                row.update(kind=t.kind, rival=t.rival, target=rows[i]["route"][-1],
+                row.update(kind=t.kind, rival=t.rival, target=t.target,
                            positive=len(t.positive), negative=len(t.negative))
             proof.append(row)
     return extra, {k: v.detach() for k, v in terms.items()}, proof

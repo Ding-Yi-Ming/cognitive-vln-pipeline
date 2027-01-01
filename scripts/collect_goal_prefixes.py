@@ -7,6 +7,8 @@ from pathlib import Path
 from time import perf_counter
 
 import torch
+from keypoint_ordered import reachable_sites
+from keypoint_plan import decision_geometry, destination_choice
 from train_goal_route import (read, write, load_parent, exit_if_paused, demonstrations,
                               batch_inputs, encode)
 
@@ -31,6 +33,19 @@ def matched_prefix(row, points, memory, rng):
     record = dict(scene=memory.scene, source=row['source'], teacher=teacher[:depth],
                   policy=predicted[:depth], planned=len(points), reason=reason)
     return record, edges
+
+
+def departure_choices(state, plans, horizons, radius):
+    """Re-evaluate the departure belief at the same last position as the policy."""
+    index = state.index
+    arrivals = [index.column[p[len(h)-2]] if len(h) > 1 else -1
+                for p, h in zip(plans, horizons, strict=True)]
+    last = state.here.new_tensor(arrivals)
+    here = torch.where(last < 0, state.here, last)
+    allowed = reachable_sites(state.map_memory, here)
+    _, near = decision_geometry(index, here.device, radius)
+    chosen = destination_choice(state.destination.masked_fill(~allowed, -torch.inf), near)
+    return [int(index.rows[j]) for j in chosen.tolist()]
 
 
 def decision_trace(row, points, memory, horizons, terminal):
@@ -100,9 +115,11 @@ def main():
             batch = ids[off:off+width]
             starts, _ = batch_inputs(net, tok, memory, samples, batch)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                planned = net.plan(net(encoded, starts), trace=args.decisions)
+                state = net(encoded, starts)
+                planned = net.plan(state, trace=args.decisions)
                 if args.decisions:
                     plans, horizons, terminals = planned
+                    prior = departure_choices(state, plans, horizons, net.radius)
                 else:
                     plans = planned
             for j, (eid, points) in enumerate(zip(batch, plans, strict=True)):
@@ -111,6 +128,7 @@ def main():
                     if eid in result or recorded_scene != scene:
                         raise ValueError(f"Invalid training ID {scene}/{eid}")
                     record = decision_trace(row, points, memory, horizons[j], terminals[j])
+                    record["prior"] = prior[j]
                     result[eid] = record
                     c = counts[row["source"]]
                     c["all"] += 1

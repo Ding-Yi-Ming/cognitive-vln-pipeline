@@ -498,6 +498,8 @@ def fit(args, cfg, model, tokenizer):
                     row = samples[eid][1]
                     kinds = {x.kind for x in row["duels"]}
                     kinds.update("recovery" if x.recovery else "turn" for x in row["turns"])
+                    if any(x.early for x in row["turns"]):
+                        kinds.add("early")
                     if kinds - inspected:
                         inspect.add(step)
                         inspected.update(kinds)
