@@ -21,6 +21,7 @@ from cognitive_vln.map_policy.ce_data import episodes
 from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.map_policy.rollout import Start, score_runs
 from goal_route_forks import attach_forks, paraphrase_groups
+from goal_route_referents import attach_landmarks, attach_pairs, map_read, pair_loss, referent_loss
 from keypoint_goal_route import GoalRoutePolicy
 from keypoint_language import InstructionBank, split_encoder
 from keypoint_model import FlatGraph, GeometryGraph, GraphInputs
@@ -343,16 +344,37 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
                 [torch.tensor(samples[i][1]["goal_prefix"], dtype=torch.long) for i in batch],
                 batch_first=True, padding_value=-1).to(memory.xyz.device)
         encoded = encode(model, memory)
+        rows = [samples[eid][1] for eid in batch]
+        named = any("landmark" in r for r in rows)
+        if named:
+            for start_row, row in zip(starts, rows, strict=True):
+                z = row.get("landmark")
+                if z and [int(start_row.words[j-1]) for j in z["positions"]] != z["tokens"]:
+                    raise ValueError("Misaligned landmark span in training batch")
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            state = model(encoded, starts)
+            with map_read(model.reader, named) as projections:
+                state = model(encoded, starts)
             forks = [(i, samples[eid][1]["fork"]) for i, eid in enumerate(batch)
                      if "fork" in samples[eid][1]]
-            groups = paraphrase_groups([samples[eid][1] for eid in batch])
+            groups = paraphrase_groups(rows)
             loss, stats, proof = model.objective(state, *labels, audit=audit, goal_prefix=history,
                                                  forks=forks, paraphrases=groups)
+            if named:
+                grounding_loss, examples = referent_loss(projections, rows, len(memory.ids), audit=audit)
+                loss = loss + .25 * grounding_loss
+                stats["landmark"] = grounding_loss.detach()
+                if audit:
+                    proof["landmarks"] = examples
+                del projections, grounding_loss
+            if any("co_start" in r for r in rows):
+                pairs = pair_loss(state.destination, labels[2], rows)
+                loss = loss + .5 * pairs
+                stats["co_start"] = pairs.detach()
+                if audit:
+                    proof["co_start"] = [dict(row=j, **r["co_start"]) for j,r in enumerate(rows)
+                                         if "co_start" in r]
             if "turns" in samples[batch[0]][1]:
                 from goal_route_dagger import objective
-                rows = [samples[eid][1] for eid in batch]
                 # Keep the reference run's dropout and prefix draws unchanged
                 # even when this batch contains additional learner histories.
                 with torch.random.fork_rng(devices=[memory.xyz.device]):
@@ -462,6 +484,21 @@ def fit(args, cfg, model, tokenizer):
     if args.scale:
         from goal_route_scale import Grounding
         grounding = Grounding(args.scale, args.inputs, cfg, out, read_map)
+    if args.landmarks or args.paired_goals:
+        checks = {}
+        if args.landmarks:
+            from cognitive_vln.map_policy.memory_adapter import text_table
+            index, _ = text_table(cfg["data"]["map_text"])
+            checks["landmark"] = attach_landmarks(maps, samples, index, tokenizer)
+        if args.paired_goals:
+            checks["co_start"] = attach_pairs(maps, samples)
+        for key in checks:
+            if not any(key in row for _,row in samples.values()):
+                raise ValueError(f"Empty training set for {key}")
+        print("Grounding supervision", checks, flush=True)
+        write(out / "grounding.json", dict(counts=checks,
+              labels={eid: {k:r[k] for k in checks if k in r} for eid,(_,r) in samples.items()
+                      if any(k in r for k in checks)}))
     for epoch in range(first, args.epochs + 1):
         rng = random.Random(cfg["seed"] + epoch)
         torch.manual_seed(cfg["seed"] + epoch)
@@ -488,6 +525,20 @@ def fit(args, cfg, model, tokenizer):
             reinforcement = TerminalGRPO(next(model.parameters()).device, cfg["seed"] + epoch)
         probe = random.Random(cfg["seed"] + 5000 + epoch)
         inspect.update(probe.sample(range(1, len(order)+1), min(4, len(order))))
+        if args.landmarks or args.paired_goals:
+            covered = set()
+            for step, batch in enumerate(order, 1):
+                for eid in batch["ids"]:
+                    row = samples[eid][1]
+                    for kind in ("landmark", "co_start"):
+                        if kind not in row:
+                            continue
+                        info = row[kind]
+                        case = (kind, row["source"], len(info.get("positive", [])) > 1,
+                                bool(info.get("distant")))
+                        if case not in covered:
+                            inspect.add(step)
+                            covered.add(case)
         if grounding is not None:
             grounding.begin(cfg["seed"] + epoch, len(order), out / f"scale-{epoch:02}.json")
             inspect.update(grounding.audit)
@@ -589,6 +640,10 @@ def main():
     parser.add_argument("--prefixes", type=Path)
     parser.add_argument("--decisions", type=Path, help="Single-epoch training deployment traces")
     parser.add_argument("--scale", type=Path, help="Additional train-only ScaleVLN grounding data")
+    parser.add_argument("--landmarks", action="store_true",
+                        help="Align explicit stop nouns with compatible training-map instances")
+    parser.add_argument("--paired-goals", action="store_true",
+                        help="Contrast disjoint training goals at the identical starting pose")
     parser.add_argument("--terminal-grpo", action="store_true",
                         help="Compare final actions after on-policy intermediate decisions")
     parser.add_argument("--history", choices=("teacher", "policy"))
@@ -600,8 +655,8 @@ def main():
         parser.error("Transfer validation needs training and an RxR scoring config")
     if bool(args.prefixes) != bool(args.history):
         parser.error("A matched prefix file and one source must be specified together")
-    if (args.decisions or args.scale or args.terminal_grpo) and not args.epochs:
-        parser.error("Learner traces, reinforcement and ScaleVLN examples are training-only")
+    if (args.decisions or args.scale or args.terminal_grpo or args.landmarks or args.paired_goals) and not args.epochs:
+        parser.error("Additional supervision requires training")
     if args.epochs < 0 or (args.epochs and not (args.demonstrations and args.roster)):
         parser.error("Training requires verified human demonstrations and a batch roster")
     args.out.mkdir(parents=True, exist_ok=True)
