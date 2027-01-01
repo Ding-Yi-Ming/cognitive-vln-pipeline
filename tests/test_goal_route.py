@@ -1,7 +1,11 @@
 """The departure belief informs exactly one route and can change after arrival."""
 
+from threading import Event
+from types import SimpleNamespace
+
 import pytest
 import torch
+import train_goal_route as training
 from keypoint_goal_route import GoalRoutePolicy
 from keypoint_ordered import metric_depth
 from test_keypoint_world import scene
@@ -136,6 +140,20 @@ def test_joint_gradients_reach_both_goal_and_route_without_future_tokens():
               net.navigation.key.weight, net.condition.weight, net.navigation.mask,
               net.reader.spatial[0].weight):
         assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0
+
+
+def test_fork_control_uses_only_the_confirmed_prefix():
+    net, s = make()
+    y = torch.tensor([[1, 2, 4], [3, 4, -1]])
+    forks = [(0, dict(step=1, positive=[2], negative=[3])),
+             (1, dict(step=0, positive=[3], negative=[2]))]
+    loss, metrics, proof = net.objective(s, y, y[..., None], torch.tensor([[4], [4]]),
+                                         audit=True, forks=forks)
+    assert proof["prefix"] == [1, 1]
+    assert proof["here"][0] == 1
+    assert proof["fork_loss"] == float(metrics["fork"]) > 0
+    loss.backward()
+    assert net.navigation.key.weight.grad.isfinite().all()
 
 
 def test_last_leg_does_not_force_a_detour_when_here_is_already_best():
@@ -361,3 +379,51 @@ def test_long_directed_path_can_be_one_leg_without_any_move_count():
         dict(node=300, selected=None, decision="STOP", edge_index=300, plan=[],
              executed_edges=0, predicted_at_departure=True)])
     verify_plan(run)
+
+
+def test_final_validation_overlaps_save_and_joins_on_failure(tmp_path):
+    started, release = Event(), Event()
+    latest = tmp_path / "latest.pt"
+
+    def save():
+        started.set()
+        assert release.wait(5)
+        training.save_checkpoint(latest, {"epoch": 4}, True)
+
+    def transfer():
+        assert started.wait(5)
+        release.set()
+        raise ValueError("score failed")
+
+    with pytest.raises(ValueError, match="score failed"):
+        training.finalize_epoch(save, transfer)
+    assert latest.samefile(tmp_path / "best.pt")
+    assert torch.load(latest, weights_only=True)["epoch"] == 4
+
+    def broken():
+        raise OSError("write failed")
+
+    with pytest.raises(OSError, match="write failed"):
+        training.finalize_epoch(broken, lambda: None)
+
+
+def test_shared_validation_batches_keep_every_start_and_reject_extra_rxr_fields(monkeypatch):
+    model = SimpleNamespace(bank=SimpleNamespace(rows={}))
+    starts = [SimpleNamespace(eid=i, node=i) for i in range(65)]
+    batches = []
+    graph = SimpleNamespace(ids=list(range(65)))
+    monkeypatch.setattr(training, "read_map", lambda *args: (graph, None))
+    monkeypatch.setattr(training, "encode", lambda *args: None)
+    monkeypatch.setattr(training, "evaluation_starts", lambda *args: starts)
+
+    def plan(net, encoded, g, batch):
+        batches.append(len(batch))
+        return [dict(episode=s.eid, nodes=[s.node]) for s in batch]
+
+    monkeypatch.setattr(training, "run_plan", plan)
+    rows = training.validation_scene({}, model, None, "s", [], {})
+    assert batches == [1, 31, 32, 1]
+    assert [r["episode"] for r in rows] == list(range(65))
+    with pytest.raises(ValueError, match="Unexpected fields"):
+        training.validation_scene({}, model, None, "s",
+                                  [dict(id=1, text="go", node=0, orientation=[], goal=2)], None)

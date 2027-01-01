@@ -101,7 +101,7 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
     def count_logits(self, state):
         return self.navigation.lengths(state)
 
-    def objective(self, state, targets, choices, sites, *, audit=False, goal_prefix=None):
+    def objective(self, state, targets, choices, sites, *, audit=False, goal_prefix=None, forks=()):
         """Supervise the goal, the number of points and the path to the goal.
 
         The model sees only confirmed prefix points. The demonstrated length
@@ -112,6 +112,14 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         owner = torch.arange(len(targets), device=targets.device)
         count = 1 + (torch.rand_like(lengths, dtype=torch.float) * (lengths - 1)).long()
         count = torch.where(lengths > 1, count, 0)
+        if forks:
+            # Departure already has its own view. For an interior fork, move
+            # the second view to the actual dispatch, never past that turn.
+            desired = [0] * len(targets)
+            for i, fork in forks:
+                desired[i] = fork["step"]
+            desired = count.new_tensor(desired)
+            count = torch.where(desired > 0, desired, count)
         slots = torch.arange(targets.size(1), device=targets.device)
         prefix = targets.masked_fill(slots >= count[:, None], -1)
         current = self.decision(state, owner, prefix, count)
@@ -149,6 +157,13 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         aux, proof = self.navigation.refine.supervision(
             self.navigation, state, targets, choices, audit)
         loss = goal_loss + count_loss + route_loss + aux
+        if forks:
+            from goal_route_forks import fork_loss
+            contrast = fork_loss(scores, forks, len(targets))
+            loss = loss + .5 * contrast
+            if audit:
+                proof["forks"] = [dict(row=i, **fork) for i, fork in forks]
+                proof["fork_loss"] = float(contrast.detach())
         if audit:
             starts = torch.cat((state.here[:, None], targets[:, :-1].clamp_min(0)), 1)
             paths = state.map_memory.index._route_observations[0]
@@ -166,6 +181,8 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
                 proof.update(goal_prefix=goal_prefix.tolist(), goal_here=revised.here.tolist())
         stats = dict(goal=goal_loss.detach(), length=count_loss.detach(),
                      route=route_loss.detach(), events=aux.detach())
+        if forks:
+            stats["fork"] = contrast.detach()
         return loss, stats, proof
 
     @torch.no_grad()

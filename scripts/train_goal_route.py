@@ -1,4 +1,4 @@
-"""Adapt the B navigation weights to one ordered route on verified maps."""
+"""Train the NeoBERT fusion policy on one ordered route per instruction."""
 
 import argparse
 import gzip
@@ -20,6 +20,7 @@ import torch
 from cognitive_vln.map_policy.ce_data import episodes
 from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.map_policy.rollout import Start, score_runs
+from goal_route_forks import attach_forks
 from keypoint_goal_route import GoalRoutePolicy
 from keypoint_language import InstructionBank, split_encoder
 from keypoint_model import FlatGraph, GeometryGraph, GraphInputs
@@ -38,7 +39,14 @@ def load_parent(cfg, parent):
     best = read(parent / "best.json")
     if checkpoint["tag"] != best["tag"] or best["tag"] != read(parent / "selection.json")["best"]:
         raise ValueError("The selected checkpoint and evaluation disagree")
-    count = model.inherit(checkpoint["weights"])
+    weights = checkpoint["weights"]
+    # The source policy used the last column for a physical move budget.
+    # Only the nine rotation entries are inputs to the fusion policy.
+    pose = "reader.pose.0.weight"
+    if weights[pose].shape != (model.reader.pose[0].out_features, 10):
+        raise ValueError("Expected the original joint policy with 9 rotation inputs and a move budget")
+    weights[pose] = weights[pose][:, :9].contiguous()
+    count = model.inherit(weights)
     print("Inherited", parent, best["tag"], count, "tensors. Trainable",
           sum(p.numel() for p in model.parameters() if p.requires_grad), flush=True)
     return model, tokenizer
@@ -62,12 +70,11 @@ def encode(model, memory):
 def register(model, tokenizer, scene, entries):
     bank = model.bank.rows
     bank.clear()
-    boundary = getattr(model, "boundary_tokens", True)
-    ids = tokenizer([text for _, text in entries], add_special_tokens=boundary,
+    ids = tokenizer([text for _, text in entries], add_special_tokens=True,
                     truncation=False)["input_ids"]
     for (eid, _), row in zip(entries, ids, strict=True):
         tokens = torch.tensor(row, dtype=torch.long)
-        words = tokens[1:-1] if boundary else tokens
+        words = tokens[1:-1]
         if not len(words) or (scene, eid) in bank:
             raise ValueError("Missing or duplicate instruction")
         bank[scene, eid].append((words, tokens))
@@ -207,10 +214,12 @@ def demonstrations(inputs, cfg, folder, roster, *, out):
                     or len(y) > cfg["policy"]["route_slots"]):
                 raise ValueError(f"Misaligned training instruction {scene}/{eid}")
             walked = [route[0]]
+            row["offsets"] = [0]
             for col, choices in zip(y, row["choices"], strict=True):
                 if col not in choices or not all(0 <= c < len(memory.rows) for c in choices):
                     raise ValueError(f"Invalid choices in {eid}")
                 walked.extend(index.path(walked[-1], int(index.rows[col])))
+                row["offsets"].append(len(walked) - 1)
             if walked != route:
                 raise ValueError(f"Incorrect directed demonstration in {eid}")
             samples[eid] = scene, row
@@ -277,12 +286,7 @@ def attach_prefixes(maps, samples, records, source):
 
 
 def optimizer(model):
-    if hasattr(model, "qwen"):
-        from goal_route_full_train import full_optimizer
-        return full_optimizer(model)
     rates = {"policy": 2.e-6, "language": 3.e-7, "reestimate": 1.e-4}
-    if not getattr(model, "boundary_tokens", True):
-        rates.update(policy=1.e-5, language=2.e-6, projection=1.e-4)
     groups = {k: [] for k in rates}
     for name, param in model.named_parameters():
         if name.startswith("lower.") != (not param.requires_grad):
@@ -290,8 +294,6 @@ def optimizer(model):
         if param.requires_grad:
             group = ("language" if name.startswith("tail.") else "reestimate"
                      if name.startswith("revise.") else "policy")
-            if "projection" in rates and name.startswith("reader.language.adapter."):
-                group = "projection"
             groups[group].append(param)
     return torch.optim.AdamW([dict(name=k, lr=rates[k], params=v) for k, v in groups.items()],
                              weight_decay=.01, fused=True)
@@ -305,8 +307,7 @@ def language_update_audit(tail, before):
     """
     parameters = dict(tail.named_parameters())
     report = {}
-    stack = "blocks" if hasattr(tail, "blocks") else "layers"
-    for name in [*(f"{stack}.{i}" for i in range(len(getattr(tail, stack)))), "norm"]:
+    for name in [*(f"blocks.{i}" for i in range(len(tail.blocks))), "norm"]:
         keys = [key for key in before if key.startswith(name + ".")]
         if not keys or any(parameters[key].grad is None for key in keys):
             raise ValueError(f"Missing language gradient in {name}")
@@ -323,10 +324,6 @@ def language_update_audit(tail, before):
 
 def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None, step=0,
            reinforcement=None):
-    if hasattr(model, "qwen"):
-        from goal_route_full_train import full_update
-        return full_update(model, tokenizer, opt, memory, samples, ids, audit=audit,
-                           batch_inputs=batch_inputs, encode=encode)
     opt.zero_grad(set_to_none=True)
     # Keep the original update batch. Microbatch only for large maps.
     width = max(1, 48000 // len(memory.xyz))
@@ -334,8 +331,6 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
     inspect = dict(map=model.map_encoder.geometry.weight,
                    reader=model.reader.spatial[0].weight, route=model.navigation.query[-1].weight,
                    goal=model.condition.weight, length=model.navigation.count.weight)
-    if not getattr(model, "boundary_tokens", True):
-        inspect["projection"] = model.reader.language.adapter[1].weight
     before = {name: p.detach().clone() for name, p in inspect.items()} if audit else {}
     if audit:
         language_before = {k: p.detach().clone() for k, p in model.tail.named_parameters()}
@@ -350,7 +345,10 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
         encoded = encode(model, memory)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             state = model(encoded, starts)
-            loss, stats, proof = model.objective(state, *labels, audit=audit, goal_prefix=history)
+            forks = [(i, samples[eid][1]["fork"]) for i, eid in enumerate(batch)
+                     if "fork" in samples[eid][1]]
+            loss, stats, proof = model.objective(state, *labels, audit=audit, goal_prefix=history,
+                                                 forks=forks)
             if "turns" in samples[batch[0]][1]:
                 from goal_route_dagger import objective
                 rows = [samples[eid][1] for eid in batch]
@@ -438,29 +436,13 @@ def fit(args, cfg, model, tokenizer):
     path = out / "latest.pt"
     if path.exists():
         saved = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        if not args.qwen:
-            model.load_state_dict(saved["weights"], strict=True)
-        if hasattr(model, "qwen"):
-            from goal_route_full_train import restore_full, set_full_lr
-            restore_full(model, opt, saved)
-            if args.full_lr_scale is not None:
-                set_full_lr(opt, args.full_lr_scale)
-            print("Full Qwen learning rates", {g["name"]: g["lr"] for g in opt.param_groups},
-                  flush=True)
-        else:
-            opt.load_state_dict(saved["optimizer"])
+        model.load_state_dict(saved["weights"], strict=True)
+        opt.load_state_dict(saved["optimizer"])
         first = saved["epoch"] + 1
-        if not args.fork:
-            best = tuple(saved["best"])
+        best = tuple(saved["best"])
         print("Restored epoch", first-1, "parameters with optimizer state", len(opt.state),
               "previous best", best, flush=True)
         del saved
-    elif args.qwen:
-        from goal_route_qwen import calibrate
-        stats = calibrate(model, tokenizer, samples, args.align_targets, model.source_epoch)
-        write(out / "alignment.json", stats)
-        print("Training-only projection", stats, flush=True)
-        torch.cuda.empty_cache()
     if first > args.epochs:
         raise ValueError("No new training epochs requested")
     if args.decisions:
@@ -483,15 +465,28 @@ def fit(args, cfg, model, tokenizer):
         rng = random.Random(cfg["seed"] + epoch)
         torch.manual_seed(cfg["seed"] + epoch)
         order = rng.sample(schedule, len(schedule))
+        forks = attach_forks(maps, samples, cfg["seed"] + epoch)
+        print("Verified forks", forks, flush=True)
+        write(out / f"forks-{epoch:02}.json",
+              {eid: row["fork"] for eid, (_, row) in samples.items() if "fork" in row})
         inspect = set()
+        pending = {"departure", "arrival"}
+        for step, batch in enumerate(order, 1):
+            for eid in batch["ids"]:
+                fork = samples[eid][1].get("fork")
+                if fork:
+                    kind = "arrival" if fork["step"] else "departure"
+                    if kind in pending:
+                        inspect.add(step)
+                        pending.remove(kind)
+            if not pending:
+                break
         reinforcement = None
         if args.terminal_grpo:
             from goal_route_grpo import TerminalGRPO
             reinforcement = TerminalGRPO(next(model.parameters()).device, cfg["seed"] + epoch)
-        if args.qwen or args.decisions or grounding is not None or reinforcement is not None:
-            probe = random.Random(cfg["seed"] + 5000 + epoch)
-            # Recheck each intervention type as well as randomly sampled later batches.
-            inspect.update(probe.sample(range(1, len(order)+1), min(4, len(order))))
+        probe = random.Random(cfg["seed"] + 5000 + epoch)
+        inspect.update(probe.sample(range(1, len(order)+1), min(4, len(order))))
         if grounding is not None:
             grounding.begin(cfg["seed"] + epoch, len(order), out / f"scale-{epoch:02}.json")
             inspect.update(grounding.audit)
@@ -506,8 +501,7 @@ def fit(args, cfg, model, tokenizer):
                         inspect.add(step)
                         inspected.update(kinds)
         model.train()
-        if hasattr(model, "lower"):
-            model.lower.eval()
+        model.lower.eval()
         torch.cuda.reset_peak_memory_stats()
         started = perf_counter()
         losses, seen, proofs = {}, Counter(), []
@@ -525,7 +519,7 @@ def fit(args, cfg, model, tokenizer):
             seen[src] += len(ids)
             for k, value in losses_row.items():
                 losses[k] = losses.get(k, 0.) + len(ids)*value
-            if step == 1 or step % 100 == 0 or step == len(order) or (args.full_qwen and step in (5, 20, 50)):
+            if step == 1 or step % 100 == 0 or step == len(order) or step in (5, 20, 50):
                 means = {k: round(float(x)/seen.total(), 5) for k, x in losses.items()}
                 extra = grounding.stats() if grounding is not None else {}
                 if reinforcement is not None:
@@ -535,7 +529,7 @@ def fit(args, cfg, model, tokenizer):
                       round(torch.cuda.max_memory_allocated()/2**30, 2), flush=True)
         if seen.total() != len(samples):
             raise ValueError("Epoch coverage mismatch")
-        report = dict(epoch=epoch, seen=dict(seen), losses=means, seconds=perf_counter()-started,
+        report = dict(epoch=epoch, seen=dict(seen), forks=forks, losses=means, seconds=perf_counter()-started,
                       batches=len(order), peak_gib=torch.cuda.max_memory_allocated()/2**30,
                       rates={g["name"]: g["lr"] for g in opt.param_groups})
         if grounding is not None:
@@ -564,11 +558,6 @@ def fit(args, cfg, model, tokenizer):
         if improved:
             best = rank
         snapshot = dict(epoch=epoch, weights=model.state_dict(), optimizer=opt.state_dict(), best=best)
-        if args.qwen:
-            snapshot["backbone"] = "Qwen3.5-0.8B"
-            snapshot["full_qwen"] = hasattr(model, "qwen")
-            snapshot["weights"] = {k: v for k, v in snapshot["weights"].items()
-                                   if not k.startswith("lower.")}
         report.update(rank=rank, best=best)
 
         def save():
@@ -592,16 +581,6 @@ def main():
     parser.add_argument("parent", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--gpu-fraction", type=float, default=1.)
-    parser.add_argument("--qwen", type=Path, help="Local Qwen3.5-0.8B model directory")
-    parser.add_argument("--full-qwen", action="store_true",
-                        help="Train the complete Qwen text model as the navigation decision network")
-    parser.add_argument("--full-lr-scale", type=float,
-                        help="Set full Qwen rates relative to their original values after restoring AdamW. "
-                             "Omit to keep the checkpoint rates.")
-    parser.add_argument("--fork", action="store_true",
-                        help="Start a comparison from a shared checkpoint, resetting model selection")
-    parser.add_argument("--initialize-navigation", type=Path, help="Fused navigation checkpoint")
-    parser.add_argument("--align-targets", type=Path, help="Training-only text alignment targets")
     parser.add_argument("--demonstrations", type=Path)
     parser.add_argument("--roster", type=Path)
     parser.add_argument("--prefixes", type=Path)
@@ -614,19 +593,8 @@ def main():
     parser.add_argument("--transfer-rxr-config", type=Path,
                         help="Score RxR-English and R2R seen during the final checkpoint write")
     args = parser.parse_args()
-    if args.full_lr_scale is not None and not (
-            args.full_qwen and args.epochs > 0 and math.isfinite(args.full_lr_scale)
-            and args.full_lr_scale > 0):
-        parser.error("--full-lr-scale requires full Qwen training and a positive finite value")
-    if args.transfer_rxr_config and not (args.full_qwen and args.epochs and args.transfer_rxr_config.is_file()):
-        parser.error("Transfer validation needs a full Qwen training run and an RxR scoring config")
-    if args.fork and (not args.qwen or not args.epochs or not (args.out / "latest.pt").is_file()
-                      or (args.out / "best.pt").exists()):
-        parser.error("Fork a shared Qwen checkpoint in a fresh output folder")
-    if args.full_qwen and (not args.qwen or not (args.out / "latest.pt").is_file()
-                           or args.decisions or args.terminal_grpo or args.scale
-                           or (args.epochs and (not args.prefixes or args.history != "teacher"))):
-        parser.error("Full Qwen needs a Qwen checkpoint and matched supervised teacher prefixes")
+    if args.transfer_rxr_config and not (args.epochs and args.transfer_rxr_config.is_file()):
+        parser.error("Transfer validation needs training and an RxR scoring config")
     if bool(args.prefixes) != bool(args.history):
         parser.error("A matched prefix file and one source must be specified together")
     if (args.decisions or args.scale or args.terminal_grpo) and not args.epochs:
@@ -639,22 +607,7 @@ def main():
     if Path(cfg["run"]) != args.inputs.resolve() or cfg["navigation"]["success_m"] != 3:
         raise ValueError("Unexpected evaluation config")
     torch.manual_seed(cfg["seed"])
-    if args.qwen:
-        from goal_route_qwen import load_qwen
-        path = args.out / "latest.pt"
-        if args.full_qwen:
-            from goal_route_decision import load_full
-            model, tokenizer = load_full(cfg, args.qwen, checkpoint=path)
-        elif path.exists():
-            model, tokenizer = load_qwen(cfg, args.qwen, checkpoint=path)
-        elif args.epochs and args.initialize_navigation and args.align_targets:
-            model, tokenizer = load_qwen(cfg, args.qwen, teacher=args.initialize_navigation)
-        else:
-            parser.error("New Qwen runs require a navigation checkpoint and aligned training targets")
-    else:
-        if args.initialize_navigation or args.align_targets:
-            parser.error("Only Qwen transfer needs an initial navigation checkpoint and targets")
-        model, tokenizer = load_parent(cfg, args.parent)
+    model, tokenizer = load_parent(cfg, args.parent)
     if args.epochs:
         fit(args, cfg, model, tokenizer)
     else:
