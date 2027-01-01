@@ -20,7 +20,7 @@ import torch
 from cognitive_vln.map_policy.ce_data import episodes
 from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.map_policy.rollout import Start, score_runs
-from goal_route_forks import attach_forks
+from goal_route_forks import attach_forks, paraphrase_groups
 from keypoint_goal_route import GoalRoutePolicy
 from keypoint_language import InstructionBank, split_encoder
 from keypoint_model import FlatGraph, GeometryGraph, GraphInputs
@@ -347,8 +347,9 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
             state = model(encoded, starts)
             forks = [(i, samples[eid][1]["fork"]) for i, eid in enumerate(batch)
                      if "fork" in samples[eid][1]]
+            groups = paraphrase_groups([samples[eid][1] for eid in batch])
             loss, stats, proof = model.objective(state, *labels, audit=audit, goal_prefix=history,
-                                                 forks=forks)
+                                                 forks=forks, paraphrases=groups)
             if "turns" in samples[batch[0]][1]:
                 from goal_route_dagger import objective
                 rows = [samples[eid][1] for eid in batch]

@@ -4,8 +4,26 @@ from types import SimpleNamespace
 
 import torch
 
-from goal_route_forks import attach_forks, fork_loss, stop_ranking
+from goal_route_forks import attach_forks, fork_loss, paraphrase_groups, wording_loss
 from keypoint_paths import PointIndex
+
+
+def test_paraphrases_share_the_route_weight_and_leave_singletons_alone():
+    demo = dict(source="r2r", trajectory="2", rotation=[0, 1], route=[1, 3, 4],
+                labels=[1, 2], stops=[3, 4], text="forward")
+    rows = [demo, dict(demo, text="straight ahead"), dict(demo, text="go", rotation=[1, 0]),
+            dict(demo, text="go", route=[1, 2, 4]), dict(demo, text="go", source="rxr")]
+    groups = paraphrase_groups(rows)
+    assert groups == [[0, 1]]
+    losses = torch.tensor([1., 3., 3., 2., 1.], requires_grad=True)
+    mixed = wording_loss(losses, groups)
+    mixed.backward()
+    assert mixed > losses.mean()
+    assert losses.grad[1] > losses.grad[0] >= .1
+    torch.testing.assert_close(losses.grad[:2].sum(), torch.tensor(.4))
+    torch.testing.assert_close(losses.grad[2:], torch.full((3,), .2))
+    assert wording_loss(losses, []) == losses.mean()
+    assert paraphrase_groups([demo, dict(demo)]) == []
 
 
 def pair(arrival=False):
@@ -72,40 +90,3 @@ def test_exact_view_and_slot_receive_gradient_normalized_per_instruction():
     assert scores.grad[4, 0, 7] < 0 < scores.grad[4, 0, 1]
     assert scores.grad.count_nonzero() == 6
     assert fork_loss(scores - scores.grad, forks, 3) < loss
-
-
-def test_stop_competition_uses_deployed_neighbourhood_mass_and_filters_unreachable():
-    from keypoint_plan import destination_choice
-
-    # The best individual point is correct but the two-point rival wins.
-    near = torch.tensor([[1., 0., 0., 0.], [0., 1., 1., 0.],
-                         [0., 1., 1., 0.], [0., 0., 0., 1.]])
-    logits = torch.tensor([[.4, .25, .35, 0.]]).log().requires_grad_()
-    sites = torch.tensor([[0, 3, -1]])
-    assert destination_choice(logits, near).item() == 2
-    loss, trace = stop_ranking(logits, sites, near, audit=True)
-    assert trace["accepted"] == [0] and trace["rival"] == [2]
-    assert torch.allclose(loss, -torch.tensor(.4).log())
-    loss.backward()
-    assert logits.grad[0, 0] < 0 and (logits.grad[0, 1:3] > 0).all()
-    assert logits.grad[0, 3] == 0
-    assert destination_choice(logits - logits.grad, near).item() == 0
-
-
-def test_stop_ranking_no_impossible_competitors_and_no_nan():
-    near = torch.eye(3)
-    logits = torch.tensor([[1., -torch.inf, 2.], [-torch.inf, 0., -torch.inf]], requires_grad=True)
-    loss, trace = stop_ranking(logits, torch.tensor([[0, 2], [1, -1]]), near, audit=True)
-    assert trace["active"] == 0 and trace["rival"] == [-1, -1]
-    loss.backward()
-    assert loss == 0 and logits.grad.count_nonzero() == 0
-
-
-def test_stop_ranking_preserves_correct_choice_and_uses_directed_neighbourhoods():
-    logits = torch.tensor([[1., 0., -30.]], requires_grad=True)
-    near = torch.tensor([[1., 1., 0.], [0., 1., 0.], [0., 0., 1.]])
-    loss, trace = stop_ranking(logits, torch.tensor([[0]]), near, audit=True)
-    assert trace["accepted"] == [0] and trace["rival"] == [1]
-    assert torch.allclose(loss, torch.log1p(1 / (torch.tensor(1.).exp() + 1)))
-    loss.backward()
-    assert logits.grad[0, 0] < 0 < logits.grad[0, 1]

@@ -83,13 +83,60 @@ def test_complete_teacher_route_is_not_an_extra_stop_example(monkeypatch):
     original = net.decision
 
     def capture(state, owner, prefix, done):
-        evaluated.append(done)
+        evaluated.append((owner.tolist(), done.tolist(), prefix.tolist()))
         return original(state, owner, prefix, done)
 
     monkeypatch.setattr(net, "decision", capture)
     net.objective(s, targets, targets[..., None], torch.tensor([[4], [4]]), audit=True)
-    assert len(evaluated) == 1
-    assert (evaluated[0] < (targets >= 0).sum(1)).all()
+    assert evaluated == [([0, 0, 1], [1, 2, 1], [[1, -1], [1, 2], [3, -1]])]
+
+
+def test_horizon_evidence_for_immediate_completion_is_shared_at_any_prefix():
+    from keypoint_goal_route import update_horizon
+
+    head = torch.nn.Linear(4, 6)
+    with torch.no_grad():
+        head.weight.zero_()
+        head.weight[0, 0] = 1.
+        head.weight[1, 1] = 1.
+    start = torch.randn(2, 4)
+    done = torch.tensor([1, 4])
+    torch.testing.assert_close(update_horizon(head, start, start, done), head(start))
+    change = torch.tensor([[2., 1., 0., 0.]]).expand_as(start)
+    logits = update_horizon(head, start, start + change, done) - head(start)
+    for i, j in enumerate(done.tolist()):
+        torch.testing.assert_close(logits[i, j:j+2], torch.tensor([2., 1.]))
+
+
+def test_teacher_reads_match_stepwise_planning_and_lengths_receive_arrival_gradients():
+    net, state = make()
+    net.eval()
+    targets = torch.tensor([[1, 2, 4], [4, -1, -1]])
+    reads, who, done, chosen = net.teacher_decisions(state, targets, targets >= 0,
+                                                     torch.tensor([2, 0]))
+    assert (who.tolist(), done.tolist(), chosen.tolist()) == ([0, 1, 0, 0], [0, 0, 1, 2], [3, 1])
+    for n, (i, j) in enumerate(zip(who.tolist(), done.tolist())):
+        d = net.decision(state, who[n:n+1], targets[i:i+1, :j], done[n:n+1])
+        for name in ("task", "lengths", "goal", "here"):
+            torch.testing.assert_close(getattr(reads, name)[n], getattr(d, name)[0])
+    # Hold the goal revision at zero. An arrival still has a direct path
+    # to the length distribution via history and instruction.
+    assert net.revise.weight.count_nonzero() == 0
+    grad, = torch.autograd.grad(reads.lengths[-1, 2], net.reader.pose[0].weight)
+    assert grad.isfinite().all() and grad.abs().sum() > 0
+
+
+def test_every_departure_and_last_dispatch_is_supervised_once():
+    net, state = make()
+    targets = torch.tensor([[1, 2, 4], [4, -1, -1]])
+    loss, _, audit = net.objective(state, targets, targets[..., None], torch.tensor([[4], [4]]),
+                                   audit=True)
+    p = audit["progress"]
+    assert p["remaining"] == [2, 0, 1, 0]
+    assert p["here"] == [0, 1, 1, 2]
+    assert all(n >= 0 for n in p["predicted"])
+    loss.backward()
+    assert net.navigation.count.weight.grad.isfinite().all()
 
 
 def test_no_draws_or_reranking_and_complete_leg_uses_goal():

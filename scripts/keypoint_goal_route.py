@@ -5,13 +5,13 @@ Only the selected next leg becomes part of the prefix. A goal distribution is
 never turned into a mandatory waypoint for the rest of the route.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-from goal_route_forks import fork_loss, stop_ranking
+from goal_route_forks import fork_loss, wording_loss
 from keypoint_language import LanguagePolicy
 from keypoint_ordered import ArrivalReader, reachable_sites
 from keypoint_plan import decision_geometry, destination_choice, destination_loss, plan_losses
@@ -40,6 +40,20 @@ def route_decision(goal, task, lengths, reachable, here, done):
     feasible = (slots == done[:, None]) | ((slots > done[:, None]) & mobile[:, None])
     decision.lengths = lengths.masked_fill(~feasible, -torch.inf)
     return decision
+
+
+def update_horizon(head, departure, current, done):
+    """Update the original terminal-slot prior in remaining-action coordinates.
+
+    At arrival j, column k of the departure forecast has k-j intermediate
+    moves left. All final dispatches therefore train the same evidence row
+    (zero moves left), including late decisions on rare long walks. A null
+    change preserves the original forecast. route_decision masks past slots.
+    """
+    prior = head(departure).float()
+    change = F.linear(current - departure, head.weight).float()
+    remaining = torch.arange(head.out_features, device=done.device)[None] - done[:, None]
+    return prior + change.gather(1, remaining.clamp_min(0))
 
 
 class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
@@ -95,14 +109,37 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         shift = torch.bmm((goal.softmax(-1) - prior.softmax(-1))[:, None], state.nodes[owner])
         offset = self.condition(shift)
         conditioned = torch.cat((task[:, :1] + offset, task[:, 1:]), 1)
-        # Class k means k intermediate waypoints followed by a terminal site.
-        length = self.navigation.count((initial[:, :1] + offset)[:, 0]).float()
+        length = update_horizon(self.navigation.count, initial[:, 0], conditioned[:, 0], done)
         return route_decision(goal, conditioned, length, reachable, here, done)
 
     def count_logits(self, state):
         return self.navigation.lengths(state)
 
-    def objective(self, state, targets, choices, sites, *, audit=False, goal_prefix=None, forks=()):
+    def teacher_decisions(self, state, targets, valid, count):
+        """Read each real dispatch with only its own confirmed prefix.
+
+        Departures occupy the first B entries. Interior arrivals follow in
+        episode order. No decision follows the terminal move.
+        """
+        batch = torch.arange(len(targets), device=targets.device)
+        start = route_decision(state.destination, state.task, self.count_logits(state),
+                               state.reachable, state.here, torch.zeros_like(batch))
+        if targets.size(1) == 1:
+            return start, batch, torch.zeros_like(batch), batch
+        owner, last = valid[:, 1:].nonzero(as_tuple=True)
+        done = last + 1
+        past = torch.arange(targets.size(1)-1, device=targets.device) < done[:, None]
+        prefix = targets[owner, :-1].masked_fill(~past, -1)
+        arrivals = self.decision(state, owner, prefix, done)
+        sizes = valid[:, 1:].sum(1)
+        offset = len(targets) + sizes.cumsum(0) - sizes
+        chosen = torch.where(count > 0, offset + count - 1, batch)
+        reads = Decision(*(torch.cat((getattr(start, f.name), getattr(arrivals, f.name)))
+                           for f in fields(Decision)))
+        return reads, torch.cat((batch, owner)), torch.cat((torch.zeros_like(batch), done)), chosen
+
+    def objective(self, state, targets, choices, sites, *, audit=False, goal_prefix=None, forks=(),
+                  paraphrases=()):
         """Supervise the goal, the number of points and the path to the goal.
 
         The model sees only confirmed prefix points. The demonstrated length
@@ -123,37 +160,39 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
             count = torch.where(desired > 0, desired, count)
         slots = torch.arange(targets.size(1), device=targets.device)
         prefix = targets.masked_fill(slots >= count[:, None], -1)
-        current = self.decision(state, owner, prefix, count)
-        # The rollout does not request another length after its last leg.
-        # A complete teacher trajectory must never train a stop on a prefix.
-        count_loss = F.cross_entropy(self.count_logits(state), lengths - 1)
-        # The endpoint is a distribution over physical nodes. Unreachable
-        # alternatives carry no probability. The demonstrated stop stays valid.
+        reads, who, done, chosen = self.teacher_decisions(state, targets, valid, count)
+        current = Decision(*(getattr(reads, f.name)[chosen] for f in fields(Decision)))
+
+        def reduce_states(values):
+            # Balance departure, continuation and the last dispatch within
+            # each walk. Do not count a one-leg demonstration twice.
+            departure = values[:len(targets)]
+            row = who[len(targets):]
+            at_end = done[len(targets):] == lengths[row] - 1
+            divisor = torch.where(at_end, 1, (lengths[row] - 2).clamp_min(1))
+            later = values[len(targets):] / divisor
+            total = torch.zeros_like(departure).scatter_add(0, row, later)
+            return (departure + total) / lengths.clamp_max(3)
+
+        count_values = reduce_states(F.cross_entropy(reads.lengths, lengths[who] - 1, reduction="none"))
+        count_loss = wording_loss(count_values, paraphrases)
         end = targets[owner, lengths - 1]
 
-        # A prefix generated by the learner is valid evidence about the goal.
-        # It must not receive next-turn labels for an unrelated expert position.
+        def localization(scores, ids):
+            exact = F.cross_entropy(scores, end[ids], reduction="none")
+            return .5 * (exact + destination_loss(scores, sites[ids]))
+
+        goal_values = reduce_states(localization(reads.goal, who))
         revised = current
         if goal_prefix is not None:
+            # A learner state can teach goal localization. Its remaining
+            # actions need not coincide with the teacher's at the same index.
             steps = (goal_prefix >= 0).sum(1)
             revised = self.decision(state, owner, goal_prefix, steps)
+            goal_values = .5 * (goal_values + localization(revised.goal, owner))
+        goal_loss = wording_loss(goal_values, paraphrases)
 
-        def localization(scores):
-            return (F.cross_entropy(scores, end) + destination_loss(scores, sites).mean()) / 2
-
-        goal_loss = (localization(state.destination) + localization(revised.goal)) / 2
-
-        # One static map per batch. Do not retain the logits, the targets
-        # or any learned representation across optimizer updates.
-        index = state.map_memory.index
-        cache = getattr(index, "_stop_masks", None)
-        if cache is None or cache[0] != self.radius or cache[1].device != targets.device:
-            cache = (self.radius, decision_geometry(index, targets.device, self.radius)[1])
-            index._stop_masks = cache
-        ranking, comparison = stop_ranking(
-            torch.cat((state.destination, revised.goal)), sites.repeat(2, 1), cache[1], audit=audit)
-
-        # Two supervised states of the same demonstration, no sampled candidates.
+        # Sample one confirmed prefix for the larger denoising read.
         tokens = torch.stack((torch.full_like(targets, -1), prefix), 1)
         contexts = torch.stack((state.task, current.task), 1).flatten(0, 1)
         owners = owner.repeat_interleave(2)
@@ -164,10 +203,10 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         # the ordered intermediate transitions, including arbitrary detours.
         masks = (slots[None, None] < lengths[:, None, None] - 1) & (tokens < 0)
         exact, accepted, _ = plan_losses(scores, targets, choices, masks)
-        route_loss = .5 * (exact + accepted).mean()
+        route_loss = wording_loss(.5 * (exact + accepted).mean(1), paraphrases)
         aux, proof = self.navigation.refine.supervision(
             self.navigation, state, targets, choices, audit)
-        loss = goal_loss + count_loss + route_loss + aux + .5 * ranking
+        loss = goal_loss + count_loss + route_loss + aux
         if forks:
             contrast = fork_loss(scores, forks, len(targets))
             loss = loss + .5 * contrast
@@ -185,12 +224,20 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
                     or not current.possible()[owner, targets[owner, count]].all()
                     or not torch.isfinite(loss)):
                 raise ValueError("Invalid ordered route supervision")
-            proof.update(stop_comparison=comparison,
+            last = lengths[who] - 1
+            forecast = reads.lengths.argmax(1)
+            if (not (done <= last).all() or not (forecast >= done).all()
+                    or not (done[chosen] == count).all() or not (who[chosen] == owner).all()
+                    or not reads.goal[torch.arange(len(who), device=who.device), end[who]].isfinite().all()):
+                raise ValueError("Inconsistent confirmed history or unreachable suffix")
+            proof.update(progress=dict(row=who.tolist(), done=done.tolist(), here=reads.here.tolist(),
+                                       remaining=(last-done).tolist(), predicted=(forecast-done).tolist()),
+                         paraphrases=list(paraphrases),
                          prefix=count.tolist(), here=current.here.tolist(), goal=end.tolist(),
                          supervised_points=int(valid.sum()))
             if goal_prefix is not None:
                 proof.update(goal_prefix=goal_prefix.tolist(), goal_here=revised.here.tolist())
-        stats = dict(goal=goal_loss.detach(), ranking=ranking.detach(), length=count_loss.detach(),
+        stats = dict(goal=goal_loss.detach(), length=count_loss.detach(),
                      route=route_loss.detach(), events=aux.detach())
         if forks:
             stats["fork"] = contrast.detach()
