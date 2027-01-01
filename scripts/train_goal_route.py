@@ -261,6 +261,17 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit):
         with torch.autocast("cuda", dtype=torch.bfloat16):
             state = model(encoded, starts)
             loss, stats, proof = model.objective(state, *labels, audit=audit, goal_prefix=history)
+            if "turns" in samples[batch[0]][1]:
+                from goal_route_dagger import objective
+                rows = [samples[eid][1] for eid in batch]
+                # Keep the reference run's dropout and prefix draws unchanged
+                # even when this batch contains additional learner histories.
+                with torch.random.fork_rng(devices=[memory.xyz.device]):
+                    extra, terms, trace = objective(model, state, rows, audit=audit)
+                loss = loss + extra
+                stats.update(terms)
+                if audit:
+                    proof["actions"] = trace
         weight = len(batch) / len(ids)
         (loss * weight).backward()
         for key, value in stats.items():
@@ -311,10 +322,36 @@ def fit(args, cfg, model, tokenizer):
         del saved
     if first > args.epochs:
         raise ValueError("No new training epochs requested")
+    if args.decisions:
+        from goal_route_dagger import attach
+        exit_if_paused(args.decisions)
+        meta = read(args.decisions / "policy.json")
+        if (not path.is_file() or first != args.epochs or meta["epoch"] != first-1
+                or not path.samefile(meta["checkpoint"]) or read(args.decisions / "done.exit") != 0):
+            raise ValueError("Collect fresh training decisions from this exact optimizer checkpoint")
+        counts = attach(maps, samples, read(args.decisions / "decisions.json"),
+                        episodes(cfg, "train"), model.budget, model.radius)
+        write(out / "interventions.json", counts)
+        print("Learner state corrections", counts, "seconds", round(perf_counter()-started, 1),
+              flush=True)
     for epoch in range(first, args.epochs + 1):
         rng = random.Random(cfg["seed"] + epoch)
         torch.manual_seed(cfg["seed"] + epoch)
         order = rng.sample(schedule, len(schedule))
+        inspect = set()
+        if args.decisions:
+            probe = random.Random(cfg["seed"] + 5000 + epoch)
+            # Recheck each intervention type as well as randomly sampled later batches.
+            inspect.update(probe.sample(range(1, len(order)+1), min(4, len(order))))
+            inspected = set()
+            for step, batch in enumerate(order, 1):
+                for eid in batch["ids"]:
+                    row = samples[eid][1]
+                    kinds = {x.kind for x in row["duels"]}
+                    kinds.update("recovery" if x.recovery else "turn" for x in row["turns"])
+                    if kinds - inspected:
+                        inspect.add(step)
+                        inspected.update(kinds)
         model.train()
         model.lower.eval()
         torch.cuda.reset_peak_memory_stats()
@@ -326,7 +363,7 @@ def fit(args, cfg, model, tokenizer):
             src = batch["source"]
             ids = batch["ids"]
             losses_row, check = update(model, tokenizer, opt, maps[batch["scene"]], samples,
-                                       ids, audit=not seen[src])
+                                       ids, audit=not seen[src] or step in inspect)
             if check:
                 proofs.append(dict(source=src, step=step, **check))
                 write(out / f"checks-{epoch:02}.json", proofs)
@@ -373,11 +410,14 @@ def main():
     parser.add_argument("--demonstrations", type=Path)
     parser.add_argument("--roster", type=Path)
     parser.add_argument("--prefixes", type=Path)
+    parser.add_argument("--decisions", type=Path, help="Single-epoch training deployment traces")
     parser.add_argument("--history", choices=("teacher", "policy"))
     parser.add_argument("--epochs", type=int, default=0)
     args = parser.parse_args()
     if bool(args.prefixes) != bool(args.history):
         parser.error("A matched prefix file and one source must be specified together")
+    if args.decisions and not args.epochs:
+        parser.error("Learner traces are training-only")
     if args.epochs < 0 or (args.epochs and not (args.demonstrations and args.roster)):
         parser.error("Training requires verified human demonstrations and a batch roster")
     args.out.mkdir(parents=True, exist_ok=True)

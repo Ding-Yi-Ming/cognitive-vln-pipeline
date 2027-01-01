@@ -32,11 +32,35 @@ def matched_prefix(row, points, memory, rng):
     return record, budget
 
 
+def decision_trace(row, points, memory, horizons, terminal, budget):
+    """Record the deployed plan before consulting the training stop set."""
+    index = memory.index
+    count = len(horizons) - 1
+    if (count < 0 or len(points) not in (count, count + 1)
+            or any(h <= j + 1 for j, h in enumerate(horizons[:-1]))
+            or horizons[-1] != count + 1):
+        raise ValueError("Invalid rollout horizon")
+    here = row["route"][0]
+    spent = 0
+    for node in points:
+        part = index.path(here, node)
+        if node == here or not part or part[-1] != node:
+            raise ValueError("Invalid rollout leg")
+        spent += len(part)
+        here = node
+    if index.column[here] != terminal or spent > budget:
+        raise ValueError("Training rollout and decision trace disagree")
+    return dict(scene=memory.scene, source=row["source"], start=row["route"][0],
+                moves=list(points[:count]), end=here, horizons=horizons, edges=spent,
+                success=here in row["stops"])
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("inputs", "parent", "checkpoint", "demonstrations", "roster", "out"):
         parser.add_argument(key, type=Path)
+    parser.add_argument("--decisions", action="store_true")
     args = parser.parse_args()
     w = args.out
     w.mkdir(parents=True, exist_ok=True)
@@ -45,6 +69,9 @@ def main():
     torch.manual_seed(cfg["seed"])
     net, tok = load_parent(cfg, args.parent)
     saved = torch.load(args.checkpoint, map_location="cpu", mmap=True, weights_only=True)
+    if args.decisions:
+        print("Collecting training decisions", args.checkpoint, "epoch", saved["epoch"], flush=True)
+        write(w / "policy.json", dict(epoch=saved["epoch"], checkpoint=str(args.checkpoint.resolve())))
     rng = random.Random(cfg["seed"] + saved["epoch"] + 1)
     net.load_state_dict(saved["weights"], strict=True)
     net.eval()
@@ -72,9 +99,25 @@ def main():
             batch = ids[off:off+width]
             starts, _ = batch_inputs(net, tok, memory, samples, batch)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                plans = net.plan(net(encoded, starts))
-            for eid, points in zip(batch, plans, strict=True):
+                planned = net.plan(net(encoded, starts), trace=args.decisions)
+                if args.decisions:
+                    plans, horizons, terminals = planned
+                else:
+                    plans = planned
+            for j, (eid, points) in enumerate(zip(batch, plans, strict=True)):
                 recorded_scene, row = samples[eid]
+                if args.decisions:
+                    if eid in result or recorded_scene != scene:
+                        raise ValueError(f"Invalid training ID {scene}/{eid}")
+                    record = decision_trace(row, points, memory, horizons[j], terminals[j], net.budget)
+                    result[eid] = record
+                    c = counts[row["source"]]
+                    c["all"] += 1
+                    c["success"] += int(record["success"])
+                    c["decisions"] += len(horizons[j])
+                    c["direct"] += int(len(horizons[j]) == 1)
+                    c["finish_here"] += int(len(points) < len(horizons[j]))
+                    continue
                 record, spent = matched_prefix(row, points, memory, rng)
                 if eid in result or recorded_scene != scene or spent > net.budget:
                     raise ValueError(f"Invalid training rollout {scene}/{eid}")
@@ -90,7 +133,7 @@ def main():
               "peak GiB", round(torch.cuda.max_memory_allocated()/2**30, 2), flush=True)
     if result.keys() != samples.keys() or not result:
         raise ValueError("Training roster mismatch")
-    write(w / "prefixes.json", result)
+    write(w / ("decisions.json" if args.decisions else "prefixes.json"), result)
     write(w / "counts.json", counts)
     print("Training only", counts, flush=True)
 

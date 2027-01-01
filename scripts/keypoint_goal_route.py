@@ -164,7 +164,7 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         return loss, stats, proof
 
     @torch.no_grad()
-    def plan(self, state):
+    def plan(self, state, *, trace=False):
         """One deterministic trajectory. No repeated map encodings or reranking."""
         if self.training:
             raise ValueError("Disable dropout before planning")
@@ -173,10 +173,15 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         n = len(state.here)
         owner = torch.arange(n, device=device)
         points = owner.new_full((n, self.budget), -1)
+        if trace:
+            horizons = torch.zeros_like(points)
+            terminals = owner.new_full((n,), -1)
         for step in range(self.budget):
             prefix = points[owner, :step]
             d = self.decision(state, owner, prefix, owner.new_full(owner.shape, step))
             length = d.lengths.argmax(-1) + 1
+            if trace:
+                horizons[owner, step] = length
             final = length == step + 1
             middle = length > step + 1
             if final.any():
@@ -185,6 +190,8 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
                 legal = d.depth[final] <= d.left[final, None]
                 logits = d.goal[final].masked_fill(~legal, -torch.inf)
                 stop = destination_choice(logits, nearby)
+                if trace:
+                    terminals[owner[final]] = stop
                 go = stop != d.here[final]
                 points[owner[final][go], step] = stop[go]
             if middle.any():
@@ -208,5 +215,10 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
             owner = owner[middle]
             if not owner.numel():
                 break
-        return [tuple(int(state.index.rows[col]) for col in row if col >= 0)
-                for row in points.tolist()]
+        plans = [tuple(int(state.index.rows[col]) for col in row if col >= 0)
+                 for row in points.tolist()]
+        if trace:
+            # A terminal decision at the current location has no movement.
+            # Preserve it separately without adding a fictitious graph edge.
+            return plans, [[h for h in row if h] for row in horizons.tolist()], terminals.tolist()
+        return plans
