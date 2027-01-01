@@ -68,6 +68,38 @@ def encode(model, memory):
     return model.encode(replace(memory, native=native, local=local))
 
 
+class DispatchMap:
+    """Share one dropout-free map across a single optimizer step's policy draws.
+
+    The supervised map uses dropout and stays separate. Each policy backward
+    frees its own activations. The accumulated gradients at the two shared
+    tensors reach the map parameters together before clipping and updating.
+    """
+
+    def __init__(self, model, memory):
+        self.model = model
+        self.memory = memory
+        self.view = None
+
+    def __call__(self, model, memory):
+        if (model is not self.model or memory is not self.memory or model.training
+                or model.map_encoder.training or not torch.is_grad_enabled()):
+            raise ValueError("Dispatch features require the same eval policy and map with gradients")
+        if self.view is None:
+            encoded = encode(model, memory).memory
+            self.inputs = (encoded.native, encoded.local)
+            self.leaves = tuple(x.detach().requires_grad_() for x in self.inputs)
+            self.view = model.encode(replace(encoded, native=self.leaves[0], local=self.leaves[1]))
+        return self.view
+
+    def backward(self):
+        if self.view is None or any(x.grad is None for x in self.leaves):
+            raise ValueError("Missing dispatch gradients")
+        torch.autograd.backward(self.inputs, [x.grad for x in self.leaves])
+        self.view = self.model = self.memory = None
+        self.inputs = self.leaves = ()
+
+
 def register(model, tokenizer, scene, entries):
     bank = model.bank.rows
     bank.clear()
@@ -345,6 +377,7 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
     opt.zero_grad(set_to_none=True)
     # Keep the original update batch. Microbatch only for large maps.
     width = max(1, 48000 // len(memory.xyz))
+    policy_map = DispatchMap(model, memory) if reinforcement is not None else None
     losses, proofs = {}, []
     inspect = dict(map=model.map_encoder.geometry.weight,
                    reader=model.reader.spatial[0].weight, route=model.navigation.query[-1].weight,
@@ -405,7 +438,7 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
             losses[key] = losses.get(key, 0.) + value * weight
         del state, encoded, loss
         if reinforcement is not None:
-            action = reinforcement.backward(model, memory, starts, labels[2], weight, encode,
+            action = reinforcement.backward(model, memory, starts, labels[2], weight, policy_map,
                                              audit=audit, source=rows[0]["source"], peers=groups)
             if audit:
                 proof["departure_grpo"] = action
@@ -414,8 +447,10 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
         del labels
     model.bank.rows.clear()
     if directions is not None:
-        direction_proof = directions.backward(model, tokenizer, memory, ids, register, encode,
+        direction_proof = directions.backward(model, tokenizer, memory, ids, register, policy_map,
                                                reinforcement, audit=audit)
+    if policy_map is not None:
+        policy_map.backward()
     if grounding is not None:
         extra_proof = grounding.backward(model, tokenizer, step, register, encode, audit)
     if tasks is not None:
