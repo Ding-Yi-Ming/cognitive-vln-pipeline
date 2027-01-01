@@ -5,6 +5,7 @@ from itertools import combinations
 import random
 
 import torch
+from torch.nn import functional as F
 
 from goal_route_dagger import contrast_loss
 from keypoint_decisions import shared_end
@@ -91,3 +92,44 @@ def fork_loss(scores, forks, batch):
                          device=scores.device)
     selected = scores[slots[:, 0], slots[:, 1]]
     return contrast_loss(selected, columns("positive"), columns("negative")).sum() / batch
+
+
+def stop_ranking(scores, sites, nearby, *, audit=False):
+    """Compare the strongest accepted stop with the strongest competing stop.
+
+    Select both on the same unconditioned map distribution used at rollout.
+    Only the selection uses detached values. Backpropagate through the actual
+    mass of both neighbourhoods, including any destinations shared by both.
+    """
+    with torch.autocast(scores.device.type, enabled=False):
+        logits = scores.float()
+        n = logits.size(1)
+        with torch.no_grad():
+            legal = logits.isfinite()
+            ok = legal.new_zeros((len(scores), n + 1))
+            ok.scatter_(1, sites.masked_fill(sites < 0, n), True)
+            ok = ok[:, :n]
+            positive, negative = legal & ok, legal & ~ok
+            active = positive.any(1) & negative.any(1)
+            mass = logits.softmax(1) @ nearby.T
+
+            def strongest(mask):
+                # Use the policy's single-node tie break within each set.
+                peak = mass.masked_fill(~mask, -torch.inf).amax(1, keepdim=True)
+                select = mask & (mass == peak)
+                select = torch.where(active[:, None], select, legal)
+                return logits.masked_fill(~select, -torch.inf).argmax(1)
+
+            good, bad = strongest(positive), strongest(negative)
+
+        def log_mass(points):
+            return logits.masked_fill(~nearby[points].bool(), -torch.inf).logsumexp(1)
+
+        loss = F.softplus(log_mass(bad) - log_mass(good)).masked_fill(~active, 0.).mean()
+        proof = {}
+        if audit:
+            if not positive.any(1).all() or not torch.isfinite(loss):
+                raise ValueError("No reachable expert stop in training comparison")
+            proof = dict(accepted=good.tolist(), rival=bad.masked_fill(~active, -1).tolist(),
+                         active=int(active.sum()), loss=float(loss.detach()))
+    return loss, proof

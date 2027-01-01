@@ -11,6 +11,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from goal_route_forks import fork_loss, stop_ranking
 from keypoint_language import LanguagePolicy
 from keypoint_ordered import ArrivalReader, reachable_sites
 from keypoint_plan import decision_geometry, destination_choice, destination_loss, plan_losses
@@ -142,6 +143,16 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
 
         goal_loss = (localization(state.destination) + localization(revised.goal)) / 2
 
+        # One static map per batch. Do not retain the logits, the targets
+        # or any learned representation across optimizer updates.
+        index = state.map_memory.index
+        cache = getattr(index, "_stop_masks", None)
+        if cache is None or cache[0] != self.radius or cache[1].device != targets.device:
+            cache = (self.radius, decision_geometry(index, targets.device, self.radius)[1])
+            index._stop_masks = cache
+        ranking, comparison = stop_ranking(
+            torch.cat((state.destination, revised.goal)), sites.repeat(2, 1), cache[1], audit=audit)
+
         # Two supervised states of the same demonstration, no sampled candidates.
         tokens = torch.stack((torch.full_like(targets, -1), prefix), 1)
         contexts = torch.stack((state.task, current.task), 1).flatten(0, 1)
@@ -156,9 +167,8 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         route_loss = .5 * (exact + accepted).mean()
         aux, proof = self.navigation.refine.supervision(
             self.navigation, state, targets, choices, audit)
-        loss = goal_loss + count_loss + route_loss + aux
+        loss = goal_loss + count_loss + route_loss + aux + .5 * ranking
         if forks:
-            from goal_route_forks import fork_loss
             contrast = fork_loss(scores, forks, len(targets))
             loss = loss + .5 * contrast
             if audit:
@@ -175,11 +185,12 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
                     or not current.possible()[owner, targets[owner, count]].all()
                     or not torch.isfinite(loss)):
                 raise ValueError("Invalid ordered route supervision")
-            proof.update(prefix=count.tolist(), here=current.here.tolist(), goal=end.tolist(),
+            proof.update(stop_comparison=comparison,
+                         prefix=count.tolist(), here=current.here.tolist(), goal=end.tolist(),
                          supervised_points=int(valid.sum()))
             if goal_prefix is not None:
                 proof.update(goal_prefix=goal_prefix.tolist(), goal_here=revised.here.tolist())
-        stats = dict(goal=goal_loss.detach(), length=count_loss.detach(),
+        stats = dict(goal=goal_loss.detach(), ranking=ranking.detach(), length=count_loss.detach(),
                      route=route_loss.detach(), events=aux.detach())
         if forks:
             stats["fork"] = contrast.detach()
