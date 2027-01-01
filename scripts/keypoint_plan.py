@@ -132,7 +132,7 @@ def legal_slots(scores, tokens, reach, here):
 class RoutePolicy(nn.Module):
     """The same flat map and instruction reader, queried only at the start."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, predict_empty=True):
         super().__init__()
         self.reader = FullReader(config["model"])
         self.navigation = NodeDiffusion(config)
@@ -140,7 +140,7 @@ class RoutePolicy(nn.Module):
         self.radius = config["navigation"]["success_m"]
         m = config["model"]
         d = m["hidden_dim"]
-        self.empty = nn.Linear(d, 1)
+        self.empty = nn.Linear(d, 1) if predict_empty else None
         self.intent = Block(d, m["attention_heads"], m["dropout"])
         self.condition = nn.Linear(d, d, bias=False)
 
@@ -150,7 +150,7 @@ class RoutePolicy(nn.Module):
     def groups(self):
         r = self.reader
         return {"language": (r.language,), "map_read": (r.rounds, r.spatial, r.pose, r.norm),
-                "diffusion": (self.navigation,), "empty": (self.empty,),
+                "diffusion": (self.navigation,), "empty": () if self.empty is None else (self.empty,),
                 "intent": (self.intent,), "condition": (self.condition,)}
 
     def parameter_counts(self):
@@ -187,8 +187,9 @@ class RoutePolicy(nn.Module):
         expected = torch.bmm(scores.softmax(1)[:, None], nodes)
         # This common map read conditions both route length and denoising.
         task = torch.cat((intent + self.condition(expected), task[:, 1:]), 1)
+        stop = self.empty(task[:, 0]).flatten().float() if self.empty is not None else None
         return PlanContext(m.index, task, valid, nodes, here, depth, reachable,
-                           remaining, self.empty(task[:, 0]).flatten().float(), keys, scores)
+                           remaining, stop, keys, scores)
 
     def count_logits(self, state):
         # Zero = an empty plan. Positive lengths include the final destination.

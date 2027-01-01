@@ -24,7 +24,7 @@ class RouteContext:
     depth: torch.Tensor
     reachable: torch.Tensor
     remaining: torch.Tensor
-    stop: torch.Tensor
+    stop: torch.Tensor | None
 
 
 def read_routes(policy, encoded, x):

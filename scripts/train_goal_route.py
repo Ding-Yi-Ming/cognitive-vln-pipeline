@@ -1,6 +1,7 @@
 """Adapt the B navigation weights to one ordered route on verified maps."""
 
 import argparse
+import math
 import random
 from collections import Counter
 from dataclasses import replace
@@ -169,15 +170,47 @@ def batch_inputs(model, tokenizer, memory, samples, ids):
     return starts, tuple(x.to(memory.xyz.device) for x in (y, choices, sites))
 
 
+def attach_prefixes(maps, samples, records, source, budget):
+    """Assign the same eligible decisions to both training conditions."""
+    if records.keys() != samples.keys() or source not in ("teacher", "policy"):
+        raise ValueError("Expected exactly the matched training roster")
+    counts = Counter()
+    for eid, (scene, row) in samples.items():
+        r = records[eid]
+        expert, rollout = r["teacher"], r["policy"]
+        if (r["scene"] != scene or r["source"] != row["source"] or
+                len(rollout) != len(expert) or expert != row["labels"][:len(expert)] or
+                len(expert) >= len(row["labels"]) or (expert and len(rollout) >= r["planned"])):
+            raise ValueError(f"Misaligned history for {eid}")
+        index = maps[scene].index
+        prev = index.column[row["route"][0]]
+        remaining = budget
+        for point in rollout:
+            if not 0 <= point < len(index.rows):
+                raise ValueError(f"Invalid history point in {eid}")
+            depth = len(index.path(int(index.rows[prev]), int(index.rows[point])))
+            if depth >= remaining:
+                raise ValueError(f"Infeasible history for {eid}")
+            remaining -= depth
+            prev = point
+        if rollout and not math.isfinite(index.tree(int(index.rows[prev]))[0][row["labels"][-1]]):
+            raise ValueError(f"Unreachable supervised goal for {eid}")
+        row["goal_prefix"] = r[source]
+        counts["eligible"] += int(bool(expert))
+        counts["different"] += int(expert != rollout)
+    return counts
+
+
 def optimizer(model):
-    groups = {"policy": [], "language": []}
+    groups = {"policy": [], "language": [], "reestimate": []}
     for name, param in model.named_parameters():
         if name.startswith("lower.") != (not param.requires_grad):
             raise ValueError(f"Unexpected frozen parameter {name}")
         if param.requires_grad:
-            group = "language" if name.startswith("tail.") else "policy"
+            group = ("language" if name.startswith("tail.") else "reestimate"
+                     if name.startswith("revise.") else "policy")
             groups[group].append(param)
-    rates = {"policy": 2.e-6, "language": 3.e-7}
+    rates = {"policy": 2.e-6, "language": 3.e-7, "reestimate": 1.e-4}
     return torch.optim.AdamW([dict(name=k, lr=rates[k], params=v) for k, v in groups.items()],
                              weight_decay=.01, fused=True)
 
@@ -194,10 +227,15 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit):
     for start in range(0, len(ids), width):
         batch = ids[start:start+width]
         starts, labels = batch_inputs(model, tokenizer, memory, samples, batch)
+        history = None
+        if "goal_prefix" in samples[batch[0]][1]:
+            history = torch.nn.utils.rnn.pad_sequence(
+                [torch.tensor(samples[i][1]["goal_prefix"], dtype=torch.long) for i in batch],
+                batch_first=True, padding_value=-1).to(memory.xyz.device)
         encoded = encode(model, memory)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             state = model(encoded, starts)
-            loss, stats, proof = model.objective(state, *labels, audit=audit)
+            loss, stats, proof = model.objective(state, *labels, audit=audit, goal_prefix=history)
         weight = len(batch) / len(ids)
         (loss * weight).backward()
         for key, value in stats.items():
@@ -215,7 +253,8 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit):
         delta = {k: float((p.detach()-before[k]).abs().max()) for k, p in inspect.items()}
         if not all(v > 0 for v in delta.values()):
             raise ValueError(f"Missing parameter update {delta}")
-        details = dict(scene=memory.scene, batches=proofs, delta=delta, norm=float(norm))
+        details = dict(scene=memory.scene, batches=proofs, delta=delta, norm=float(norm),
+                       reestimate_grad=float(model.revise.weight.grad.norm()))
     return losses, details
 
 
@@ -224,6 +263,11 @@ def fit(args, cfg, model, tokenizer):
     opt = optimizer(model)
     started = perf_counter()
     maps, samples, schedule = demonstrations(args.inputs, cfg, args.demonstrations, args.roster, out=out)
+    if args.prefixes:
+        counts = attach_prefixes(maps, samples, read(args.prefixes), args.history,
+                                 cfg["policy"]["edge_budget"])
+        write(out / "history.json", dict(source=args.history, **counts))
+        print("Re-estimation histories", args.history, counts, flush=True)
     print("Validated", len(maps), "buildings,", len(samples), "commands,", len(schedule),
           "batches, seconds", round(perf_counter()-started, 1), flush=True)
     first = 1
@@ -301,8 +345,12 @@ def main():
     parser.add_argument("--gpu-fraction", type=float, default=1.)
     parser.add_argument("--demonstrations", type=Path)
     parser.add_argument("--roster", type=Path)
+    parser.add_argument("--prefixes", type=Path)
+    parser.add_argument("--history", choices=("teacher", "policy"))
     parser.add_argument("--epochs", type=int, default=0)
     args = parser.parse_args()
+    if bool(args.prefixes) != bool(args.history):
+        parser.error("A matched prefix file and one source must be specified together")
     if args.epochs < 0 or (args.epochs and not (args.demonstrations and args.roster)):
         parser.error("Training requires verified human demonstrations and a batch roster")
     args.out.mkdir(parents=True, exist_ok=True)

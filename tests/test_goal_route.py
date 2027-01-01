@@ -22,11 +22,13 @@ def make():
     return net, state
 
 
-def test_exact_transfer_except_critic():
+def test_transfer_ignores_ranking_and_empty_plan_heads():
     net, _ = make()
     assert not hasattr(net, "critic")
     weights = net.state_dict()
-    assert net.inherit({**weights, "critic.example": torch.zeros(1)}) == len(weights)
+    weights.pop("revise.weight")
+    assert net.inherit({**weights, "critic.example": torch.zeros(1),
+                        "empty.weight": torch.zeros(1, 16)}) == len(weights)
     weights.pop("condition.weight")
     with pytest.raises(ValueError, match="condition.weight"):
         net.inherit(weights)
@@ -63,10 +65,9 @@ def test_intermediate_points_cannot_end_a_route_without_the_terminal_decision():
         net.navigation.count.weight.zero_()
         net.navigation.count.bias.fill_(-20)
         net.navigation.count.bias[:2] = torch.tensor([30., 20.])
-        s.stop.fill_(50.)
     step = net.decision(s, owner, torch.tensor([[1], [2]]), torch.ones_like(owner))
-    assert step.lengths.argmax(1).tolist() == [2, 2]
-    assert torch.isneginf(step.lengths[:, :2]).all()
+    assert step.lengths.argmax(1).tolist() == [1, 1]
+    assert torch.isneginf(step.lengths[:, 0]).all()
     s.remaining.fill_(1)
     exhausted = net.decision(s, owner, torch.tensor([[1], [2]]), torch.ones_like(owner))
     assert exhausted.lengths.argmax(1).tolist() == [1, 1]
@@ -92,18 +93,20 @@ def test_complete_teacher_route_is_not_an_extra_stop_example(monkeypatch):
 def test_no_draws_or_reranking_and_complete_leg_uses_goal():
     net, s = make()
     net.eval()
+    assert s.stop is None
+    assert not any(k.startswith(("empty.", "halt.")) for k in net.state_dict())
     with torch.no_grad():
         net.navigation.count.weight.zero_()
         net.navigation.count.bias.fill_(-10)
         net.navigation.count.bias[0] = 10
-        s.stop.fill_(-20)
         s.destination.fill_(-10)
         s.destination[:, 4] = 10
     rng = torch.random.get_rng_state()
     plans = net.select(s, [None, None])
     assert torch.equal(rng, torch.random.get_rng_state())
     assert plans == [((5,), None), ((5,), None)]
-    s.stop.fill_(30)
+    s.destination.fill_(-20)
+    s.destination[torch.arange(2), s.here] = 20
     assert net.plan(s) == [(), ()]
 
 
@@ -114,7 +117,6 @@ def test_single_draft_can_move_then_stop_and_cannot_leave_connected_graph():
         net.navigation.count.weight.zero_()
         net.navigation.count.bias.fill_(-20)
         net.navigation.count.bias[1] = 20
-        s.stop.fill_(-30)
         s.remaining[1] = 0
     a = net.plan(s)
     assert a == net.plan(s) and a[0] and not a[1]
@@ -133,7 +135,7 @@ def test_joint_gradients_reach_both_goal_and_route_without_future_tokens():
     assert all(torch.isfinite(value) for value in metrics.values())
     assert proof["goal"] == [4, 4]
     loss.backward()
-    for p in (net.navigation.count.weight,
+    for p in (net.revise.weight, net.navigation.count.weight,
               net.navigation.key.weight, net.condition.weight, net.navigation.mask,
               net.reader.spatial[0].weight):
         assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0
@@ -146,7 +148,6 @@ def test_last_leg_does_not_force_a_detour_when_here_is_already_best():
         net.navigation.count.weight.zero_()
         net.navigation.count.bias.fill_(-20)
         net.navigation.count.bias[0] = 20
-        s.stop.fill_(-30)
         s.destination.fill_(-20)
         s.destination[0, 0] = 20
         s.destination[1, 4] = 20
@@ -164,7 +165,7 @@ def test_final_leg_is_never_resubmitted_as_an_intermediate_arrival(monkeypatch):
         result = original(state, owner, prefix, done)
         # Row 0 finishes immediately, row 1 has an intermediate decision.
         result.lengths.fill_(-torch.inf)
-        result.lengths[torch.arange(len(owner)), owner + 1] = 0.
+        result.lengths[torch.arange(len(owner)), owner] = 0.
         return result
 
     monkeypatch.setattr(net, "decision", mixed_lengths)
@@ -173,6 +174,98 @@ def test_final_leg_is_never_resubmitted_as_an_intermediate_arrival(monkeypatch):
     plans = net.plan(s)
     assert plans[0] == (5,)
     assert calls == [[0, 1], [1]]
+
+
+def test_arrival_can_change_the_destination_among_reachable_nodes():
+    net, s = make()
+    net.eval()
+    owner = torch.arange(2)
+    with torch.no_grad():
+        net.revise.weight.copy_(torch.eye(16))
+    before = net.decision(s, owner, owner.new_empty((2, 0)), torch.zeros_like(owner))
+    after = net.decision(s, owner, torch.tensor([[1], [2]]), torch.ones_like(owner))
+    torch.testing.assert_close(before.goal, s.destination)
+    assert not torch.allclose(after.goal[0, 1:5].softmax(0), s.destination[0, 1:5].softmax(0))
+    assert torch.isneginf(after.goal[0, 0])
+
+
+def test_replay_supplies_goal_context_without_relabeling_turns():
+    net, s = make()
+    y = torch.tensor([[1, 2, 4], [3, 4, -1]])
+    # A different intermediate point, plus a route with no eligible prefix.
+    learner = torch.tensor([[1, 3], [-1, -1]])
+    torch.manual_seed(19)
+    _, a, proof = net.objective(s, y, y[..., None], torch.tensor([[4], [4]]),
+                                audit=True, goal_prefix=learner)
+    assert proof["goal_here"] == [3, 1]
+    assert proof["goal"] == [4, 4]
+    torch.manual_seed(19)
+    _, b, _ = net.objective(s, y, y[..., None], torch.tensor([[4], [4]]), audit=True)
+    for key in ("route", "length", "events"):
+        torch.testing.assert_close(a[key], b[key])
+
+
+def test_prefix_training_pairs_only_same_scene_id_and_step():
+    from train_goal_route import attach_prefixes
+    maps = {"train": scene()}
+    row = dict(source="rxr", route=[0, 2, 3, 5], labels=[1, 2, 4])
+    samples = {"id": ("train", row)}
+    histories = {"id": dict(scene="train", source="rxr", teacher=[1, 2], policy=[1, 3],
+                            planned=3)}
+    counts = attach_prefixes(maps, samples, histories, "policy", 7)
+    assert counts == dict(eligible=1, different=1)
+    assert row["goal_prefix"] == [1, 3]
+    attach_prefixes(maps, samples, histories, "teacher", 7)
+    assert row["goal_prefix"] == [1, 2]
+    for bad in (dict(scene="other"), dict(teacher=[2, 3]), dict(policy=[1]),
+                dict(policy=[1, 6]), dict(policy=[1, 3], planned=2)):
+        with pytest.raises(ValueError):
+            attach_prefixes(maps, samples, {"id": {**histories["id"], **bad}}, "teacher", 7)
+    with pytest.raises(ValueError):
+        attach_prefixes(maps, samples, {**histories, "val_id": {}}, "policy", 7)
+
+
+def test_no_history_available_for_whole_batch_is_well_defined():
+    net, s = make()
+    targets = torch.tensor([[2], [4]])
+    loss, _, proof = net.objective(s, targets, targets[..., None], targets,
+                                   goal_prefix=targets[:, :0], audit=True)
+    assert torch.isfinite(loss) and proof["goal_here"] == s.here.tolist()
+
+
+def test_collection_uses_only_intermediate_points_of_both_routes():
+    from collect_goal_prefixes import matched_prefix
+    import random
+    m = scene()
+    m.scene = "train"
+    metric_depth(m)
+    row = dict(source="rxr", route=[0, 2, 3, 5], labels=[1, 2, 4])
+    matched, spent = matched_prefix(row, [2, 4, 5], m, random.Random(0))
+    assert spent == 3
+    assert matched["teacher"] == [1, 2] and matched["policy"] == [1, 3]
+    for plan in ([], [5]):
+        matched, _ = matched_prefix(row, plan, m, random.Random(0))
+        assert not matched["teacher"] and not matched["policy"]
+
+
+def test_a_route_can_stop_on_the_intermediate_node_without_an_extra_edge(monkeypatch):
+    net, s = make()
+    net.eval()
+    with torch.no_grad():
+        net.navigation.count.weight.zero_()
+        net.navigation.count.bias.fill_(-50.)
+        net.navigation.count.bias[1] = 50.
+        s.destination.fill_(-20)
+        s.destination[:, 2] = 20
+
+    def choose_node_two(state, draft, horizon, group, **kwargs):
+        logits = s.destination[group, None].clone()
+        logits.fill_(-20)
+        logits[..., 2] = 20
+        return logits
+
+    monkeypatch.setattr(net.navigation, "forward", choose_node_two)
+    assert net.plan(s) == [(3,), (3,)]
 
 
 def test_soft_goal_guides_the_next_turn_before_the_terminal_slot():
