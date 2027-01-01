@@ -8,6 +8,7 @@ The speaker pose is an observation, not an endpoint or an action label.
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 import gzip
@@ -70,19 +71,48 @@ def intervals(times, panos, path):
     return [[float(times[i]), float(times[j - 1])] for i, j in zip(boundaries[:-1], boundaries[1:])]
 
 
-def fetch(job):
+def listeners(rows, followers):
+    """Independent executions on the same train IDs. Keep only faithful followers."""
+    approved = {job[0]: job for job in rows}
+    selected = {}
+    seen = set()
+    with gzip.open(followers) as stream:
+        for row in map(json.loads, stream):
+            i = row["instruction_id"]
+            if i not in approved:
+                continue
+            if i in seen:
+                raise ValueError("Non-unique follower assignment")
+            seen.add(i)
+            guide = approved[i][3]
+            if (row["metrics"]["sdtw"] >= .8 and len(row["path"]) >= 3
+                    and row["path"][0] == guide[0] and len(set(guide) & set(row["path"])) >= 3):
+                selected[i] = (row["demonstration_id"], row["path"])
+    if seen != approved.keys() or not selected:
+        raise ValueError("Incomplete training listener roster")
+    return selected
+
+
+def fetch(job, *, hearing=None):
     i, key, scene, path = job
     if not hasattr(THREAD, "client"):
         THREAD.client = requests.Session()
     record = dict(guide=i, id=key, scene=scene)
+    endpoint = f"{i:06}_guide"
+    clock = "time"
+    if hearing is not None:
+        demonstration, path = hearing[i]
+        endpoint = f"{demonstration:06}_follower"
+        clock = "audio_time"
+        record.update(listener=demonstration, panos=path)
     for attempt in range(3):
         try:
-            response = THREAD.client.get(BASE + f"{i:06}_guide_pose_trace.npz", timeout=(8, 30))
+            response = THREAD.client.get(BASE + endpoint + "_pose_trace.npz", timeout=(8, 30))
             if response.status_code == 404:
                 return dict(record, error="missing_pose")
             response.raise_for_status()
             with np.load(BytesIO(response.content), allow_pickle=False) as f:
-                poses = intervals(f["time"], f["pano"], path)
+                poses = intervals(f[clock], f["pano"], path)
             return dict(record, poses=poses)
         except requests.RequestException as exc:
             if attempt == 2:
@@ -98,8 +128,14 @@ def main():
         parser.add_argument(key, type=Path)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--followers", type=Path,
+                        help="Use rxr_train_follower.jsonl.gz and the listener playback clock")
     args = parser.parse_args()
     rows = guide_roster(args.labels, args.train, args.guides)
+    hearing = None
+    if args.followers:
+        hearing = listeners(rows, args.followers)
+        rows = [job for job in rows if job[0] in hearing]
     if args.limit:
         rows = rows[:args.limit]
     accepted = {r[1]: r for r in rows}
@@ -113,8 +149,15 @@ def main():
         with dest.open() as f:
             for x in map(json.loads, f):
                 job = accepted[x["id"]]
+                expected = job[3]
+                if hearing is not None:
+                    listener, expected = hearing[job[0]]
+                    if x.get("listener") != listener or x.get("panos") != expected:
+                        raise ValueError("Mismatched cached listener")
+                elif "listener" in x:
+                    raise ValueError("Cannot reuse listener times as guide times")
                 if (x["id"] in seen or x["guide"] != job[0] or x["scene"] != job[2]
-                        or ("poses" in x and len(x["poses"]) != len(job[3]))):
+                        or ("poses" in x and len(x["poses"]) != len(expected))):
                     raise ValueError("Unexpected cached training pose")
                 seen.add(x["id"])
                 counts[x.get("error", "ok")] += 1
@@ -124,7 +167,7 @@ def main():
         for i in range(0, len(remaining), 128):
             if (args.out / "user-paused.json").exists():
                 raise SystemExit(75)
-            for row in pool.map(fetch, remaining[i:i+128]):
+            for row in pool.map(partial(fetch, hearing=hearing), remaining[i:i+128]):
                 counts[row.get("error", "ok")] += 1
                 print(json.dumps(row, separators=(",", ":")), file=fp)
             fp.flush()

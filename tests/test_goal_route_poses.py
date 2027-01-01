@@ -4,7 +4,7 @@ import json
 import numpy as np
 import pytest
 
-from collect_rxr_training_poses import guide_roster, intervals
+from collect_rxr_training_poses import guide_roster, intervals, listeners
 
 
 def test_observed_revisit_is_not_collapsed_or_retimed():
@@ -40,3 +40,13 @@ def test_no_guide_outside_approved_english_train(tmp_path):
         else:
             with pytest.raises(ValueError):
                 guide_roster(labels, train, raw)
+
+
+def test_use_listeners_playing_the_right_recording(tmp_path):
+    feed = tmp_path / "train.gz"
+    rows = [(i, "rxr/" + str(i), "room", list("abcd")) for i in (1, 2, 3)]
+    with gzip.open(feed, "wt") as f:
+        for i, path in enumerate(("abcd", "abyd", "abcd", "bcda")):
+            print(json.dumps(dict(instruction_id=i, demonstration_id=20+i, path=list(path),
+                                  metrics=dict(sdtw=.6 if i == 2 else 1.))), file=f)
+    assert listeners(rows, feed) == {1: (21, list("abyd"))}
