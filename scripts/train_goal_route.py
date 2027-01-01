@@ -3,6 +3,7 @@
 import argparse
 import math
 import random
+import tempfile
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -238,7 +239,7 @@ def language_update_audit(tail, before):
     return report
 
 
-def update(model, tokenizer, opt, memory, samples, ids, *, audit):
+def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None, step=0):
     opt.zero_grad(set_to_none=True)
     # Keep the original update batch. Microbatch only for large maps.
     width = max(1, 48000 // len(memory.xyz))
@@ -280,6 +281,8 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit):
             proofs.append(dict(ids=batch, **proof))
         del state, encoded, loss, labels
     model.bank.rows.clear()
+    if grounding is not None:
+        extra_proof = grounding.backward(model, tokenizer, step, register, encode, audit)
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
     if audit and any(p.grad is not None for p in model.lower.parameters()):
         raise ValueError("Unexpected gradient in frozen language prefix")
@@ -293,7 +296,22 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit):
             raise ValueError(f"Missing parameter update {delta}")
         details = dict(scene=memory.scene, batches=proofs, delta=delta, norm=float(norm),
                        language=language, reestimate_grad=float(model.revise.weight.grad.norm()))
+        if grounding is not None:
+            details["scale"] = extra_proof
     return losses, details
+
+
+def save_checkpoint(path, snapshot, improved):
+    """Never write through inherited links. One full checkpoint per new epoch."""
+    with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+        new = Path(scratch) / "latest.pt"
+        torch.save(snapshot, new)
+        if improved:
+            best = Path(scratch) / "best.pt"
+            best.hardlink_to(new)
+        new.replace(path)
+        if improved:
+            best.replace(path.with_name("best.pt"))
 
 
 def fit(args, cfg, model, tokenizer):
@@ -334,15 +352,23 @@ def fit(args, cfg, model, tokenizer):
         write(out / "interventions.json", counts)
         print("Learner state corrections", counts, "seconds", round(perf_counter()-started, 1),
               flush=True)
+    grounding = None
+    if args.scale:
+        from goal_route_scale import Grounding
+        grounding = Grounding(args.scale, args.inputs, cfg, out, read_map)
     for epoch in range(first, args.epochs + 1):
         rng = random.Random(cfg["seed"] + epoch)
         torch.manual_seed(cfg["seed"] + epoch)
         order = rng.sample(schedule, len(schedule))
         inspect = set()
-        if args.decisions:
+        if args.decisions or grounding is not None:
             probe = random.Random(cfg["seed"] + 5000 + epoch)
             # Recheck each intervention type as well as randomly sampled later batches.
             inspect.update(probe.sample(range(1, len(order)+1), min(4, len(order))))
+        if grounding is not None:
+            grounding.begin(cfg["seed"] + epoch, len(order), out / f"scale-{epoch:02}.json")
+            inspect.update(grounding.audit)
+        if args.decisions:
             inspected = set()
             for step, batch in enumerate(order, 1):
                 for eid in batch["ids"]:
@@ -363,7 +389,8 @@ def fit(args, cfg, model, tokenizer):
             src = batch["source"]
             ids = batch["ids"]
             losses_row, check = update(model, tokenizer, opt, maps[batch["scene"]], samples,
-                                       ids, audit=not seen[src] or step in inspect)
+                                       ids, audit=not seen[src] or step in inspect,
+                                       grounding=grounding, step=step)
             if check:
                 proofs.append(dict(source=src, step=step, **check))
                 write(out / f"checks-{epoch:02}.json", proofs)
@@ -372,7 +399,8 @@ def fit(args, cfg, model, tokenizer):
                 losses[k] = losses.get(k, 0.) + len(ids)*value
             if step == 1 or step % 100 == 0 or step == len(order):
                 means = {k: round(float(x)/seen.total(), 5) for k, x in losses.items()}
-                print("fit", epoch, step, "/", len(order), dict(seen), means, "s",
+                extra = grounding.stats() if grounding is not None else {}
+                print("fit", epoch, step, "/", len(order), {**seen, **extra}, means, "s",
                       round(perf_counter()-started, 1), "max GiB",
                       round(torch.cuda.max_memory_allocated()/2**30, 2), flush=True)
         if seen.total() != len(samples):
@@ -380,8 +408,13 @@ def fit(args, cfg, model, tokenizer):
         report = dict(epoch=epoch, seen=dict(seen), losses=means, seconds=perf_counter()-started,
                       batches=len(order), peak_gib=torch.cuda.max_memory_allocated()/2**30,
                       rates={g["name"]: g["lr"] for g in opt.param_groups})
+        if grounding is not None:
+            if grounding.seen != grounding.size:
+                raise ValueError("Missing ScaleVLN locations")
+            report.update(grounding.stats())
         write(out / f"fit-{epoch:02}.json", report)
         if epoch == args.epochs:
+            grounding = None
             maps.clear()
             model.map_encoder._structure.clear()
             model.map_encoder._layouts.clear()
@@ -390,15 +423,13 @@ def fit(args, cfg, model, tokenizer):
         metrics = evaluate(cfg, model, tokenizer, out / f"epoch-{epoch:02}")
         report["validation_seconds"] = perf_counter() - validation_start
         rank = (metrics["counts"]["success"], metrics["spl"], metrics["ndtw"])
-        if best is None or rank > best:
+        improved = best is None or rank > best
+        if improved:
             best = rank
-            torch.save(dict(epoch=epoch, weights=model.state_dict()), out / "best.tmp")
-            (out / "best.tmp").replace(out / "best.pt")
+        save_checkpoint(path, dict(epoch=epoch, weights=model.state_dict(),
+                                   optimizer=opt.state_dict(), best=best), improved)
         report.update(rank=rank, best=best)
         write(out / f"epoch-{epoch:02}" / "training.json", report)
-        torch.save(dict(epoch=epoch, weights=model.state_dict(), optimizer=opt.state_dict(),
-                        best=best), path.with_suffix(".tmp"))
-        path.with_suffix(".tmp").replace(path)
 
 
 def main():
@@ -411,13 +442,14 @@ def main():
     parser.add_argument("--roster", type=Path)
     parser.add_argument("--prefixes", type=Path)
     parser.add_argument("--decisions", type=Path, help="Single-epoch training deployment traces")
+    parser.add_argument("--scale", type=Path, help="Additional train-only ScaleVLN grounding data")
     parser.add_argument("--history", choices=("teacher", "policy"))
     parser.add_argument("--epochs", type=int, default=0)
     args = parser.parse_args()
     if bool(args.prefixes) != bool(args.history):
         parser.error("A matched prefix file and one source must be specified together")
-    if args.decisions and not args.epochs:
-        parser.error("Learner traces are training-only")
+    if (args.decisions or args.scale) and not args.epochs:
+        parser.error("Learner traces and ScaleVLN examples are training-only")
     if args.epochs < 0 or (args.epochs and not (args.demonstrations and args.roster)):
         parser.error("Training requires verified human demonstrations and a batch roster")
     args.out.mkdir(parents=True, exist_ok=True)
