@@ -348,6 +348,18 @@ class GroundSurface:
         self.y = np.concatenate(elevations) if elevations else np.empty(0)
         self.lowest = float(self.y.min(initial=np.inf))
 
+    @classmethod
+    def from_samples(cls, points):
+        """Ground from the full NavMesh, independent of sparse viewpoints."""
+        xyz = np.asarray(points, dtype=float)
+        if xyz.ndim != 2 or xyz.shape[1] != 3 or not len(xyz) or not np.isfinite(xyz).all():
+            raise ValueError("Missing or invalid ground samples")
+        result = cls.__new__(cls)
+        result.tree = cKDTree(xyz[:, ::2])
+        result.y = xyz[:, 1].copy()
+        result.lowest = float(result.y.min())
+        return result
+
     def support(self, xyz, surface, walls):
         """Find the ground of the instance before testing any approach node.
 
@@ -430,14 +442,28 @@ def _nearest_contact(point, xyz, tree, walls, bound):
 
 
 def object_targets(obj, xyz, candidates, nodes, floors, *, walls, stats=None, blocked=None, ground=None):
+    if xyz is None or not len(xyz):
+        return surface_targets(obj, xyz, candidates, nodes, walls=walls, stats=stats,
+                               safe_node=None, ground=ground)
+    by_id = {f.id: f for f in floors}
+    blocked = blocked if blocked is not None else {f.id: f.blocked for f in floors}
+
+    def safe(row):
+        floor = by_id[row['floor']]
+        return safe_landing(row, floor, blocked[floor.id])
+
+    return surface_targets(obj, xyz, candidates, nodes, walls=walls, stats=stats, safe_node=safe,
+                           ground=ground if ground is not None else GroundSurface(floors))
+
+
+def surface_targets(obj, xyz, candidates, nodes, *, walls, ground, safe_node, stats=None):
+    """Resolve surface contacts once node safety is established by the source graph."""
     stats = stats if stats is not None else {}
     stats.update(candidates=len(candidates), safe=0, local=0, same_floor=0, wall_rejections=[],
                  floor_rejections=[], rejections={}, landings=[], floor_y=None)
     if xyz is None or not len(xyz):
         stats['missing_surface'] = True
         return []
-    if ground is None:
-        ground = GroundSurface(floors)
     xyz = np.asarray(xyz, dtype=float)
     # Stairs and other structures can start below the lowest mapped floor.
     # If the base is below *every* possible landing, use the measured part
@@ -459,13 +485,10 @@ def object_targets(obj, xyz, candidates, nodes, floors, *, walls, stats=None, bl
     if support is not None:
         floor_y, low, high = support
         stats.update(support_y=floor_y, support_range=[low, high])
-    by_id = {f.id: f for f in floors}
-    blocked = blocked if blocked is not None else {f.id: f.blocked for f in floors}
     safe = []
     for n in dict.fromkeys(candidates):
         row = nodes[n]
-        floor = by_id[row['floor']]
-        if not safe_landing(row, floor, blocked[floor.id]):
+        if not safe_node(row):
             stats['rejections'][n] = 'unsafe_node'
             continue
         stats['safe'] += 1

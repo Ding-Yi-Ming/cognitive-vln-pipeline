@@ -134,6 +134,12 @@ def graph(data):
         or sem.get("elevation_connectors")
     ):
         raise ValueError("expected complete official schema-7 MP3D conversion")
+    return graph_records(data)
+
+
+def graph_records(data):
+    """Index schema-7 records after the dataset-specific provenance checks."""
+    geo, sem = data["geometry"], data["semantic"]
     ids, kinds, texts, attrs, labels, rows, origins = [], [], [], [], [], [], []
     index = {}
 

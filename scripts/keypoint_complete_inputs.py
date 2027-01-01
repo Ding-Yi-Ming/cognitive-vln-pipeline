@@ -152,6 +152,18 @@ def build(job):
         protocol=OFFICIAL_PROTOCOL,
         **file_info(path),
     )
+    write_graph(folder, scene, physical, g, idx, info)
+    return scene, dict(
+        nodes=len(rows),
+        edges=len(links),
+        islands=len(groups),
+        semantic_nodes=len(g["ids"]) - len(rows),
+        **info,
+    )
+
+
+def write_graph(folder, scene, physical, g, idx, info):
+    positions = g["x"][:, :3].contiguous()
     data = dict(
         node_ids=g["ids"],
         node_kind=g["kind"],
@@ -167,13 +179,6 @@ def build(job):
     with name.with_suffix(".tmp").open("wb") as out:
         pickle.dump(physical, out, protocol=4)
     name.with_suffix(".tmp").replace(name)
-    return scene, dict(
-        nodes=len(rows),
-        edges=len(links),
-        islands=len(groups),
-        semantic_nodes=len(g["ids"]) - len(rows),
-        **info,
-    )
 
 
 def prepare(source, folder, workers):
