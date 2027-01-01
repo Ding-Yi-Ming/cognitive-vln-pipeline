@@ -174,6 +174,64 @@ def action_loss(scores, valid, draws):
     return -gain*prob - log_hit, prob.detach()
 
 
+def paired_preference(logits, target):
+    """Compare the two instructions at the very same candidate.
+
+    Rows are adjacent [left, right] pairs. 'target' is the mask of all
+    correct actions for each row. Points matching neither cue abstain.
+    Normalize each side separately so richer branches get no larger vote.
+    """
+    legal = logits.isfinite().view(-1, 2, logits.size(1)).all(1)
+    pair = logits.float().reshape(-1, 2, logits.size(1))
+    pair = pair.masked_fill(~legal[:, None], -torch.inf).log_softmax(-1)
+    left, right = pair.masked_fill(~legal[:, None], 0.).unbind(1)
+    odds = torch.stack((left-right, right-left), 1)
+    use = target.view_as(pair) & legal[:, None]
+    return (torch.nn.functional.softplus(-odds)*use).sum(-1).flatten() / use.sum(-1).flatten()
+
+
+def winning_action(scores, valid):
+    """The path with the largest deployed score must actually depart to the correct side."""
+    x = scores.float()
+    good = x.masked_fill(~valid, -torch.inf).amax(1)
+    wrong = x.masked_fill(valid, -torch.inf).amax(1)
+    return torch.nn.functional.softplus(wrong-good)
+
+
+def direction_objective(scores, raw, rows, valid, draws):
+    """Only the two variants of a clause compare point preferences across prompts."""
+    likelihood, prob = action_loss(scores, valid, draws)
+    positions = [i for i, r in enumerate(rows) if r.kind != "full"]
+    loss = winning_action(scores, valid) + .25*likelihood
+    if positions:
+        for a, b in zip(positions[::2], positions[1::2], strict=True):
+            x, y = rows[a], rows[b]
+            if (x.eid != y.eid or x.kind != y.kind or x.start != y.start or x.rotation != y.rotation
+                    or (x.target, y.target) != (-1, 1) or x.text.replace("left", "right") != y.text):
+                raise ValueError("Unmatched direction pair")
+        index = scores.new_tensor(positions, dtype=torch.long)
+        preference = paired_preference(raw[index], valid[index])
+        loss = loss.index_add(0, index, preference)
+    return loss, prob
+
+
+def read_directions(model, tokenizer, encoded, rows, register, nearby, draws):
+    memory = encoded.memory
+    device = memory.xyz.device
+    entries = [(f"opening-{i}", r.text) for i, r in enumerate(rows)]
+    register(model, tokenizer, memory.scene, entries)
+    starts = [Start(i, r.start, list(r.rotation), model.bank.rows[memory.scene, i][0][0])
+              for (i, _), r in zip(entries, rows, strict=True)]
+    sides = torch.as_tensor(np.stack([r.sides for r in rows]), device=device)
+    target = torch.tensor([r.target for r in rows], device=device)
+    valid = sides == target[:, None]
+    with torch.autocast(device.type, enabled=device.type == "cuda", dtype=torch.bfloat16):
+        state = model(encoded, starts)
+        scores, chosen, length = first_action(model, state, nearby)
+    loss, prob = direction_objective(scores, state.destination, rows, valid, draws)
+    return loss, prob, scores, chosen, length, valid, sides
+
+
 class DirectionTasks:
     """Add paired first actions without reducing the human or auxiliary rosters."""
 
@@ -216,18 +274,9 @@ class DirectionTasks:
                     end -= 1  # never split the left and right variants
                 rows = batch[pos:end]
                 pos = end
-                entries = [(f"opening-{i}", r.text) for i, r in enumerate(rows)]
-                register(model, tokenizer, memory.scene, entries)
-                starts = [Start(i, r.start, list(r.rotation), model.bank.rows[memory.scene, i][0][0])
-                          for (i, _), r in zip(entries, rows, strict=True)]
-                sides = torch.as_tensor(np.stack([r.sides for r in rows]), device=device)
-                target = torch.tensor([r.target for r in rows], device=device)
-                valid = sides == target[:, None]
                 encoded = encode(model, memory)
-                with torch.autocast(device.type, enabled=device.type == "cuda", dtype=torch.bfloat16):
-                    state = model(encoded, starts)
-                    scores, chosen, length = first_action(model, state, nearby)
-                loss, prob = action_loss(scores, valid, policy.draws)
+                loss, prob, scores, chosen, length, valid, sides = read_directions(
+                    model, tokenizer, encoded, rows, register, nearby, policy.draws)
                 if audit:
                     scores.retain_grad()
                 (.25 * loss.sum() / max(len(batch), len(ids))).backward()
@@ -248,7 +297,7 @@ class DirectionTasks:
                                            chosen=int(memory.index.rows[int(chosen[i])]),
                                            side=int(sides[i, chosen[i]]), valid=int(valid[i].sum()),
                                            p=float(prob[i]), gradient=float(g[i])))
-                del encoded, state, loss, scores
+                del encoded, loss, scores
             return proofs
         finally:
             model.bank.rows.clear()
