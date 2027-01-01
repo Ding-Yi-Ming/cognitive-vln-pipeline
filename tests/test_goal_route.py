@@ -268,6 +268,31 @@ def test_a_route_can_stop_on_the_intermediate_node_without_an_extra_edge(monkeyp
     assert net.plan(s) == [(3,), (3,)]
 
 
+def test_language_audit_distinguishes_roundoff_from_inactive_transformers():
+    from train_goal_route import language_update_audit
+    tail = torch.nn.Module()
+    tail.blocks = torch.nn.ModuleList([torch.nn.Linear(2, 2) for _ in range(2)])
+    tail.norm = torch.nn.Linear(2, 2, bias=False)
+    with torch.no_grad():
+        for p in tail.parameters():
+            p.fill_(0.125)
+            p.grad = torch.ones_like(p)
+        tail.norm.weight.fill_(9.)
+        before = {k: p.clone() for k, p in tail.named_parameters()}
+        torch.optim.SGD(tail.parameters(), lr=3e-7).step()
+    report = language_update_audit(tail, before)
+    assert report["norm"] == dict(delta=0., gradient=1.)
+    assert all(report[f"blocks.{i}"]["delta"] > 0 for i in range(2))
+    with torch.no_grad():
+        for k, p in tail.blocks[1].named_parameters():
+            p.copy_(before["blocks.1." + k])
+    with pytest.raises(ValueError, match="No language weight changed"):
+        language_update_audit(tail, before)
+    tail.blocks[0].weight.grad = None
+    with pytest.raises(ValueError, match="Missing language gradient"):
+        language_update_audit(tail, before)
+
+
 def test_soft_goal_guides_the_next_turn_before_the_terminal_slot():
     net, s = make()
     net.eval()

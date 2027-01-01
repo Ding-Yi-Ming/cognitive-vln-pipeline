@@ -215,15 +215,40 @@ def optimizer(model):
                              weight_decay=.01, fused=True)
 
 
+def language_update_audit(tail, before):
+    """Require a live gradient and an actual update in every unfrozen block.
+
+    The final normalization may round to its previous FP32 value at a small
+    learning rate. Report it separately from the attention and FFN weights.
+    """
+    parameters = dict(tail.named_parameters())
+    report = {}
+    for name in [*(f"blocks.{i}" for i in range(len(tail.blocks))), "norm"]:
+        keys = [key for key in before if key.startswith(name + ".")]
+        if not keys or any(parameters[key].grad is None for key in keys):
+            raise ValueError(f"Missing language gradient in {name}")
+        delta = torch.stack([(parameters[k].detach() - before[k]).abs().amax() for k in keys])
+        gradients = torch.stack([parameters[k].grad.detach().abs().amax() for k in keys])
+        peak, grad = float(delta.amax()), float(gradients.amax())
+        report[name] = dict(delta=peak, gradient=grad)
+        if not math.isfinite(peak) or not math.isfinite(grad) or grad == 0:
+            raise ValueError(f"Invalid language gradients or weights in {name}: {report[name]}")
+        if name != "norm" and peak == 0:
+            raise ValueError(f"No language weight changed in {name}")
+    return report
+
+
 def update(model, tokenizer, opt, memory, samples, ids, *, audit):
     opt.zero_grad(set_to_none=True)
     # Keep the original update batch. Microbatch only for large maps.
     width = max(1, 48000 // len(memory.xyz))
     losses, proofs = {}, []
-    inspect = dict(map=model.map_encoder.geometry.weight, language=model.tail.norm.weight,
+    inspect = dict(map=model.map_encoder.geometry.weight,
                    reader=model.reader.spatial[0].weight, route=model.navigation.query[-1].weight,
                    goal=model.condition.weight, length=model.navigation.count.weight)
     before = {name: p.detach().clone() for name, p in inspect.items()} if audit else {}
+    if audit:
+        language_before = {k: p.detach().clone() for k, p in model.tail.named_parameters()}
     for start in range(0, len(ids), width):
         batch = ids[start:start+width]
         starts, labels = batch_inputs(model, tokenizer, memory, samples, batch)
@@ -251,10 +276,12 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit):
     details = {}
     if audit:
         delta = {k: float((p.detach()-before[k]).abs().max()) for k, p in inspect.items()}
-        if not all(v > 0 for v in delta.values()):
+        language = language_update_audit(model.tail, language_before)
+        delta["language"] = max(x["delta"] for x in language.values())
+        if not all(math.isfinite(v) and v > 0 for v in delta.values()):
             raise ValueError(f"Missing parameter update {delta}")
         details = dict(scene=memory.scene, batches=proofs, delta=delta, norm=float(norm),
-                       reestimate_grad=float(model.revise.weight.grad.norm()))
+                       language=language, reestimate_grad=float(model.revise.weight.grad.norm()))
     return losses, details
 
 
