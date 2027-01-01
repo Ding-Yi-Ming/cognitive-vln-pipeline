@@ -11,6 +11,49 @@ from cognitive_vln.map_policy.config import write
 from cognitive_vln.map_policy.rollout import Start
 from goal_route_grpo import DepartureGRPO
 from goal_route_scale import SCALE_WEIGHT, schedule
+from prepare_goal_segments import cut_command, identity
+
+
+LOCALIZE = {"reverie", "segment"}
+
+
+def segment_goals(path, maps, samples):
+    """Only the literal prefix, start and orientation go into the model."""
+    scenes, keys, seen = defaultdict(dict), set(), set()
+    methods = {"r2r": "fgr2r", "rxr": "rxr_shared"}
+    with path.open() as stream:
+        for row in map(json.loads, stream):
+            sc, key, ref = row["scene"], row["id"], row["ref_id"]
+            if sc not in maps or ref not in samples or samples[ref][0] != sc:
+                raise ValueError("Segment outside verified train")
+            demo, index = samples[ref][1], maps[sc].index
+            route, text = demo["route"], row["text"]
+            start, off, target = row["start"], row["offset"], row["target"]
+            sites = set(row["stops"])
+            ident = identity(sc, start, row["rotation"], text)
+            if (key in keys or ident in seen or key != f"{ref}@{off}"
+                    or row["source"] != demo["source"] or row["method"] != methods[demo["source"]]
+                    or row["trajectory"] != demo["trajectory"] or row["rotation"] != demo["rotation"]
+                    or start != route[0] or not 0 < off < len(route)-1 or target != route[off]
+                    or not 0 <= row["error"] <= .75 or row["reference_index"] <= 0
+                    or not demo["text"].startswith(text) or demo["text"] == text
+                    or not text or target not in sites or start in sites or sites & set(demo["stops"])
+                    or len(sites) != len(row["stops"])):
+                raise ValueError("Ambiguous or mismatched intermediate target")
+            suffix = demo["text"][len(text):]
+            boundary = len(demo["text"]) - len(suffix.lstrip(" ,;.?!\t\n"))
+            if cut_command(demo["text"], boundary) != text:
+                raise ValueError("Unverified instruction boundary")
+            legal = index.tree(start)[0]
+            if (sites != set(index.rows[index.tree(target)[0] < 1.5])
+                    or not all(isfinite(legal[index.column[u]]) for u in sites)):
+                raise ValueError("Unreachable or modified intermediate target")
+            seen.add(ident)
+            keys.add(key)
+            scenes[sc][key] = row
+    if not keys:
+        raise ValueError("Empty intermediate supervision")
+    return dict(scenes)
 
 
 def object_goals(path, maps, samples):
@@ -87,7 +130,7 @@ class ExtraTasks:
         self.audit = set()
         self.pending = Counter()
         for offset, (name, (scenes, memories)) in enumerate(sorted(sources.items()), 1):
-            if name not in ("scale", "reverie"):
+            if name != "scale" and name not in LOCALIZE:
                 raise ValueError("Unexpected source")
             sizes = {sc: max(1, min(48, 65536 // len(memories[sc].xyz))) for sc in scenes}
             stream = seed + offset * 100003
@@ -101,10 +144,10 @@ class ExtraTasks:
             for k, parts in enumerate(plan, 1):
                 for sc, ids in parts:
                     self.pending[name, sc] += 1
-                    source = scenes[sc][ids[0]]["source"]
-                    if source not in audited:
+                    sources_here = {scenes[sc][i]["source"] for i in ids}
+                    if sources_here - audited:
                         self.audit.add(k)
-                        audited.add(source)
+                        audited.update(sources_here)
             print("New GRPO tasks", name, count, "commands", len(scenes), "buildings",
                   sum(map(len, plan)), "microbatches", flush=True)
         write(out, self.plans)
@@ -112,7 +155,7 @@ class ExtraTasks:
     def backward(self, model, tokenizer, step, register, encode, audit):
         evidence = []
         for name, (scenes, memories) in self.sources.items():
-            direct = name == "reverie"
+            direct = name in LOCALIZE
             policy = self.policies[name]
             for sc, ids in self.plans[name][step-1]:
                 memory = memories[sc]
@@ -150,7 +193,7 @@ class ExtraTasks:
             if final:
                 expected = sum(map(len, self.sources[name][0].values()))
                 if (result["groups"] != expected or result["poses"] != expected + result["multi"]
-                        or result["direct_object"] != (expected if name == "reverie" else 0)
+                        or result["location_only"] != (expected if name in LOCALIZE else 0)
                         or any(self.pending.values()) or result["unreachable"]):
                     raise ValueError("Incomplete or unreachable extra policy groups")
             stats[name] = dict(**result, extra_weight=SCALE_WEIGHT, normalizer=self.expected[name])

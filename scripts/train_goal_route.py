@@ -516,6 +516,9 @@ def fit(args, cfg, model, tokenizer):
     if args.reverie:
         from goal_route_tasks import object_goals
         sources["reverie"] = object_goals(args.reverie, maps, samples), maps
+    if args.segments:
+        from goal_route_tasks import segment_goals
+        sources["segment"] = segment_goals(args.segments, maps, samples), maps
     if args.landmarks or args.paired_goals:
         checks = {}
         if args.landmarks:
@@ -636,7 +639,7 @@ def fit(args, cfg, model, tokenizer):
         if reinforcement is not None:
             counts = reinforcement.stats()
             if (counts["groups"] != seen.total() or counts["poses"] != seen.total()+counts["multi"]
-                    or counts["direct_object"] or counts["unreachable"]):
+                    or counts["location_only"] or counts["unreachable"]):
                 raise ValueError("Incomplete departure policy groups")
             report["departure_grpo"] = counts
             report["grpo_sources"] = {s: reinforcement.stats(s) for s in seen}
@@ -693,6 +696,7 @@ def main():
     scale.add_argument("--scale", type=Path, help="Additional train-only ScaleVLN grounding data")
     scale.add_argument("--scale-grpo", type=Path, help="Run branches on audited ordered ScaleVLN tasks")
     parser.add_argument("--reverie", type=Path, help="Verified training-only REVERIE object commands")
+    parser.add_argument("--segments", type=Path, help="Training-only aligned intermediate locations")
     parser.add_argument("--scale-roster", type=Path,
                         help="Verify an audited export against the independently saved training ID list")
     parser.add_argument("--landmarks", action="store_true",
@@ -708,7 +712,7 @@ def main():
     args = parser.parse_args()
     if args.scale_roster and (not (args.scale or args.scale_grpo) or not args.scale_roster.is_file()):
         parser.error("An approved ScaleVLN roster needs its training export and a readable file")
-    if (args.scale_grpo or args.reverie) and not args.departure_grpo:
+    if (args.scale_grpo or args.reverie or args.segments) and not args.departure_grpo:
         parser.error("New on-policy tasks require departure GRPO")
     if args.transfer_rxr_config and not (args.epochs and args.transfer_rxr_config.is_file()):
         parser.error("Transfer validation needs training and an RxR scoring config")

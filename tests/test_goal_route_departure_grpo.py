@@ -62,7 +62,7 @@ def test_training_path_accepts_new_scene_without_human_trajectory(monkeypatch, e
         assert proof[key]["correct"] == expected.tolist()
     counts = training.stats()
     assert counts["groups"] == 2 and counts["poses"] == 2 + counts["multi"]
-    assert counts["expected_draws"] == 6 and counts["direct_object"] == 2 * endpoint_only
+    assert counts["expected_draws"] == 6 and counts["location_only"] == 2 * endpoint_only
     grad = model.navigation.query[-1].weight.grad
     assert grad is not None and grad.isfinite().all()
     assert model.navigation.count.weight.grad is None

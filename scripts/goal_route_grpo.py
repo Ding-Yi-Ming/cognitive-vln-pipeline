@@ -40,7 +40,7 @@ def exact_credit(p, q, draws):
 
 
 def goal_credit(scores, nearby, sites, *, audit, draws=DRAWS):
-    """One loss per pose. Use raw node mass for instance-specific object tasks."""
+    """One loss per pose. Use raw node mass for auxiliary localization tasks."""
     legal = scores.isfinite()
     if nearby is None:
         logits = scores.float()
@@ -113,7 +113,7 @@ def decision_credit(model, state, nearby, sites, *, audit, draws):
         both = torch.where(revised["reachable"], .5 * (loss[owner] + last), loss[owner])
         loss = loss.index_copy(0, owner, both)
     counters = dict(groups=torch.ones_like(moved), multi=moved, poses=1 + moved.long(),
-                    direct_object=torch.full_like(moved, direct),
+                    location_only=torch.full_like(moved, direct),
                     unreachable=~initial["reachable"], lost_access=~final["reachable"],
                     first_ok=initial["correct"], final_ok=final["correct"],
                     lost=initial["correct"] & ~final["correct"],
@@ -198,6 +198,6 @@ class DepartureGRPO:
             for key in ("p", "mixed", "recovery", "alternatives"):
                 if values:
                     values[name + "_" + key] /= values["groups"]
-        direct = values and values["groups"] == values["direct_object"]
+        direct = values and values["groups"] == values["location_only"]
         return dict(**values, expected_draws=self.draws, temperature=1. if direct else MASS_TEMP,
                     weight=WEIGHT, recovery_weight=RESCUE)
