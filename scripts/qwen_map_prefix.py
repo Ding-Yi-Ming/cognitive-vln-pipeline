@@ -6,9 +6,31 @@ Use the model's own projections, rotary embeddings, kernels and decoder blocks.
 The cache belongs to one encoded scene and must stay attached to autograd.
 """
 
+from typing import NamedTuple
+
 import torch
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
+
+
+class ActivationLimits(NamedTuple):
+    map_rows: int
+    sequence_tokens: int
+    replicated_rows: int
+
+
+def activation_limits(device):
+    """Choose what to retain for backward within the training process's GPU budget.
+
+    The map itself is shared. Full-attention K/V grows with map rows times
+    batch size, while the instruction and action activations grow with the
+    number of padded suffix tokens. Check both before retaining the suffix.
+    """
+    if device.type == "cuda":
+        capacity = torch.cuda.get_device_properties(device).total_memory
+        if capacity * torch.cuda.get_per_process_memory_fraction(device.index) >= 60 * 2**30:
+            return ActivationLimits(11000, 12500, 130000)
+    return ActivationLimits(4800, 8000, 80000)
 
 
 def checkpoint_map(qwen, values):
@@ -99,9 +121,13 @@ def from_map(qwen, cache, x):
             return x + block.mlp(block.post_attention_layernorm(x))
         raise ValueError(f"Unsupported Qwen layer {block.layer_type}")
 
-    large = start + len(x) * x.size(1) > 8000 or start * len(x) > 80000
+    recompute = False
+    if torch.is_grad_enabled():
+        limits = activation_limits(x.device)
+        recompute = (start + len(x) * x.size(1) > limits.sequence_tokens
+                     or start * len(x) > limits.replicated_rows)
     for block in qwen.layers:
-        if large and torch.is_grad_enabled():
+        if recompute:
             x = checkpoint(step, x, block, use_reentrant=False)
         else:
             x = step(x, block)

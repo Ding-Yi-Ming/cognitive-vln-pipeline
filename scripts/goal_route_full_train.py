@@ -56,8 +56,25 @@ def restore_full(model, opt, saved):
     opt.load_state_dict(current)
 
 
+def update_probe(p, rows=None):
+    """Check for a representable update at a position receiving a gradient."""
+    def values(x):
+        return x if rows is None else x.index_select(0, rows)
+
+    before = values(p.detach()).clone()
+    grad = values(p.grad).abs()
+
+    def measure():
+        # The largest gradient need not produce the largest AdamW step. That
+        # single element can even round back to the same FP32 value.
+        diff = (values(p.detach()) - before).abs()
+        return float(diff.masked_fill(grad == 0, 0).amax()), float(grad.amax())
+
+    return measure
+
+
 def audit_parameters(model, ids):
-    """Sample the highest-gradient element of each block before the actual step."""
+    """Audit each probe tensor, limiting embeddings to this batch's vocabulary."""
     q = model.qwen
     probes = {f"layers.{i}": b.mlp.down_proj.weight for i, b in enumerate(q.layers)}
     probes["norm"] = q.norm.weight
@@ -71,18 +88,12 @@ def audit_parameters(model, ids):
     for name, p in {**probes, **other}.items():
         if p.grad is None:
             raise ValueError(f"Missing gradient for {name}")
-        if name == "embed_tokens":
-            rows = ids.flatten()
-            local = p.grad[rows].abs().argmax()
-            i = rows[local // p.size(1)] * p.size(1) + local % p.size(1)
-        else:
-            i = p.grad.abs().argmax()
-        samples[name] = (p, i, p.detach().flatten()[i].clone(), p.grad.flatten()[i].abs())
+        samples[name] = update_probe(p, ids.unique() if name == "embed_tokens" else None)
 
     def check():
         lang, delta = {}, {}
-        for name, (p, index, before, grad) in samples.items():
-            change = float((p.detach().flatten()[index] - before).abs())
+        for name, measure in samples.items():
+            change, grad = measure()
             if not (0 < change < math.inf and 0 < float(grad) < math.inf):
                 raise ValueError(f"Invalid update for {name}: {change}, {grad}")
             if name in probes:

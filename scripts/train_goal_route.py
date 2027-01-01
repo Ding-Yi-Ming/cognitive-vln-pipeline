@@ -1,11 +1,17 @@
 """Adapt the B navigation weights to one ordered route on verified maps."""
 
 import argparse
+import gzip
+import json
 import math
+import os
 import random
+import subprocess
 import tempfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from time import perf_counter
 
@@ -86,36 +92,86 @@ def evaluation_starts(model, tokenizer, scene, group, entries):
                   model.bank.rows[scene, e["id"]][0][0]) for e in group]
 
 
+def validation_scene(cfg, model, tokenizer, sc, group, entries):
+    graph, memory = read_map(cfg, sc)
+    encoded = encode(model, memory)
+    if entries is None:
+        if any(set(e) != {"id", "text", "node", "orientation"} for e in group):
+            raise ValueError("Unexpected fields in RxR inference inputs")
+        register(model, tokenizer, sc, [(e["id"], e["text"]) for e in group])
+        starts = [Start(e["id"], e["node"], e["orientation"], model.bank.rows[sc, e["id"]][0][0])
+                  for e in group]
+    else:
+        starts = evaluation_starts(model, tokenizer, sc, group, entries)
+    rows = []
+    for batch in [starts[:1], starts[1:32], *(starts[i:i+32] for i in range(32, len(starts), 32))]:
+        if not batch:
+            continue
+        for site, run in zip(batch, run_plan(model, encoded, graph, batch), strict=True):
+            if ("ranking" in run or run.get("policy_calls", 0) > 1
+                    or site.eid != run["episode"] or (not run["nodes"]) != (site.node is None)
+                    or (run["nodes"] and graph.ids[site.node] != run["nodes"][0])):
+                raise ValueError("Expected one unranked plan from the verified start")
+            rows.append(dict(scene=sc, **run))
+    model.bank.rows.clear()
+    return rows
+
+
 @torch.inference_mode()
-def evaluate(cfg, model, tokenizer, out):
+def evaluate(cfg, model, tokenizer, out, *, split="val_unseen"):
     model.eval()
     start = perf_counter()
-    prompts, entries = evaluation_roster(cfg, "val_unseen")
+    prompts, entries = evaluation_roster(cfg, split)
+    expected = {"val_unseen": 1839, "val_seen": 778}[split]
+    if split == "val_seen":
+        train = read(Path(cfg["run"]) / "graphs.json")["splits"]["train"]
+        if not set(prompts) <= set(train):
+            raise ValueError("Unexpected building in the seen validation split")
     traces = []
     for sc, group in sorted(prompts.items()):
-        exit_if_paused(out.parent)
-        graph, memory = read_map(cfg, sc)
-        encoded = encode(model, memory)
-        starts = evaluation_starts(model, tokenizer, sc, group, entries)
-        for batch in [starts[:1], starts[1:32], *(starts[i:i+32] for i in range(32, len(starts), 32))]:
-            if not batch:
-                continue
-            runs = run_plan(model, encoded, graph, batch)
-            for run in runs:
-                if "ranking" in run or run.get("policy_calls", 0) > 1:
-                    raise ValueError("Expected one plan without candidate ranking")
-                traces.append(dict(scene=sc, **run))
-        model.bank.rows.clear()
-        del graph, memory, encoded
-        print("R2R", sc, len(traces), round(perf_counter()-start, 1), flush=True)
-    metrics = score_runs(cfg, traces, "val_unseen", out)
-    if len(plan_outcomes(out)) != metrics["episodes"] or len(traces) != 1839:
-        raise ValueError("Expected the full unseen validation roster")
+        exit_if_paused(out.parent if split == "val_unseen" else out.parent.parent)
+        traces.extend(validation_scene(cfg, model, tokenizer, sc, group, entries))
+        if split == "val_unseen":
+            print("R2R", sc, len(traces), round(perf_counter()-start, 1), flush=True)
+    metrics = score_runs(cfg, traces, split, out)
+    if not len(plan_outcomes(out)) == metrics["episodes"] == len(traces) == expected:
+        raise ValueError(f"Incomplete {split} validation roster")
     write(out / "metrics.json", metrics)
     print("Validation", metrics["counts"], metrics["spl"], metrics["ndtw"],
           "waypoints", metrics["waypoint_commands"], "max GiB",
           round(torch.cuda.max_memory_allocated() / 2**30, 3), flush=True)
     return metrics
+
+
+@torch.inference_mode()
+def evaluate_transfer(cfg, model, tokenizer, out, rxr_config):
+    """Run both transfer splits on the finalized weights during checkpoint I/O."""
+    from c8_rxr_validation import input_pool, SIZE
+
+    model.eval()
+    start = perf_counter()
+    folder = out / "after"
+    dest = folder / "rxr-en"
+    dest.mkdir(parents=True, exist_ok=False)
+    prompts = read(input_pool(cfg) / "inputs.json")
+    splits = read(Path(cfg["run"]) / "graphs.json")["splits"]
+    if set(prompts) != set(splits["val_unseen"]) or sum(map(len, prompts.values())) != SIZE:
+        raise ValueError("Incomplete RxR validation roster")
+    for sc, group in sorted(prompts.items()):
+        exit_if_paused(out)
+        rows = validation_scene(cfg, model, tokenizer, sc, group, None)
+        with gzip.open(dest / f"{sc}.jsonl.gz", "wt", compresslevel=2) as f:
+            for r in rows:
+                print(json.dumps(r, allow_nan=False, separators=(",", ":")), file=f)
+    subprocess.run([cfg["data"]["simulator"], "scripts/c8_rxr_validation.py", str(dest),
+                    str(rxr_config)], check=True, env={**os.environ, "PYTHONPATH": str(Path.cwd())})
+    metrics = read(dest / "result.json")["all"]
+    if metrics["n"] != SIZE:
+        raise ValueError("Incomplete RxR results")
+    print("after rxr-en", metrics["counts"], "seconds", round(perf_counter()-start, 1), flush=True)
+    start = perf_counter()
+    metrics = evaluate(cfg, model, tokenizer, folder / "val_seen", split="val_seen")
+    print("after val_seen", metrics["counts"], "seconds", round(perf_counter()-start, 1), flush=True)
 
 
 def demonstrations(inputs, cfg, folder, roster, *, out):
@@ -353,6 +409,19 @@ def save_checkpoint(path, snapshot, improved):
             best.replace(path.with_name("best.pt"))
 
 
+def finalize_epoch(save, transfer):
+    """Join the writer even when validation fails. No updates during either task."""
+    if transfer is None:
+        save()
+        return
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(save)
+        try:
+            transfer()
+        finally:
+            pending.result()
+
+
 def fit(args, cfg, model, tokenizer):
     out = args.out
     opt = optimizer(model)
@@ -496,9 +565,21 @@ def fit(args, cfg, model, tokenizer):
             snapshot["full_qwen"] = hasattr(model, "qwen")
             snapshot["weights"] = {k: v for k, v in snapshot["weights"].items()
                                    if not k.startswith("lower.")}
-        save_checkpoint(path, snapshot, improved)
         report.update(rank=rank, best=best)
-        write(out / f"epoch-{epoch:02}" / "training.json", report)
+
+        def save():
+            started_save = perf_counter()
+            save_checkpoint(path, snapshot, improved)
+            report["save_seconds"] = perf_counter() - started_save
+            write(out / f"epoch-{epoch:02}" / "training.json", report)
+            print("Checkpoint seconds", round(report["save_seconds"], 1), flush=True)
+
+        transfer = None
+        if args.transfer_rxr_config and epoch == args.epochs:
+            opt.zero_grad(set_to_none=True)
+            torch.cuda.synchronize()
+            transfer = partial(evaluate_transfer, cfg, model, tokenizer, out, args.transfer_rxr_config)
+        finalize_epoch(save, transfer)
 
 
 def main():
@@ -523,7 +604,11 @@ def main():
                         help="Compare final actions after on-policy intermediate decisions")
     parser.add_argument("--history", choices=("teacher", "policy"))
     parser.add_argument("--epochs", type=int, default=0)
+    parser.add_argument("--transfer-rxr-config", type=Path,
+                        help="Score RxR-English and R2R seen during the final checkpoint write")
     args = parser.parse_args()
+    if args.transfer_rxr_config and not (args.full_qwen and args.epochs and args.transfer_rxr_config.is_file()):
+        parser.error("Transfer validation needs a full Qwen training run and an RxR scoring config")
     if args.fork and (not args.qwen or not args.epochs or not (args.out / "latest.pt").is_file()
                       or (args.out / "best.pt").exists()):
         parser.error("Fork a shared Qwen checkpoint in a fresh output folder")

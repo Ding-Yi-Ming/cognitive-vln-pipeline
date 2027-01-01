@@ -1,5 +1,6 @@
 """Causality, trainable map prefix and the full decision pathway."""
 
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -7,9 +8,94 @@ import torch
 from torch import nn
 
 import goal_route_decision as decision
+import qwen_map_prefix
+import train_goal_route as training
 from goal_route_decision import FullQwenPolicy, pack_steps, teacher_points, transfer_key
+from goal_route_full_train import update_probe
 from qwen_map_prefix import checkpoint_map, from_map
 from test_keypoint_world import scene
+
+
+def test_step_probe_tracks_only_active_positions_even_if_peak_rounds_away():
+    p = nn.Parameter(torch.ones(3, 3))
+    p.grad = torch.tensor([[3., 2., 0.], [4., 0., 0.], [9., 0., 0.]])
+    measure = update_probe(p, torch.tensor([0, 1]))
+    with torch.no_grad():
+        p[1, 0] += 1.e-10  # No representable change at maximum gradient.
+        p[0, 2] += 1.      # No gradient.
+        p[2, 0] += 1.      # Outside the audited rows.
+    assert measure() == (0., 4.)
+    with torch.no_grad():
+        p[0, 1] += .125
+    assert measure() == (.125, 4.)
+
+
+def test_final_validation_overlaps_save_and_joins_on_failure(tmp_path):
+    started, release = Event(), Event()
+    latest = tmp_path / "latest.pt"
+
+    def save():
+        started.set()
+        assert release.wait(5)
+        training.save_checkpoint(latest, {"epoch": 4}, True)
+
+    def transfer():
+        assert started.wait(5)
+        release.set()
+        raise ValueError("score failed")
+
+    with pytest.raises(ValueError, match="score failed"):
+        training.finalize_epoch(save, transfer)
+    assert latest.samefile(tmp_path / "best.pt")
+    assert torch.load(latest, weights_only=True)["epoch"] == 4
+
+    def broken():
+        raise OSError("write failed")
+
+    with pytest.raises(OSError, match="write failed"):
+        training.finalize_epoch(broken, lambda: None)
+
+
+def test_shared_validation_batches_keep_every_start_and_reject_extra_rxr_fields(monkeypatch):
+    model = SimpleNamespace(bank=SimpleNamespace(rows={}))
+    starts = [SimpleNamespace(eid=i, node=i) for i in range(65)]
+    batches = []
+    graph = SimpleNamespace(ids=list(range(65)))
+    monkeypatch.setattr(training, "read_map", lambda *args: (graph, None))
+    monkeypatch.setattr(training, "encode", lambda *args: None)
+    monkeypatch.setattr(training, "evaluation_starts", lambda *args: starts)
+
+    def plan(net, encoded, g, batch):
+        batches.append(len(batch))
+        return [dict(episode=s.eid, nodes=[s.node]) for s in batch]
+
+    monkeypatch.setattr(training, "run_plan", plan)
+    rows = training.validation_scene({}, model, None, "s", [], {})
+    assert batches == [1, 31, 32, 1]
+    assert [r["episode"] for r in rows] == list(range(65))
+    with pytest.raises(ValueError, match="Unexpected fields"):
+        training.validation_scene({}, model, None, "s",
+                                  [dict(id=1, text="go", node=0, orientation=[], goal=2)], None)
+
+
+def test_activation_limits_follow_the_process_budget(monkeypatch):
+    device = torch.device("cuda:0")
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda d: SimpleNamespace(total_memory=80 * 2**30))
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda d: .45)
+    small = qwen_map_prefix.activation_limits(device)
+
+    def fraction(index):
+        assert index in (0, None)
+        return .8
+
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", fraction)
+    large = qwen_map_prefix.activation_limits(device)
+    assert large == qwen_map_prefix.activation_limits(torch.device("cuda"))
+    assert small == qwen_map_prefix.activation_limits(torch.device("cpu"))
+    assert small.map_rows < 7000 < large.map_rows < 13138
+    assert small.sequence_tokens < 9500 < large.sequence_tokens
+    assert small.replicated_rows < 7000 * 15 < large.replicated_rows < 13138 * 15
 
 
 def test_packed_commands_and_poses_never_include_the_terminal_label():
@@ -113,6 +199,9 @@ def test_qwen_shared_map_matches_full_forward_and_backward(monkeypatch, recomput
     reference = model(inputs_embeds=full, use_cache=False).last_hidden_state[:, 11:]
     if recompute:
         _, cache = checkpoint_map(model, prefix)
+        # Force suffix replay on the tiny model, too.
+        monkeypatch.setattr(qwen_map_prefix, "activation_limits",
+                            lambda d: qwen_map_prefix.ActivationLimits(1, 1, 1))
     else:
         cache = model(inputs_embeds=prefix, use_cache=True).past_key_values
     actual = from_map(model, cache, suffix)

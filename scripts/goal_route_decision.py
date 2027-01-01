@@ -20,7 +20,7 @@ from keypoint_ordered import poses, reachable_sites
 from keypoint_plan import PlanContext, RoutePolicy, departure
 from keypoint_world import AlongRoute
 from keypoint_yaw import body_in_map
-from qwen_map_prefix import checkpoint_map, from_map
+from qwen_map_prefix import activation_limits, checkpoint_map, from_map
 
 
 def teacher_points(targets):
@@ -96,7 +96,7 @@ class FullQwenPolicy(nn.Module):
         # physical rows are selectable. A fresh graph is made at each update.
         with torch.autocast(m.xyz.device.type, dtype=torch.bfloat16, enabled=m.xyz.is_cuda):
             values = self.project(m.local)[None]
-            if len(m.local) > 4800 and torch.is_grad_enabled():
+            if torch.is_grad_enabled() and len(m.local) > activation_limits(values.device).map_rows:
                 hidden, cache = checkpoint_map(self.qwen, values)
             else:
                 result = self.qwen(inputs_embeds=values, use_cache=True)
