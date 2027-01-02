@@ -414,7 +414,7 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
                 if z and [int(start_row.words[j-1]) for j in z["positions"]] != z["tokens"]:
                     raise ValueError("Misaligned landmark span in training batch")
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            with map_read(model.reader, named or bool(spatial)) as projections:
+            with map_read(model.reader, named or (audit and bool(spatial))) as projections:
                 state = model(encoded, starts)
             forks = [(i, samples[eid][1]["fork"]) for i, eid in enumerate(batch)
                      if "fork" in samples[eid][1]]
@@ -429,12 +429,17 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
                     proof["landmarks"] = examples
                 del grounding_loss
             if spatial:
-                phrase_loss, examples = referent_loss(
-                    projections, rows, len(memory.ids), audit=audit, records=spatial)
+                from goal_route_locations import localize
+                phrase_loss, examples = localize(model, state, rows, audit=audit)
                 loss = loss + .25 * phrase_loss
-                stats["map_words"] = phrase_loss.detach()
+                stats["phrase_sites"] = phrase_loss.detach()
                 if audit:
-                    proof["map_words"] = examples
+                    proof["phrase_sites"] = examples
+                    # Log attention on exactly the former probe for comparison.
+                    # Only the shared physical-site pointer trains on dense labels.
+                    with torch.no_grad():
+                        _, proof["map_words"] = referent_loss(
+                            projections, rows, len(memory.ids), audit=True, records=spatial)
                 del phrase_loss
             del projections
             if any("co_start" in r for r in rows):

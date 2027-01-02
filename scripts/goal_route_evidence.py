@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 
 import torch
 from goal_route_dagger import contrast_loss
+from goal_route_locations import SiteTargets
 from prepare_goal_precision import fingerprint
 
 
@@ -183,6 +184,7 @@ def attach_evidence(maps, samples, folder, human, tokenizer):
         labels = read(path)
         if labels.keys() != group.keys():
             raise ValueError("Evidence inventory differs from human training IDs")
+        mapper = SiteTargets(maps[sc])
         encoded = tokenizer(
             [r["text"] for r in group.values()],
             add_special_tokens=True,
@@ -193,6 +195,7 @@ def attach_evidence(maps, samples, folder, human, tokenizer):
             group.items(), encoded["input_ids"], encoded["offset_mapping"], strict=True
         ):
             dropped = attach_row(row, labels[eid], ids, offsets, maps[sc].index, len(maps[sc].ids))
+            mapper.attach(row)
             cues, plans = row["cues"], row["plans"]
             flags = summarize(cues, plans)
             for key in ("total", row["source"]):
