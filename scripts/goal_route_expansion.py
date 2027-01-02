@@ -1,4 +1,4 @@
-"""Continue the best fusion policy using only the independent training releases."""
+"""Supervised-only continuation of the best fusion policy on independent commands."""
 
 import argparse
 import copy
@@ -16,7 +16,6 @@ from cognitive_vln.map_policy.rollout import Start
 from goal_route_changes import outcomes
 from goal_route_evidence import positions
 from goal_route_expansion_data import load_external
-from goal_route_grpo import DRAWS, DepartureGRPO, decision_credit
 from goal_route_locations import localize
 from goal_route_precision import load_optimizer, stop_competition, supervised_geometry
 from goal_route_referents import map_read, referent_loss
@@ -114,31 +113,25 @@ def route_objective(model, state, rows, selected, sites, nearby, audit):
             setattr(sub, key, value.index_select(0, owner))
     targets = pad_sequence([torch.tensor(rows[i]["labels"]) for i in use],
                            batch_first=True, padding_value=-1).to(sites.device)
-    # The auxiliary event head stores its training trace only in train mode.
-    # The on-policy forward pass and its reuse for grounding stay dropout-free.
-    model.navigation.train()
-    try:
-        loss, terms, proof = model.objective(sub, targets, targets[..., None], sites[owner],
-                                              audit=audit, nearby=nearby)
-    finally:
-        model.eval()
+    loss, terms, proof = model.objective(sub, targets, targets[..., None], sites[owner],
+                                         audit=audit, nearby=nearby)
     if audit:
         proof.update(indices=use, labels=targets.tolist())
     return loss * len(use) / len(rows), terms, proof
 
 
-def step_loss(model, tokenizer, m, records, selected, policy, audit=False):
+def step_loss(model, tokenizer, m, records, selected, audit=False):
+    """Teacher targets only. Closed-loop inference runs separately on the fixed sample."""
     starts, sites, rows = inputs(model, tokenizer, m, records)
     is_object = rows[0]["group"] == "reverie"
     if any((r["group"] == "reverie") != is_object for r in rows):
         raise ValueError("Mixed maps or target types")
-    model.eval()
+    model.train()
+    model.lower.eval()
     nearby = supervised_geometry(m, model.training_radius)
-    # Observe the actual deployed choice, but award only precise verified sites.
-    rollout = None if is_object else policy._nearby(m, sites.device, model.radius)
     named = any("landmark" in r for r in rows)
     encoded = encode(model, m)
-    with torch.autocast("cuda", dtype=torch.bfloat16):
+    with torch.autocast(m.xyz.device.type, enabled=m.xyz.is_cuda, dtype=torch.bfloat16):
         with map_read(model.reader, named) as projections:
             state = model(encoded, starts)
         if is_object:
@@ -150,34 +143,27 @@ def step_loss(model, tokenizer, m, records, selected, policy, audit=False):
         words, phrases = localize(model, state, rows, audit=audit)
         landmark, nouns = (referent_loss(projections, rows, len(m.ids), audit=audit)
                            if named else (goal.new_zeros(()), []))
-    rl, counters, credit = decision_credit(model, state, rollout, sites, audit=audit, draws=DRAWS)
-    with torch.autocast("cuda", dtype=torch.bfloat16):
         route, terms, trace = route_objective(model, state, rows, selected, sites, nearby, audit)
     sft = goal + .5 * competition.mean() + .25 * (words + landmark) + route
     stats = dict(goal=goal.detach(), competition=competition.mean().detach(), phrase=words.detach(),
-                 landmark=landmark.detach(), route_aux=route.detach(), grpo=rl.detach(), sft=sft.detach())
+                 landmark=landmark.detach(), route_aux=route.detach(), sft=sft.detach())
     proof = {}
     if audit:
-        if credit["here"] != [int(m.index.column[r["start"]]) for r in rows]:
-            raise ValueError("The departure policy saw a different pose")
-        for i, line in enumerate(credit["sites"]):
+        if state.here.tolist() != [int(m.index.column[r["start"]]) for r in rows]:
+            raise ValueError("The teacher read a different starting pose")
+        for i, line in enumerate(sites.tolist()):
             good = set(line) - {-1}
             if good != {int(m.index.column[p]) for p in rows[i]["stops"]}:
-                raise ValueError("Credit target changed")
-            for stage in ("initial", "final"):
-                result = credit[stage]
-                if result["correct"][i] != (result["greedy"][i] in good):
-                    raise ValueError("Credit outside the strict stop set")
-            path = [credit["here"][i], *credit["prefixes"][i], credit["final"]["greedy"][i]]
-            for a, b in zip(path, path[1:]):
-                if a != b and m.index.path(m.index.rows[a], m.index.rows[b])[-1] != m.index.rows[b]:
-                    raise ValueError("Unexecutable rollout")
+                raise ValueError("Teacher target changed")
+            if checks["hit"][i] != (checks["chosen"][i] in good):
+                raise ValueError("Competition target outside strict stop set")
         proof = dict(scene=m.scene, inputs=[dict(id=r["id"], source=r["group"], text=r["text"],
                      rotation=r["rotation"], start=r["start"], stops=r["stops"],
                      route=r.get("route"), source_id=r["source_id"]) for r in rows],
-                     grpo=credit, teacher=checks, phrases=phrases, landmarks=nouns,
-                     route=trace, losses={k: float(v) for k, v in (stats | terms).items()})
-    return sft + rl, stats, counters, proof
+                     sites=sites.tolist(), teacher=checks, phrases=phrases, landmarks=nouns,
+                     route=trace, losses={k: float(v) for k, v in stats.items()},
+                     route_terms={k: float(v) for k, v in terms.items()})
+    return sft, stats, proof
 
 
 def batch_plan(pool, memory, seed):
@@ -268,12 +254,12 @@ def fit(model, tokenizer, opt, pool, memory, out, seed, counts, monitor=None):
         raise ValueError("Missing executable ordered path supervision")
     batches = batch_plan(pool, memory, seed)
     write(out / "batches.json", dict(steps=batches, full_route_ids=sorted(selected)))
-    print("External only", dict(counts), "steps", len(batches), "balanced full paths",
+    print("Supervised only", dict(counts), "steps", len(batches), "balanced full paths",
           len(selected), "teacher", model.training_radius, "inference", model.radius, flush=True)
     params = dict(map=model.map_encoder.geometry.weight, reader=model.reader.spatial[0].weight,
                   pointer=model.navigation.query[-1].weight)
-    policy = DepartureGRPO()
-    seen, audited, totals, losses = Counter(), set(), {}, {}
+    seen, audited, losses = Counter(), set(), {}
+    n = 0
     started = perf_counter()
     for step, parts in enumerate(batches, 1):
         exit_if_paused(out)
@@ -288,8 +274,7 @@ def fit(model, tokenizer, opt, pool, memory, out, seed, counts, monitor=None):
             if any("landmark" in r for r in rows):
                 tags.add("landmark")
             audit = bool(tags - audited) or (step in {len(batches)//2, len(batches)} and not proofs)
-            loss, stats, credit, proof = step_loss(model, tokenizer, memory[sc], rows,
-                                                   selected, policy, audit)
+            loss, stats, proof = step_loss(model, tokenizer, memory[sc], rows, selected, audit)
             # Reduce influence of provisional, automatically labelled maps.
             confidence = .5 if rows[0]["source"] == "auto" else 1.
             (loss * (confidence * len(ids) / size)).backward()
@@ -299,8 +284,7 @@ def fit(model, tokenizer, opt, pool, memory, out, seed, counts, monitor=None):
                 audited.update(tags)
             seen.update(r["group"] for r in rows)
             seen["ordered"] += sum(r["id"] in selected for r in rows)
-            for key, value in credit.items():
-                totals[key] = totals.get(key, 0.) + value.float()
+            n += len(rows)
             for key, value in stats.items():
                 losses[key] = losses.get(key, 0.) + value.float() * len(ids)
         if proofs:
@@ -314,10 +298,9 @@ def fit(model, tokenizer, opt, pool, memory, out, seed, counts, monitor=None):
             print("Audited", step, sorted(audited), "updates", updates, flush=True)
             del before, language
         if step in (1, 5, 20, len(batches)) or step % 50 == 0:
-            n = int(totals["groups"])
             stats = {k: round(float(v)/n, 6) for k, v in losses.items()}
             report = dict(steps=step, batches=len(batches), seen=dict(seen), losses=stats,
-                          grpo={k: float(v) for k, v in totals.items()}, draws=DRAWS,
+                          training="supervised_only", commands=n,
                           teacher_m=model.training_radius, inference_m=model.radius,
                           seconds=round(perf_counter()-started, 1),
                           peak_gib=round(torch.cuda.max_memory_allocated()/2**30, 2))
@@ -328,9 +311,8 @@ def fit(model, tokenizer, opt, pool, memory, out, seed, counts, monitor=None):
             opt.zero_grad(set_to_none=True)
             monitor(step, step == len(batches))
     if (any(seen[k] != counts[k] for k in ("scale_prior", "scale_extra", "reverie"))
-            or n != counts["total"] or seen["ordered"] != len(selected)
-            or int(totals["unreachable"]) or int(totals["location_only"]) != counts["reverie"]):
-        raise ValueError("Not every authorized command received supervision and policy credit")
+            or n != counts["total"] or seen["ordered"] != len(selected)):
+        raise ValueError("Not every authorized command received supervision")
     return report
 
 
@@ -375,7 +357,8 @@ def run(g, base, out, epoch):
             or read(initial / "inventory.json")["counts"] != counts):
         raise ValueError("Probe identities or training roster changed")
     write(out / "sample-0000.json", baseline)
-    write(out / "inventory.json", dict(counts=counts, teacher_m=TRAIN_SUCCESS_M, official_m=model.radius,
+    write(out / "inventory.json", dict(training="supervised_only", counts=counts,
+          teacher_m=TRAIN_SUCCESS_M, official_m=model.radius,
           rates={v["name"]: v["lr"] for v in opt.param_groups}, seed=seed,
           parent=str(parent / "best.pt"), parent_rank=best, data=[str(d) for d in folders]))
     (out / "data.exit").write_text("0\n")

@@ -21,6 +21,39 @@ def test_only_training_metadata_adapts_scale_object_names():
     assert new["texts"][1] == labels[1] and idx["texts"] == labels
 
 
+def test_external_training_only_differentiates_supervised_losses(monkeypatch):
+    import goal_route_expansion as expansion
+    from test_goal_route import make
+
+    model, state = make(radius=3.)
+    model.use_precision()
+    model.lower = torch.nn.Identity()
+    memory = state.map_memory
+    memory.scene, memory.ids = "scene", list(range(len(memory.xyz)))
+    rows = [dict(id=str(i), group="scale_prior", source_id=str(i), start=int(memory.rows[i]),
+                 text="Find the bed", rotation=[0., 0., 0., 1.], labels=[2],
+                 stops=[int(memory.rows[2])], cues=[]) for i in range(2)]
+    targets = torch.tensor([[2], [2]])
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Policy sampling or reward computation in a supervised step")
+
+    monkeypatch.setattr(expansion, "inputs", lambda *args: ([], targets, rows))
+    monkeypatch.setattr(expansion, "encode", lambda *args: memory)
+    monkeypatch.setattr(model, "forward", lambda *args: state)
+    monkeypatch.setattr(model, "plan", forbidden)
+    monkeypatch.setattr("goal_route_grpo.decision_credit", forbidden)
+    monkeypatch.setattr("goal_route_grpo.goal_credit", forbidden)
+    loss, terms, audit = expansion.step_loss(model, None, memory, rows, set(), audit=True)
+    expected = (terms["goal"] + .5 * terms["competition"]
+                + .25 * (terms["landmark"] + terms["phrase"]) + terms["route_aux"])
+    torch.testing.assert_close(loss.detach(), expected)
+    assert "grpo" not in audit and "grpo" not in terms
+    assert model.training and not model.lower.training
+    loss.backward()
+    assert model.navigation.query[-1].weight.grad.abs().max() > 0
+
+
 def test_old_and_new_scale_rows_share_a_strict_stop_without_replaying_a_duplicate(tmp_path):
     idx = SimpleNamespace(column={5: 1, 6: 0, 7: 2}, path=lambda a, b: [b])
     old = dict(row=1, scene="g", source="manual", text="Stop at the bed", ordered=False,
