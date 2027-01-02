@@ -134,6 +134,7 @@ def review(previous, run, epoch, demos, training):
     if (
         report["epoch"] != epoch
         or report["selection_m"] != TRAIN_SUCCESS_M
+        or report["inference_selection_m"] != report["eval_success_m"]
         or report["train_success_m"] != TRAIN_SUCCESS_M
         or report["eval_success_m"] != 3
         or not isfinite(report["losses"]["stop_competition"])
@@ -157,6 +158,7 @@ def review(previous, run, epoch, demos, training):
         evidence=proofs,
         validation=scores,
         supervised_only=supervised_only,
+        inference_selection_m=report["inference_selection_m"],
     )
     if (run / "training-sample.json").exists():
         record["training_sample"] = read(run / "training-sample.json")["counts"]

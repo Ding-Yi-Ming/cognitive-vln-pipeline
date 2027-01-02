@@ -388,11 +388,10 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
     # Keep the original update batch. Microbatch only for large maps.
     width = max(1, 48000 // len(memory.xyz))
     policy_map = DispatchMap(model, memory) if reinforcement is not None else None
-    # One static reachability mask across the supervised and policy reads of this building.
-    nearby = None
-    if model.precise:
-        nearby = (supervised_geometry(memory, model.radius) if reinforcement is None
-                  else reinforcement._nearby(memory, memory.xyz.device, model.radius))
+    # A fine teacher window must never be reused for a deployed policy decision.
+    nearby = supervised_geometry(memory, model.training_radius) if model.precise else None
+    policy_nearby = (reinforcement._nearby(memory, memory.xyz.device, model.radius)
+                     if reinforcement is not None else None)
     losses, proofs = {}, []
     inspect = dict(map=model.map_encoder.geometry.weight,
                    reader=model.reader.spatial[0].weight, route=model.navigation.query[-1].weight,
@@ -474,7 +473,7 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
         if reinforcement is not None:
             action = reinforcement.backward(model, memory, starts, labels[2], weight, policy_map,
                                              audit=audit, source=rows[0]["source"], peers=groups,
-                                             rooms=[r.get("room_pair") for r in rows], nearby=nearby)
+                                             rooms=[r.get("room_pair") for r in rows], nearby=policy_nearby)
             if audit:
                 proof["departure_grpo"] = action
         if audit:
@@ -612,7 +611,9 @@ def fit(args, cfg, model, tokenizer):
     else:
         split_pointer(model, opt)
     model.use_precision()
-    print("Precise selection", model.radius, "m. Learning rates",
+    if model.training_radius != TRAIN_SUCCESS_M or model.radius != cfg["navigation"]["success_m"]:
+        raise ValueError("Stop supervision or inference window differs from configuration")
+    print("Teacher selection", model.training_radius, "m. Inference selection", model.radius, "m. Learning rates",
           {g["name"]: g["lr"] for g in opt.param_groups}, flush=True)
     if first > args.epochs:
         raise ValueError("No new training epochs requested")
@@ -802,10 +803,12 @@ def fit(args, cfg, model, tokenizer):
                       round(torch.cuda.max_memory_allocated()/2**30, 2), flush=True)
         if seen.total() != len(samples):
             raise ValueError("Epoch coverage mismatch")
+        # selection_m records the supervised competition window. Inference has its own field.
         report = dict(epoch=epoch, seen=dict(seen), forks=forks, losses=means, seconds=perf_counter()-started,
                       supervised_only=args.supervised_only,
                       train_success_m=TRAIN_SUCCESS_M, eval_success_m=cfg["navigation"]["success_m"],
-                      selection_m=model.radius, auxiliary_targets=inventory,
+                      selection_m=model.training_radius, inference_selection_m=model.radius,
+                      auxiliary_targets=inventory,
                       batches=len(order), peak_gib=torch.cuda.max_memory_allocated()/2**30,
                       rates={g["name"]: g["lr"] for g in opt.param_groups})
         if args.evidence:
@@ -858,7 +861,8 @@ def fit(args, cfg, model, tokenizer):
         if improved:
             best = rank
         snapshot = dict(epoch=epoch, weights=model.state_dict(), optimizer=opt.state_dict(), best=best,
-                        precision=report["precision"], selection_m=model.radius)
+                        precision=report["precision"], selection_m=model.training_radius,
+                        inference_selection_m=model.radius)
         report.update(rank=rank, best=best)
 
         def save():

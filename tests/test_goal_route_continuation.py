@@ -48,6 +48,7 @@ def test_three_dips_resume_latest_and_keep_both_records(tmp_path, monkeypatch, s
         if name == "collect":
             assert not supervised
             (run / "decisions").mkdir()
+            loop.replace(run / "decisions/policy.json", {"selection_m": 3.0})
             assert (run / "latest.pt").samefile(args[2])
             history.append(int(args[2].read_text()))
         if name == "fit":

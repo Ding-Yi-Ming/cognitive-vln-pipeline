@@ -1,4 +1,4 @@
-"""Train the actual stop choice, independently of the official scoring radius."""
+"""Train fine stop choices independently of the inference and evaluation radii."""
 
 import math
 from collections import Counter
@@ -31,7 +31,7 @@ def supervised_geometry(memory, radius):
 def stop_competition(scores, sites, nearby, *, audit=False):
     """Compare the best accepted action and strongest miss at each teacher pose.
 
-    The neighbourhood maps the raw predicted distribution to deployed action
+    The training neighbourhood maps the predicted distribution to action
     scores. It never expands the positive set, which uses surface distance to
     the original human goal. No route labels participate in choosing a stop.
     """

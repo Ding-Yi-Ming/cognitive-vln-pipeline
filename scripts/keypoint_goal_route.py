@@ -70,18 +70,21 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         width = config["model"]["hidden_dim"]
         self.revise = nn.Linear(width, width, bias=False)
         nn.init.zeros_(self.revise.weight)
-        self._original_radius = self.radius
         self.register_buffer("precise_stop", torch.tensor(False))
         self.precise = False
 
+    @property
+    def training_radius(self):
+        """The teacher compares fine stops. Inference always uses the configured navigation radius."""
+        return TRAIN_SUCCESS_M if self.precise else self.radius
+
     def use_precision(self, enabled=True):
-        """Only the decision window changes. The scorer keeps its original config."""
+        """Enable strict stop supervision without changing the planner on checkpoint load."""
         self.precise = bool(enabled)
         self.precise_stop.fill_(self.precise)
-        self.radius = TRAIN_SUCCESS_M if self.precise else self._original_radius
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
-        # Legacy checkpoints predate this setting. Preserve their execution policy.
+        # This buffer describes how the checkpoint was trained.
         state_dict.setdefault(prefix + "precise_stop", torch.tensor(False))
         super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
         self.use_precision(self.precise_stop.item())
@@ -213,7 +216,7 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
             from goal_route_precision import stop_competition
 
             if nearby is None:
-                nearby = decision_geometry(state.index, targets.device, self.radius)[1]
+                nearby = decision_geometry(state.index, targets.device, self.training_radius)[1]
             outcomes, choices_proof = stop_competition(reads.goal, sites[who], nearby, audit=audit)
             competition = reduce_states(outcomes)
         revised = current

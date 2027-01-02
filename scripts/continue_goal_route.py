@@ -205,7 +205,11 @@ def run_epoch(args, previous, epoch, status):
             print("Training rollouts", epoch - 1, training, flush=True)
             replace(
                 run / "parent-rollouts.json",
-                dict(epoch=epoch - 1, selection_m=TRAIN_SUCCESS_M, counts=training),
+                dict(
+                    epoch=epoch - 1,
+                    selection_m=read(decisions / "policy.json")["selection_m"],
+                    counts=training,
+                ),
             )
             replace(decisions / "done.exit", 0)
             replace(run / "collect.exit", 0)

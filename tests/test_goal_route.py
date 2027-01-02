@@ -11,11 +11,11 @@ from keypoint_ordered import metric_depth
 from test_keypoint_world import scene
 
 
-def make():
+def make(*, radius=0.5):
     torch.manual_seed(17)
     cfg = {"model": {"hidden_dim": 16, "attention_heads": 4, "dropout": 0.,
                      "text_dim": 16, "interaction_rounds": 1, "language_ffn_dim": 32},
-           "policy": {"route_slots": 7}, "navigation": {"success_m": .5}}
+           "policy": {"route_slots": 7}, "navigation": {"success_m": radius}}
     net = GoalRoutePolicy(cfg)
     m = scene()
     here = torch.tensor([0, 1])

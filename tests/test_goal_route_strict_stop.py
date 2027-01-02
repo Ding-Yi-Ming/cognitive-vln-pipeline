@@ -59,9 +59,40 @@ def test_route_stops_after_each_confirmed_prefix_and_old_checkpoint_policy():
     assert all(p.grad.isfinite().all() for p in model.navigation.query.parameters())
     other, _ = make()
     other.load_state_dict(model.state_dict(), strict=True)
-    assert other.radius == 0.75 and other.precise
+    assert other.training_radius == 0.75 and other.precise
+    assert other.radius == radius
     other.load_state_dict(legacy, strict=True)
-    assert other.radius == radius and not other.precise
+    assert other.training_radius == other.radius == radius and not other.precise
+
+
+def test_fine_teacher_and_wide_inference_choose_different_stops_after_reload():
+    from goal_route_precision import supervised_geometry
+
+    model, _ = make(radius=3.)
+    model.use_precision()
+    restored, state = make(radius=3.)
+    restored.load_state_dict(model.state_dict(), strict=True)
+    restored.eval()
+    assert restored.training_radius == 0.75 and restored.radius == 3.
+    with torch.no_grad():
+        restored.navigation.count.weight.zero_()
+        restored.navigation.count.bias.fill_(-10)
+        restored.navigation.count.bias[0] = 10
+        # Column 4 has the highest individual probability. Only column 1
+        # can cover both branches (2, 3) and their common destination (4).
+        state.destination.fill_(-torch.inf)
+        state.destination[:, 1:5] = torch.tensor([.1, .2, .2, .5]).log()
+    narrow = supervised_geometry(state.map_memory, restored.training_radius)
+    assert destination_choice(state.destination, narrow).tolist() == [4, 4]
+    assert restored.plan(state, trace=True)[2] == [1, 1]
+    wide = supervised_geometry(state.map_memory, restored.radius)
+    assert restored.plan(state, trace=True, nearby=wide)[2] == [1, 1]
+    restored.train()
+    assert restored.training_radius == 0.75
+    assert restored.radius == 3.
+    targets = torch.full((2, 1), 4)
+    _, _, proof = restored.objective(state, targets, targets[..., None], targets, audit=True)
+    assert proof["precise_choices"]["chosen"] == [4, 4]
 
 
 def test_adam_moments_survive_both_checkpoint_layouts():
