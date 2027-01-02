@@ -1,13 +1,15 @@
 """Check the no-rehearsal boundary and precision supervision."""
 
 import json
+import random
 from collections import defaultdict
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from goal_route_expansion import batch_plan, full_routes, inputs, record_scores
+from goal_route_expansion import (batch_plan, demonstrated_history, full_routes,
+                                  inputs, record_scores)
 from goal_route_expansion_data import (precise_objects, reverie_rows, scale_landmark_index,
                                        scale_scene)
 from goal_route_referents import category
@@ -21,6 +23,21 @@ def test_only_training_metadata_adapts_scale_object_names():
     assert new["texts"][1] == labels[1] and idx["texts"] == labels
 
 
+def test_arrival_history_is_a_strict_executable_prefix_in_map_columns():
+    index = SimpleNamespace(column={5: 2, 6: 0, 7: 1}, path=lambda a, b: [b])
+    row = dict(route=[5, 6, 7], points=[7], anchor="bed",
+               cues=[dict(kind="place", name="sofa", step=1)])
+    rng = random.Random(0)
+    assert demonstrated_history(row, index, rng) == ([0], "landmark")
+    assert demonstrated_history(dict(row, points=[6, 7]), index, rng) == ([0], "dispatch")
+    assert demonstrated_history(dict(row, cues=[]), index, rng) == ([0], "interior")
+    with pytest.raises(ValueError):
+        demonstrated_history(dict(row, points=[7, 7]), index, rng)
+    index.path = lambda a, b: [7, 6]
+    with pytest.raises(ValueError):
+        demonstrated_history(row, index, rng)
+
+
 def test_external_training_only_differentiates_supervised_losses(monkeypatch):
     import goal_route_expansion as expansion
     from test_goal_route import make
@@ -31,9 +48,10 @@ def test_external_training_only_differentiates_supervised_losses(monkeypatch):
     memory = state.map_memory
     memory.scene, memory.ids = "scene", list(range(len(memory.xyz)))
     rows = [dict(id=str(i), group="scale_prior", source_id=str(i), start=int(memory.rows[i]),
-                 text="Find the bed", rotation=[0., 0., 0., 1.], labels=[2],
-                 stops=[int(memory.rows[2])], cues=[]) for i in range(2)]
-    targets = torch.tensor([[2], [2]])
+                 text="Find the bed", rotation=[0., 0., 0., 1.], labels=[4],
+                 history=[2], history_kind="interior",
+                 stops=[int(memory.rows[4])], cues=[]) for i in range(2)]
+    targets = torch.tensor([[4], [4]])
 
     def forbidden(*args, **kwargs):
         pytest.fail("Policy sampling or reward computation in a supervised step")
@@ -49,9 +67,11 @@ def test_external_training_only_differentiates_supervised_losses(monkeypatch):
                 + .25 * (terms["landmark"] + terms["phrase"]) + terms["route_aux"])
     torch.testing.assert_close(loss.detach(), expected)
     assert "grpo" not in audit and "grpo" not in terms
+    assert audit["arrival"]["here"] == [2, 2]
     assert model.training and not model.lower.training
     loss.backward()
     assert model.navigation.query[-1].weight.grad.abs().max() > 0
+    assert model.revise.weight.grad.norm() > 0
 
 
 def test_old_and_new_scale_rows_share_a_strict_stop_without_replaying_a_duplicate(tmp_path):
@@ -124,7 +144,7 @@ def test_mixed_guide_or_segment_never_enters_the_bank():
 
 
 def test_report_keeps_train_precision_and_both_unseen_splits_distinct(tmp_path):
-    dest = tmp_path / "epoch-16"
+    dest = tmp_path / "epoch-17"
     dest.mkdir()
     (dest / "metrics.json").write_text(json.dumps({"episodes": 1839, "counts": {"success": 1200}}))
     rxr = tmp_path / "after/rxr-en"
@@ -132,7 +152,7 @@ def test_report_keeps_train_precision_and_both_unseen_splits_distinct(tmp_path):
     metric = {"all": {"n": 3669, "counts": {"success": 2100}}}
     (rxr / "result.json").write_text(json.dumps(metric))
     sample = dict(n=1024, radius=.75, hits=100)
-    record_scores(tmp_path, sample, "previous")
+    record_scores(tmp_path, sample, "previous", 17)
     data = json.loads((tmp_path / "scores.json").read_text())
     assert data["training_sample"] == sample
     assert data["r2r"]["success"] == 1200/1839 and data["rxr"]["success"] == 2100/3669
@@ -140,4 +160,4 @@ def test_report_keeps_train_precision_and_both_unseen_splits_distinct(tmp_path):
     metric["all"]["n"] = 300
     (rxr / "result.json").write_text(json.dumps(metric))
     with pytest.raises(ValueError):
-        record_scores(tmp_path, sample, "previous")
+        record_scores(tmp_path, sample, "previous", 17)

@@ -63,6 +63,54 @@ def full_routes(pool, seed):
     return set(multi + random.Random(seed).sample(direct, min(len(multi), len(direct))))
 
 
+def demonstrated_history(r, index, rng):
+    """Return an executable teacher prefix, never an input to the departure read."""
+    path = r["route"]
+    if len(path) < 3 or len(set(path)) != len(path) or r["points"][-1] != path[-1]:
+        raise ValueError("A non-repeating demonstration with an interior pose is required")
+    if len(r["points"]) > 1:
+        # Use a real dispatch and the full history leading to it.
+        nodes = r["points"][:rng.randrange(1, len(r["points"]))]
+        kind = "dispatch"
+    else:
+        # The shortest-path controller can traverse a named landmark without
+        # dispatching there. Re-read at that pose, without teaching a new length.
+        anchors = sorted({c["step"] for c in r["cues"]
+                          if c["kind"] == "place" and c["name"] != r["anchor"]
+                          and 0 < c["step"] < len(path)-1})
+        nodes = [path[rng.choice(anchors or range(1, len(path)-1))]]
+        kind = "landmark" if anchors else "interior"
+    executed = [path[0]]
+    for p in nodes:
+        executed.extend(index.path(executed[-1], p))
+    if len(executed) >= len(path) or executed != path[:len(executed)]:
+        raise ValueError("Arrival labels must follow a strict prefix of the demonstration")
+    return [int(index.column[p]) for p in nodes], kind
+
+
+def arrival_objective(model, state, rows, sites, nearby, audit):
+    """Predict the destination using only the confirmed portion of each walk."""
+    histories = [r["history"] for r in rows]
+    sizes = sites.new_tensor([len(h) for h in histories])
+    width = max(map(len, histories))
+    prefix = sites.new_tensor([h + [-1] * (width-len(h)) for h in histories])
+    owner = torch.arange(len(rows), device=sites.device)
+    readout = model.decision(state, owner, prefix, sizes)
+    # All measured stops are equivalent here. Do not require a further
+    # movement if the teacher prefix already reaches a valid approach.
+    goal = destination_loss(readout.goal, sites).mean()
+    competition, proof = stop_competition(readout.goal, sites, nearby, audit=audit)
+    if audit:
+        if not torch.equal(readout.here, prefix[owner, sizes-1]):
+            raise ValueError("Wrong arrival pose")
+        proof.update(here=readout.here.tolist(), history=histories,
+                     kind=[r["history_kind"] for r in rows])
+        if any(ok != (chosen in line) for ok, chosen, line in
+               zip(proof["hit"], proof["chosen"], sites.tolist(), strict=True)):
+            raise ValueError("Incorrect arrival supervision")
+    return goal, competition, proof
+
+
 def inputs(model, tokenizer, m, records):
     bank = model.bank.rows
     bank.clear()
@@ -140,6 +188,14 @@ def step_loss(model, tokenizer, m, records, selected, audit=False):
             exact = sites.new_tensor([r["labels"][-1] for r in rows])
             goal = location_loss(state.destination, exact, sites).mean()
         competition, checks = stop_competition(state.destination, sites, nearby, audit=audit)
+        arrival = {}
+        if not is_object:
+            later, later_competition, arrival = arrival_objective(model, state, rows, sites, nearby, audit)
+            if audit:
+                arrival.update(departure_loss=float(goal.detach()), arrival_loss=float(later.detach()))
+            # Keep a constant per-instruction weight, even on long walks.
+            goal = (goal + later) * .5
+            competition = (competition + later_competition) * .5
         words, phrases = localize(model, state, rows, audit=audit)
         landmark, nouns = (referent_loss(projections, rows, len(m.ids), audit=audit)
                            if named else (goal.new_zeros(()), []))
@@ -160,7 +216,7 @@ def step_loss(model, tokenizer, m, records, selected, audit=False):
         proof = dict(scene=m.scene, inputs=[dict(id=r["id"], source=r["group"], text=r["text"],
                      rotation=r["rotation"], start=r["start"], stops=r["stops"],
                      route=r.get("route"), source_id=r["source_id"]) for r in rows],
-                     sites=sites.tolist(), teacher=checks, phrases=phrases, landmarks=nouns,
+                     sites=sites.tolist(), teacher=checks, arrival=arrival, phrases=phrases, landmarks=nouns,
                      route=trace, losses={k: float(v) for k, v in stats.items()},
                      route_terms={k: float(v) for k, v in terms.items()})
     return sft, stats, proof
@@ -249,6 +305,19 @@ def sample_accuracy(model, tokenizer, memory, sample, out, step):
 
 
 def fit(model, tokenizer, opt, pool, memory, out, seed, counts, monitor=None):
+    rng = random.Random(seed)
+    kinds = Counter()
+    for sc, records in pool.items():
+        exit_if_paused(out)
+        for row in records.values():
+            if row["group"] == "reverie":
+                continue
+            row["history"], kind = demonstrated_history(row, memory[sc].index, rng)
+            row["history_kind"] = kind
+            kinds[kind] += 1
+            kinds["inside"] += int(int(memory[sc].index.rows[row["history"][-1]]) in row["stops"])
+    write(out / "histories.json", dict(kinds))
+    print("Verified teacher histories", kinds, flush=True)
     selected = full_routes(pool, seed)
     if not selected:
         raise ValueError("Missing executable ordered path supervision")
@@ -284,16 +353,20 @@ def fit(model, tokenizer, opt, pool, memory, out, seed, counts, monitor=None):
                 audited.update(tags)
             seen.update(r["group"] for r in rows)
             seen["ordered"] += sum(r["id"] in selected for r in rows)
+            seen["arrival"] += sum("history" in r for r in rows)
             n += len(rows)
             for key, value in stats.items():
                 losses[key] = losses.get(key, 0.) + value.float() * len(ids)
         if proofs:
-            before = {k: p.detach().clone() for k, p in params.items()}
+            inspect = dict(params)
+            if any(p["arrival"] for p in proofs):
+                inspect["revision"] = model.revise.weight
+            before = {k: p.detach().clone() for k, p in inspect.items()}
             language = {k: p.detach().clone() for k, p in model.tail.named_parameters()}
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
         opt.step()
         if proofs:
-            updates = audit_update(model, params, before, language)
+            updates = audit_update(model, inspect, before, language)
             write(out / f"audit-{step:04}.json", dict(evidence=proofs, updates=updates, norm=float(norm)))
             print("Audited", step, sorted(audited), "updates", updates, flush=True)
             del before, language
@@ -311,16 +384,17 @@ def fit(model, tokenizer, opt, pool, memory, out, seed, counts, monitor=None):
             opt.zero_grad(set_to_none=True)
             monitor(step, step == len(batches))
     if (any(seen[k] != counts[k] for k in ("scale_prior", "scale_extra", "reverie"))
-            or n != counts["total"] or seen["ordered"] != len(selected)):
+            or n != counts["total"] or seen["ordered"] != len(selected)
+            or seen["arrival"] != n - counts["reverie"]):
         raise ValueError("Not every authorized command received supervision")
     return report
 
 
-def record_scores(folder, sample, origin):
+def record_scores(folder, sample, origin, epoch):
     if sample["n"] != 1024 or sample["radius"] != TRAIN_SUCCESS_M:
         raise ValueError("Incomplete training probe or invalid stop threshold")
     scores = {"training_sample": sample}
-    for name, path, size in (("r2r", folder / "epoch-16/metrics.json", 1839),
+    for name, path, size in (("r2r", folder / f"epoch-{epoch:02}/metrics.json", 1839),
                              ("rxr", folder / "after/rxr-en/result.json", 3669)):
         item = read(path)
         if name == "rxr":
@@ -343,7 +417,9 @@ def run(g, base, out, epoch):
     if (Path(cfg["run"]) != human.resolve() or cfg["navigation"]["success_m"] != 3.
             or not out.name.endswith(str(epoch)) or (out / "latest.pt").exists()):
         raise ValueError("Incompatible inputs or existing training run")
-    seed = cfg["seed"] + epoch
+    # Match the supervised departure-only run, including optimizer and split order.
+    previous = g / "fusion10/expand-sft16"
+    seed = read(previous / "inventory.json")["seed"]
     torch.manual_seed(seed)
     model, tokenizer, opt, best = restore(g, cfg)
     (out / "best.pt").hardlink_to(parent / "best.pt")
@@ -372,7 +448,7 @@ def run(g, base, out, epoch):
             return
         folder = out / "midpoint"
         folder.mkdir(exist_ok=True)
-        metrics = evaluate(cfg, model, tokenizer, folder / "epoch-16")
+        metrics = evaluate(cfg, model, tokenizer, folder / f"epoch-{epoch:02}")
         rank = metrics["counts"]["success"], metrics["spl"], metrics["ndtw"]
         if rank > best:
             best = rank
@@ -381,7 +457,7 @@ def run(g, base, out, epoch):
                             selection_m=model.training_radius, inference_selection_m=model.radius,
                             rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state()), True)
         evaluate_transfer(cfg, model, tokenizer, folder, g / "inputs/data/config.json")
-        record_scores(folder, samples[-1], parent)
+        record_scores(folder, samples[-1], parent, epoch)
         (folder / "scores.exit").write_text("0\n")
 
     report = fit(model, tokenizer, opt, pool, memory, out, seed, counts, monitor)
@@ -407,10 +483,12 @@ def run(g, base, out, epoch):
     finalize_epoch(lambda: save_checkpoint(out / "latest.pt", snapshot, rank > best),
                    lambda: evaluate_transfer(cfg, model, tokenizer, out, g / "inputs/data/config.json"))
     (out / "transfer.exit").write_text("0\n")
-    record_scores(out, samples[-1], parent)
+    record_scores(out, samples[-1], parent, epoch)
     paired = {name: compare(outcomes(parent, name), outcomes(out, name))
               for name in ("r2r", "rxr", "seen")}
     write(out / "comparison.json", paired)
+    write(out / "versus-16.json", {name: compare(outcomes(previous, name), outcomes(out, name))
+                                    for name in ("r2r", "rxr", "seen")})
     print("Paired results vs saved best", paired, flush=True)
     (out / "check.exit").write_text("0\n")
 
@@ -423,4 +501,4 @@ if __name__ == "__main__":
     parser.add_argument("--gpu-fraction", type=float, default=.43)
     args = parser.parse_args()
     torch.cuda.set_per_process_memory_fraction(args.gpu_fraction)
-    run(args.goal_root, args.scale, args.out, epoch=16)
+    run(args.goal_root, args.scale, args.out, epoch=17)
