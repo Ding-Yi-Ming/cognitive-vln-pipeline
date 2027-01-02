@@ -148,13 +148,15 @@ def landmark_options(memory, rows, descriptions, skipped=None):
                                  not all(endpoint in links[u] for u in positive)):
             skipped["ambiguous"] += 1
             continue
+        # A physical object can have several approach sites outside the precise reward set.
+        context = row.get("context_stops", row["stops"])
         if not all(endpoint in links[u] or
-                   ((regions[endpoint] & regions[u]).any() and not links[u].isdisjoint(row["stops"]))
+                   ((regions[endpoint] & regions[u]).any() and not links[u].isdisjoint(context))
                    for u in positive):
             skipped["weak_location"] += 1
             continue
         # Never contrast against another instance visible from an acceptable stop.
-        protected = {u for k in row["stops"] for u in local[memory.index.column[k]] if u >= 0}
+        protected = {u for k in context for u in local[memory.index.column[k]] if u >= 0}
         distance = memory.index.tree(row["route"][0])[0]
         far = {u for u in compatible - protected
                if any(distance[memory.index.column[p]] < float("inf") for p in links[u])}

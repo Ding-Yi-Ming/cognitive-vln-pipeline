@@ -7,6 +7,7 @@ from pathlib import Path
 from time import perf_counter
 
 import torch
+from prepare_goal_precision import TRAIN_SUCCESS_M
 from goal_route_room import contrast, departure_gaps, room_view, training_views
 from goal_route_trace import proposals
 from keypoint_ordered import reachable_sites
@@ -100,7 +101,8 @@ def main():
     saved = torch.load(args.checkpoint, map_location="cpu", mmap=True, weights_only=True)
     if args.decisions:
         print("Collecting training decisions", args.checkpoint, "epoch", saved["epoch"], flush=True)
-        write(w / "policy.json", dict(epoch=saved["epoch"], checkpoint=str(args.checkpoint.resolve())))
+        write(w / "policy.json", dict(epoch=saved["epoch"], checkpoint=str(args.checkpoint.resolve()),
+                                      train_success_m=TRAIN_SUCCESS_M))
     rng = random.Random(cfg["seed"] + saved["epoch"] + 1)
     net.load_state_dict(saved["weights"], strict=True)
     net.eval()

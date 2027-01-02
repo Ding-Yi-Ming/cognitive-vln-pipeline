@@ -37,7 +37,8 @@ def segment_goals(path, maps, samples):
                     or start != route[0] or not 0 < off < len(route)-1 or target != route[off]
                     or not 0 <= row["error"] <= .75 or row["reference_index"] <= 0
                     or not demo["text"].startswith(text) or demo["text"] == text
-                    or not text or target not in sites or start in sites or sites & set(demo["stops"])
+                    or not text or target not in sites or start in sites
+                    or sites & set(demo.get("context_stops", demo["stops"]))
                     or len(sites) != len(row["stops"])):
                 raise ValueError("Ambiguous or mismatched intermediate target")
             suffix = demo["text"][len(text):]
@@ -94,7 +95,8 @@ def object_goals(path, maps, samples):
                     or start != demo["route"][0] or demo["rotation"] != row["rotation"]
                     or not 0 <= obj < len(m.ids) or m.ids[obj] != row["entity"]
                     or not m.valid[obj] or row["target"] not in stops or start in stops
-                    or len(stops) != len(row["stops"]) or not stops <= set(demo["stops"])
+                    or len(stops) != len(row["stops"])
+                    or not stops <= set(demo.get("context_stops", demo["stops"]))
                     or not stops <= verified or not stops <= links[sc][obj] or not row["rivals"]
                     or any(stops & links[sc][r["object_row"]] for r in row["rivals"])):
                 raise ValueError(f"Ambiguous instance or mismatched pose in {sc}/{key}")

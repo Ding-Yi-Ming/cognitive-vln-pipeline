@@ -28,6 +28,7 @@ from keypoint_model import FlatGraph, GeometryGraph, GraphInputs
 from keypoint_plan import run_plan
 from keypoint_plan_audit import plan_outcomes
 from keypoint_wait import exit_if_paused
+from prepare_goal_precision import TRAIN_SUCCESS_M, fingerprint
 
 
 def load_parent(cfg, parent):
@@ -234,6 +235,9 @@ def demonstrations(inputs, cfg, folder, roster, *, out):
 
     split = read(inputs / "graphs.json")["splits"]
     records = read(folder / "coverage.json")
+    if (records.get("train_success_m") != TRAIN_SUCCESS_M
+            or not inputs.samefile(records["complete"]) or cfg["navigation"]["success_m"] != 3):
+        raise ValueError("Use tight human training destinations and unchanged formal scoring")
     rejected = set(records["held_out"]) | set(records["disconnected"]) | set(records["excluded"])
     train = set(split["train"])
     if train & set(split["val_unseen"]) or set(records["labels"]) != train:
@@ -243,6 +247,9 @@ def demonstrations(inputs, cfg, folder, roster, *, out):
     samples, maps = {}, {}
     for scene in sorted(train):
         exit_if_paused(out)
+        if (fingerprint(inputs / "data" / f"{scene}.graph") != records["graphs"][scene]
+                or fingerprint(folder / "labels" / f"{scene}.json") != records["labels"][scene]):
+            raise ValueError(f"Stale precision supervision for {scene}")
         _, memory = read_map(cfg, scene)
         maps[scene] = memory
         labels = read(folder / "labels" / f"{scene}.json")
@@ -257,6 +264,7 @@ def demonstrations(inputs, cfg, folder, roster, *, out):
                     or src != row["source"] or e["rotation"] != row["rotation"]
                     or str(e["trajectory"]) != row["trajectory"]
                     or starts[src][eid] != dict(scene=scene, start=route[0])
+                    or not set(row["stops"]) <= set(row["context_stops"])
                     or route[-1] not in row["stops"] or not y or len(route) < 2
                     or len(y) > cfg["policy"]["route_slots"]):
                 raise ValueError(f"Misaligned training instruction {scene}/{eid}")
@@ -534,6 +542,7 @@ def fit(args, cfg, model, tokenizer):
         exit_if_paused(args.decisions)
         meta = read(args.decisions / "policy.json")
         if (not path.is_file() or first != args.epochs or meta["epoch"] != first-1
+                or meta.get("train_success_m") != TRAIN_SUCCESS_M
                 or not path.samefile(meta["checkpoint"]) or read(args.decisions / "done.exit") != 0):
             raise ValueError("Collect fresh training decisions from this exact optimizer checkpoint")
         counts = attach(maps, samples, read(args.decisions / "decisions.json"),
@@ -699,6 +708,7 @@ def fit(args, cfg, model, tokenizer):
         if seen.total() != len(samples):
             raise ValueError("Epoch coverage mismatch")
         report = dict(epoch=epoch, seen=dict(seen), forks=forks, losses=means, seconds=perf_counter()-started,
+                      train_success_m=TRAIN_SUCCESS_M, eval_success_m=cfg["navigation"]["success_m"],
                       batches=len(order), peak_gib=torch.cuda.max_memory_allocated()/2**30,
                       rates={g["name"]: g["lr"] for g in opt.param_groups})
         if grounding is not None:
