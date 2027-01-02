@@ -349,41 +349,14 @@ def optimizer(model):
     rates = {"policy": 2.e-6, "language": 3.e-7, "reestimate": 1.e-4}
     groups = {k: [] for k in rates}
     for name, param in model.named_parameters():
-        if name.startswith("routes."):
-            continue
         if name.startswith("lower.") != (not param.requires_grad):
             raise ValueError(f"Unexpected frozen parameter {name}")
         if param.requires_grad:
             group = ("language" if name.startswith("tail.") else "reestimate"
                      if name.startswith("revise.") else "policy")
             groups[group].append(param)
-    opt = torch.optim.AdamW([dict(name=k, lr=rates[k], params=v) for k, v in groups.items()],
-                            weight_decay=.01, fused=True)
-    split_pointer(model, opt)
-    opt.add_param_group(dict(name="routes", lr=1.e-4, params=list(model.routes.parameters())))
-    registered = [p for g in opt.param_groups for p in g["params"]]
-    if (len(registered) != len(set(registered))
-            or set(registered) != {p for p in model.parameters() if p.requires_grad}):
-        raise ValueError("Incomplete optimizer for joint routes")
-    return opt
-
-
-def restore_training(model, opt, saved):
-    """Initialize only joint attention on transfer. Restore all groups on continuation."""
-    weights, adam = saved["weights"], saved["optimizer"]
-    if not any(k.startswith("routes.") for k in weights):
-        # The incoming pointer and all of its Adam moments must remain in place.
-        groups = adam["param_groups"]
-        current = opt.state_dict()["param_groups"]
-        if ([g["name"] for g in groups] != [g["name"] for g in current[:-1]]
-                or [g["params"] for g in groups] != [g["params"] for g in current[:-1]]):
-            raise ValueError("Unexpected source optimizer layout")
-        adam = dict(adam, param_groups=[*groups, current[-1]])
-        fresh = {k: v for k, v in model.state_dict().items() if k.startswith("routes.")}
-        weights = {**weights, **fresh}
-        print("Initializing joint route attention on the transferred policy", flush=True)
-    model.load_state_dict(weights, strict=True)
-    load_optimizer(model, opt, adam)
+    return torch.optim.AdamW([dict(name=k, lr=rates[k], params=v) for k, v in groups.items()],
+                             weight_decay=.01, fused=True)
 
 
 def language_update_audit(tail, before):
@@ -532,9 +505,6 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
             raise ValueError(f"Missing parameter update {delta}")
         details = dict(scene=memory.scene, batches=proofs, delta=delta, norm=float(norm),
                        language=language, reestimate_grad=float(model.revise.weight.grad.norm()))
-        details["joint_grad"] = {name: float(layer.weight.grad.norm()) for name, layer in
-                                     (("support", model.routes.support), ("feedback", model.routes.feedback),
-                                      ("compare", model.routes.compare.attend.query))}
         if grounding is not None:
             details["scale"] = extra_proof
         if tasks is not None:
@@ -631,14 +601,15 @@ def fit(args, cfg, model, tokenizer):
     path = out / "latest.pt"
     if path.exists():
         saved = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        restore_training(model, opt, saved)
+        model.load_state_dict(saved["weights"], strict=True)
+        load_optimizer(model, opt, saved["optimizer"])
         first = saved["epoch"] + 1
         best = tuple(saved["best"])
         print("Restored epoch", first-1, "parameters with optimizer state", len(opt.state),
               "previous best", best, flush=True)
         del saved
-    print("Joint walks per decision", model.routes.limit, "joint parameters",
-          sum(p.numel() for p in model.routes.parameters()), flush=True)
+    else:
+        split_pointer(model, opt)
     model.use_precision()
     if model.training_radius != TRAIN_SUCCESS_M or model.radius != cfg["navigation"]["success_m"]:
         raise ValueError("Stop supervision or inference window differs from configuration")
@@ -834,7 +805,6 @@ def fit(args, cfg, model, tokenizer):
             raise ValueError("Epoch coverage mismatch")
         # selection_m records the supervised competition window. Inference has its own field.
         report = dict(epoch=epoch, seen=dict(seen), forks=forks, losses=means, seconds=perf_counter()-started,
-                      joint_routes=model.routes.limit,
                       supervised_only=args.supervised_only,
                       train_success_m=TRAIN_SUCCESS_M, eval_success_m=cfg["navigation"]["success_m"],
                       selection_m=model.training_radius, inference_selection_m=model.radius,

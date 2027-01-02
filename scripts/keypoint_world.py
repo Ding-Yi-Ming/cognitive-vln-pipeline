@@ -263,11 +263,7 @@ class AlongRoute(nn.Module):
                     state.predicted_events = self.predict(future)
             else:
                 teaching["prediction"] = self.predict(future)
-        return self.correct(m, facts, refined, scores, keys, draws, output_slot)
-
-    def correct(self, m, facts, refined, scores, keys, draws, output_slot=None):
-        """Apply the shared node pointer and heading correction to a draft."""
-        query = self.delta(refined).reshape(len(keys), draws * scores.size(1), -1)
+        query = self.delta(refined).reshape(len(keys), draws * tokens.size(1), -1)
         adjustment = (
             torch.bmm(query, keys.transpose(1, 2)).float() / query.size(-1) ** 0.5
         )

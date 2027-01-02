@@ -176,21 +176,8 @@ def test_no_draws_or_reranking_and_complete_leg_uses_goal():
     assert net.plan(s) == [(), ()]
 
 
-def multi_leg_state(net, state):
-    """Force a distinct terminal and first turn, independent of random map features."""
-    state.destination = state.destination + state.destination.new_tensor([0, 0, 0, 0, 5, 0, 0])
-
-    def prefer_turn(module, inputs, kwargs, output):
-        if kwargs.get("return_initial"):
-            hidden, logits = output
-            return hidden, logits + logits.new_tensor([0, 0, 10, 0, 0, 0, 0])
-
-    net.navigation.register_forward_hook(prefer_turn, with_kwargs=True)
-
-
 def test_single_draft_can_move_then_stop_and_cannot_leave_connected_graph():
     net, s = make()
-    multi_leg_state(net, s)
     net.eval()
     with torch.no_grad():
         net.navigation.count.weight.zero_()
@@ -354,9 +341,7 @@ def test_a_route_can_stop_on_the_intermediate_node_without_an_extra_edge(monkeyp
         logits = s.destination[group, None].clone()
         logits.fill_(-20)
         logits[..., 2] = 20
-        assert kwargs["return_initial"]
-        x = s.nodes.new_zeros((*draft.shape, s.nodes.size(2)))
-        return x, logits.expand(-1, draft.size(1), -1)
+        return logits
 
     monkeypatch.setattr(net.navigation, "forward", choose_node_two)
     assert net.plan(s) == [(3,), (3,)]
