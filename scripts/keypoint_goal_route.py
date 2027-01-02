@@ -139,7 +139,7 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         return reads, torch.cat((batch, owner)), torch.cat((torch.zeros_like(batch), done)), chosen
 
     def objective(self, state, targets, choices, sites, *, audit=False, goal_prefix=None, forks=(),
-                  paraphrases=()):
+                  paraphrases=(), plans=()):
         """Supervise the goal, the number of points and the path to the goal.
 
         The model sees only confirmed prefix points. The demonstrated length
@@ -207,6 +207,12 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         aux, proof = self.navigation.refine.supervision(
             self.navigation, state, targets, choices, audit)
         loss = goal_loss + count_loss + route_loss + aux
+        if plans:
+            from goal_route_evidence import plan_loss
+            evidence = plan_loss(scores, state.destination, plans)
+            loss = loss + .25 * evidence
+            if audit:
+                proof["route_evidence"] = [dict(row=i, **p) for i, p in plans]
         if forks:
             contrast = fork_loss(scores, forks, len(targets))
             loss = loss + .5 * contrast
@@ -239,6 +245,8 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
                 proof.update(goal_prefix=goal_prefix.tolist(), goal_here=revised.here.tolist())
         stats = dict(goal=goal_loss.detach(), length=count_loss.detach(),
                      route=route_loss.detach(), events=aux.detach())
+        if plans:
+            stats["route_evidence"] = evidence.detach()
         if forks:
             stats["fork"] = contrast.detach()
         return loss, stats, proof

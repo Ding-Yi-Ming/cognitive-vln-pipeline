@@ -403,26 +403,40 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
         encoded = encode(model, memory)
         rows = [samples[eid][1] for eid in batch]
         named = any("landmark" in r for r in rows)
+        spatial = [(i, z) for i, row in enumerate(rows) for z in row.get("cues", ())]
+        plans = [(i, p) for i, row in enumerate(rows) for p in row.get("plans", ())]
+        for i, z in spatial:
+            if [int(starts[i].words[j-1]) for j in z["positions"]] != z["tokens"]:
+                raise ValueError("Map evidence differs from actual input tokens")
         if named:
             for start_row, row in zip(starts, rows, strict=True):
                 z = row.get("landmark")
                 if z and [int(start_row.words[j-1]) for j in z["positions"]] != z["tokens"]:
                     raise ValueError("Misaligned landmark span in training batch")
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            with map_read(model.reader, named) as projections:
+            with map_read(model.reader, named or bool(spatial)) as projections:
                 state = model(encoded, starts)
             forks = [(i, samples[eid][1]["fork"]) for i, eid in enumerate(batch)
                      if "fork" in samples[eid][1]]
             groups = paraphrase_groups(rows)
             loss, stats, proof = model.objective(state, *labels, audit=audit, goal_prefix=history,
-                                                 forks=forks, paraphrases=groups)
+                                                 forks=forks, paraphrases=groups, plans=plans)
             if named:
                 grounding_loss, examples = referent_loss(projections, rows, len(memory.ids), audit=audit)
                 loss = loss + .25 * grounding_loss
                 stats["landmark"] = grounding_loss.detach()
                 if audit:
                     proof["landmarks"] = examples
-                del projections, grounding_loss
+                del grounding_loss
+            if spatial:
+                phrase_loss, examples = referent_loss(
+                    projections, rows, len(memory.ids), audit=audit, records=spatial)
+                loss = loss + .25 * phrase_loss
+                stats["map_words"] = phrase_loss.detach()
+                if audit:
+                    proof["map_words"] = examples
+                del phrase_loss
+            del projections
             if any("co_start" in r for r in rows):
                 pairs = pair_loss(state.destination, labels[2], rows)
                 loss = loss + .5 * pairs
@@ -517,6 +531,11 @@ def fit(args, cfg, model, tokenizer):
     opt = optimizer(model)
     started = perf_counter()
     maps, samples, schedule = demonstrations(args.inputs, cfg, args.demonstrations, args.roster, out=out)
+    if args.evidence:
+        from goal_route_evidence import attach_evidence
+        coverage = attach_evidence(maps, samples, args.evidence, args.demonstrations, tokenizer)
+        write(out / "language-coverage.json", coverage)
+        print("Grounded training commands", coverage, flush=True)
     if args.prefixes:
         counts = attach_prefixes(maps, samples, read(args.prefixes), args.history)
         write(out / "history.json", dict(source=args.history, **counts))
@@ -640,6 +659,19 @@ def fit(args, cfg, model, tokenizer):
             inspect.update(tasks.audit)
         probe = random.Random(cfg["seed"] + 5000 + epoch)
         inspect.update(probe.sample(range(1, len(order)+1), min(4, len(order))))
+        if args.evidence:
+            probed = set()
+            for step, batch in enumerate(order, 1):
+                for eid in batch["ids"]:
+                    row = samples[eid][1]
+                    kinds = {c["kind"] for c in row["cues"]} | {p["kind"] for p in row["plans"]}
+                    if any(c.get("opposite") for c in row["cues"]):
+                        kinds.add("opposite")
+                    for kind in kinds:
+                        case = row["source"], kind
+                        if case not in probed:
+                            inspect.add(step)
+                            probed.add(case)
         if args.landmarks or args.paired_goals:
             covered = set()
             for step, batch in enumerate(order, 1):
@@ -711,6 +743,8 @@ def fit(args, cfg, model, tokenizer):
                       train_success_m=TRAIN_SUCCESS_M, eval_success_m=cfg["navigation"]["success_m"],
                       batches=len(order), peak_gib=torch.cuda.max_memory_allocated()/2**30,
                       rates={g["name"]: g["lr"] for g in opt.param_groups})
+        if args.evidence:
+            report["evidence"] = coverage
         if grounding is not None:
             if grounding.seen != grounding.size:
                 raise ValueError("Missing ScaleVLN locations")
@@ -790,6 +824,7 @@ def main():
                         help="Verify an audited export against the independently saved training ID list")
     parser.add_argument("--landmarks", action="store_true",
                         help="Align explicit stop nouns with compatible training-map instances")
+    parser.add_argument("--evidence", type=Path, help="Train-only route phrases and verified decisions")
     parser.add_argument("--paired-goals", action="store_true",
                         help="Contrast disjoint training goals at the identical starting pose")
     parser.add_argument("--departure-grpo", action="store_true",
@@ -809,7 +844,8 @@ def main():
         parser.error("Transfer validation needs training and an RxR scoring config")
     if bool(args.prefixes) != bool(args.history):
         parser.error("A matched prefix file and one source must be specified together")
-    if (args.decisions or args.scale or args.departure_grpo or args.landmarks or args.paired_goals) and not args.epochs:
+    if (args.decisions or args.scale or args.departure_grpo or args.landmarks
+            or args.evidence or args.paired_goals) and not args.epochs:
         parser.error("Additional supervision requires training")
     if args.epochs < 0 or (args.epochs and not (args.demonstrations and args.roster)):
         parser.error("Training requires verified human demonstrations and a batch roster")

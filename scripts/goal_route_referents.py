@@ -254,18 +254,21 @@ def map_read(reader, enabled):
             handle.remove()
 
 
-def referent_loss(projections, rows, size, *, audit=False):
+def referent_loss(projections, rows, size, *, audit=False, records=None):
     """Conditional mass on any compatible instance among nearby and same-class rivals."""
     queries, keys, heads = projections
     q = queries[0] if len(queries) == 1 else torch.cat(queries)
     kv = keys[0] if len(keys) == 1 else torch.cat(keys)
     if len(q) != len(rows) or kv.shape != (len(rows), 2*size, 2*q.size(-1)):
         raise ValueError("Expected a departure read of native and contextual map tokens")
-    records = [(i, r["landmark"]) for i, r in enumerate(rows) if "landmark" in r]
+    dense = records is not None
+    if not dense:
+        records = [(i, r["landmark"]) for i, r in enumerate(rows) if "landmark" in r]
     if not records:
         return q.new_zeros(()), []
     which = [i for i,_ in records]
-    objects = [z["positive"] + z["local"] + z["distant"] for _,z in records]
+    objects = [z["positive"] + (z["negative"] if dense else z["local"] + z["distant"])
+               for _,z in records]
     phrases = [z["positions"] for _, z in records]
 
     def pad(groups):
@@ -297,4 +300,6 @@ def referent_loss(projections, rows, size, *, audit=False):
         winners = col.gather(1, prob.argmax(-1)[:, None]).flatten().tolist()
         for (row,z), guess, item in zip(records, winners, nll.detach().tolist(), strict=True):
             proof.append(dict(row=row, **z, preferred=guess, mass=math.exp(-item)))
+    if dense:
+        nll = nll * nll.new_tensor([z["weight"] for _, z in records])
     return nll.sum() / len(rows), proof
