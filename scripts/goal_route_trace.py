@@ -4,32 +4,18 @@ from contextlib import contextmanager
 
 import torch
 
-from keypoint_plan import decision_geometry, destination_choice
+from goal_route_hypotheses import endpoints
+from keypoint_plan import decision_geometry
 
 
 def proposals(index, scores, direct, radius, *, limit=5):
-    """Choose the deployed mode first, suppress neighbours in either direction."""
+    """Read the prior modes for pre-comparison training diagnostics."""
     _, near = decision_geometry(index, scores.device, radius)
-    remaining = scores.isfinite()
-    if limit < 1 or not remaining.any(1).all() or len(direct) != len(scores):
+    if limit < 1 or not scores.isfinite().any(1).all() or len(direct) != len(scores):
         raise ValueError("Missing legal departure or horizon")
-    # Match the subset used by plan() for direct terminal dispatches.
-    picks = torch.empty(len(scores), dtype=torch.long, device=scores.device)
-    for mask in (direct, ~direct):
-        if mask.any():
-            picks[mask] = destination_choice(scores[mask], near)
-    columns = [picks]
-    with torch.autocast(scores.device.type, enabled=False):
-        mass = scores.float().softmax(1) @ near.T
-        for _ in range(1, limit):
-            # Suppress in both directions because the graph can be asymmetric.
-            remaining &= ~(near[picks].bool() | near.T[picks].bool())
-            best = mass.masked_fill(~remaining, -torch.inf).amax(1, keepdim=True)
-            ties = remaining & (mass == best)
-            picks = scores.masked_fill(~ties, -torch.inf).argmax(1)
-            columns.append(picks.masked_fill(~remaining.any(1), -1))
+    ids, valid, _ = endpoints(scores, near, limit)
     return [[int(index.rows[c]) for c in row if c >= 0]
-            for row in torch.stack(columns, 1).tolist()]
+            for row in ids.masked_fill(~valid, -1).tolist()]
 
 
 @contextmanager
@@ -47,11 +33,22 @@ def capture_decisions(model):
 def summarize(memory, radius, runs, decisions):
     active = [r for r in runs if r.get("policy_calls")]
     result = {r["episode"]: [] for r in runs}
-    for step, (owners, here, scores, horizon) in enumerate(decisions):
-        final = horizon == step + 1
-        choices = proposals(memory.index, scores, final, radius)
-        for i, pose, picks, size in zip(owners.tolist(), here.tolist(), choices,
-                                         horizon.tolist(), strict=True):
+    for step, (owners, here, horizon, joint) in enumerate(decisions):
+        details = [{} for _ in range(len(owners))]
+        # Report actual walks in posterior order. Never re-propose endpoints
+        # from the pre-interaction belief after executing a different one.
+        ends, prior, posterior, routes = joint
+        choices = []
+        for j, (ids, base, votes, walks) in enumerate(zip(
+                ends.tolist(), prior.tolist(), posterior.tolist(), routes.tolist(), strict=True)):
+            order = sorted((i for i, c in enumerate(ids) if c >= 0), key=lambda i: -votes[i])
+            choices.append([int(memory.index.rows[ids[i]]) for i in order])
+            details[j] = dict(prior_order=order, prior=[base[i] for i in order],
+                              posterior=[votes[i] for i in order],
+                              walks=[[memory.ids[memory.index.rows[c]] for c in walks[i][step:]
+                                      if c >= 0] for i in order])
+        for i, pose, picks, size, extra in zip(owners.tolist(), here.tolist(), choices,
+                                                horizon.tolist(), details, strict=True):
             run = active[i]
             seq = result[run["episode"]]
             node = memory.ids[memory.index.rows[pose]]
@@ -59,7 +56,12 @@ def summarize(memory, radius, runs, decisions):
             goals = [memory.ids[p] for p in picks]
             if node != expected or len(seq) != step or size < step+1:
                 raise ValueError("Observed pose differs from executed plan")
-            seq.append(dict(here=node, final=size == step+1, length=size, goals=goals))
+            walks = extra["walks"]
+            action = run["nodes"][-1] if size == step+1 else run["departure_plan"][step]
+            if ([w[-1] for w in walks] != goals or len(walks[0]) != size-step
+                    or walks[0][0] != action or len(set(goals)) != len(goals)):
+                raise ValueError("Route comparison differs from executed action")
+            seq.append(dict(here=node, final=size == step+1, length=size, goals=goals, **extra))
     for run in active:
         seq = result[run["episode"]]
         if (not seq or not seq[-1]["final"] or seq[-1]["goals"][0] != run["nodes"][-1]

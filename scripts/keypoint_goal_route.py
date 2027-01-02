@@ -12,9 +12,10 @@ from torch import nn
 from torch.nn import functional as F
 
 from goal_route_forks import fork_loss, wording_loss
+from goal_route_hypotheses import JointRoutes, route_supervision
 from keypoint_language import LanguagePolicy
 from keypoint_ordered import ArrivalReader, reachable_sites
-from keypoint_plan import decision_geometry, destination_choice, destination_loss, plan_losses
+from keypoint_plan import decision_geometry, destination_loss, plan_losses
 from keypoint_world import AlongRoute
 from keypoint_yaw import align_building, body_in_map
 from prepare_goal_precision import TRAIN_SUCCESS_M
@@ -31,6 +32,9 @@ class Decision:
     def possible(self):
         return self.reachable & (torch.arange(self.reachable.size(1), device=self.here.device)
                                  != self.here[:, None])
+
+    def select(self, ids):
+        return Decision(*(getattr(self, f.name)[ids] for f in fields(Decision)))
 
 
 def route_decision(goal, task, lengths, reachable, here, done):
@@ -72,6 +76,7 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         nn.init.zeros_(self.revise.weight)
         self.register_buffer("precise_stop", torch.tensor(False))
         self.precise = False
+        self.routes = JointRoutes()
 
     @property
     def training_radius(self):
@@ -90,7 +95,7 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         self.use_precision(self.precise_stop.item())
 
     def groups(self):
-        return {**super().groups(), "reestimate": (self.revise,)}
+        return {**super().groups(), "reestimate": (self.revise,), "routes": (self.routes,)}
 
     def inherit(self, weights):
         """Import the verified B policy without the separate candidate comparator."""
@@ -98,10 +103,13 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         expected = set(self.state_dict()) - {"revise.weight"}
         if "precise_stop" not in inherited:
             expected.remove("precise_stop")
+        fresh = {k: v for k, v in self.state_dict().items() if k.startswith("routes.")}
+        if fresh.keys().isdisjoint(inherited):
+            expected.difference_update(fresh)
         if set(inherited) != expected:
             raise ValueError(f"Unexpected transfer keys: {sorted(expected ^ set(inherited))}")
         inherited["revise.weight"] = torch.zeros_like(self.revise.weight)
-        self.load_state_dict(inherited, strict=True)
+        self.load_state_dict({**fresh, **inherited}, strict=True)
         return len(expected)
 
     def read_departure(self, m, inputs):
@@ -189,7 +197,7 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         slots = torch.arange(targets.size(1), device=targets.device)
         prefix = targets.masked_fill(slots >= count[:, None], -1)
         reads, who, done, chosen = self.teacher_decisions(state, targets, valid, count)
-        current = Decision(*(getattr(reads, f.name)[chosen] for f in fields(Decision)))
+        current = reads.select(chosen)
 
         def reduce_states(values):
             # Balance departure, continuation and the last dispatch within
@@ -289,6 +297,14 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
                 proof.update(goal_prefix=goal_prefix.tolist(), goal_here=revised.here.tolist())
         stats = dict(goal=goal_loss.detach(), length=count_loss.detach(),
                      route=route_loss.detach(), events=aux.detach())
+        if nearby is None:
+            nearby = decision_geometry(state.index, targets.device, self.training_radius)[1]
+        joint, terms, checks = route_supervision(
+            self, state, reads, chosen, done, targets, sites, nearby, audit)
+        loss = loss + joint
+        stats.update(terms)
+        if audit:
+            proof["joint"] = checks
         if self.precise:
             stats["stop_competition"] = stop_loss.detach()
         if plans:
@@ -305,7 +321,7 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         if trace and intermediates_only:
             raise ValueError("A full trace requires the terminal action")
         device = state.here.device
-        if not intermediates_only and nearby is None:
+        if nearby is None:
             nearby = decision_geometry(state.index, device, self.radius)[1]
         n = len(state.here)
         owner = torch.arange(n, device=device)
@@ -316,37 +332,19 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
             terminals = owner.new_full((n,), -1)
         for step in range(slots):
             prefix = points[owner, :step]
-            d = self.decision(state, owner, prefix, owner.new_full(owner.shape, step))
-            length = d.lengths.argmax(-1) + 1
+            done = owner.new_full(owner.shape, step)
+            d = self.decision(state, owner, prefix, done)
+            candidates = self.routes(self, state, owner, d, prefix, done, nearby)
+            point, length, stop = candidates.select(done)
             if hasattr(self, "recorded_decisions"):
-                self.recorded_decisions.append((owner, d.here, d.goal, length))
+                self.recorded_decisions.append((owner, d.here, length, candidates.record()))
+            final = length == step + 1
             if trace:
                 horizons[owner, step] = length
-            final = length == step + 1
-            middle = length > step + 1
-            if not intermediates_only and final.any():
-                # Finishing here is a valid outcome. Forcing a nonzero last
-                # leg would turn an already optimal stop into a detour.
-                stop = destination_choice(d.goal[final], nearby)
-                if trace:
-                    terminals[owner[final]] = stop
-                go = stop != d.here[final]
-                points[owner[final][go], step] = stop[go]
-            if middle.any():
-                group = owner[middle]
-                horizon = length[middle]
-                draft = points[group, :int(horizon.max())]
-                logits = self.navigation(state, draft, horizon, group, keys=state.keys[group],
-                                         conditioned_task=d.task[middle], goal=d.goal[middle],
-                                         output_slot=step)[:, 0]
-                allowed = d.possible()[middle]
-                logits = logits.masked_fill(~allowed, -torch.inf)
-                if not logits.isfinite().any(1).all():
-                    raise ValueError("No executable intermediate waypoint")
-                points[group, step] = logits.argmax(-1)
-            # A selected final leg completes that example even if it moves.
-            # Only intermediate arrivals need to read the map again.
-            owner = owner[middle]
+                terminals[owner[final]] = stop[final]
+            move = ~final if intermediates_only else point != d.here
+            points[owner[move], step] = point[move]
+            owner = owner[~final]
             if not owner.numel():
                 break
         if intermediates_only:

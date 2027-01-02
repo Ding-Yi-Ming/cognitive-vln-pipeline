@@ -11,11 +11,12 @@ from goal_route_tasks import ExtraTasks, object_goals, ordered_goals
 from goal_route_trace import capture_decisions, summarize
 from keypoint_paths import PointIndex
 from keypoint_plan import decision_geometry, destination_choice
-from test_goal_route import make
+from test_goal_route import make, multi_leg_state
 
 
 def test_read_only_evidence_follows_executed_revisions_without_changing_the_plan():
     model, state = make()
+    multi_leg_state(model, state)
     model.eval()
     memory = state.map_memory
     ids = [f"node-{i}" for i in range(len(memory.xyz))]

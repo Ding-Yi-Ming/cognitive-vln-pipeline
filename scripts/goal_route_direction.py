@@ -16,7 +16,6 @@ import torch
 from cognitive_vln.map_policy.rollout import Start
 from goal_route_grpo import exact_credit
 from keypoint_grpo import point_logits
-from keypoint_plan import destination_choice
 
 LOOKAHEAD = 1.75
 OPENING = re.compile(
@@ -148,21 +147,18 @@ def first_action(model, state, nearby):
     if model.training:
         raise ValueError("Use the deployment policy for opening actions")
     owner = torch.arange(len(state.here), device=state.here.device)
-    d = model.decision(state, owner, owner.new_empty((len(owner), 0)), torch.zeros_like(owner))
-    length = d.lengths.detach().argmax(1) + 1
+    prefix = owner.new_empty((len(owner), 0))
+    done = torch.zeros_like(owner)
+    d = model.decision(state, owner, prefix, done)
+    routes = model.routes(model, state, owner, d, prefix, done, nearby)
+    chosen, length, _ = routes.select(done)
     terminal = length == 1
-    group = owner[~terminal]
-    scores = point_logits(d.goal, terminal, nearby)
-    chosen = destination_choice(d.goal.detach(), nearby)
-    if len(group):
-        horizon = length[group]
-        draft = group.new_full((len(group), int(horizon.max())), -1)
-        move = model.navigation(state, draft, horizon, group, keys=state.keys[group],
-                                conditioned_task=d.task[group], goal=d.goal[group], output_slot=0)[:, 0]
-        move = move.float().masked_fill(~d.possible()[group], -torch.inf)
-        scores = scores.index_copy(0, group, move)
-        chosen[group] = move.detach().argmax(-1)
-    return scores, chosen, length
+    base = point_logits(d.goal, terminal, nearby)
+    change = (routes.scores.masked_fill(~routes.valid, 0.)
+              - routes.prior.masked_fill(~routes.valid, 0.))
+    scores = base.scatter_add(1, routes.ends, change)
+    move = routes.actions[owner, routes.scores.argmax(1)].masked_fill(~d.possible(), -torch.inf)
+    return torch.where(terminal[:, None], scores, move), chosen, length
 
 
 def action_loss(scores, valid, draws):

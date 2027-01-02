@@ -67,6 +67,24 @@ def proof_checks(checks, demos, *, supervised_only=False):
             for i, row in enumerate(rows):
                 if set(row["stops"]) != {nodes[j] for j in p["sites"][i] if j >= 0}:
                     raise ValueError("Training stop label mismatch")
+                if "joint" in b:
+                    joint = b["joint"]
+                    ends = joint["ends"][i]
+                    prefix = row["labels"][:joint["done"][i]]
+                    actual = [j for j in ends if j >= 0]
+                    positive = [j >= 0 and nodes[j] in row["stops"] for j in ends]
+                    if (positive != joint["positive"][i] or len(set(actual)) != len(actual)
+                            or not actual or ends[joint["selected"][i]] < 0
+                            or (not any(positive) and joint["nll"][i] != 0)):
+                        raise ValueError("Incorrect joint route credit")
+                    for end, path in zip(ends, joint["paths"][i], strict=True):
+                        walk = [j for j in path if j >= 0]
+                        if end >= 0 and (walk[:len(prefix)] != prefix or walk[-1] != end
+                                         or len(walk) <= len(prefix)):
+                            raise ValueError("Mismatched history or destination")
+                    summary["joint"] += 1
+                    summary["joint_covered"] += any(positive)
+                    summary["joint_picked"] += positive[joint["selected"][i]]
                 if supervised_only:
                     continue
                 for frame in (p["initial"], p["final"]):
@@ -145,6 +163,8 @@ def review(previous, run, epoch, demos, training):
         if counts["retained"] != report["extra_grpo"][name]["groups"]:
             raise ValueError(f"Incorrect auxiliary supervision coverage for {name}")
     proofs = proof_checks(read(run / f"checks-{epoch:02}.json"), demos, supervised_only=supervised_only)
+    if report.get("joint_routes") and not proofs["joint"]:
+        raise ValueError("Missing audits for joint route training")
     scores = {s: compare(outcomes(previous, s), outcomes(run, s)) for s in ("r2r", "rxr", "seen")}
     if (
         scores["r2r"]["precision"]["hits"] != report["precision"]["hits"]

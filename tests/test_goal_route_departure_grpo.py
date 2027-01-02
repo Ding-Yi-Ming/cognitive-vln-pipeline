@@ -6,7 +6,7 @@ import torch
 import goal_route_grpo as grpo
 from keypoint_grpo import point_logits, success_loss
 from keypoint_plan import decision_geometry, destination_loss
-from test_goal_route import make
+from test_goal_route import make, multi_leg_state
 
 
 def force_length(model, length):
@@ -34,6 +34,7 @@ def test_compressed_geometry_matches_strict_directed_deployment_mask(monkeypatch
 @pytest.mark.parametrize("endpoint_only", [True, False])
 def test_training_path_accepts_new_scene_without_human_trajectory(monkeypatch, endpoint_only):
     model, state = make()
+    multi_leg_state(model, state)
     force_length(model, 3)
     training = grpo.DepartureGRPO(draws=6)
     memory = state.map_memory
@@ -98,6 +99,7 @@ def test_integrated_gradient_equals_every_ordered_group_including_rescue(draws, 
 
 def test_direct_dispatch_gets_credit_once_and_prefix_cannot_change_departure():
     model, state = make()
+    multi_leg_state(model, state)
     model.eval()
     sites = torch.tensor([[0, -1], [1, -1]])
     near = decision_geometry(state.index, "cpu", model.radius)[1]
