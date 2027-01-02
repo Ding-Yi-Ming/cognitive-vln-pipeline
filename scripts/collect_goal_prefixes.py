@@ -99,12 +99,13 @@ def main():
     torch.manual_seed(cfg["seed"])
     net, tok = load_parent(cfg, args.parent)
     saved = torch.load(args.checkpoint, map_location="cpu", mmap=True, weights_only=True)
+    net.load_state_dict(saved["weights"], strict=True)
+    net.use_precision()
     if args.decisions:
         print("Collecting training decisions", args.checkpoint, "epoch", saved["epoch"], flush=True)
         write(w / "policy.json", dict(epoch=saved["epoch"], checkpoint=str(args.checkpoint.resolve()),
-                                      train_success_m=TRAIN_SUCCESS_M))
+                                      train_success_m=TRAIN_SUCCESS_M, selection_m=net.radius))
     rng = random.Random(cfg["seed"] + saved["epoch"] + 1)
-    net.load_state_dict(saved["weights"], strict=True)
     net.eval()
     del saved
 

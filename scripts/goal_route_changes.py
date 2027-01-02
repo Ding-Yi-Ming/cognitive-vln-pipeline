@@ -18,7 +18,13 @@ def outcomes(root, source):
         scores = read(dest / "metrics.json")
         paths = sorted(dest.glob("*.jsonl.gz"))
     else:
-        dest = root / ("epoch-" + root.name[-2:] if source == "r2r" else "after/val_seen")
+        if source == "r2r":
+            epoch = re.search(r"[0-9]+$", root.name)
+            if not epoch:
+                raise ValueError("Missing epoch suffix")
+            dest = root / f"epoch-{int(epoch[0]):02}"
+        else:
+            dest = root / "after/val_seen"
         paths = [dest / "trajectories.jsonl.gz"]
     records = {}
     for path in paths:

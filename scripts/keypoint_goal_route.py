@@ -17,6 +17,7 @@ from keypoint_ordered import ArrivalReader, reachable_sites
 from keypoint_plan import decision_geometry, destination_choice, destination_loss, plan_losses
 from keypoint_world import AlongRoute
 from keypoint_yaw import align_building, body_in_map
+from prepare_goal_precision import TRAIN_SUCCESS_M
 
 
 @dataclass
@@ -69,6 +70,21 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         width = config["model"]["hidden_dim"]
         self.revise = nn.Linear(width, width, bias=False)
         nn.init.zeros_(self.revise.weight)
+        self._original_radius = self.radius
+        self.register_buffer("precise_stop", torch.tensor(False))
+        self.precise = False
+
+    def use_precision(self, enabled=True):
+        """Only the decision window changes. The scorer keeps its original config."""
+        self.precise = bool(enabled)
+        self.precise_stop.fill_(self.precise)
+        self.radius = TRAIN_SUCCESS_M if self.precise else self._original_radius
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
+        # Legacy checkpoints predate this setting. Preserve their execution policy.
+        state_dict.setdefault(prefix + "precise_stop", torch.tensor(False))
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
+        self.use_precision(self.precise_stop.item())
 
     def groups(self):
         return {**super().groups(), "reestimate": (self.revise,)}
@@ -77,6 +93,8 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         """Import the verified B policy without the separate candidate comparator."""
         inherited = {k: v for k, v in weights.items() if not k.startswith(("critic.", "empty."))}
         expected = set(self.state_dict()) - {"revise.weight"}
+        if "precise_stop" not in inherited:
+            expected.remove("precise_stop")
         if set(inherited) != expected:
             raise ValueError(f"Unexpected transfer keys: {sorted(expected ^ set(inherited))}")
         inherited["revise.weight"] = torch.zeros_like(self.revise.weight)
@@ -139,7 +157,7 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         return reads, torch.cat((batch, owner)), torch.cat((torch.zeros_like(batch), done)), chosen
 
     def objective(self, state, targets, choices, sites, *, audit=False, goal_prefix=None, forks=(),
-                  paraphrases=(), plans=()):
+                  paraphrases=(), plans=(), nearby=None):
         """Supervise the goal, the number of points and the path to the goal.
 
         The model sees only confirmed prefix points. The demonstrated length
@@ -183,6 +201,14 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
             return .5 * (exact + destination_loss(scores, sites[ids]))
 
         goal_values = reduce_states(localization(reads.goal, who))
+        competition = None
+        if self.precise:
+            from goal_route_precision import stop_competition
+
+            if nearby is None:
+                nearby = decision_geometry(state.index, targets.device, self.radius)[1]
+            outcomes, choices_proof = stop_competition(reads.goal, sites[who], nearby, audit=audit)
+            competition = reduce_states(outcomes)
         revised = current
         if goal_prefix is not None:
             # A learner state can teach goal localization. Its remaining
@@ -190,6 +216,9 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
             steps = (goal_prefix >= 0).sum(1)
             revised = self.decision(state, owner, goal_prefix, steps)
             goal_values = .5 * (goal_values + localization(revised.goal, owner))
+            if self.precise:
+                on_policy, _ = stop_competition(revised.goal, sites, nearby, audit=audit)
+                competition = .5 * (competition + on_policy)
         goal_loss = wording_loss(goal_values, paraphrases)
 
         # Sample one confirmed prefix for the larger denoising read.
@@ -207,6 +236,11 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         aux, proof = self.navigation.refine.supervision(
             self.navigation, state, targets, choices, audit)
         loss = goal_loss + count_loss + route_loss + aux
+        if self.precise:
+            stop_loss = wording_loss(competition, paraphrases)
+            loss = loss + .5 * stop_loss
+            if audit:
+                proof["precise_choices"] = choices_proof
         if plans:
             from goal_route_evidence import plan_loss
             evidence = plan_loss(scores, state.destination, plans)
@@ -245,6 +279,8 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
                 proof.update(goal_prefix=goal_prefix.tolist(), goal_here=revised.here.tolist())
         stats = dict(goal=goal_loss.detach(), length=count_loss.detach(),
                      route=route_loss.detach(), events=aux.detach())
+        if self.precise:
+            stats["stop_competition"] = stop_loss.detach()
         if plans:
             stats["route_evidence"] = evidence.detach()
         if forks:

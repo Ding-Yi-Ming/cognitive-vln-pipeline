@@ -231,9 +231,10 @@ class DepartureGRPO:
         return torch.from_numpy(mask).to(device=device, dtype=torch.float32)
 
     def backward(self, model, memory, starts, sites, weight, encode, *, audit, endpoint_only=False,
-                 source=None, peers=None, rooms=None):
+                 source=None, peers=None, rooms=None, nearby=None):
         device = sites.device
-        nearby = None if endpoint_only else self._nearby(memory, device, model.radius)
+        if not endpoint_only and nearby is None:
+            nearby = self._nearby(memory, device, model.radius)
         training = model.training
         model.eval()
         try:

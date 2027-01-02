@@ -73,6 +73,7 @@ class Case:
     target: int
     sides: np.ndarray
     kind: str
+    terminal_sites: tuple = ()
 
 
 def training_rows(maps, samples, seed):
@@ -133,7 +134,8 @@ def training_rows(maps, samples, seed):
             if not any(sides[index.column[u]] == target for u in row["stops"]):
                 totals["conflicting_direct"] += 1
                 continue
-            rows[i].append(Case(i, start, rot, row["text"], target, sides, "full"))
+            stops = tuple(int(index.column[u]) for u in row["stops"])
+            rows[i].append(Case(i, start, rot, row["text"], target, sides, "full", stops))
             totals["full"] += 1
     if not totals["paired"]:
         raise ValueError("No training pose with two reachable branches")
@@ -215,6 +217,18 @@ def direction_objective(scores, raw, rows, valid, draws):
     return loss, prob
 
 
+def action_targets(rows, valid, length):
+    """For a complete instruction a direct move must also end at a valid stop."""
+    allowed = torch.ones_like(valid)
+    for i, row in enumerate(rows):
+        if row.kind == "full":
+            if not row.terminal_sites:
+                raise ValueError("Full command has no precise stop")
+            allowed[i] = False
+            allowed[i, list(row.terminal_sites)] = True
+    return valid & ((length > 1)[:, None] | allowed)
+
+
 def read_directions(model, tokenizer, encoded, rows, register, nearby, draws):
     memory = encoded.memory
     device = memory.xyz.device
@@ -228,6 +242,7 @@ def read_directions(model, tokenizer, encoded, rows, register, nearby, draws):
     with torch.autocast(device.type, enabled=device.type == "cuda", dtype=torch.bfloat16):
         state = model(encoded, starts)
         scores, chosen, length = first_action(model, state, nearby)
+    valid = action_targets(rows, valid, length)
     loss, prob = direction_objective(scores, state.destination, rows, valid, draws)
     return loss, prob, scores, chosen, length, valid, sides
 

@@ -21,6 +21,7 @@ from cognitive_vln.map_policy.ce_data import episodes
 from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.map_policy.rollout import Start, score_runs
 from goal_route_forks import attach_forks, paraphrase_groups, route_batches
+from goal_route_precision import load_optimizer, precision_counts, split_pointer, tighten_auxiliary
 from goal_route_referents import attach_landmarks, attach_pairs, map_read, pair_loss, referent_loss
 from keypoint_goal_route import GoalRoutePolicy
 from keypoint_language import InstructionBank, split_encoder
@@ -386,6 +387,9 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
     # Keep the original update batch. Microbatch only for large maps.
     width = max(1, 48000 // len(memory.xyz))
     policy_map = DispatchMap(model, memory) if reinforcement is not None else None
+    # One static reachability mask across the supervised and policy reads of this building.
+    nearby = (reinforcement._nearby(memory, memory.xyz.device, model.radius)
+              if reinforcement is not None and model.precise else None)
     losses, proofs = {}, []
     inspect = dict(map=model.map_encoder.geometry.weight,
                    reader=model.reader.spatial[0].weight, route=model.navigation.query[-1].weight,
@@ -420,7 +424,7 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
                      if "fork" in samples[eid][1]]
             groups = paraphrase_groups(rows)
             loss, stats, proof = model.objective(state, *labels, audit=audit, goal_prefix=history,
-                                                 forks=forks, paraphrases=groups, plans=plans)
+                                                 forks=forks, paraphrases=groups, plans=plans, nearby=nearby)
             if named:
                 grounding_loss, examples = referent_loss(projections, rows, len(memory.ids), audit=audit)
                 loss = loss + .25 * grounding_loss
@@ -467,7 +471,7 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
         if reinforcement is not None:
             action = reinforcement.backward(model, memory, starts, labels[2], weight, policy_map,
                                              audit=audit, source=rows[0]["source"], peers=groups,
-                                             rooms=[r.get("room_pair") for r in rows])
+                                             rooms=[r.get("room_pair") for r in rows], nearby=nearby)
             if audit:
                 proof["departure_grpo"] = action
         if audit:
@@ -553,12 +557,17 @@ def fit(args, cfg, model, tokenizer):
     if path.exists():
         saved = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
         model.load_state_dict(saved["weights"], strict=True)
-        opt.load_state_dict(saved["optimizer"])
+        load_optimizer(model, opt, saved["optimizer"])
         first = saved["epoch"] + 1
         best = tuple(saved["best"])
         print("Restored epoch", first-1, "parameters with optimizer state", len(opt.state),
               "previous best", best, flush=True)
         del saved
+    else:
+        split_pointer(model, opt)
+    model.use_precision()
+    print("Precise selection", model.radius, "m. Learning rates",
+          {g["name"]: g["lr"] for g in opt.param_groups}, flush=True)
     if first > args.epochs:
         raise ValueError("No new training epochs requested")
     if args.decisions:
@@ -566,7 +575,7 @@ def fit(args, cfg, model, tokenizer):
         exit_if_paused(args.decisions)
         meta = read(args.decisions / "policy.json")
         if (not path.is_file() or first != args.epochs or meta["epoch"] != first-1
-                or meta.get("train_success_m") != TRAIN_SUCCESS_M
+                or meta.get("train_success_m") != TRAIN_SUCCESS_M or meta.get("selection_m") != model.radius
                 or not path.samefile(meta["checkpoint"]) or read(args.decisions / "done.exit") != 0):
             raise ValueError("Collect fresh training decisions from this exact optimizer checkpoint")
         counts = attach(maps, samples, read(args.decisions / "decisions.json"),
@@ -597,6 +606,9 @@ def fit(args, cfg, model, tokenizer):
     if args.segments:
         from goal_route_tasks import segment_goals
         sources["segment"] = segment_goals(args.segments, maps, samples), maps
+    inventory = tighten_auxiliary(sources)
+    write(out / "auxiliary-labels.json", inventory)
+    print("Precise auxiliary targets", inventory, flush=True)
     if args.landmarks or args.paired_goals:
         checks = {}
         if args.landmarks:
@@ -746,6 +758,7 @@ def fit(args, cfg, model, tokenizer):
             raise ValueError("Epoch coverage mismatch")
         report = dict(epoch=epoch, seen=dict(seen), forks=forks, losses=means, seconds=perf_counter()-started,
                       train_success_m=TRAIN_SUCCESS_M, eval_success_m=cfg["navigation"]["success_m"],
+                      selection_m=model.radius, auxiliary_targets=inventory,
                       batches=len(order), peak_gib=torch.cuda.max_memory_allocated()/2**30,
                       rates={g["name"]: g["lr"] for g in opt.param_groups})
         if args.evidence:
@@ -787,12 +800,18 @@ def fit(args, cfg, model, tokenizer):
             torch.cuda.empty_cache()
         validation_start = perf_counter()
         metrics = evaluate(cfg, model, tokenizer, out / f"epoch-{epoch:02}")
+        with gzip.open(out / f"epoch-{epoch:02}" / "trajectories.jsonl.gz") as traces:
+            report["precision"] = precision_counts(map(json.loads, traces))
+        if report["precision"]["n"] != metrics["episodes"]:
+            raise ValueError("Incomplete precise validation")
+        print("Exact stop validation", report["precision"], flush=True)
         report["validation_seconds"] = perf_counter() - validation_start
         rank = (metrics["counts"]["success"], metrics["spl"], metrics["ndtw"])
         improved = best is None or rank > best
         if improved:
             best = rank
-        snapshot = dict(epoch=epoch, weights=model.state_dict(), optimizer=opt.state_dict(), best=best)
+        snapshot = dict(epoch=epoch, weights=model.state_dict(), optimizer=opt.state_dict(), best=best,
+                        precision=report["precision"], selection_m=model.radius)
         report.update(rank=rank, best=best)
 
         def save():

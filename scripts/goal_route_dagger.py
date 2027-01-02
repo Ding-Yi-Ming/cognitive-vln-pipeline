@@ -177,7 +177,7 @@ def interventions(index, row, record, plan, *, slots):
 
 
 def duel(index, row, record, radius):
-    """Compare the same two 3 m neighbourhood masses used at deployment.
+    """Compare the two neighbourhood masses using the policy's selection window.
 
     When history rescued a mistake, retain the verified successful choice.
     When it overturned a success, contrast those same choices in reverse.
