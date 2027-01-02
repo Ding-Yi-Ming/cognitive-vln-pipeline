@@ -8,6 +8,26 @@ from prepare_goal_precision import TRAIN_SUCCESS_M
 from torch.nn import functional as F
 
 
+@torch.inference_mode(False)
+@torch.no_grad()
+def supervised_geometry(memory, radius):
+    """Share only fixed graph geometry across supervised batches of one building."""
+    from keypoint_world import prepare_scene
+
+    index = memory.index
+    key = (memory.xyz.device, radius)
+    if getattr(index, "_stop_window", None) != key:
+        missing = not hasattr(index, "_route_observations")
+        tables = index.distances(events=missing)
+        if missing:
+            index._route_observations = prepare_scene(memory, tables=tables)
+        index._stop_neighbors = torch.as_tensor(
+            tables[0] < radius, device=memory.xyz.device, dtype=torch.float32
+        )
+        index._stop_window = key
+    return index._stop_neighbors
+
+
 def stop_competition(scores, sites, nearby, *, audit=False):
     """Compare the best accepted action and strongest miss at each teacher pose.
 

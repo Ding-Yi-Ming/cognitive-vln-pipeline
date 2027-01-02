@@ -26,6 +26,23 @@ def make():
     return net, state
 
 
+def test_supervised_geometry_uses_only_static_distances_and_preserves_plan():
+    from goal_route_precision import supervised_geometry
+    from keypoint_plan import decision_geometry
+
+    net, state = make()
+    net.eval()
+    net.use_precision()
+    memory = state.map_memory
+    with torch.inference_mode():
+        nearby = supervised_geometry(memory, net.radius)
+        assert net.plan(state) == net.plan(state, nearby=nearby)
+    assert not nearby.is_inference() and not nearby.requires_grad
+    assert nearby is supervised_geometry(memory, net.radius)
+    torch.testing.assert_close(nearby, decision_geometry(state.index, nearby.device, net.radius)[1])
+    assert not torch.equal(nearby, supervised_geometry(memory, 1.1))
+
+
 def test_transfer_ignores_ranking_and_empty_plan_heads():
     net, _ = make()
     assert not hasattr(net, "critic")

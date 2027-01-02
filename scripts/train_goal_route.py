@@ -21,7 +21,8 @@ from cognitive_vln.map_policy.ce_data import episodes
 from cognitive_vln.map_policy.config import read, write
 from cognitive_vln.map_policy.rollout import Start, score_runs
 from goal_route_forks import attach_forks, paraphrase_groups, route_batches
-from goal_route_precision import load_optimizer, precision_counts, split_pointer, tighten_auxiliary
+from goal_route_precision import (load_optimizer, precision_counts, split_pointer,
+                                  supervised_geometry, tighten_auxiliary)
 from goal_route_referents import attach_landmarks, attach_pairs, map_read, pair_loss, referent_loss
 from keypoint_goal_route import GoalRoutePolicy
 from keypoint_language import InstructionBank, split_encoder
@@ -388,8 +389,10 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
     width = max(1, 48000 // len(memory.xyz))
     policy_map = DispatchMap(model, memory) if reinforcement is not None else None
     # One static reachability mask across the supervised and policy reads of this building.
-    nearby = (reinforcement._nearby(memory, memory.xyz.device, model.radius)
-              if reinforcement is not None and model.precise else None)
+    nearby = None
+    if model.precise:
+        nearby = (supervised_geometry(memory, model.radius) if reinforcement is None
+                  else reinforcement._nearby(memory, memory.xyz.device, model.radius))
     losses, proofs = {}, []
     inspect = dict(map=model.map_encoder.geometry.weight,
                    reader=model.reader.spatial[0].weight, route=model.navigation.query[-1].weight,
@@ -475,6 +478,9 @@ def update(model, tokenizer, opt, memory, samples, ids, *, audit, grounding=None
             if audit:
                 proof["departure_grpo"] = action
         if audit:
+            if model.precise and reinforcement is None:
+                proof["teacher"] = dict(graph_rows=[int(x) for x in memory.index.rows],
+                                        sites=labels[2].tolist())
             proofs.append(dict(ids=batch, **proof))
         del labels
     model.bank.rows.clear()
@@ -533,6 +539,46 @@ def finalize_epoch(save, transfer):
             transfer()
         finally:
             pending.result()
+
+
+@torch.inference_mode()
+def evaluate_sample(cfg, model, tokenizer, samples, roster, out):
+    """Free navigation on a fixed training subset, after the checkpoint is saved."""
+    model.eval()
+    started = perf_counter()
+    if set(roster) != {scene for scene, _ in samples.values()}:
+        raise ValueError("Training sample must cover the training buildings only")
+    results, counts = {}, {}
+    for scene, ids in sorted(roster.items()):
+        exit_if_paused(out)
+        if not ids or any(samples[i][0] != scene for i in ids):
+            raise ValueError("Wrong training sample scene")
+        _, memory = read_map(cfg, scene)
+        encoded = encode(model, memory)
+        nearby = supervised_geometry(memory, model.radius)
+        register(model, tokenizer, scene, [(i, samples[i][1]["text"]) for i in ids])
+        width = min(40, max(2, 75000 // len(memory.xyz)))
+        for start in range(0, len(ids), width):
+            batch = ids[start:start+width]
+            starts = [Start(i, samples[i][1]["route"][0], samples[i][1]["rotation"],
+                            model.bank.rows[scene, i][0][0]) for i in batch]
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                paths = model.plan(model(encoded, starts), nearby=nearby)
+            for i, path in zip(batch, paths, strict=True):
+                row = samples[i][1]
+                end = path[-1] if path else row["route"][0]
+                if i in results:
+                    raise ValueError("Repeated training sample")
+                strict = end in row["stops"]
+                official = end in row["context_stops"]
+                results[i] = dict(scene=scene, source=row["source"], stop=end,
+                                  strict=strict, official=official)
+                for key in (row["source"], "all"):
+                    counts.setdefault(key, Counter()).update(n=1, strict=int(strict), official=int(official))
+        del encoded, memory, nearby
+    write(out / "training-sample.json", dict(counts=counts, results=results,
+                                            seconds=perf_counter()-started))
+    print("Training sample", counts, flush=True)
 
 
 def fit(args, cfg, model, tokenizer):
@@ -757,6 +803,7 @@ def fit(args, cfg, model, tokenizer):
         if seen.total() != len(samples):
             raise ValueError("Epoch coverage mismatch")
         report = dict(epoch=epoch, seen=dict(seen), forks=forks, losses=means, seconds=perf_counter()-started,
+                      supervised_only=args.supervised_only,
                       train_success_m=TRAIN_SUCCESS_M, eval_success_m=cfg["navigation"]["success_m"],
                       selection_m=model.radius, auxiliary_targets=inventory,
                       batches=len(order), peak_gib=torch.cuda.max_memory_allocated()/2**30,
@@ -827,6 +874,8 @@ def fit(args, cfg, model, tokenizer):
             torch.cuda.synchronize()
             transfer = partial(evaluate_transfer, cfg, model, tokenizer, out, args.transfer_rxr_config)
         finalize_epoch(save, transfer)
+        if args.train_sample and epoch == args.epochs:
+            evaluate_sample(cfg, model, tokenizer, samples, read(args.train_sample), out)
 
 
 def main():
@@ -837,6 +886,9 @@ def main():
     parser.add_argument("--gpu-fraction", type=float, default=1.)
     parser.add_argument("--demonstrations", type=Path)
     parser.add_argument("--roster", type=Path)
+    parser.add_argument("--supervised-only", action="store_true",
+                        help="Use only verified human demonstrations and their offline annotations")
+    parser.add_argument("--train-sample", type=Path, help="Fixed train IDs for a post-training diagnostic")
     parser.add_argument("--prefixes", type=Path)
     parser.add_argument("--decisions", type=Path, help="Single-epoch training deployment traces")
     scale = parser.add_mutually_exclusive_group()
@@ -860,6 +912,11 @@ def main():
     parser.add_argument("--transfer-rxr-config", type=Path,
                         help="Score RxR-English and R2R seen during the final checkpoint write")
     args = parser.parse_args()
+    if args.supervised_only and (not args.epochs or args.decisions or args.prefixes or args.scale
+            or args.scale_grpo or args.reverie or args.segments or args.opening_actions or args.departure_grpo):
+        parser.error("Supervised-only training forbids policy data and auxiliary task streams")
+    if args.train_sample and not (args.epochs and args.train_sample.is_file()):
+        parser.error("Training sample requires a readable roster and a training epoch")
     if args.scale_roster and (not (args.scale or args.scale_grpo) or not args.scale_roster.is_file()):
         parser.error("An approved ScaleVLN roster needs its training export and a readable file")
     if (args.scale_grpo or args.reverie or args.segments or args.opening_actions) and not args.departure_grpo:

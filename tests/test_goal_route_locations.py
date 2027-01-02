@@ -11,8 +11,9 @@ from goal_route_locations import SiteTargets, localize, location_pairs
 def memory():
     cost = np.ones((4, 4))
     cost[:, 3] = np.inf
+    column = {5: 0, 4: 1, 2: 2, 9: 3}
     return SimpleNamespace(
-        index=SimpleNamespace(column={5: 0, 4: 1, 2: 2, 9: 3}, distances=lambda: (cost, None)),
+        index=SimpleNamespace(column=column, tree=lambda u: (cost[column[u]], None, None)),
         links=torch.tensor([[7, 7, 7, 8, 8], [4, 2, 9, 4, 5]]),
         link_features=torch.tensor([[1.0], [1.0], [1.0], [0.0], [1.0]]),
         members=torch.tensor([[i in (5, 9)] for i in range(10)]),

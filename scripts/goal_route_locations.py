@@ -11,7 +11,7 @@ class SiteTargets:
 
     def __init__(self, memory):
         self.index = memory.index
-        self.distance = self.index.distances()[0]
+        self.reachable = {}
         links = defaultdict(set)
         for u, p in memory.links[:, memory.link_features[:, -1].bool()].T.tolist():
             links[u].add(int(self.index.column[p]))
@@ -22,8 +22,12 @@ class SiteTargets:
         self.approaches = {k: sorted(v) for k, v in links.items()}
 
     def attach(self, row):
-        start = self.index.column[row["route"][0]]
-        reachable = np.isfinite(self.distance[start])
+        # Only actual training starts need directed reachability. Reuse each
+        # start's existing executor tree instead of solving every node pair.
+        start = row["route"][0]
+        if start not in self.reachable:
+            self.reachable[start] = np.isfinite(self.index.tree(start)[0])
+        reachable = self.reachable[start]
         for cue in row["cues"]:
             if cue["kind"] in ("motion", "place"):
                 sites = {int(self.index.column[v]) for v in cue["positive"]}

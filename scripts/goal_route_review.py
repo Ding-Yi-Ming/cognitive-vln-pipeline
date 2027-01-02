@@ -51,20 +51,24 @@ def training_rollouts(decisions, demos, cache):
     return summary
 
 
-def proof_checks(checks, demos):
-    """Audit both the supervised stop competitor and the two on-policy decisions."""
+def proof_checks(checks, demos, *, supervised_only=False):
+    """Audit real teacher targets and any policy decisions separately."""
     summary = Counter()
     for batch in checks:
         if not all(isfinite(x) and x > 0 for x in batch["delta"].values()):
             raise ValueError("Inactive training group")
         labels = read(demos / "labels" / (batch["scene"] + ".json"))
         for b in batch["batches"]:
-            p = b["departure_grpo"]
+            if supervised_only and ("departure_grpo" in b or "actions" in b):
+                raise ValueError("Unexpected policy update in supervised training")
+            p = b["teacher"] if supervised_only else b["departure_grpo"]
             nodes = p["graph_rows"]
             rows = [labels[i] for i in b["ids"]]
             for i, row in enumerate(rows):
                 if set(row["stops"]) != {nodes[j] for j in p["sites"][i] if j >= 0}:
-                    raise ValueError("Policy label mismatch")
+                    raise ValueError("Training stop label mismatch")
+                if supervised_only:
+                    continue
                 for frame in (p["initial"], p["final"]):
                     if (nodes[frame["greedy"][i]] in row["stops"]) != frame["correct"][i]:
                         raise ValueError("Incorrect stop credit")
@@ -114,25 +118,46 @@ def compare(old, new):
 
 def review(previous, run, epoch, demos, training):
     report = read(run / f"epoch-{epoch:02}" / "training.json")
+    supervised_only = training is None
+    if supervised_only:
+        expected = read(demos / "coverage.json")["coverage"]
+        policy = {"departure_grpo", "extra_grpo", "grpo_sources", "practice", "directions"}
+        if (
+            not report["supervised_only"]
+            or policy.intersection(report)
+            or report["auxiliary_targets"]
+            or (run / "interventions.json").exists()
+        ):
+            raise ValueError("Non-supervised training detected")
+    else:
+        expected = {s: v["n"] for s, v in training.items()}
     if (
         report["epoch"] != epoch
         or report["selection_m"] != TRAIN_SUCCESS_M
         or report["train_success_m"] != TRAIN_SUCCESS_M
         or report["eval_success_m"] != 3
         or not isfinite(report["losses"]["stop_competition"])
-        or report["seen"] != {s: v["n"] for s, v in training.items()}
+        or report["seen"] != expected
     ):
         raise ValueError("Training checkpoint mismatch")
     for name, counts in report["auxiliary_targets"].items():
         if counts["retained"] != report["extra_grpo"][name]["groups"]:
             raise ValueError(f"Incorrect auxiliary supervision coverage for {name}")
-    proofs = proof_checks(read(run / f"checks-{epoch:02}.json"), demos)
+    proofs = proof_checks(read(run / f"checks-{epoch:02}.json"), demos, supervised_only=supervised_only)
     scores = {s: compare(outcomes(previous, s), outcomes(run, s)) for s in ("r2r", "rxr", "seen")}
     if (
         scores["r2r"]["precision"]["hits"] != report["precision"]["hits"]
         or scores["r2r"]["official"]["hits"] != report["rank"][0]
     ):
         raise ValueError("R2R report mismatch")
-    return dict(
-        epoch=epoch, rank=report["rank"], best=report["best"], evidence=proofs, validation=scores
+    record = dict(
+        epoch=epoch,
+        rank=report["rank"],
+        best=report["best"],
+        evidence=proofs,
+        validation=scores,
+        supervised_only=supervised_only,
     )
+    if (run / "training-sample.json").exists():
+        record["training_sample"] = read(run / "training-sample.json")["counts"]
+    return record

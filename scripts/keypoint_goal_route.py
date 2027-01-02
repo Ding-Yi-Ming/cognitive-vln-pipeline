@@ -110,6 +110,13 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
 
     def decision(self, state, owner, prefix, done):
         """The same posterior supplies the next draft and the eventual stopping site."""
+        if not prefix.size(1) and not torch.is_grad_enabled():
+            # With no arrivals, the revision and its expectation shift are zero.
+            # Avoid copying all map keys and values just to multiply them by zero.
+            initial = state.task[owner]
+            return route_decision(state.destination[owner], initial,
+                                  self.navigation.count(initial[:, 0]).float(),
+                                  state.reachable[owner], state.here[owner], done)
         m = state.map_memory
         task, _, here = self.progress(state, owner, prefix, done)
         reachable = reachable_sites(m, here)
@@ -288,14 +295,14 @@ class GoalRoutePolicy(ArrivalReader, LanguagePolicy):
         return loss, stats, proof
 
     @torch.no_grad()
-    def plan(self, state, *, trace=False, intermediates_only=False):
+    def plan(self, state, *, trace=False, intermediates_only=False, nearby=None):
         """Run one policy, optionally handing off just before the final action."""
         if self.training:
             raise ValueError("Disable dropout before planning")
         if trace and intermediates_only:
             raise ValueError("A full trace requires the terminal action")
         device = state.here.device
-        if not intermediates_only:
+        if not intermediates_only and nearby is None:
             nearby = decision_geometry(state.index, device, self.radius)[1]
         n = len(state.here)
         owner = torch.arange(n, device=device)

@@ -1,7 +1,7 @@
 """Continue the latest optimizer state one complete epoch at a time, without metric early stopping.
 
 The outer tmux watcher owns hourly updates. A separate terminal callback for
-each epoch can review the results while the next collection is already running.
+each epoch can review the results while the next epoch is already running.
 """
 
 import argparse
@@ -102,7 +102,7 @@ def snapshot(root, run):
             (run / p.name).write_bytes(subprocess.check_output(["git", "show", f"{revision}:{f}"]))
 
 
-def wake_on_epoch(root, run, session):
+def wake_on_epoch(root, run, session, supervised_only):
     thread = (root / "thread.txt").read_text().strip()
     (run / "thread.txt").write_text(thread + "\n")
     wake = Path.home() / ".local/share/research-tools/codex_wake_on_result.py"
@@ -119,7 +119,7 @@ def wake_on_epoch(root, run, session):
     ]
     for stage in [
         f"done.exit:{os.getpid()}",
-        "collect.exit",
+        *([] if supervised_only else ["collect.exit"]),
         "fit.exit",
         "eval.exit",
         "save.exit",
@@ -150,14 +150,19 @@ def stage(run, name, script, *args):
         raise subprocess.CalledProcessError(code, cmd)
 
 
-def training_outputs(run, previous, epoch):
+def training_outputs(run, previous, epoch, supervised_only):
     e = f"{epoch:02}"
     checks = {
-        "fit": [f"fit-{e}.json", f"checks-{e}.json", "interventions.json", "auxiliary-labels.json"],
+        "fit": [f"fit-{e}.json", f"checks-{e}.json", "auxiliary-labels.json"],
         "eval": [f"epoch-{e}/metrics.json", f"epoch-{e}/trajectories.jsonl.gz"],
         "save": [f"epoch-{e}/training.json", "latest.pt", "best.pt"],
         "transfer": ["after/rxr-en/result.json", "after/val_seen/metrics.json"],
     }
+    if supervised_only:
+        if (run / "decisions").exists() or (run / "interventions.json").exists():
+            raise ValueError("Unexpected online correction data")
+    else:
+        checks["fit"].append("interventions.json")
     for label, paths in checks.items():
         if not all((run / path).stat().st_size for path in paths) or (
             label == "save" and (run / "latest.pt").samefile(previous / "latest.pt")
@@ -173,33 +178,38 @@ def run_epoch(args, previous, epoch, status):
     replace(run / "owner.json", str(root))
     replace(root / "active.json", dict(run=str(run), epoch=epoch, parent=str(previous)))
     replace(run / "run.pid", os.getpid())
-    wake_on_epoch(root, run, args.session)
+    wake_on_epoch(root, run, args.session, args.supervised_only)
     try:
         snapshot(root, run)
         for name in ("latest.pt", "best.pt"):
             (run / name).hardlink_to(previous / name)
-        decisions = run / "decisions"
         roster = args.demos / "roster.json"
-        stage(
-            run,
-            "collect",
-            "collect_goal_prefixes.py",
-            args.inputs,
-            args.parent,
-            previous / "latest.pt",
-            args.demos,
-            roster,
-            decisions,
-            "--decisions",
-        )
-        training = training_rollouts(decisions, args.demos, args.distances)
-        print("Training rollouts", epoch - 1, training, flush=True)
-        replace(
-            run / "parent-rollouts.json",
-            dict(epoch=epoch - 1, selection_m=TRAIN_SUCCESS_M, counts=training),
-        )
-        replace(decisions / "done.exit", 0)
-        replace(run / "collect.exit", 0)
+        if args.supervised_only:
+            training = None
+            mode = ["--supervised-only"]
+        else:
+            decisions = run / "decisions"
+            stage(
+                run,
+                "collect",
+                "collect_goal_prefixes.py",
+                args.inputs,
+                args.parent,
+                previous / "latest.pt",
+                args.demos,
+                roster,
+                decisions,
+                "--decisions",
+            )
+            training = training_rollouts(decisions, args.demos, args.distances)
+            print("Training rollouts", epoch - 1, training, flush=True)
+            replace(
+                run / "parent-rollouts.json",
+                dict(epoch=epoch - 1, selection_m=TRAIN_SUCCESS_M, counts=training),
+            )
+            replace(decisions / "done.exit", 0)
+            replace(run / "collect.exit", 0)
+            mode = ["--decisions", decisions]
         stage(
             run,
             "fit",
@@ -211,13 +221,12 @@ def run_epoch(args, previous, epoch, status):
             args.demos,
             "--roster",
             roster,
-            "--decisions",
-            decisions,
+            *mode,
             "--epochs",
             epoch,
             *args.fit_args,
         )
-        training_outputs(run, previous, epoch)
+        training_outputs(run, previous, epoch, args.supervised_only)
         stage(
             run,
             "analysis",
@@ -245,6 +254,9 @@ def run_epoch(args, previous, epoch, status):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session", required=True)
+    parser.add_argument(
+        "--supervised-only", action="store_true", help="Skip rollout collection and corrections"
+    )
     for name in ("out", "previous", "inputs", "parent", "demos", "distances", "rooms", "cohort"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--fit-args", nargs=argparse.REMAINDER, required=True)

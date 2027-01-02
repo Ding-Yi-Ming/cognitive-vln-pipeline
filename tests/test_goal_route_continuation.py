@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import continue_goal_route as loop
 import pytest
-from goal_route_review import compare
+from goal_route_review import compare, proof_checks
 
 
 def item(epoch, hits, official):
@@ -16,7 +16,8 @@ def item(epoch, hits, official):
     )
 
 
-def test_three_dips_resume_latest_and_keep_both_records(tmp_path, monkeypatch):
+@pytest.mark.parametrize("supervised", [False, True])
+def test_three_dips_resume_latest_and_keep_both_records(tmp_path, monkeypatch, supervised):
     base = tmp_path / "sites09"
     base.mkdir()
     (base / "latest.pt").write_text("9")
@@ -32,6 +33,7 @@ def test_three_dips_resume_latest_and_keep_both_records(tmp_path, monkeypatch):
         parent=tmp_path,
         distances=tmp_path,
         fit_args=[],
+        supervised_only=supervised,
         rooms=tmp_path,
         cohort=tmp_path,
     )
@@ -44,10 +46,17 @@ def test_three_dips_resume_latest_and_keep_both_records(tmp_path, monkeypatch):
 
     def mock_stage(run, name, script, *args):
         if name == "collect":
+            assert not supervised
             (run / "decisions").mkdir()
             assert (run / "latest.pt").samefile(args[2])
             history.append(int(args[2].read_text()))
         if name == "fit":
+            assert ("--supervised-only" in args) == supervised
+            assert ("--decisions" in args) != supervised
+            if supervised:
+                assert not (run / "decisions").exists()
+                assert "--departure-grpo" not in args
+                history.append(int((run / "latest.pt").read_text()))
             epoch = args[args.index("--epochs") + 1]
             assert epoch == history[-1] + 1
             loop.replace(run / "latest.pt", epoch)
@@ -68,6 +77,26 @@ def test_three_dips_resume_latest_and_keep_both_records(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as paused:
         loop.exit_if_paused(root)
     assert paused.value.code == 75
+
+
+def test_teacher_only_audit_rejects_broad_goals_and_policy_updates(tmp_path):
+    (tmp_path / "labels").mkdir()
+    loop.replace(tmp_path / "labels/a.json", {"1": dict(stops=[8], context_stops=[8, 10])})
+    b = dict(
+        ids=["1"],
+        teacher=dict(sites=[[0]], graph_rows=[8, 10]),
+        progress=dict(row=[0]),
+        precise_choices=dict(chosen=[1], hit=[False], loss=[0.4]),
+    )
+    checks = [dict(scene="a", delta=dict(map=0.1), batches=[b])]
+    audited = proof_checks(checks, tmp_path, supervised_only=True)
+    assert audited["supervised_rejected_inside_3m"] == 1
+    b["teacher"]["sites"] = [[0, 1]]
+    with pytest.raises(ValueError, match="label mismatch"):
+        proof_checks(checks, tmp_path, supervised_only=True)
+    b["actions"] = []
+    with pytest.raises(ValueError, match="policy update"):
+        proof_checks(checks, tmp_path, supervised_only=True)
 
 
 def test_paired_report_counts_strict_and_official_separately():
